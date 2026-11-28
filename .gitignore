@@ -1,0 +1,45 @@
+# Build artifacts
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
+*.ilk
+
+# Python virtual environments & caches
+env/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Model weights, caches, and generated media
+*.safetensors
+*.gguf
+*.bin
+*.pt
+*.pth
+*.onnx
+.cache/
+Qwen*/
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.ppm
+*.pam
+
+# IDE / OS
+.vscode/
+.vs/
+.idea/
+.DS_Store
+Thumbs.db

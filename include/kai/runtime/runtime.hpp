@@ -1,0 +1,119 @@
+#pragma once
+
+#include "kai/components/lm_head.hpp"
+#include "kai/components/model_config.hpp"
+#include "kai/core/hw_profile.hpp"
+#include "kai/core/parallel.hpp"
+#include "kai/core/planner.hpp"
+#include "kai/core/status.hpp"
+#include "kai/models/model_base.hpp"
+
+#include <cstddef>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace kai {
+
+struct RuntimeOptions {
+    std::filesystem::path hw_profile_path; // Optional path to kai_hw_profile.json (live probe if empty/missing)
+    std::size_t max_seq_len = 2048;        // KV cache capacity
+    bool prefetch_mmap      = true;        // Advise OS to prefetch mmap pages
+    WeightFormat runtime_quant = WeightFormat::Empty; // Optional fast on-load quantization (GGUF_Q8_0 / GGUF_Q4_0)
+};
+
+struct SpeculativeParams {
+    bool enabled        = false; // Auto-enabled if a draft model is loaded
+    std::size_t draft_k = 4;     // Max draft tokens proposed per verification step
+};
+
+struct GenerationStats {
+    std::size_t prompt_tokens    = 0;
+    std::size_t generated_tokens = 0;
+    std::size_t draft_proposed   = 0;
+    std::size_t draft_accepted   = 0;
+    std::size_t verify_steps     = 0;
+    double prefill_ms            = 0.0;
+    double decode_ms             = 0.0;
+
+    double prefill_tok_per_sec() const noexcept {
+        return prefill_ms > 0.0 ? (static_cast<double>(prompt_tokens) * 1000.0 / prefill_ms) : 0.0;
+    }
+    double decode_tok_per_sec() const noexcept {
+        return decode_ms > 0.0 ? (static_cast<double>(generated_tokens) * 1000.0 / decode_ms) : 0.0;
+    }
+    double acceptance_rate() const noexcept {
+        return draft_proposed > 0 ? (static_cast<double>(draft_accepted) / static_cast<double>(draft_proposed)) : 0.0;
+    }
+};
+
+class KaiRuntime {
+public:
+    explicit KaiRuntime(const RuntimeOptions& opts = {});
+
+    // Load any supported HuggingFace directory (config.json + *.safetensors) OR standalone .gguf file!
+    Status load_model(const std::filesystem::path& model_path);
+
+    // Load with an explicit ModelConfig + safetensors or .gguf path
+    Status load_model(const ModelConfig& cfg, const std::filesystem::path& weights_path);
+
+    // Optional Draft Model for Speculative Decoding (e.g., Q4_0/Q4_K GGUF or smaller parameter model)
+    Status load_draft_model(const std::filesystem::path& draft_model_path);
+    Status load_draft_model(const ModelConfig& cfg, const std::filesystem::path& weights_path);
+
+    // Prefill prompt tokens -> returns first generated token ID
+    Result<std::size_t> prefill(std::span<const std::size_t> tokens,
+                                const SamplingParams& sampling = {});
+
+    // Multimodal prefill (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6)
+    Result<std::size_t> prefill_multimodal(std::span<const std::size_t> tokens,
+                                           mdspan2d<const bf16> image_patches,
+                                           std::array<std::size_t, 3> grid_thw,
+                                           const SamplingParams& sampling = {});
+
+    // Generate next single token
+    Result<std::size_t> decode_next(std::size_t token_id,
+                                    const SamplingParams& sampling = {});
+
+    // Standard generation loop (automatically uses draft_model_ if loaded!)
+    Result<std::vector<std::size_t>> generate(
+        std::span<const std::size_t> prompt_tokens,
+        std::size_t max_new_tokens,
+        const SamplingParams& sampling = {},
+        const std::function<void(std::size_t)>& on_token = nullptr,
+        GenerationStats* out_stats = nullptr);
+
+    // Speculative generation loop: supports BOTH Draft-Model Speculative Decoding
+    // AND Zero-Memory N-Gram / Prompt-Lookup Speculative Decoding!
+    Result<std::vector<std::size_t>> generate_speculative(
+        std::span<const std::size_t> prompt_tokens,
+        std::size_t max_new_tokens,
+        const SamplingParams& sampling = {},
+        const SpeculativeParams& spec = {true, 4},
+        const std::function<void(std::size_t)>& on_token = nullptr,
+        GenerationStats* out_stats = nullptr);
+
+    Result<aligned_vector<float>> forward_logits(std::span<const std::size_t> tokens);
+
+    void reset() noexcept;
+
+    const HardwareProfile& hw_profile() const noexcept { return planner_->hw(); }
+    const RuntimePlanner&  planner() const noexcept    { return *planner_; }
+    ThreadPool&            pool() noexcept             { return *pool_; }
+    const IModel*          model() const noexcept      { return model_.get(); }
+    const IModel*          draft_model() const noexcept { return draft_model_.get(); }
+
+private:
+    Result<std::unique_ptr<IModel>> load_model_impl(const std::filesystem::path& model_path);
+    Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
+
+    RuntimeOptions opts_;
+    std::unique_ptr<RuntimePlanner> planner_;
+    std::unique_ptr<ThreadPool>     pool_;
+    std::unique_ptr<IModel>         model_;
+    std::unique_ptr<IModel>         draft_model_;
+};
+
+} // namespace kai

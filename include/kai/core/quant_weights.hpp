@@ -1,0 +1,1944 @@
+#pragma once
+
+#include "kai/core/gemm.hpp"
+#include "kai/core/parallel.hpp"
+#include "kai/core/planner.hpp"
+#include "kai/core/simd_ops.hpp"
+#include "kai/core/types.hpp"
+#include "kai/loader/gguf.hpp"
+#include "kai/loader/safetensors.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <vector>
+
+namespace kai {
+
+// ============================================================================
+// Portable IEEE FP16 -> FP32 & FP8 (E4M3FN) -> FP32 fast bit-exact converters
+// ============================================================================
+inline float fp16_to_f32(std::uint16_t h) noexcept {
+#if (defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(_M_X64))
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+#else
+    std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    std::uint32_t exp  = (h >> 10) & 0x1Fu;
+    std::uint32_t mant = h & 0x03FFu;
+    if (exp == 0) {
+        if (mant == 0) return std::bit_cast<float>(sign);
+        while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+        ++exp;
+        mant &= ~0x0400u;
+    } else if (exp == 31) {
+        return std::bit_cast<float>(sign | 0x7F800000u | (mant << 13));
+    }
+    std::uint32_t u = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    return std::bit_cast<float>(u);
+#endif
+}
+
+// Lookup table for all 256 FP8 E4M3FN values -> exact FP32 (fits in 4 cache lines = 1KB L1!)
+inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> t{};
+        for (int b = 0; b < 256; ++b) {
+            std::uint32_t sign = (b & 0x80) ? 0x80000000u : 0u;
+            int exp  = (b >> 3) & 0x0F;
+            int mant = b & 0x07;
+            float val = 0.0f;
+            if (exp == 0) {
+                val = std::ldexp(static_cast<float>(mant) / 8.0f, -6);
+            } else if (exp == 15 && mant == 7) {
+                val = 0.0f; // E4M3FN NaN -> clamp to 0 for safe FMA
+            } else {
+                val = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
+            }
+            if (sign) val = -val;
+            t[b] = val;
+        }
+        return t;
+    }();
+    return lut;
+}
+
+enum class WeightFormat : std::uint8_t {
+    Empty = 0,
+    BF16,        // Zero-copy [N, K] bf16
+    F16,         // Zero-copy [N, K] IEEE fp16
+    F32,         // Zero-copy [N, K] fp32
+    FP8_E4M3,    // Zero-copy [N, K] uint8 (E4M3FN) + scale
+    INT8_SCALED, // Zero-copy [N, K] int8 + per-row or scalar scale
+    GGUF_Q8_0,   // Zero-copy GGUF Q8_0 (34B / 32 elems)
+    GGUF_Q4_0,   // Zero-copy GGUF Q4_0 (18B / 32 elems)
+    GGUF_Q4_K,   // Zero-copy GGUF Q4_K (144B / 256 elems)
+    GGUF_Q5_K,   // Zero-copy GGUF Q5_K (176B / 256 elems)
+    GGUF_Q6_K,   // Zero-copy GGUF Q6_K (210B / 256 elems)
+};
+
+// ============================================================================
+// Unified Zero-Copy Weight Linear Reference
+// Seamlessly drives BF16, F16, F32, FP8, INT8, Q8_0, Q4_0, Q4_K, Q5_K, and Q6_K
+// weights directly from mmap'd Safetensors or GGUF files with ZERO load-time copies!
+// ============================================================================
+struct QuantLinearWeight {
+    WeightFormat format     = WeightFormat::Empty;
+    const std::uint8_t* ptr = nullptr;
+    std::size_t rows        = 0; // out_features (N)
+    std::size_t cols        = 0; // in_features  (K)
+    float tensor_scale      = 1.0f;
+    const float* row_scales = nullptr; // optional [rows] per-channel scale
+
+    QuantLinearWeight() = default;
+    QuantLinearWeight(WeightFormat fmt, const std::uint8_t* p, std::size_t r, std::size_t c,
+                      float scale = 1.0f, const float* rscales = nullptr) noexcept
+        : format(fmt), ptr(p), rows(r), cols(c), tensor_scale(scale), row_scales(rscales) {}
+
+    // Implicit zero-copy upgrade from mdspan2d<const bf16> for seamless backward compatibility!
+    QuantLinearWeight(mdspan2d<const bf16> w) noexcept
+        : format(w.data_handle() ? WeightFormat::BF16 : WeightFormat::Empty),
+          ptr(reinterpret_cast<const std::uint8_t*>(w.data_handle())),
+          rows(w.extent(0)),
+          cols(w.extent(1)) {}
+
+    bool valid() const noexcept { return format != WeightFormat::Empty && ptr != nullptr; }
+    bool is_pure_bf16() const noexcept {
+        return format == WeightFormat::BF16 && tensor_scale == 1.0f && row_scales == nullptr;
+    }
+
+    std::size_t extent(std::size_t dim) const noexcept { return dim == 0 ? rows : cols; }
+
+    std::size_t row_bytes() const noexcept {
+        switch (format) {
+            case WeightFormat::BF16:
+            case WeightFormat::F16:         return cols * 2;
+            case WeightFormat::F32:         return cols * 4;
+            case WeightFormat::FP8_E4M3:
+            case WeightFormat::INT8_SCALED: return cols;
+            case WeightFormat::GGUF_Q8_0:   return (cols / 32) * 34;
+            case WeightFormat::GGUF_Q4_0:   return (cols / 32) * 18;
+            case WeightFormat::GGUF_Q4_K:   return (cols / 256) * 144;
+            case WeightFormat::GGUF_Q5_K:   return (cols / 256) * 176;
+            case WeightFormat::GGUF_Q6_K:   return (cols / 256) * 210;
+            default:                        return cols * 2;
+        }
+    }
+
+    static QuantLinearWeight from_bf16(mdspan2d<const bf16> w) noexcept { return QuantLinearWeight(w); }
+
+    static QuantLinearWeight from_f16(const std::uint16_t* p, std::size_t r, std::size_t c) noexcept {
+        return QuantLinearWeight(WeightFormat::F16, reinterpret_cast<const std::uint8_t*>(p), r, c);
+    }
+
+    static QuantLinearWeight from_f32(const float* p, std::size_t r, std::size_t c) noexcept {
+        return QuantLinearWeight(WeightFormat::F32, reinterpret_cast<const std::uint8_t*>(p), r, c);
+    }
+
+    static QuantLinearWeight from_fp8(const std::uint8_t* p, std::size_t r, std::size_t c,
+                                      float scale = 1.0f, const float* rscales = nullptr) noexcept {
+        return QuantLinearWeight(WeightFormat::FP8_E4M3, p, r, c, scale, rscales);
+    }
+
+    static QuantLinearWeight from_int8(const std::int8_t* p, std::size_t r, std::size_t c,
+                                       float scale = 1.0f, const float* rscales = nullptr) noexcept {
+        return QuantLinearWeight(WeightFormat::INT8_SCALED, reinterpret_cast<const std::uint8_t*>(p), r, c, scale, rscales);
+    }
+
+    static Result<QuantLinearWeight> from_gguf(const GgufTensorView& tv) {
+        if (tv.shape.size() < 2) return fail(ErrorCode::InvalidDimension, "Expected >=2D GGUF weight");
+        QuantLinearWeight q;
+        q.ptr  = tv.ptr;
+        q.rows = tv.shape[0];
+        q.cols = tv.numel() / q.rows;
+        switch (tv.type) {
+            case GgmlType::BF16: q.format = WeightFormat::BF16; break;
+            case GgmlType::F16:  q.format = WeightFormat::F16;  break;
+            case GgmlType::F32:  q.format = WeightFormat::F32;  break;
+            case GgmlType::Q8_0: q.format = WeightFormat::GGUF_Q8_0; break;
+            case GgmlType::Q4_0: q.format = WeightFormat::GGUF_Q4_0; break;
+            case GgmlType::Q4_K: q.format = WeightFormat::GGUF_Q4_K; break;
+            case GgmlType::Q5_K: q.format = WeightFormat::GGUF_Q5_K; break;
+            case GgmlType::Q6_K: q.format = WeightFormat::GGUF_Q6_K; break;
+            default: return fail(ErrorCode::UnsupportedDtype, "Unsupported GGUF weight quant type");
+        }
+        return q;
+    }
+
+    // Auto-detect BF16, F16, F32, FP8_E4M3 (+ scale), or INT8 (+ scale) from SafetensorsArchive (ZERO COPY!)
+    static Result<QuantLinearWeight> from_safetensors(SafetensorsArchive& arch, const std::string& weight_key) {
+        auto tv = arch.get(weight_key);
+        if (!tv) return std::unexpected(tv.error());
+        if (tv->shape.size() < 2) return fail(ErrorCode::InvalidDimension, "Expected >=2D weight: " + weight_key);
+
+        std::size_t rows = tv->shape[0];
+        std::size_t cols = tv->numel() / rows;
+
+        float scalar_scale = 1.0f;
+        const float* row_scales = nullptr;
+        std::string base = weight_key;
+        if (base.ends_with(".weight")) base.resize(base.size() - 7);
+        for (const std::string suf : {".weight_scale", ".scale_weight", ".scale"}) {
+            if (arch.contains(base + suf)) {
+                auto stv = arch.get(base + suf);
+                if (stv && stv->numel() == 1) {
+                    if (stv->dtype == DType::F32) std::memcpy(&scalar_scale, stv->ptr, 4);
+                    else if (stv->dtype == DType::BF16) { bf16 b; std::memcpy(&b, stv->ptr, 2); scalar_scale = b.to_float(); }
+                } else if (stv && stv->numel() == rows) {
+                    auto rs = arch.get_f32_1d(base + suf);
+                    if (rs) row_scales = rs->data_handle();
+                }
+                break;
+            }
+        }
+
+        if (tv->dtype == DType::BF16 && scalar_scale == 1.0f && row_scales == nullptr) {
+            return QuantLinearWeight(WeightFormat::BF16, tv->ptr, rows, cols);
+        }
+        if (tv->dtype == DType::F16 && scalar_scale == 1.0f && row_scales == nullptr) {
+            return from_f16(reinterpret_cast<const std::uint16_t*>(tv->ptr), rows, cols);
+        }
+        if (tv->dtype == DType::F32 && scalar_scale == 1.0f && row_scales == nullptr) {
+            return from_f32(reinterpret_cast<const float*>(tv->ptr), rows, cols);
+        }
+        if (tv->dtype == DType::BF16 || tv->dtype == DType::F32) {
+            auto v = arch.get_bf16_2d_reshaped(weight_key, rows, cols);
+            if (!v) return std::unexpected(v.error());
+            QuantLinearWeight q = from_bf16(*v);
+            q.tensor_scale = scalar_scale;
+            q.row_scales   = row_scales;
+            return q;
+        }
+        if (tv->dtype == DType::F8_E4M3) {
+            return from_fp8(tv->ptr, rows, cols, scalar_scale, row_scales);
+        }
+        if (tv->dtype == DType::I8) {
+            return from_int8(reinterpret_cast<const std::int8_t*>(tv->ptr), rows, cols, scalar_scale, row_scales);
+        }
+        return fail(ErrorCode::UnsupportedDtype, "Unsupported safetensors weight dtype: " + weight_key);
+    }
+};
+
+inline std::uint16_t f32_to_fp16(float f) noexcept {
+#if (defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(_M_X64))
+    return static_cast<std::uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT)));
+#else
+    std::uint32_t b = std::bit_cast<std::uint32_t>(f);
+    std::uint32_t sign = (b >> 16) & 0x8000u;
+    int exp = static_cast<int>((b >> 23) & 0xFFu) - 127 + 15;
+    std::uint32_t mant = (b >> 13) & 0x03FFu;
+    if (exp <= 0) return static_cast<std::uint16_t>(sign);
+    if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
+    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | mant);
+#endif
+}
+
+// Fast parallel in-RAM BF16 -> Q8_0 / Q4_0 quantizer (enables --quant q4_0 / q8_0 on ANY HF safetensors model!)
+inline QuantLinearWeight quantize_bf16_weight_in_ram(
+    const QuantLinearWeight& src,
+    WeightFormat target_fmt,
+    std::vector<aligned_vector<std::uint8_t>>& arena,
+    ThreadPool* pool = nullptr)
+{
+    if (!src.is_pure_bf16() || (src.cols % 32) != 0 ||
+        (target_fmt != WeightFormat::GGUF_Q8_0 && target_fmt != WeightFormat::GGUF_Q4_0)) {
+        return src;
+    }
+    const std::size_t R = src.rows;
+    const std::size_t K = src.cols;
+    const std::size_t nb = K / 32;
+    const bool is_q4 = (target_fmt == WeightFormat::GGUF_Q4_0);
+    const std::size_t row_stride = nb * (is_q4 ? 18 : 34);
+
+    aligned_vector<std::uint8_t> buf(R * row_stride);
+    std::uint8_t* dst_base = buf.data();
+    const bf16* src_base = reinterpret_cast<const bf16*>(src.ptr);
+
+    auto quant_rows = [&](std::size_t r0, std::size_t r1, std::size_t) {
+        alignas(64) float fblk[32];
+        for (std::size_t r = r0; r < r1; ++r) {
+            const bf16* sr = src_base + r * K;
+            std::uint8_t* dr = dst_base + r * row_stride;
+            for (std::size_t b = 0; b < nb; ++b) {
+                simd::bf16_to_f32_row(sr + b * 32, fblk, 32);
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::abs(fblk[j]));
+                if (is_q4) {
+                    std::uint16_t dh = f32_to_fp16(amax / 7.5f);
+                    float d = fp16_to_f32(dh);
+                    float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+                    std::uint8_t* bp = dr + b * 18;
+                    std::memcpy(bp, &dh, 2);
+                    for (int j = 0; j < 16; ++j) {
+                        int q0 = std::clamp(static_cast<int>(std::round(fblk[j] * inv_d)) + 8, 0, 15);
+                        int q1 = std::clamp(static_cast<int>(std::round(fblk[j + 16] * inv_d)) + 8, 0, 15);
+                        bp[2 + j] = static_cast<std::uint8_t>(q0 | (q1 << 4));
+                    }
+                } else {
+                    std::uint16_t dh = f32_to_fp16(amax / 127.0f);
+                    float d = fp16_to_f32(dh);
+                    float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+                    std::uint8_t* bp = dr + b * 34;
+                    std::memcpy(bp, &dh, 2);
+                    std::int8_t* qs = reinterpret_cast<std::int8_t*>(bp + 2);
+                    for (int j = 0; j < 32; ++j) {
+                        qs[j] = static_cast<std::int8_t>(std::clamp(static_cast<int>(std::round(fblk[j] * inv_d)), -127, 127));
+                    }
+                }
+            }
+        }
+    };
+
+    if (pool && R >= 64) pool->parallel_for_static(R, 16, pool->num_workers(), quant_rows);
+    else                 quant_rows(0, R, 0);
+
+    const std::uint8_t* ptr = buf.data();
+    arena.push_back(std::move(buf));
+    return QuantLinearWeight(target_fmt, ptr, R, K);
+}
+
+namespace ops {
+
+namespace detail {
+
+inline void unpack_q4k_scale_min(const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+    if (idx < 4) {
+        s_out = sc[idx] & 63u;
+        m_out = sc[idx + 4] & 63u;
+    } else {
+        s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+        m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4));
+    }
+}
+
+inline void apply_swiglu_f32_to_bf16(const float* __restrict g, const float* __restrict u,
+                                     bf16* __restrict dst, std::size_t len) noexcept {
+    std::size_t i = 0;
+#if defined(__AVX512F__)
+    const __m512 one  = _mm512_set1_ps(1.0f);
+    const __m512 zero = _mm512_setzero_ps();
+    for (; i + 16 <= len; i += 16) {
+        __m512 gx = _mm512_loadu_ps(g + i);
+        __m512 ux = _mm512_loadu_ps(u + i);
+        __m512 num = _mm512_mul_ps(gx, ux);
+        __m512 den = _mm512_add_ps(one, simd::fast_exp_avx512(_mm512_sub_ps(zero, gx)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), simd::f32_to_bf16_16(_mm512_div_ps(num, den)));
+    }
+#elif defined(__AVX2__)
+    const __m256 one  = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    for (; i + 8 <= len; i += 8) {
+        __m256 gx = _mm256_loadu_ps(g + i);
+        __m256 ux = _mm256_loadu_ps(u + i);
+        __m256 num = _mm256_mul_ps(gx, ux);
+        __m256 den = _mm256_add_ps(one, simd::fast_exp_avx2(_mm256_sub_ps(zero, gx)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), simd::f32_to_bf16_8(_mm256_div_ps(num, den)));
+    }
+#endif
+    for (; i < len; ++i) {
+        float x = g[i];
+        float y = u[i];
+        dst[i] = bf16::from_float((x * y) / (1.0f + simd::fast_exp_scalar(-x)));
+    }
+}
+
+} // namespace detail
+
+// ============================================================================
+// High-Throughput AVX-512 VNNI / AVX2 INT8 Activation Quantization & Dot Kernels
+// Eliminates 512-bit Port-5 sign-extension bottlenecks on Q4_0 & Q8_0 by using
+// hardware `vpdpbusd` (unsigned u8 * signed s8 -> i32, 32 weights / instruction!).
+// ============================================================================
+namespace vnni {
+
+struct alignas(64) ActBlockQ8 {
+    float d        = 0.0f;
+    float d_sum8   = 0.0f; // d * 8   * sum(qs) -> exact Q4_0 zero-point correction
+    float d_sum128 = 0.0f; // d * 128 * sum(qs) -> exact Q8_0 (qs^0x80) correction
+    std::int8_t qs[32]{};
+};
+
+inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restrict dst, std::size_t K) noexcept {
+    const std::size_t nb = K / 32;
+    for (std::size_t b = 0; b < nb; ++b) {
+        const float* x = src + b * 32;
+        float amax = 0.0f;
+#if defined(__AVX2__)
+        __m256 m0 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x));
+        __m256 m1 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + 8));
+        __m256 m2 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + 16));
+        __m256 m3 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + 24));
+        __m256 mm = _mm256_max_ps(_mm256_max_ps(m0, m1), _mm256_max_ps(m2, m3));
+        __m128 h  = _mm_max_ps(_mm256_castps256_ps128(mm), _mm256_extractf128_ps(mm, 1));
+        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_max_ss(h, _mm_movehdup_ps(h));
+        amax = _mm_cvtss_f32(h);
+#else
+        for (int j = 0; j < 32; ++j) amax = std::max(amax, std::abs(x[j]));
+#endif
+        if (amax < 1e-30f) {
+            dst[b].d = 0.0f;
+            dst[b].d_sum8 = 0.0f;
+            dst[b].d_sum128 = 0.0f;
+            std::memset(dst[b].qs, 0, 32);
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = 127.0f / amax;
+        std::int32_t isum = 0;
+#if defined(__AVX2__)
+        __m256 vinv = _mm256_set1_ps(inv_d);
+        __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x),      vinv));
+        __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 8),  vinv));
+        __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 16), vinv));
+        __m256i q3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 24), vinv));
+        __m256i s01 = _mm256_add_epi32(_mm256_add_epi32(q0, q1), _mm256_add_epi32(q2, q3));
+        __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(s01), _mm256_extracti128_si256(s01, 1));
+        s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
+        s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
+        isum = _mm_cvtsi128_si32(s128);
+
+        __m256i p01 = _mm256_packs_epi32(q0, q1);
+        __m256i p23 = _mm256_packs_epi32(q2, q3);
+        p01 = _mm256_permute4x64_epi64(p01, 0xD8);
+        p23 = _mm256_permute4x64_epi64(p23, 0xD8);
+        __m256i p8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst[b].qs), p8);
+#else
+        for (int j = 0; j < 32; ++j) {
+            int q = static_cast<int>(std::round(x[j] * inv_d));
+            q = std::clamp(q, -127, 127);
+            dst[b].qs[j] = static_cast<std::int8_t>(q);
+            isum += q;
+        }
+#endif
+        dst[b].d        = d;
+        dst[b].d_sum8   = d * 8.0f   * static_cast<float>(isum);
+        dst[b].d_sum128 = d * 128.0f * static_cast<float>(isum);
+    }
+}
+
+inline std::vector<ActBlockQ8>& tls_act_q8_scratch(std::size_t n_blocks) {
+    static thread_local std::vector<ActBlockQ8> buf;
+    if (buf.size() < n_blocks) buf.resize(n_blocks);
+    return buf;
+}
+
+#if defined(__AVX2__)
+// Computes 8x int32 partial dot products of u8[32] * s8[32] (exact sum across 8 lanes == dot32!)
+inline __m256i dpbusd256_u8s8(__m256i u8, __m256i s8) noexcept {
+#if (defined(__AVX512VNNI__) && defined(__AVX512VL__)) || defined(__AVXVNNI__)
+    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), u8, s8);
+#elif defined(__AVX512VNNI__)
+    return _mm512_castsi512_si256(_mm512_dpbusd_epi32(
+        _mm512_setzero_si512(), _mm512_zextsi256_si512(u8), _mm512_zextsi256_si512(s8)));
+#else
+    // Note: Only safe without overflow when u8 <= 128 or s8 <= 127; for Q4_0 u8 <= 15 (100% exact!).
+    // For Q8_0 without VNNI, caller uses signed i16 madd below.
+    return _mm256_madd_epi16(_mm256_maddubs_epi16(u8, s8), _mm256_set1_epi16(1));
+#endif
+}
+
+inline void dot4_q4_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    __m128 corr = _mm_setzero_ps();
+
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::size_t boff = b * 18;
+        const std::uint8_t* p0 = r0 + 0 * stride + boff;
+        const std::uint8_t* p1 = r0 + 1 * stride + boff;
+        const std::uint8_t* p2 = r0 + 2 * stride + boff;
+        const std::uint8_t* p3 = r0 + 3 * stride + boff;
+
+        std::uint16_t dh0, dh1, dh2, dh3;
+        std::memcpy(&dh0, p0, 2); std::memcpy(&dh1, p1, 2);
+        std::memcpy(&dh2, p2, 2); std::memcpy(&dh3, p3, 2);
+
+#if defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__)
+        __m128 dw4 = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0,
+            static_cast<short>(dh3), static_cast<short>(dh2),
+            static_cast<short>(dh1), static_cast<short>(dh0)));
+#else
+        __m128 dw4 = _mm_set_ps(fp16_to_f32(dh3), fp16_to_f32(dh2), fp16_to_f32(dh1), fp16_to_f32(dh0));
+#endif
+        corr = _mm_fnmadd_ps(dw4, _mm_set1_ps(ab[b].d_sum8), corr);
+        __m128 scale4 = _mm_mul_ps(dw4, _mm_set1_ps(ab[b].d));
+        alignas(16) float sc[4];
+        _mm_store_ps(sc, scale4);
+
+        __m256i as8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab[b].qs));
+        auto step = [&](const std::uint8_t* bp, float s, __m256& acc) {
+            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2));
+            __m256i wu8 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), _mm_and_si128(raw, m0f));
+            __m256i dp  = dpbusd256_u8s8(wu8, as8);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(s), _mm256_cvtepi32_ps(dp), acc);
+        };
+        step(p0, sc[0], acc0);
+        step(p1, sc[1], acc1);
+        step(p2, sc[2], acc2);
+        step(p3, sc[3], acc3);
+    }
+
+    alignas(16) float c4[4];
+    _mm_store_ps(c4, corr);
+    out[0] = simd::hsum_avx2(acc0) + c4[0] + (bias4 ? bias4[0] : 0.0f);
+    out[1] = simd::hsum_avx2(acc1) + c4[1] + (bias4 ? bias4[1] : 0.0f);
+    out[2] = simd::hsum_avx2(acc2) + c4[2] + (bias4 ? bias4[2] : 0.0f);
+    out[3] = simd::hsum_avx2(acc3) + c4[3] + (bias4 ? bias4[3] : 0.0f);
+}
+
+inline float dot1_q4_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    __m256 acc = _mm256_setzero_ps();
+    float corr = 0.0f;
+    for (std::size_t b = 0; b < nb; ++b, bp += 18) {
+        std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+        float dw = fp16_to_f32(dh);
+        corr -= dw * ab[b].d_sum8;
+        __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2));
+        __m256i wu8 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), _mm_and_si128(raw, m0f));
+        __m256i dp  = dpbusd256_u8s8(wu8, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab[b].qs)));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * ab[b].d), _mm256_cvtepi32_ps(dp), acc);
+    }
+    return simd::hsum_avx2(acc) + corr;
+}
+
+inline void dot4_q8_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    __m128 corr = _mm_setzero_ps();
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+    const __m256i sign80 = _mm256_set1_epi8(static_cast<char>(0x80));
+#endif
+
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::size_t boff = b * 34;
+        const std::uint8_t* p0 = r0 + 0 * stride + boff;
+        const std::uint8_t* p1 = r0 + 1 * stride + boff;
+        const std::uint8_t* p2 = r0 + 2 * stride + boff;
+        const std::uint8_t* p3 = r0 + 3 * stride + boff;
+
+        std::uint16_t dh0, dh1, dh2, dh3;
+        std::memcpy(&dh0, p0, 2); std::memcpy(&dh1, p1, 2);
+        std::memcpy(&dh2, p2, 2); std::memcpy(&dh3, p3, 2);
+        __m128 dw4 = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0,
+            static_cast<short>(dh3), static_cast<short>(dh2),
+            static_cast<short>(dh1), static_cast<short>(dh0)));
+
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+        corr = _mm_fnmadd_ps(dw4, _mm_set1_ps(ab[b].d_sum128), corr);
+        __m128 scale4 = _mm_mul_ps(dw4, _mm_set1_ps(ab[b].d));
+        alignas(16) float sc[4];
+        _mm_store_ps(sc, scale4);
+        __m256i as8 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab[b].qs));
+        auto step = [&](const std::uint8_t* bp, float s, __m256& acc) {
+            __m256i wu8 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 2)), sign80);
+            __m256i dp  = dpbusd256_u8s8(wu8, as8);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(s), _mm256_cvtepi32_ps(dp), acc);
+        };
+        step(p0, sc[0], acc0);
+        step(p1, sc[1], acc1);
+        step(p2, sc[2], acc2);
+        step(p3, sc[3], acc3);
+#else
+        __m128 scale4 = _mm_mul_ps(dw4, _mm_set1_ps(ab[b].d));
+        alignas(16) float sc[4];
+        _mm_store_ps(sc, scale4);
+        __m256i a_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ab[b].qs)));
+        __m256i a_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ab[b].qs + 16)));
+        auto step = [&](const std::uint8_t* bp, float s, __m256& acc) {
+            __m256i w_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2)));
+            __m256i w_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 18)));
+            __m256i dp   = _mm256_add_epi32(_mm256_madd_epi16(w_lo, a_lo), _mm256_madd_epi16(w_hi, a_hi));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(s), _mm256_cvtepi32_ps(dp), acc);
+        };
+        step(p0, sc[0], acc0);
+        step(p1, sc[1], acc1);
+        step(p2, sc[2], acc2);
+        step(p3, sc[3], acc3);
+#endif
+    }
+
+    alignas(16) float c4[4];
+    _mm_store_ps(c4, corr);
+    out[0] = simd::hsum_avx2(acc0) + c4[0] + (bias4 ? bias4[0] : 0.0f);
+    out[1] = simd::hsum_avx2(acc1) + c4[1] + (bias4 ? bias4[1] : 0.0f);
+    out[2] = simd::hsum_avx2(acc2) + c4[2] + (bias4 ? bias4[2] : 0.0f);
+    out[3] = simd::hsum_avx2(acc3) + c4[3] + (bias4 ? bias4[3] : 0.0f);
+}
+
+inline float dot1_q8_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    __m256 acc = _mm256_setzero_ps();
+    float corr = 0.0f;
+#if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
+    const __m256i sign80 = _mm256_set1_epi8(static_cast<char>(0x80));
+    for (std::size_t b = 0; b < nb; ++b, bp += 34) {
+        std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+        float dw = fp16_to_f32(dh);
+        corr -= dw * ab[b].d_sum128;
+        __m256i wu8 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 2)), sign80);
+        __m256i dp  = dpbusd256_u8s8(wu8, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab[b].qs)));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * ab[b].d), _mm256_cvtepi32_ps(dp), acc);
+    }
+#else
+    for (std::size_t b = 0; b < nb; ++b, bp += 34) {
+        std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+        float dw = fp16_to_f32(dh);
+        __m256i a_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ab[b].qs)));
+        __m256i a_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ab[b].qs + 16)));
+        __m256i w_lo = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2)));
+        __m256i w_hi = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 18)));
+        __m256i dp   = _mm256_add_epi32(_mm256_madd_epi16(w_lo, a_lo), _mm256_madd_epi16(w_hi, a_hi));
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * ab[b].d), _mm256_cvtepi32_ps(dp), acc);
+    }
+#endif
+    return simd::hsum_avx2(acc) + corr;
+}
+#endif
+
+} // namespace vnni
+
+// ============================================================================
+// Zero-Copy Single-Row Dequantization to BF16 (used for quantized TokenEmbedding)
+// ============================================================================
+inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_idx, bf16* __restrict out) noexcept {
+    const std::size_t K = W.cols;
+    switch (W.format) {
+        case WeightFormat::BF16: {
+            const bf16* src = reinterpret_cast<const bf16*>(W.ptr) + row_idx * K;
+            if (W.tensor_scale == 1.0f && W.row_scales == nullptr) {
+                std::memcpy(out, src, K * sizeof(bf16));
+            } else {
+                float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
+                for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(src[k].to_float() * sc);
+            }
+            return;
+        }
+        case WeightFormat::F16: {
+            const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(W.ptr) + row_idx * K;
+            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(fp16_to_f32(src[k]));
+            return;
+        }
+        case WeightFormat::F32: {
+            const float* src = reinterpret_cast<const float*>(W.ptr) + row_idx * K;
+            simd::f32_to_bf16_row(src, out, K);
+            return;
+        }
+        case WeightFormat::FP8_E4M3: {
+            const auto& lut = fp8_e4m3_lut();
+            const std::uint8_t* src = W.ptr + row_idx * K;
+            float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
+            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(lut[src[k]] * sc);
+            return;
+        }
+        case WeightFormat::INT8_SCALED: {
+            const std::int8_t* src = reinterpret_cast<const std::int8_t*>(W.ptr) + row_idx * K;
+            float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
+            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(static_cast<float>(src[k]) * sc);
+            return;
+        }
+        case WeightFormat::GGUF_Q8_0: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 34;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 34) {
+                std::uint16_t d_h = 0;
+                std::memcpy(&d_h, bp, 2);
+                float d = fp16_to_f32(d_h);
+                const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(bp + 2);
+                for (int j = 0; j < 32; ++j) out[b * 32 + j] = bf16::from_float(d * static_cast<float>(qs[j]));
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q4_0: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 18;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 18) {
+                std::uint16_t d_h = 0;
+                std::memcpy(&d_h, bp, 2);
+                float d = fp16_to_f32(d_h);
+                const std::uint8_t* qs = bp + 2;
+                for (int j = 0; j < 16; ++j) {
+                    out[b * 32 + j]      = bf16::from_float(d * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8));
+                    out[b * 32 + j + 16] = bf16::from_float(d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8));
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q4_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 144;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 144) {
+                std::uint16_t d_h = 0, dmin_h = 0;
+                std::memcpy(&d_h, bp, 2);
+                std::memcpy(&dmin_h, bp + 2, 2);
+                float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
+                const std::uint8_t* sc = bp + 4;
+                const std::uint8_t* qs = bp + 16;
+                bf16* ob = out + b * 256;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    float d1 = d * sc1, min1 = dmin * m1;
+                    float d2 = d * sc2, min2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) {
+                        ob[j + l]      = bf16::from_float(d1 * static_cast<float>(qs[l] & 0x0Fu) - min1);
+                        ob[j + 32 + l] = bf16::from_float(d2 * static_cast<float>(qs[l] >> 4)    - min2);
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q5_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 176;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 176) {
+                std::uint16_t d_h = 0, dmin_h = 0;
+                std::memcpy(&d_h, bp, 2);
+                std::memcpy(&dmin_h, bp + 2, 2);
+                float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
+                const std::uint8_t* sc = bp + 4;
+                const std::uint8_t* qh = bp + 16;
+                const std::uint8_t* qs = bp + 48;
+                bf16* ob = out + b * 256;
+                int is = 0;
+                std::uint8_t u1 = 1u, u2 = 2u;
+                for (int j = 0; j < 256; j += 64, qs += 32, is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    float d1 = d * sc1, min1 = dmin * m1;
+                    float d2 = d * sc2, min2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) {
+                        int q1 = (qs[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+                        int q2 = (qs[l] >> 4)    + ((qh[l] & u2) ? 16 : 0);
+                        ob[j + l]      = bf16::from_float(d1 * static_cast<float>(q1) - min1);
+                        ob[j + 32 + l] = bf16::from_float(d2 * static_cast<float>(q2) - min2);
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q6_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 210;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 210) {
+                const std::uint8_t* ql = bp;
+                const std::uint8_t* qh = bp + 128;
+                const std::int8_t*  sc = reinterpret_cast<const std::int8_t*>(bp + 192);
+                std::uint16_t d_h = 0;
+                std::memcpy(&d_h, bp + 208, 2);
+                float d = fp16_to_f32(d_h);
+                bf16* ob = out + b * 256;
+                for (int n = 0; n < 256; n += 128, ql += 64, qh += 32, sc += 8, ob += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int q1 = static_cast<int>((ql[l]      & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                        int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                        int q3 = static_cast<int>((ql[l]      >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                        int q4 = static_cast<int>((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                        ob[l + 0]  = bf16::from_float(d * sc[is + 0] * q1);
+                        ob[l + 32] = bf16::from_float(d * sc[is + 2] * q2);
+                        ob[l + 64] = bf16::from_float(d * sc[is + 4] * q3);
+                        ob[l + 96] = bf16::from_float(d * sc[is + 6] * q4);
+                    }
+                }
+            }
+            return;
+        }
+        default:
+            for (std::size_t k = 0; k < K; ++k) out[k] = bf16{};
+    }
+}
+
+// ============================================================================
+// AVX-512 / AVX2 Vectorized Single-Row Dot Product: dot(a[K], W[row_idx, K])
+// ============================================================================
+inline float dot_f32_quant_row(const float* __restrict a,
+                               const QuantLinearWeight& W,
+                               std::size_t row_idx) noexcept
+{
+    const std::size_t K = W.cols;
+    switch (W.format) {
+        case WeightFormat::BF16: {
+            const bf16* wr = reinterpret_cast<const bf16*>(W.ptr) + row_idx * K;
+            float s = 0.0f;
+            std::size_t k = 0;
+#if defined(__AVX512F__)
+            __m512 acc = _mm512_setzero_ps();
+            for (; k + 16 <= K; k += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), simd::widen_bf16_16(wr + k), acc);
+            s = simd::hsum_avx512(acc);
+#elif defined(__AVX2__)
+            __m256 acc = _mm256_setzero_ps();
+            for (; k + 8 <= K; k += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), simd::widen_bf16_8(wr + k), acc);
+            s = simd::hsum_avx2(acc);
+#endif
+            for (; k < K; ++k) s += a[k] * wr[k].to_float();
+            float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
+            return s * sc;
+        }
+
+        case WeightFormat::F16: {
+            const std::uint16_t* wr = reinterpret_cast<const std::uint16_t*>(W.ptr) + row_idx * K;
+            float s = 0.0f;
+            std::size_t k = 0;
+#if defined(__AVX512F__)
+            __m512 acc = _mm512_setzero_ps();
+            for (; k + 16 <= K; k += 16) {
+                __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k));
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_cvtph_ps(raw), acc);
+            }
+            s = simd::hsum_avx512(acc);
+#elif defined(__AVX2__) && defined(__F16C__)
+            __m256 acc = _mm256_setzero_ps();
+            for (; k + 8 <= K; k += 8) {
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + k));
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_cvtph_ps(raw), acc);
+            }
+            s = simd::hsum_avx2(acc);
+#endif
+            for (; k < K; ++k) s += a[k] * fp16_to_f32(wr[k]);
+            return s;
+        }
+
+        case WeightFormat::F32: {
+            const float* wr = reinterpret_cast<const float*>(W.ptr) + row_idx * K;
+            float s = 0.0f;
+            std::size_t k = 0;
+#if defined(__AVX512F__)
+            __m512 acc = _mm512_setzero_ps();
+            for (; k + 16 <= K; k += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_loadu_ps(wr + k), acc);
+            s = simd::hsum_avx512(acc);
+#elif defined(__AVX2__)
+            __m256 acc = _mm256_setzero_ps();
+            for (; k + 8 <= K; k += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(wr + k), acc);
+            s = simd::hsum_avx2(acc);
+#endif
+            for (; k < K; ++k) s += a[k] * wr[k];
+            return s;
+        }
+
+        case WeightFormat::FP8_E4M3: {
+            const auto& lut = fp8_e4m3_lut();
+            const std::uint8_t* wr = W.ptr + row_idx * K;
+            float s = 0.0f;
+            std::size_t k = 0;
+#if defined(__AVX2__)
+            __m256 acc0 = _mm256_setzero_ps();
+            __m256 acc1 = _mm256_setzero_ps();
+            for (; k + 16 <= K; k += 16) {
+                alignas(32) float w0[8], w1[8];
+                for (int j = 0; j < 8; ++j) w0[j] = lut[wr[k + j]];
+                for (int j = 0; j < 8; ++j) w1[j] = lut[wr[k + 8 + j]];
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k),     _mm256_load_ps(w0), acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + k + 8), _mm256_load_ps(w1), acc1);
+            }
+            s = simd::hsum_avx2(_mm256_add_ps(acc0, acc1));
+#endif
+            for (; k < K; ++k) s += a[k] * lut[wr[k]];
+            float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
+            return s * sc;
+        }
+
+        case WeightFormat::INT8_SCALED: {
+            const std::int8_t* wr = reinterpret_cast<const std::int8_t*>(W.ptr) + row_idx * K;
+            float s = 0.0f;
+            std::size_t k = 0;
+#if defined(__AVX512F__)
+            __m512 acc = _mm512_setzero_ps();
+            for (; k + 16 <= K; k += 16) {
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + k));
+                __m512  wf  = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw));
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), wf, acc);
+            }
+            s = simd::hsum_avx512(acc);
+#elif defined(__AVX2__)
+            __m256 acc = _mm256_setzero_ps();
+            for (; k + 8 <= K; k += 8) {
+                __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wr + k));
+                __m256  wf  = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(raw));
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), wf, acc);
+            }
+            s = simd::hsum_avx2(acc);
+#endif
+            for (; k < K; ++k) s += a[k] * static_cast<float>(wr[k]);
+            float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
+            return s * sc;
+        }
+
+        case WeightFormat::GGUF_Q8_0: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 34;
+#if defined(__AVX512F__)
+            __m512 total_v = _mm512_setzero_ps();
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 34) {
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp, 2);
+                __m512 vd = _mm512_set1_ps(fp16_to_f32(d_h));
+                const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(bp + 2);
+                const float* ab = a + b * 32;
+                __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs))));
+                __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16))));
+                __m512 bsum = _mm512_fmadd_ps(_mm512_loadu_ps(ab), w0, _mm512_mul_ps(_mm512_loadu_ps(ab + 16), w1));
+                total_v = _mm512_fmadd_ps(vd, bsum, total_v);
+            }
+            return simd::hsum_avx512(total_v);
+#elif defined(__AVX2__)
+            __m256 total_v = _mm256_setzero_ps();
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 34) {
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp, 2);
+                __m256 vd = _mm256_set1_ps(fp16_to_f32(d_h));
+                const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(bp + 2);
+                const float* ab = a + b * 32;
+                __m256 bsum = _mm256_setzero_ps();
+                for (int j = 0; j < 32; j += 8) {
+                    __m128i r8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + j));
+                    bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + j), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(r8)), bsum);
+                }
+                total_v = _mm256_fmadd_ps(vd, bsum, total_v);
+            }
+            return simd::hsum_avx2(total_v);
+#else
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 34) {
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp, 2);
+                float d = fp16_to_f32(d_h);
+                const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(bp + 2);
+                const float* ab = a + b * 32;
+                float bs = 0.0f;
+                for (int j = 0; j < 32; ++j) bs += ab[j] * static_cast<float>(qs[j]);
+                total += d * bs;
+            }
+            return total;
+#endif
+        }
+
+        case WeightFormat::GGUF_Q4_0: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 18;
+#if defined(__AVX512F__)
+            __m512 total_v = _mm512_setzero_ps();
+            const __m128i m0f   = _mm_set1_epi8(0x0F);
+            const __m128i eight = _mm_set1_epi8(8);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 18) {
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp, 2);
+                __m512 vd = _mm512_set1_ps(fp16_to_f32(d_h));
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2));
+                __m128i lo  = _mm_sub_epi8(_mm_and_si128(raw, m0f), eight);
+                __m128i hi  = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), eight);
+                const float* ab = a + b * 32;
+                __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+                __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+                __m512 bsum = _mm512_fmadd_ps(_mm512_loadu_ps(ab), w0, _mm512_mul_ps(_mm512_loadu_ps(ab + 16), w1));
+                total_v = _mm512_fmadd_ps(vd, bsum, total_v);
+            }
+            return simd::hsum_avx512(total_v);
+#elif defined(__AVX2__)
+            __m256 total_v = _mm256_setzero_ps();
+            const __m128i m0f   = _mm_set1_epi8(0x0F);
+            const __m128i eight = _mm_set1_epi8(8);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 18) {
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp, 2);
+                __m256 vd = _mm256_set1_ps(fp16_to_f32(d_h));
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2));
+                __m128i lo  = _mm_sub_epi8(_mm_and_si128(raw, m0f), eight);
+                __m128i hi  = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), eight);
+                const float* ab = a + b * 32;
+                __m256 bsum = _mm256_mul_ps(_mm256_loadu_ps(ab),      _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)));
+                bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 8),  _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), bsum);
+                bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 16), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), bsum);
+                bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 24), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), bsum);
+                total_v = _mm256_fmadd_ps(vd, bsum, total_v);
+            }
+            return simd::hsum_avx2(total_v);
+#else
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 18) {
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp, 2);
+                float d = fp16_to_f32(d_h);
+                const std::uint8_t* qs = bp + 2;
+                const float* ab = a + b * 32;
+                float bs = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    bs += ab[j] * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8)
+                        + ab[j + 16] * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8);
+                }
+                total += d * bs;
+            }
+            return total;
+#endif
+        }
+
+        case WeightFormat::GGUF_Q4_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 144;
+#if defined(__AVX512F__)
+            __m512 total_v = _mm512_setzero_ps();
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 144) {
+                std::uint16_t d_h = 0, dmin_h = 0;
+                std::memcpy(&d_h, bp, 2); std::memcpy(&dmin_h, bp + 2, 2);
+                float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
+                const std::uint8_t* sc = bp + 4;
+                const std::uint8_t* qs = bp + 16;
+                const float* ab = a + b * 256;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    __m512 a0 = _mm512_loadu_ps(ab + j),      a1 = _mm512_loadu_ps(ab + j + 16);
+                    __m512 a2 = _mm512_loadu_ps(ab + j + 32), a3 = _mm512_loadu_ps(ab + j + 48);
+                    __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+                    __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
+                    __m512 q_lo0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(raw0, m0f)));
+                    __m512 q_lo1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(raw1, m0f)));
+                    __m512 q_hi0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw0, 4), m0f)));
+                    __m512 q_hi1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw1, 4), m0f)));
+                    __m512 dot1 = _mm512_fmadd_ps(a0, q_lo0, _mm512_mul_ps(a1, q_lo1));
+                    __m512 dot2 = _mm512_fmadd_ps(a2, q_hi0, _mm512_mul_ps(a3, q_hi1));
+                    total_v = _mm512_fmadd_ps(_mm512_set1_ps(d * sc1), dot1, total_v);
+                    total_v = _mm512_fnmadd_ps(_mm512_set1_ps(dmin * m1), _mm512_add_ps(a0, a1), total_v);
+                    total_v = _mm512_fmadd_ps(_mm512_set1_ps(d * sc2), dot2, total_v);
+                    total_v = _mm512_fnmadd_ps(_mm512_set1_ps(dmin * m2), _mm512_add_ps(a2, a3), total_v);
+                }
+            }
+            return simd::hsum_avx512(total_v);
+#elif defined(__AVX2__)
+            __m256 total_v = _mm256_setzero_ps();
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 144) {
+                std::uint16_t d_h = 0, dmin_h = 0;
+                std::memcpy(&d_h, bp, 2); std::memcpy(&dmin_h, bp + 2, 2);
+                float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
+                const std::uint8_t* sc = bp + 4;
+                const std::uint8_t* qs = bp + 16;
+                const float* ab = a + b * 256;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    __m256 dot1 = _mm256_setzero_ps(), asum1 = _mm256_setzero_ps();
+                    __m256 dot2 = _mm256_setzero_ps(), asum2 = _mm256_setzero_ps();
+                    for (int sub = 0; sub < 32; sub += 8) {
+                        __m128i r8  = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(qs + sub));
+                        __m256 al1  = _mm256_loadu_ps(ab + j + sub);
+                        __m256 al2  = _mm256_loadu_ps(ab + j + 32 + sub);
+                        asum1 = _mm256_add_ps(asum1, al1);
+                        asum2 = _mm256_add_ps(asum2, al2);
+                        dot1 = _mm256_fmadd_ps(al1, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(r8, m0f))), dot1);
+                        dot2 = _mm256_fmadd_ps(al2, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(r8, 4), m0f))), dot2);
+                    }
+                    total_v = _mm256_fmadd_ps(_mm256_set1_ps(d * sc1), dot1, total_v);
+                    total_v = _mm256_fnmadd_ps(_mm256_set1_ps(dmin * m1), asum1, total_v);
+                    total_v = _mm256_fmadd_ps(_mm256_set1_ps(d * sc2), dot2, total_v);
+                    total_v = _mm256_fnmadd_ps(_mm256_set1_ps(dmin * m2), asum2, total_v);
+                }
+            }
+            return simd::hsum_avx2(total_v);
+#else
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 144) {
+                std::uint16_t d_h = 0, dmin_h = 0;
+                std::memcpy(&d_h, bp, 2); std::memcpy(&dmin_h, bp + 2, 2);
+                float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
+                const std::uint8_t* sc = bp + 4;
+                const std::uint8_t* qs = bp + 16;
+                const float* ab = a + b * 256;
+                int is = 0;
+                for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    float d1 = d * sc1, min1 = dmin * m1, d2 = d * sc2, min2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) {
+                        total += ab[j + l]      * (d1 * static_cast<float>(qs[l] & 0x0Fu) - min1);
+                        total += ab[j + 32 + l] * (d2 * static_cast<float>(qs[l] >> 4)    - min2);
+                    }
+                }
+            }
+            return total;
+#endif
+        }
+
+        case WeightFormat::GGUF_Q5_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 176;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 176) {
+                std::uint16_t d_h = 0, dmin_h = 0;
+                std::memcpy(&d_h, bp, 2); std::memcpy(&dmin_h, bp + 2, 2);
+                float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
+                const std::uint8_t* sc = bp + 4;
+                const std::uint8_t* qh = bp + 16;
+                const std::uint8_t* qs = bp + 48;
+                const float* ab = a + b * 256;
+                int is = 0;
+                std::uint8_t u1 = 1u, u2 = 2u;
+                for (int j = 0; j < 256; j += 64, qs += 32, is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    float d1 = d * sc1, min1 = dmin * m1, d2 = d * sc2, min2 = dmin * m2;
+                    for (int l = 0; l < 32; ++l) {
+                        int q1 = (qs[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+                        int q2 = (qs[l] >> 4)    + ((qh[l] & u2) ? 16 : 0);
+                        total += ab[j + l]      * (d1 * static_cast<float>(q1) - min1);
+                        total += ab[j + 32 + l] * (d2 * static_cast<float>(q2) - min2);
+                    }
+                }
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_Q6_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 210;
+#if defined(__AVX512F__)
+            __m512 total_v = _mm512_setzero_ps();
+            const __m128i m0f = _mm_set1_epi8(0x0F);
+            const __m128i m03 = _mm_set1_epi8(0x03);
+            const __m128i m30 = _mm_set1_epi8(0x30);
+            const __m128i c32 = _mm_set1_epi8(32);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 210) {
+                const std::uint8_t* ql = bp;
+                const std::uint8_t* qh = bp + 128;
+                const std::int8_t*  sc = reinterpret_cast<const std::int8_t*>(bp + 192);
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp + 208, 2);
+                float d = fp16_to_f32(d_h);
+                const float* ab = a + b * 256;
+                for (int n = 0; n < 256; n += 128, ql += 64, qh += 32, sc += 8, ab += 128) {
+                    for (int is = 0; is < 2; ++is) {
+                        int l0 = is * 16;
+                        __m128i ql0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + l0));
+                        __m128i ql1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + l0 + 32));
+                        __m128i qh0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + l0));
+                        __m128i q1  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(ql0, m0f), _mm_slli_epi16(_mm_and_si128(qh0, m03), 4)), c32);
+                        __m128i q2  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(ql1, m0f), _mm_and_si128(_mm_slli_epi16(qh0, 2), m30)), c32);
+                        __m128i q3  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), m0f), _mm_and_si128(qh0, m30)), c32);
+                        __m128i q4  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), m0f), _mm_and_si128(_mm_srli_epi16(qh0, 2), m30)), c32);
+                        total_v = _mm512_fmadd_ps(_mm512_set1_ps(d * sc[is + 0]), _mm512_mul_ps(_mm512_loadu_ps(ab + l0),      _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q1))), total_v);
+                        total_v = _mm512_fmadd_ps(_mm512_set1_ps(d * sc[is + 2]), _mm512_mul_ps(_mm512_loadu_ps(ab + l0 + 32), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q2))), total_v);
+                        total_v = _mm512_fmadd_ps(_mm512_set1_ps(d * sc[is + 4]), _mm512_mul_ps(_mm512_loadu_ps(ab + l0 + 64), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q3))), total_v);
+                        total_v = _mm512_fmadd_ps(_mm512_set1_ps(d * sc[is + 6]), _mm512_mul_ps(_mm512_loadu_ps(ab + l0 + 96), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(q4))), total_v);
+                    }
+                }
+            }
+            return simd::hsum_avx512(total_v);
+#else
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 210) {
+                const std::uint8_t* ql = bp;
+                const std::uint8_t* qh = bp + 128;
+                const std::int8_t*  sc = reinterpret_cast<const std::int8_t*>(bp + 192);
+                std::uint16_t d_h = 0; std::memcpy(&d_h, bp + 208, 2);
+                float d = fp16_to_f32(d_h);
+                const float* ab = a + b * 256;
+                for (int n = 0; n < 256; n += 128, ql += 64, qh += 32, sc += 8, ab += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        int q1 = static_cast<int>((ql[l]      & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                        int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                        int q3 = static_cast<int>((ql[l]      >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                        int q4 = static_cast<int>((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                        total += ab[l + 0]  * (d * sc[is + 0] * q1)
+                               + ab[l + 32] * (d * sc[is + 2] * q2)
+                               + ab[l + 64] * (d * sc[is + 4] * q3)
+                               + ab[l + 96] * (d * sc[is + 6] * q4);
+                    }
+                }
+            }
+            return total;
+#endif
+        }
+
+        default: return 0.0f;
+    }
+}
+
+namespace detail {
+
+#if defined(__AVX512F__)
+// Register-blocked MRx4 quantized tile (MR=1 for GEMV, MR=2/4 for Prefill & Speculative Verify!):
+// Unpacks each Q4_0 / Q8_0 block of 4 weight rows ONCE and FMA-accumulates across MR tokens!
+template <std::size_t MR>
+inline void gemm_q4_0_mr_nr4(
+    float* __restrict c_out, std::size_t ldc,
+    const float* __restrict a_wide, std::size_t K,
+    const std::uint8_t* __restrict w_row0, std::size_t stride,
+    const float* bias4) noexcept
+{
+    const std::size_t nb = K / 32;
+    const __m128i m0f   = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(8);
+    __m512 acc[MR][4];
+    for (std::size_t m = 0; m < MR; ++m)
+        for (std::size_t r = 0; r < 4; ++r)
+            acc[m][r] = _mm512_setzero_ps();
+
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::size_t boff = b * 18;
+        __m512 w0[4], w1[4];
+        for (std::size_t r = 0; r < 4; ++r) {
+            const std::uint8_t* bp = w_row0 + r * stride + boff;
+            std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+            __m512 vd = _mm512_set1_ps(fp16_to_f32(dh));
+            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 2));
+            w0[r] = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_sub_epi8(_mm_and_si128(raw, m0f), eight))));
+            w1[r] = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), eight))));
+        }
+        for (std::size_t m = 0; m < MR; ++m) {
+            const float* am = a_wide + m * K + b * 32;
+            __m512 a0 = _mm512_loadu_ps(am);
+            __m512 a1 = _mm512_loadu_ps(am + 16);
+            for (std::size_t r = 0; r < 4; ++r) {
+                acc[m][r] = _mm512_fmadd_ps(a0, w0[r], acc[m][r]);
+                acc[m][r] = _mm512_fmadd_ps(a1, w1[r], acc[m][r]);
+            }
+        }
+    }
+    for (std::size_t m = 0; m < MR; ++m) {
+        for (std::size_t r = 0; r < 4; ++r) {
+            c_out[m * ldc + r] = simd::hsum_avx512(acc[m][r]) + (bias4 ? bias4[r] : 0.0f);
+        }
+    }
+}
+
+template <std::size_t MR>
+inline void gemm_q8_0_mr_nr4(
+    float* __restrict c_out, std::size_t ldc,
+    const float* __restrict a_wide, std::size_t K,
+    const std::uint8_t* __restrict w_row0, std::size_t stride,
+    const float* bias4) noexcept
+{
+    const std::size_t nb = K / 32;
+    __m512 acc[MR][4];
+    for (std::size_t m = 0; m < MR; ++m)
+        for (std::size_t r = 0; r < 4; ++r)
+            acc[m][r] = _mm512_setzero_ps();
+
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::size_t boff = b * 34;
+        __m512 w0[4], w1[4];
+        for (std::size_t r = 0; r < 4; ++r) {
+            const std::uint8_t* bp = w_row0 + r * stride + boff;
+            std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+            __m512 vd = _mm512_set1_ps(fp16_to_f32(dh));
+            const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(bp + 2);
+            w0[r] = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs)))));
+            w1[r] = _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16)))));
+        }
+        for (std::size_t m = 0; m < MR; ++m) {
+            const float* am = a_wide + m * K + b * 32;
+            __m512 a0 = _mm512_loadu_ps(am);
+            __m512 a1 = _mm512_loadu_ps(am + 16);
+            for (std::size_t r = 0; r < 4; ++r) {
+                acc[m][r] = _mm512_fmadd_ps(a0, w0[r], acc[m][r]);
+                acc[m][r] = _mm512_fmadd_ps(a1, w1[r], acc[m][r]);
+            }
+        }
+    }
+    for (std::size_t m = 0; m < MR; ++m) {
+        for (std::size_t r = 0; r < 4; ++r) {
+            c_out[m * ldc + r] = simd::hsum_avx512(acc[m][r]) + (bias4 ? bias4[r] : 0.0f);
+        }
+    }
+}
+#endif
+
+} // namespace detail
+
+// ============================================================================
+// 4-Row (NR=4) Register-Blocked Exact FP32 Quantized GEMV Microkernel:
+// Loads activation vector `a[K]` ONCE into ZMM/YMM registers and computes
+// 4 output rows `W[row0 .. row0+3, K]` simultaneously!
+// ============================================================================
+inline void dot4_f32_quant_rows(const float* __restrict a,
+                                const QuantLinearWeight& W,
+                                std::size_t row0,
+                                const float* bias4,
+                                float out[4]) noexcept
+{
+    const std::size_t K = W.cols;
+#if defined(__AVX512F__)
+    if (W.is_pure_bf16()) {
+        micro::gemv_nt_micro_f32_bf16<4>(out, a, reinterpret_cast<const bf16*>(W.ptr) + row0 * K, K, K, bias4, false, 0);
+        return;
+    }
+    if (W.format == WeightFormat::GGUF_Q8_0) {
+        const std::size_t stride = (K / 32) * 34;
+        detail::gemm_q8_0_mr_nr4<1>(out, 4, a, K, W.ptr + row0 * stride, stride, bias4);
+        return;
+    }
+    if (W.format == WeightFormat::GGUF_Q4_0) {
+        const std::size_t stride = (K / 32) * 18;
+        detail::gemm_q4_0_mr_nr4<1>(out, 4, a, K, W.ptr + row0 * stride, stride, bias4);
+        return;
+    }
+    if (W.format == WeightFormat::GGUF_Q4_K) {
+        const std::size_t nb = K / 256;
+        const std::size_t stride = nb * 144;
+        const std::uint8_t* r0 = W.ptr + row0 * stride;
+        const __m128i m0f = _mm_set1_epi8(0x0F);
+        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+        __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+        for (std::size_t b = 0; b < nb; ++b) {
+            const float* ab = a + b * 256;
+            const std::size_t boff = b * 144;
+            float d_arr[4], dm_arr[4];
+            for (int r = 0; r < 4; ++r) {
+                std::uint16_t dh = 0, dmh = 0;
+                std::memcpy(&dh,  r0 + r * stride + boff,     2);
+                std::memcpy(&dmh, r0 + r * stride + boff + 2, 2);
+                d_arr[r]  = fp16_to_f32(dh);
+                dm_arr[r] = fp16_to_f32(dmh);
+            }
+            int is = 0;
+            for (int j = 0; j < 256; j += 64, is += 2) {
+                __m512 a0 = _mm512_loadu_ps(ab + j),      a1 = _mm512_loadu_ps(ab + j + 16);
+                __m512 a2 = _mm512_loadu_ps(ab + j + 32), a3 = _mm512_loadu_ps(ab + j + 48);
+                __m512 asum1 = _mm512_add_ps(a0, a1);
+                __m512 asum2 = _mm512_add_ps(a2, a3);
+                auto step_sub = [&](int r, __m512& acc) {
+                    const std::uint8_t* bp = r0 + r * stride + boff;
+                    const std::uint8_t* sc = bp + 4;
+                    const std::uint8_t* qs = bp + 16 + (j / 2);
+                    std::uint8_t sc1, m1, sc2, m2;
+                    detail::unpack_q4k_scale_min(sc, is + 0, sc1, m1);
+                    detail::unpack_q4k_scale_min(sc, is + 1, sc2, m2);
+                    __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
+                    __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16));
+                    __m512 q_lo0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(raw0, m0f)));
+                    __m512 q_lo1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(raw1, m0f)));
+                    __m512 q_hi0 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw0, 4), m0f)));
+                    __m512 q_hi1 = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(raw1, 4), m0f)));
+                    acc = _mm512_fmadd_ps(_mm512_set1_ps(d_arr[r] * sc1), _mm512_fmadd_ps(a0, q_lo0, _mm512_mul_ps(a1, q_lo1)), acc);
+                    acc = _mm512_fnmadd_ps(_mm512_set1_ps(dm_arr[r] * m1), asum1, acc);
+                    acc = _mm512_fmadd_ps(_mm512_set1_ps(d_arr[r] * sc2), _mm512_fmadd_ps(a2, q_hi0, _mm512_mul_ps(a3, q_hi1)), acc);
+                    acc = _mm512_fnmadd_ps(_mm512_set1_ps(dm_arr[r] * m2), asum2, acc);
+                };
+                step_sub(0, acc0); step_sub(1, acc1); step_sub(2, acc2); step_sub(3, acc3);
+            }
+        }
+        out[0] = simd::hsum_avx512(acc0) + (bias4 ? bias4[0] : 0.0f);
+        out[1] = simd::hsum_avx512(acc1) + (bias4 ? bias4[1] : 0.0f);
+        out[2] = simd::hsum_avx512(acc2) + (bias4 ? bias4[2] : 0.0f);
+        out[3] = simd::hsum_avx512(acc3) + (bias4 ? bias4[3] : 0.0f);
+        return;
+    }
+#endif
+    for (std::size_t j = 0; j < 4; ++j) {
+        out[j] = dot_f32_quant_row(a, W, row0 + j) + (bias4 ? bias4[j] : 0.0f);
+    }
+}
+
+namespace detail {
+
+// Compute M x 4 output block for any QuantLinearWeight using MR=4 register blocking on AVX-512!
+inline void compute_quant_m_by_4_f32(
+    float* __restrict c_tmp, // [M, 4] contiguous
+    const float* __restrict a_wide, std::size_t M, std::size_t K,
+    const QuantLinearWeight& W, std::size_t row0, const float* bias4) noexcept
+{
+#if defined(__AVX512F__)
+    if (W.format == WeightFormat::GGUF_Q4_0) {
+        const std::size_t stride = (K / 32) * 18;
+        const std::uint8_t* wr = W.ptr + row0 * stride;
+        std::size_t m = 0;
+        for (; m + 4 <= M; m += 4) gemm_q4_0_mr_nr4<4>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, stride, bias4);
+        for (; m + 2 <= M; m += 2) gemm_q4_0_mr_nr4<2>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, stride, bias4);
+        for (; m < M; ++m)         dot4_f32_quant_rows(a_wide + m * K, W, row0, bias4, c_tmp + m * 4);
+        return;
+    }
+    if (W.format == WeightFormat::GGUF_Q8_0) {
+        const std::size_t stride = (K / 32) * 34;
+        const std::uint8_t* wr = W.ptr + row0 * stride;
+        std::size_t m = 0;
+        for (; m + 4 <= M; m += 4) gemm_q8_0_mr_nr4<4>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, stride, bias4);
+        for (; m + 2 <= M; m += 2) gemm_q8_0_mr_nr4<2>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, stride, bias4);
+        for (; m < M; ++m)         dot4_f32_quant_rows(a_wide + m * K, W, row0, bias4, c_tmp + m * 4);
+        return;
+    }
+#endif
+    for (std::size_t m = 0; m < M; ++m) {
+        dot4_f32_quant_rows(a_wide + m * K, W, row0, bias4, c_tmp + m * 4);
+    }
+}
+// Compute a sub-range [n0, n1) of rows for a single matrix W given pre-widened A[M, K] FP32
+// and optional pre-quantized ActBlockQ8 `a_q8` (used on AVX2/VNNI for Q4_0 & Q8_0!)
+inline void compute_quant_rows_bf16(
+    bf16* __restrict c_base, std::size_t out_stride, std::size_t out_col_offset,
+    const float* __restrict a_wide, const vnni::ActBlockQ8* __restrict a_q8,
+    std::size_t M, std::size_t K,
+    const QuantLinearWeight& W, const float* bias,
+    std::size_t n0, std::size_t n1,
+    const OpPlan& plan) noexcept
+{
+    if (n0 >= n1) return;
+#if defined(__AVX2__)
+    if (a_q8 != nullptr && (W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0)) {
+        const std::size_t nb = K / 32;
+        const bool is_q4 = (W.format == WeightFormat::GGUF_Q4_0);
+        const std::size_t stride = nb * (is_q4 ? 18 : 34);
+        alignas(16) float tmp4[4];
+        std::size_t n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            const float* b4 = bias ? (bias + n) : nullptr;
+            const std::uint8_t* wr = W.ptr + n * stride;
+            for (std::size_t m = 0; m < M; ++m) {
+                if (is_q4) vnni::dot4_q4_0_act_q8(a_q8 + m * nb, nb, wr, stride, b4, tmp4);
+                else       vnni::dot4_q8_0_act_q8(a_q8 + m * nb, nb, wr, stride, b4, tmp4);
+                bf16* cm = c_base + m * out_stride + out_col_offset + n;
+                for (std::size_t j = 0; j < 4; ++j) cm[j] = bf16::from_float(tmp4[j]);
+            }
+        }
+        for (; n < n1; ++n) {
+            const float bn = bias ? bias[n] : 0.0f;
+            const std::uint8_t* wr = W.ptr + n * stride;
+            for (std::size_t m = 0; m < M; ++m) {
+                float v = is_q4 ? vnni::dot1_q4_0_act_q8(a_q8 + m * nb, nb, wr)
+                                : vnni::dot1_q8_0_act_q8(a_q8 + m * nb, nb, wr);
+                c_base[m * out_stride + out_col_offset + n] = bf16::from_float(v + bn);
+            }
+        }
+        return;
+    }
+#else
+    (void)a_q8;
+#endif
+    if (M == 1) {
+        if (W.is_pure_bf16()) {
+            const bf16* wb = reinterpret_cast<const bf16*>(W.ptr);
+            const std::size_t pf = plan.prefetch_bytes / sizeof(bf16);
+            alignas(64) float tmp[8];
+            std::size_t n = n0;
+            if (plan.nr >= 8) {
+                for (; n + 8 <= n1; n += 8) {
+                    micro::gemv_nt_micro_f32_bf16<8>(tmp, a_wide, wb + n * K, K, K, bias ? bias + n : nullptr, false, pf);
+                    simd::f32_to_bf16_row(tmp, c_base + out_col_offset + n, 8);
+                }
+            }
+            for (; n + 4 <= n1; n += 4) {
+                micro::gemv_nt_micro_f32_bf16<4>(tmp, a_wide, wb + n * K, K, K, bias ? bias + n : nullptr, false, pf);
+                for (std::size_t j = 0; j < 4; ++j) c_base[out_col_offset + n + j] = bf16::from_float(tmp[j]);
+            }
+            for (; n < n1; ++n) {
+                micro::gemv_nt_micro_f32_bf16<1>(tmp, a_wide, wb + n * K, K, K, bias ? bias + n : nullptr, false, pf);
+                c_base[out_col_offset + n] = bf16::from_float(tmp[0]);
+            }
+            return;
+        }
+        alignas(16) float tmp4[4];
+        std::size_t n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            dot4_f32_quant_rows(a_wide, W, n, bias ? bias + n : nullptr, tmp4);
+            for (std::size_t j = 0; j < 4; ++j) c_base[out_col_offset + n + j] = bf16::from_float(tmp4[j]);
+        }
+        for (; n < n1; ++n) {
+            float v = dot_f32_quant_row(a_wide, W, n) + (bias ? bias[n] : 0.0f);
+            c_base[out_col_offset + n] = bf16::from_float(v);
+        }
+        return;
+    }
+
+    if (W.is_pure_bf16()) {
+        const bf16* wb = reinterpret_cast<const bf16*>(W.ptr);
+        const std::size_t nb = n1 - n0;
+        const std::size_t MC = plan.mc;
+        const std::size_t KC = plan.kc;
+        const std::size_t pf = plan.prefetch_bytes / sizeof(bf16);
+        auto& c_tile = ops::detail::tls_c_scratch(MC * nb);
+        for (std::size_t m0 = 0; m0 < M; m0 += MC) {
+            const std::size_t mb = std::min(MC, M - m0);
+            for (std::size_t k0 = 0; k0 < K; k0 += KC) {
+                const std::size_t kb = std::min(KC, K - k0);
+                micro::dispatch_gemm_nt_tile(
+                    c_tile.data(), nb,
+                    a_wide + m0 * K + k0, K,
+                    wb + n0 * K + k0, K,
+                    mb, nb, kb, plan.mr, plan.nr, (k0 > 0), pf);
+            }
+            for (std::size_t i = 0; i < mb; ++i) {
+                float* crow = c_tile.data() + i * nb;
+                if (bias) {
+                    for (std::size_t j = 0; j < nb; ++j) crow[j] += bias[n0 + j];
+                }
+                simd::f32_to_bf16_row(crow, c_base + (m0 + i) * out_stride + out_col_offset + n0, nb);
+            }
+        }
+        return;
+    }
+
+    auto& c_m4 = ops::detail::tls_c_scratch(M * 4);
+    std::size_t n = n0;
+    for (; n + 4 <= n1; n += 4) {
+        compute_quant_m_by_4_f32(c_m4.data(), a_wide, M, K, W, n, bias ? (bias + n) : nullptr);
+        for (std::size_t m = 0; m < M; ++m) {
+            bf16* cm = c_base + m * out_stride + out_col_offset + n;
+            const float* src = c_m4.data() + m * 4;
+            for (std::size_t j = 0; j < 4; ++j) cm[j] = bf16::from_float(src[j]);
+        }
+    }
+    for (; n < n1; ++n) {
+        const float bn = bias ? bias[n] : 0.0f;
+        for (std::size_t m = 0; m < M; ++m) {
+            float val = dot_f32_quant_row(a_wide + m * K, W, n) + bn;
+            c_base[m * out_stride + out_col_offset + n] = bf16::from_float(val);
+        }
+    }
+}
+
+} // namespace detail
+
+// ============================================================================
+// Parallel Unified Linear (dispatches directly to peak BF16 cache-blocked GEMM
+// when format == BF16, or streams quantized FP8/INT8/Q8_0/Q4_0/Q4_K/Q6_K zero-copy!)
+// ============================================================================
+inline void linear_quant_bf16_out(
+    mdspan2d<bf16> C,
+    mdspan2d<const bf16> A,
+    const QuantLinearWeight& W,
+    const float* bias,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) noexcept
+{
+    if (W.is_pure_bf16()) {
+        linear_bf16_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W.ptr), W.rows, W.cols),
+                        bias, planner, pool);
+        return;
+    }
+
+    const std::size_t M = A.extent(0);
+    const std::size_t K = A.extent(1);
+    const std::size_t N = W.rows;
+    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W.row_bytes()) : planner.plan_gemm(M, N, K);
+
+    auto& a_wide = detail::tls_a_scratch(M * K);
+    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+    const float* a_ptr = a_wide.data();
+    const vnni::ActBlockQ8* a_q8 = nullptr;
+    if ((K % 32) == 0 && (W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0)) {
+        auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
+        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+        a_q8 = qbuf.data();
+    }
+    bf16* c_base = C.data_handle();
+
+    if (M == 1) {
+        pool.parallel_for_static(N, 4, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
+            detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, 1, K, W, bias, n0, n1, plan);
+        });
+    } else {
+        pool.parallel_for(N, plan.min_grain, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
+            detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, M, K, W, bias, n0, n1, plan);
+        });
+    }
+}
+
+inline void linear_quant_f32_out(
+    mdspan2d<float> C,
+    mdspan2d<const bf16> A,
+    const QuantLinearWeight& W,
+    const float* bias,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) noexcept
+{
+    if (W.is_pure_bf16()) {
+        linear_f32_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W.ptr), W.rows, W.cols),
+                       bias, planner, pool);
+        return;
+    }
+
+    const std::size_t M = A.extent(0);
+    const std::size_t K = A.extent(1);
+    const std::size_t N = W.rows;
+    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W.row_bytes()) : planner.plan_gemm(M, N, K);
+
+    auto& a_wide = detail::tls_a_scratch(M * K);
+    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+    const float* a_ptr = a_wide.data();
+    float* c_base = C.data_handle();
+
+    auto run_slice = [&](std::size_t n0, std::size_t n1, std::size_t) {
+        auto& c_m4 = detail::tls_c_scratch(M * 4);
+        std::size_t n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            detail::compute_quant_m_by_4_f32(c_m4.data(), a_ptr, M, K, W, n, bias ? (bias + n) : nullptr);
+            for (std::size_t m = 0; m < M; ++m) {
+                std::memcpy(c_base + m * N + n, c_m4.data() + m * 4, 4 * sizeof(float));
+            }
+        }
+        for (; n < n1; ++n) {
+            const float bn = bias ? bias[n] : 0.0f;
+            for (std::size_t m = 0; m < M; ++m) {
+                c_base[m * N + n] = dot_f32_quant_row(a_ptr + m * K, W, n) + bn;
+            }
+        }
+    };
+
+    if (M == 1) pool.parallel_for_static(N, 4, plan.num_threads, run_slice);
+    else        pool.parallel_for(N, plan.min_grain, plan.num_threads, run_slice);
+}
+
+// ============================================================================
+// Single-Barrier Fused Q + K + V Projection (BF16 & Quantized, Decode & Prefill!)
+// Widens A[M, K] ONCE and partitions [0, Nq + Nk + Nv) across threads in ONE barrier,
+// eliminating 2 thread-pool barriers and 2 redundant activation widenings per layer!
+// ============================================================================
+inline void fused_qkv_quant_bf16_out(
+    mdspan2d<bf16> Q_out,
+    mdspan2d<bf16> K_out,
+    mdspan2d<bf16> V_out,
+    mdspan2d<const bf16> A,
+    const QuantLinearWeight& Wq, const float* bq,
+    const QuantLinearWeight& Wk, const float* bk,
+    const QuantLinearWeight& Wv, const float* bv,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) noexcept
+{
+    const std::size_t M  = A.extent(0);
+    const std::size_t K  = A.extent(1);
+    const std::size_t Nq = Wq.rows;
+    const std::size_t Nk = Wk.rows;
+    const std::size_t Nv = Wv.rows;
+    const std::size_t N_tot = Nq + Nk + Nv;
+
+    const std::size_t avg_row_bytes = (Wq.row_bytes() + Wk.row_bytes() + Wv.row_bytes()) / 3;
+    const OpPlan plan = (M == 1)
+        ? planner.plan_gemv_bytes(N_tot, K, avg_row_bytes)
+        : planner.plan_gemm(M, N_tot, K);
+
+    auto& a_wide = detail::tls_a_scratch(M * K);
+    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+    const float* a_ptr = a_wide.data();
+    const vnni::ActBlockQ8* a_q8 = nullptr;
+    auto needs_q8 = [](const QuantLinearWeight& W) {
+        return W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0;
+    };
+    if ((K % 32) == 0 && (needs_q8(Wq) || needs_q8(Wk) || needs_q8(Wv))) {
+        auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
+        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+        a_q8 = qbuf.data();
+    }
+
+    bf16* qp = Q_out.data_handle();
+    bf16* kp = K_out.data_handle();
+    bf16* vp = V_out.data_handle();
+
+    auto run_range = [&](std::size_t g0, std::size_t g1, std::size_t) {
+        if (g0 < Nq) {
+            std::size_t e = std::min(g1, Nq);
+            detail::compute_quant_rows_bf16(qp, Nq, 0, a_ptr, a_q8, M, K, Wq, bq, g0, e, plan);
+        }
+        if (g1 > Nq && g0 < Nq + Nk) {
+            std::size_t s = (g0 > Nq) ? (g0 - Nq) : 0;
+            std::size_t e = std::min(g1, Nq + Nk) - Nq;
+            detail::compute_quant_rows_bf16(kp, Nk, 0, a_ptr, a_q8, M, K, Wk, bk, s, e, plan);
+        }
+        if (g1 > Nq + Nk) {
+            std::size_t s = (g0 > Nq + Nk) ? (g0 - (Nq + Nk)) : 0;
+            std::size_t e = g1 - (Nq + Nk);
+            detail::compute_quant_rows_bf16(vp, Nv, 0, a_ptr, a_q8, M, K, Wv, bv, s, e, plan);
+        }
+    };
+
+    if (M == 1) pool.parallel_for_static(N_tot, std::max<std::size_t>(4, plan.nr), plan.num_threads, run_range);
+    else        pool.parallel_for(N_tot, plan.min_grain, plan.num_threads, run_range);
+}
+
+// ============================================================================
+// Unified Fused Gate + Up + SwiGLU (BF16 & Quantized GGUF/Safetensors!)
+// ============================================================================
+inline void fused_gate_up_swiglu_quant_bf16(
+    mdspan2d<bf16> out,
+    mdspan2d<const bf16> A,
+    const QuantLinearWeight& W_gate,
+    const QuantLinearWeight& W_up,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) noexcept
+{
+    if (W_gate.is_pure_bf16() && W_up.is_pure_bf16()) {
+        fused_gate_up_swiglu_bf16(
+            out, A,
+            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_gate.ptr), W_gate.rows, W_gate.cols),
+            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_up.ptr),   W_up.rows,   W_up.cols),
+            planner, pool);
+        return;
+    }
+
+    const std::size_t M = A.extent(0);
+    const std::size_t K = A.extent(1);
+    const std::size_t N = W_gate.rows;
+    // Account for streaming BOTH gate and up rows per output element!
+    const OpPlan plan = (M == 1)
+        ? planner.plan_gemv_bytes(N, K, W_gate.row_bytes() + W_up.row_bytes())
+        : planner.plan_gemm(M, N, K);
+
+    auto& a_wide = detail::tls_a_scratch(M * K);
+    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+    const float* a_ptr = a_wide.data();
+    const vnni::ActBlockQ8* a_q8 = nullptr;
+    const bool use_vnni = (K % 32) == 0 &&
+        (W_gate.format == WeightFormat::GGUF_Q4_0 || W_gate.format == WeightFormat::GGUF_Q8_0) &&
+        (W_up.format   == WeightFormat::GGUF_Q4_0 || W_up.format   == WeightFormat::GGUF_Q8_0);
+    if (use_vnni) {
+        auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
+        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+        a_q8 = qbuf.data();
+    }
+    bf16* o_base = out.data_handle();
+
+    auto run_slice = [&](std::size_t n0, std::size_t n1, std::size_t) {
+#if defined(__AVX2__)
+        if (a_q8 != nullptr) {
+            const std::size_t nb = K / 32;
+            const bool g_q4 = (W_gate.format == WeightFormat::GGUF_Q4_0);
+            const bool u_q4 = (W_up.format   == WeightFormat::GGUF_Q4_0);
+            const std::size_t g_str = nb * (g_q4 ? 18 : 34);
+            const std::size_t u_str = nb * (u_q4 ? 18 : 34);
+            alignas(16) float g4[4], u4[4];
+            std::size_t n = n0;
+            for (; n + 4 <= n1; n += 4) {
+                for (std::size_t m = 0; m < M; ++m) {
+                    const auto* aq = a_q8 + m * nb;
+                    if (g_q4) vnni::dot4_q4_0_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
+                    else      vnni::dot4_q8_0_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
+                    if (u_q4) vnni::dot4_q4_0_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
+                    else      vnni::dot4_q8_0_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
+                    detail::apply_swiglu_f32_to_bf16(g4, u4, o_base + m * N + n, 4);
+                }
+            }
+            for (; n < n1; ++n) {
+                for (std::size_t m = 0; m < M; ++m) {
+                    const auto* aq = a_q8 + m * nb;
+                    float g = g_q4 ? vnni::dot1_q4_0_act_q8(aq, nb, W_gate.ptr + n * g_str)
+                                   : vnni::dot1_q8_0_act_q8(aq, nb, W_gate.ptr + n * g_str);
+                    float u = u_q4 ? vnni::dot1_q4_0_act_q8(aq, nb, W_up.ptr   + n * u_str)
+                                   : vnni::dot1_q8_0_act_q8(aq, nb, W_up.ptr   + n * u_str);
+                    o_base[m * N + n] = bf16::from_float((g * u) / (1.0f + simd::fast_exp_scalar(-g)));
+                }
+            }
+            return;
+        }
+#endif
+        auto& g_m4 = detail::tls_c_scratch(M * 8);
+        float* g_ptr = g_m4.data();
+        float* u_ptr = g_m4.data() + M * 4;
+        std::size_t n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            detail::compute_quant_m_by_4_f32(g_ptr, a_ptr, M, K, W_gate, n, nullptr);
+            detail::compute_quant_m_by_4_f32(u_ptr, a_ptr, M, K, W_up,   n, nullptr);
+            for (std::size_t m = 0; m < M; ++m) {
+                detail::apply_swiglu_f32_to_bf16(g_ptr + m * 4, u_ptr + m * 4, o_base + m * N + n, 4);
+            }
+        }
+        for (; n < n1; ++n) {
+            for (std::size_t m = 0; m < M; ++m) {
+                const float* am = a_ptr + m * K;
+                float g = dot_f32_quant_row(am, W_gate, n);
+                float u = dot_f32_quant_row(am, W_up,   n);
+                o_base[m * N + n] = bf16::from_float((g * u) / (1.0f + simd::fast_exp_scalar(-g)));
+            }
+        }
+    };
+
+    if (M == 1) pool.parallel_for_static(N, 4, plan.num_threads, run_slice);
+    else        pool.parallel_for(N, plan.min_grain, plan.num_threads, run_slice);
+}
+
+// ============================================================================
+// Fused Single-Token & Multi-Token (Speculative Batch) LM-Head Argmax
+// Zero [M, vocab_size] logits buffer allocation; streams W_vocab ONCE per batch!
+// ============================================================================
+inline std::size_t linear_argmax_quant(
+    std::span<const bf16> hidden_row,
+    const QuantLinearWeight& W_vocab,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) noexcept
+{
+    if (W_vocab.is_pure_bf16()) {
+        return linear_argmax_bf16(
+            hidden_row,
+            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_vocab.ptr), W_vocab.rows, W_vocab.cols),
+            planner, pool);
+    }
+
+    const std::size_t V = W_vocab.rows;
+    const std::size_t K = W_vocab.cols;
+    const OpPlan plan = planner.plan_gemv_bytes(V, K, W_vocab.row_bytes());
+
+    auto& a_f32 = detail::tls_a_scratch(K);
+    simd::bf16_to_f32_row(hidden_row.data(), a_f32.data(), K);
+    const float* a_ptr = a_f32.data();
+    const vnni::ActBlockQ8* a_q8 = nullptr;
+    if ((K % 32) == 0 && (W_vocab.format == WeightFormat::GGUF_Q4_0 || W_vocab.format == WeightFormat::GGUF_Q8_0)) {
+        auto& qbuf = vnni::tls_act_q8_scratch(K / 32);
+        vnni::quantize_row_act_q8(a_ptr, qbuf.data(), K);
+        a_q8 = qbuf.data();
+    }
+
+    struct alignas(64) LocalBest {
+        float val = -std::numeric_limits<float>::max();
+        std::size_t idx = 0;
+    };
+    std::vector<LocalBest> bests(pool.num_workers());
+
+    pool.parallel_for_static(V, 4, plan.num_threads,
+        [&](std::size_t n0, std::size_t n1, std::size_t wid) {
+            auto& lb = bests[wid];
+            alignas(16) float tmp[4];
+#if defined(__AVX2__)
+            if (a_q8 != nullptr) {
+                const std::size_t nb = K / 32;
+                const bool is_q4 = (W_vocab.format == WeightFormat::GGUF_Q4_0);
+                const std::size_t stride = nb * (is_q4 ? 18 : 34);
+                std::size_t n = n0;
+                for (; n + 4 <= n1; n += 4) {
+                    if (is_q4) vnni::dot4_q4_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
+                    else       vnni::dot4_q8_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
+                    for (std::size_t j = 0; j < 4; ++j) {
+                        if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
+                    }
+                }
+                for (; n < n1; ++n) {
+                    float v = is_q4 ? vnni::dot1_q4_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride)
+                                    : vnni::dot1_q8_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride);
+                    if (v > lb.val) { lb.val = v; lb.idx = n; }
+                }
+                return;
+            }
+#endif
+            std::size_t n = n0;
+            for (; n + 4 <= n1; n += 4) {
+                dot4_f32_quant_rows(a_ptr, W_vocab, n, nullptr, tmp);
+                for (std::size_t j = 0; j < 4; ++j) {
+                    if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
+                }
+            }
+            for (; n < n1; ++n) {
+                float v = dot_f32_quant_row(a_ptr, W_vocab, n);
+                if (v > lb.val) { lb.val = v; lb.idx = n; }
+            }
+        });
+
+    LocalBest global_best;
+    for (const auto& lb : bests) {
+        if (lb.val > global_best.val || (lb.val == global_best.val && lb.idx < global_best.idx)) {
+            global_best = lb;
+        }
+    }
+    return global_best.idx;
+}
+
+inline void linear_batch_argmax_quant(
+    mdspan2d<const bf16> hidden_rows,
+    std::span<std::size_t> out_ids,
+    const QuantLinearWeight& W_vocab,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) noexcept
+{
+    const std::size_t M = hidden_rows.extent(0);
+    if (M == 0) return;
+    if (M == 1) {
+        out_ids[0] = linear_argmax_quant(
+            std::span<const bf16>(hidden_rows.data_handle(), hidden_rows.extent(1)),
+            W_vocab, planner, pool);
+        return;
+    }
+
+    const std::size_t V = W_vocab.rows;
+    const std::size_t K = W_vocab.cols;
+    const OpPlan plan = planner.plan_gemm(M, V, K);
+
+    auto& a_wide = detail::tls_a_scratch(M * K);
+    simd::bf16_to_f32_row(hidden_rows.data_handle(), a_wide.data(), M * K);
+    const float* a_ptr = a_wide.data();
+
+    const std::size_t nw = pool.num_workers();
+    std::vector<float> best_vals(nw * M, -std::numeric_limits<float>::max());
+    std::vector<std::size_t> best_idxs(nw * M, 0);
+
+    pool.parallel_for_static(V, std::max<std::size_t>(4, plan.nr), plan.num_threads,
+        [&](std::size_t n0, std::size_t n1, std::size_t wid) {
+            float* bval = best_vals.data() + wid * M;
+            std::size_t* bidx = best_idxs.data() + wid * M;
+
+            if (W_vocab.is_pure_bf16()) {
+                const bf16* wb = reinterpret_cast<const bf16*>(W_vocab.ptr);
+                const std::size_t pf = plan.prefetch_bytes / sizeof(bf16);
+                auto& c_tile = detail::tls_c_scratch(M * 6);
+                std::size_t n = n0;
+                for (; n + 4 <= n1; n += 4) {
+                    micro::dispatch_gemm_nt_tile(
+                        c_tile.data(), 4, a_ptr, K, wb + n * K, K,
+                        M, 4, K, plan.mr, 4, false, pf);
+                    for (std::size_t m = 0; m < M; ++m) {
+                        for (std::size_t j = 0; j < 4; ++j) {
+                            float v = c_tile[m * 4 + j];
+                            if (v > bval[m]) { bval[m] = v; bidx[m] = n + j; }
+                        }
+                    }
+                }
+                for (; n < n1; ++n) {
+                    for (std::size_t m = 0; m < M; ++m) {
+                        float v = dot_f32_quant_row(a_ptr + m * K, W_vocab, n);
+                        if (v > bval[m]) { bval[m] = v; bidx[m] = n; }
+                    }
+                }
+                return;
+            }
+
+            auto& c_m4 = detail::tls_c_scratch(M * 4);
+            std::size_t n = n0;
+            for (; n + 4 <= n1; n += 4) {
+                detail::compute_quant_m_by_4_f32(c_m4.data(), a_ptr, M, K, W_vocab, n, nullptr);
+                for (std::size_t m = 0; m < M; ++m) {
+                    const float* row4 = c_m4.data() + m * 4;
+                    for (std::size_t j = 0; j < 4; ++j) {
+                        if (row4[j] > bval[m]) { bval[m] = row4[j]; bidx[m] = n + j; }
+                    }
+                }
+            }
+            for (; n < n1; ++n) {
+                for (std::size_t m = 0; m < M; ++m) {
+                    float v = dot_f32_quant_row(a_ptr + m * K, W_vocab, n);
+                    if (v > bval[m]) { bval[m] = v; bidx[m] = n; }
+                }
+            }
+        });
+
+    for (std::size_t m = 0; m < M; ++m) {
+        float gv = -std::numeric_limits<float>::max();
+        std::size_t gi = 0;
+        for (std::size_t w = 0; w < nw; ++w) {
+            float v = best_vals[w * M + m];
+            std::size_t idx = best_idxs[w * M + m];
+            if (v > gv || (v == gv && idx < gi)) {
+                gv = v;
+                gi = idx;
+            }
+        }
+        out_ids[m] = gi;
+    }
+}
+
+} // namespace ops
+} // namespace kai
