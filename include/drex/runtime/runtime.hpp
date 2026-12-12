@@ -7,6 +7,8 @@
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/status.hpp"
+#include "drex/hal/dispatcher.hpp"
+#include "drex/hal/hetero_planner.hpp"
 #include "drex/models/model_base.hpp"
 
 #include <cstddef>
@@ -25,6 +27,7 @@ struct RuntimeOptions {
     WeightFormat runtime_quant = WeightFormat::Empty; // Empty -> resolved from compiled/env DREX_DTYPE
     std::size_t max_batch_size = cfg::kDefaultBatchSize; // Batched inference slot capacity
     bool pack_b                = cfg::kPackB; // Optional NR-interleaved Pack-B weights
+    bool enable_hetero         = true;        // Enable dynamic CPU + GPU + NPU co-execution when profiled
 };
 
 struct SpeculativeParams {
@@ -123,16 +126,28 @@ public:
     ThreadPool&            pool() noexcept             { return *pool_; }
     const IModel*          model() const noexcept      { return model_.get(); }
     const IModel*          draft_model() const noexcept { return draft_model_.get(); }
+    hal::HeterogeneousPlanner* hetero_planner() noexcept { return hetero_planner_.get(); }
+    void set_thermal_headroom(float headroom) noexcept {
+        if (hetero_planner_) hetero_planner_->set_thermal_headroom(headroom);
+    }
 
 private:
     Result<std::unique_ptr<IModel>> load_model_impl(const std::filesystem::path& model_path);
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
 
+    struct HeteroHookCtx {
+        hal::HeterogeneousPlanner* planner = nullptr;
+        hal::WeightShardCache*     cache   = nullptr;
+    };
+
     RuntimeOptions opts_;
-    std::unique_ptr<RuntimePlanner> planner_;
-    std::unique_ptr<ThreadPool>     pool_;
-    std::unique_ptr<IModel>         model_;
-    std::unique_ptr<IModel>         draft_model_;
+    std::unique_ptr<RuntimePlanner>            planner_;
+    std::unique_ptr<ThreadPool>                pool_;
+    std::unique_ptr<hal::HeterogeneousPlanner> hetero_planner_;
+    std::unique_ptr<hal::WeightShardCache>     shard_cache_;
+    HeteroHookCtx                              hetero_ctx_;
+    std::unique_ptr<IModel>                    model_;
+    std::unique_ptr<IModel>                    draft_model_;
 };
 
 } // namespace drex

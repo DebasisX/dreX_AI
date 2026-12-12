@@ -16,6 +16,9 @@ enum class ErrorCode {
     UnsupportedModel,
     OutOfMemory,
     NotInitialized,
+    BackendUnavailable,
+    DeviceLost,
+    OutOfDeviceMemory,
     InternalError,
 };
 

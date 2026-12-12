@@ -1,104 +1,186 @@
-# Book 10: Setup, Installation, Build & Run Guide
+# Book 10: Complete Setup, Installation, Build & Run Guide
 
-This book provides step-by-step instructions for setting up, building, and running **dreX_AI** across **Windows**, **Linux (x86_64 & ARM64)**, and **Android**.
-
----
-
-## 1. Requirements
-
-### Desktop / Server (C++23 Core & Tools)
-- **Compiler:** C++23-capable compiler (MSVC 2022+, Intel oneAPI `icx`/`dpcpp`, GCC 13+, or Clang 17+).
-- **CMake:** `3.25` or newer (`CMakeLists.txt`).
-- **Build tool:** Ninja or Make (Linux), or Visual Studio / Ninja (Windows).
-- **Optional:** OpenMP (`-DDREX_ENABLE_OPENMP=ON`), `libnuma-dev` on multi-socket Linux servers.
-
-### Android (APK + Native JNI)
-- **Android SDK:** `compileSdk = 35`, `minSdk = 29`, `targetSdk = 35` (`android/app/build.gradle.kts`).
-- **Android NDK:** `r27c` (`27.2.12479018`).
-- **Gradle:** `8.10.2` (or Android Studio).
-- **JDK:** Java 17.
-- **Device:** ARM64 (`arm64-v8a`) Android 10+ device (e.g., Samsung Galaxy S25 Ultra).
+This book provides exact, copy-paste setup, build, verification, and execution instructions for **dreX_AI (DREX v4.0)** across every supported platform:
+1. **Windows 10/11 Laptops & Desktops** (CPU AVX2/AVX-512 + OpenCL + Vulkan + DirectML NPU/GPU + CUDA)
+2. **macOS Apple Silicon (M1–M4)** (CPU NEON I8MM + Metal UMA Zero-Copy GPU)
+3. **Linux x86_64 & ARM64 Laptops / Servers** (Auto-ISA AMX/AVX-512/SVE2 + NUMA + OpenCL + Vulkan + CUDA)
+4. **Raspberry Pi 4 / Pi 5 + Hailo-8/8L/10H AI HAT+** (Auto-ISA NEON/DotProd + VideoCore Vulkan + HailoRT Async NPU)
+5. **Android Flagships (Samsung Galaxy S25 Ultra / Snapdragon 8 Elite / Mali / Xclipse)** (Release APK + OpenCL/Vulkan + Bundled QNN HTP v79)
 
 ---
 
-## 2. Building & Running on Windows
+## 1. Prerequisites Matrix
 
-Use the provided batch scripts in the repository root:
-```bat
-build.bat
+| Platform | Required Tools | Optional Accelerator Runtimes (Auto-Detected) |
+|---|---|---|
+| **Windows 10/11** | MSVC 2022+ (or Intel oneAPI `icx`), CMake `>= 3.25`, Windows 10/11 SDK | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` (built-in / NPU driver) |
+| **macOS Apple Silicon** | Xcode Command Line Tools (`clang++`), CMake `>= 3.25` | Metal & Foundation frameworks (built into macOS) |
+| **Linux x86_64 / ARM64** | GCC 13+ or Clang 17+, CMake `>= 3.25`, Ninja/Make | `libnuma-dev` (multi-socket), Mesa/vendor OpenCL & Vulkan ICDs, NVIDIA CUDA Driver + NVRTC |
+| **Raspberry Pi 4 / 5** | Raspberry Pi OS 64-bit (`aarch64`), `g++`/`clang++`, `cmake`, `mesa-vulkan-drivers` | `sudo apt install hailo-all` (enables native Hailo-8/8L/10H `InferModel::run_async`) |
+| **Android APK** | JDK 17, Android SDK 35 (`minSdk 29`), Android NDK `r27c`, Gradle `8.10.2` | `com.qualcomm.qti:qnn-runtime:2.53.0` (auto-fetched from Maven Central); optional Qualcomm QAIRT SDK (`-DDREX_QNN_SDK_ROOT=...`) |
+
+---
+
+## 2. Windows 10/11 (Laptops, Copilot+ PCs & Desktops)
+
+### 2.1 One-Command Auto-Profiled Build
+```powershell
+# Runs drex_probe -> emits drex_hw_profile.json & compiled configs -> re-configures with Auto-ISA -> builds all targets
+.\build.bat
 ```
-- Configures CMake in `Release` mode (with `DREX_BUILD_SHARED=ON`, `DREX_BUILD_TESTS=ON`, `DREX_BUILD_TOOLS=ON`) and builds `drex_v3.dll`, `drex_probe.exe`, `drex_cli.exe`, and `test_drex_v3.exe`.
-- Run hardware profiler & inference:
-  ```bat
-  run.bat
-  bench.bat
-  ```
-- Override target ISA if needed:
-  ```bat
-  cmake -S . -B build -DDREX_ISA=avx512_bf16
-  cmake --build build --config Release
-  ```
+
+### 2.2 Manual CMake Build (Visual Studio / MSVC)
+```powershell
+cmake -S . -B build-v4 -DCMAKE_BUILD_TYPE=Release
+cmake --build build-v4 --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero
+```
+> **Note:** On MSVC, `CMakeLists.txt` places Release `.exe` and `.dll` outputs directly in `build-v4\` (e.g., `build-v4\test_drex_v4_hetero.exe`, `build-v4\drex_v3.dll`).
+
+### 2.3 Profile, Test & Run
+```powershell
+# 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA
+.\build-v4\drex_probe.exe --output drex_hw_profile.json --emit-header build-v4\generated\drex_compiled_config.hpp
+
+# 2. Verify all heterogeneous GPU/NPU + 23 core CPU tests
+.\build-v4\test_drex_v4_hetero.exe
+.\build-v4\test_drex_v3.exe
+
+# 3. Run inference on a GGUF model
+.\build-v4\drex_cli.exe --model path\to\model.gguf --profile drex_hw_profile.json --prompt "Explain roofline models."
+```
+- **Windows Copilot+ NPU & iGPU:** `DirectMLBackend` (`d3d12.dll` + `DirectML.dll`), `OpenCLBackend`, and `VulkanBackend` are all discovered dynamically with zero extra install steps!
 
 ---
 
-## 3. Building & Running on Linux (x86_64 & ARM64)
+## 3. macOS Apple Silicon (M1 / M2 / M3 / M4)
 
 ```bash
 chmod +x build.sh run.sh bench.sh
 ./build.sh
 ```
-- **Target ISA overrides (`-DDREX_ISA=...`):**
-  - Intel Server: `amx`, `avx512_bf16`, `avx512_vnni`, `avx512`
-  - Mainstream x86: `avx2_vnni`, `avx2`
-  - AMD Ryzen / EPYC: `amd`
-  - ARM64: `sve2`, `sve`, `neon_i8mm`, `neon_dotprod`, `neon`
-- **Autotune for your exact machine:**
+What happens automatically on macOS:
+1. `CMakeLists.txt` detects `APPLE`, compiles `src/backends/metal/metal_backend.mm`, and links `-framework Metal -framework Foundation`.
+2. `drex_probe` detects Apple Silicon `neon_i8mm` + Metal UMA GPU (zero-copy `MTLResourceStorageModeShared`), writes `drex_hw_profile.json`, and `build.sh` re-configures with `-march=armv8.6-a+dotprod+i8mm+bf16`.
+3. Verify & run:
+```bash
+./build/test_drex_v4_hetero
+./build/test_drex_v3
+./build/drex_cli --model path/to/model.gguf --profile drex_hw_profile.json
+```
+
+---
+
+## 4. Linux (x86_64 & ARM64 Laptops / Servers)
+
+```bash
+# Optional server packages (Ubuntu/Debian):
+sudo apt update && sudo apt install -y build-essential cmake ninja-build libnuma-dev libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
+
+# Auto-profile + Auto-ISA build:
+chmod +x build.sh run.sh bench.sh
+./build.sh
+```
+- **Force a specific ISA (optional override of `DREX_ISA=auto`):**
   ```bash
-  ./build/drex_probe --out drex_hw_profile.json
-  ./build/drex_cli --model path/to/model.gguf --profile drex_hw_profile.json
+  DREX_ISA=avx512_bf16 ./build.sh      # Intel Xeon / Zen 4-5
+  DREX_ISA=amx ./build.sh              # Intel Sapphire/Emerald/Granite Rapids
+  DREX_ISA=sve2 ./build.sh             # ARMv9 Grace / Neoverse V2
+  ```
+- **Dedicated Server Low-Latency Mode:**
+  ```bash
+  DREX_NO_SLEEP=1 ./build/drex_cli --model model.gguf --profile drex_hw_profile.json
   ```
 
 ---
 
-## 4. Building & Running on Android
+## 5. Raspberry Pi 4, Raspberry Pi 5 & Hailo AI HAT+ (8 / 8L / 10H)
 
-### Option A: Build the Full APK (`dreX_AI.apk`)
+### 5.1 Base Raspberry Pi 4 / 5 Setup (CPU + VideoCore VI/VII Vulkan GPU)
+```bash
+sudo apt update && sudo apt install -y git cmake g++ mesa-vulkan-drivers libvulkan1
+git clone <repo-url> drex_AI && cd drex_AI
+chmod +x build.sh
+./build.sh
+```
+- **Zero manual ISA flags required!** `build.sh` runs `drex_probe`, detects:
+  - **Pi 5 (Cortex-A76):** `best_isa = "neon_dotprod"` → automatically compiles with `-march=armv8.2-a+dotprod+fp16`.
+  - **Pi 4 (Cortex-A72):** `best_isa = "neon"` → automatically compiles with `-march=armv8-a`.
+- Mesa `v3dv` Vulkan Compute is automatically discovered and profiled for VideoCore VI/VII.
+
+### 5.2 Enabling Hailo-8 (26 TOPS) / Hailo-8L (13 TOPS AI HAT+) / Hailo-10H (40 TOPS AI HAT+ 2)
+1. **Install official Hailo packages on Raspberry Pi OS:**
+   ```bash
+   sudo apt update && sudo apt install -y hailo-all
+   sudo reboot
+   ```
+   Verify the NPU appears at `/dev/hailo0` (`hailortcli fw-control identify`).
+2. **Rebuild DREX (CMake auto-detects HailoRT!):**
+   ```bash
+   DREX_REPROFILE=1 ./build.sh
+   ```
+   Confirm CMake logs:
+   `[DREX Hailo NPU] Found HailoRT SDK (/usr/lib/libhailort.so) — enabling native VDevice + InferModel::run_async!`
+3. **Compile `.hef` Linear Tiles (on a host with Hailo Dataflow Compiler):**
+   ```bash
+   python3 tools/hailo_export_linear_hef.py \
+       --weights shard_2048x1024.npy \
+       --out-dir ./hailo_hefs \
+       --hw-arch hailo8l \
+       --batch 1
+   ```
+4. **Run DREX on Raspberry Pi 5 with CPU + VideoCore VII + Hailo-8L:**
+   ```bash
+   export DREX_HAILO_HEF_DIR=/home/pi/hailo_hefs
+   ./build/drex_cli --model model.gguf --profile drex_hw_profile.json
+   ```
+   *(Any layer without a `.hef` tile transparently falls back to Cortex-A76 + VideoCore VII!)*
+
+---
+
+## 6. Android (Samsung Galaxy S25 Ultra & ARM64 Phones)
+
+### 6.1 Build the Signed Release APK (`dreX_AI.apk`)
 ```powershell
 cd android
 C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 ```
-- Output: `android/app/build/outputs/apk/release/app-release.apk` (signed with debug keys for direct installation).
-- Install on your phone via USB:
-  ```powershell
-  adb install -r android\app\build\outputs\apk\release\app-release.apk
-  ```
-- Inside the app:
-  1. Open **Models** tab → download a GGUF model (e.g., Qwen2.5-0.5B) and tap **Load**.
-  2. Open **Peak Mode** tab → tap **Auto Tune** once to generate `drex_hw_profile.json` for your phone.
-  3. Open **Chat** tab to run 100% offline inference.
+- Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied to root `dreX_AI.apk`).
+- **What is bundled automatically:**
+  - `libdrex_jni.so` compiled with `-O3 -ffast-math -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16`.
+  - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV79Skel.so`/`Stub.so` for S25 Ultra, plus V68–V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
+  - All 9 precompiled Vulkan SPIR-V shaders (16×16 tiled GEMM, 64-thread Decode GEMV, `Q4_K`/`Q5_K`/`Q6_K`) + OpenCL `image2d_t` / tiled / GEMV / K-quant kernels.
 
-### Option B: Build Standalone Android Native Library (`libdrex_v3.so`)
-```bat
-set ANDROID_NDK_HOME=C:\android-ndk-r27c
-build-android.bat shared
+### 6.2 Optional: Enable Full Compiled Qualcomm QNN Graph Execution
+If you have downloaded the Qualcomm QAIRT SDK (containing `include/QNN/QnnInterface.h` & `QnnGraph.h`) from Qualcomm Software Center:
+```powershell
+# Pass DREX_QNN_SDK_ROOT into Gradle's CMake externalNativeBuild arguments:
+C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease -Pandroid.cmake.arguments="-DDREX_QNN_SDK_ROOT=C:/qairt/2.31.0"
 ```
-(Or `./build-android.sh` on Linux/macOS.)
 
+### 6.3 Install & First-Run Workflow on Phone
+```powershell
+adb install -r dreX_AI.apk
+```
+1. **Models Tab:** Download any GGUF model (e.g., Qwen2.5-0.5B `Q4_K_M` or `Q8_0`) and tap **Load**.
+2. **Peak Mode Tab:** Toggle **Peak Performance Mode** ON and tap **Auto Tune** once. This runs the on-device profiler across Oryon Prime/Perf cores + Adreno GPU + Hexagon HTP and saves `drex_hw_profile.json`.
+3. **Benchmark Tab:** Tap **Run Benchmark**. DREX automatically pre-warms GPU/CPU weight shards *before* starting the timer so TTFT and ITL measure pure inference speed.
+4. **Chat Tab:** Offline streaming chat with full IME keyboard-aware input bar and auto-scroll.
 
 ---
 
-## 5. Complete Feature Reference & How to Enable Them
+## 7. Complete Feature & Environment Variable Reference
 
-| Feature | What It Does | How to Enable |
+| Feature / Env Var | Default | What It Controls |
 |---|---|---|
-| **Peak Performance Mode** | Applies `drex_hw_profile.json` (tuned `MR×NR`, `MC/NC/KC`, `gemv_nr`, `Pack-B`, `VNNI`, and optimal thread counts). | **Android:** Peak Mode tab → toggle **Peak Performance Mode** & tap **Auto Tune**. **C++:** Pass `opts.hw_profile_path` to `DrexRuntime`. |
-| **Pack-B (`pack_b`)** | Reorders weight matrices into contiguous `NR`-wide panels at load time so the hardware prefetcher streams sequentially. | **Env:** `DREX_PACK_B=1` \| **C++:** `opts.pack_b = true` \| **Profile:** `"pack_b": true` |
-| **VNNI-2 / VNNI-4 (`pack_vnni`)** | Interleaves `BF16` pairs (`BF16_VNNI2`) or `INT8` quads (`Q8_VNNI4`) for single-instruction dot-product / matrix-multiply (`vdpbf16ps`, `vpdpbusd`, `sdot`, `smmla`). | Enabled automatically when `drex_probe` / Auto Tune detects speedup (`pack_vnni = true`). |
-| **Quantization (`Q8_0`, `Q4_0`, `BF16`)** | Shrinks weights from 4 bytes (`f32`) to ~1.06 B (`Q8_0`) or ~0.56 B (`Q4_0`), multiplying decode tok/s on memory-bound CPUs. | Load a `.gguf` quantized model, or set `DREX_DTYPE=q8_0` / `q4_0` / `bf16`. |
-| **Compile-Time Profile (`drex_compiled_config.hpp`)** | Bakes `kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kPackB`, `kThreads` as `constexpr` constants so `if constexpr` eliminates runtime branches. | Run `drex_probe` and place `drex_compiled_config.hpp` in `${CMAKE_BINARY_DIR}/generated`. |
-| **Speculative Decoding + N-Gram Draft** | Predicts multiple draft tokens per step and verifies them in one batched pass (`draft_model_` or zero-RAM `draft_ngram_lookup`). | **C++:** Call `rt->load_draft_model(path)` then `rt->generate(...)` (n-gram lookup activates automatically in `generate_speculative`). |
-| **Batched Inference (`B >= 1`)** | Processes multiple prompts/sequences simultaneously (`prefill_batch`, `decode_batch`, `generate_batch`) to turn memory-bound decode into compute-bound GEMM. | **C++:** `opts.max_batch_size = B` \| **C API:** `drex_prefill_batch` / `drex_decode_batch` / `drex_generate_batch`. |
-| **NUMA-Aware Memory (`numa_aware`)** | Binds `aligned_vector` and `KVCache` pages (`commit_by_kv_head`) to local NUMA nodes on multi-socket servers. | Detected automatically on multi-node Linux (`numa_nodes > 1`) when `libnuma` is installed. |
-| **Zero-Sleep / Spin-Then-Park (`no_sleep`)** | `no_sleep = true` keeps workers spinning on `generation_` for sub-microsecond wakeup on servers; `no_sleep = false` (forced on Android) spins `40000` iters during active tokens then parks at 0% CPU when idle. | **Env:** `DREX_NO_SLEEP=1` or `0` (desktop/server). |
-| **Android Benchmark (TTFT & ITL)** | Measures Time-To-First-Token (`ttftMs`), average/p50/p95/min/max Inter-Token Latency (`itlMs`), `prefillTokSec`, and `decodeTokSec`. | **Android:** Benchmark tab → **Run Benchmark**. |
-| **HuggingFace GGUF Browser** | Searches HuggingFace for GGUF models, lists quantizations, and downloads directly to on-device `modelsDir`. | **Android:** Models tab → Search or pick from curated catalog. |
+| `DREX_ISA` (CMake) | `auto` | Reads `best_isa` from `drex_hw_profile.json`, or manually pins `amx`, `avx512_bf16`, `avx512_vnni`, `avx2_vnni`, `avx2`, `amd`, `sve2`, `sve`, `neon_i8mm`, `neon_dotprod`, `neon`. |
+| `DREX_REPROFILE=1` | `0` | Forces `build.sh` / `build.bat` to re-run `drex_probe` and regenerate `drex_hw_profile.json` + compiled headers. |
+| `DREX_QUICK_PROBE=1` | `0` | Runs a faster probe sweep during CI or rapid iteration. |
+| `DREX_PACK_B=1` | Profile-driven | Enables/disables load-time `Pack-B` panel reordering (`NR`-wide contiguous strips). |
+| `DREX_NO_SLEEP=1/0` | `1` (server) / `0` (Android) | `1` keeps CPU workers spinning for sub-µs wakeup; `0` spins `40000` iters then parks at 0% CPU (always forced to `0` on Android for thermal safety). |
+| `DREX_DTYPE` | Model native | Selects/converts weight storage precision (`bf16`, `q8_0`, `q4_0`). |
+| `DREX_HAILO_HEF_DIR` | `./hailo_hefs` | Directory containing compiled Hailo `.hef` linear tiles (`linear_<N>x<K>.hef`). |
+| `DREX_QNN_SDK_ROOT` (CMake) | Unset | Path to Qualcomm QAIRT SDK headers to enable full `QnnGraph` MatMul execution on Hexagon HTP. |
+| `ADSP_LIBRARY_PATH` (Android) | Auto-set in `MainActivity.kt` | Points Qualcomm FastRPC (`libcdsprpc.so`) to `nativeLibraryDir` for `libQnnHtpV79Skel.so`. |
+| **Speculative Decoding** | Optional | Load a small draft model via `rt->load_draft_model(path)` or rely on zero-RAM `draft_ngram_lookup` in `generate_speculative()`. |
+| **Batched Inference (`B >= 1`)** | `max_batch_size` | `prefill_batch` / `decode_batch` / `generate_batch` (C++ & C ABI) turns memory-bound decode into compute-bound GEMM across CPU+GPU+NPU. |
+| **NUMA Binding** | Auto (`numa_nodes > 1`) | Automatically binds weight pages (`row-mbind`) and KV-cache heads (`commit_by_kv_head`) to local NUMA nodes when `libnuma` is present. |

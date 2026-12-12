@@ -40,12 +40,15 @@ rem Ensure hardware profile + compile-time header exist (or regenerate if DREX_R
 set "GEN_HDR=%DREX_BUILD_DIR%\generated\drex_compiled_config.hpp"
 if "%DREX_REPROFILE%"=="1" del /f /q "%GEN_HDR%" >nul 2>&1
 if not exist "%GEN_HDR%" (
-    echo [DREX v3 Build] Running hardware profiler to generate compile-time microkernel config...
+    echo [DREX v4 Build] Running hardware profiler to generate compile-time microkernel config...
     "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_probe
     if errorlevel 1 exit /b !errorlevel!
     set "PROBE_FLAGS="
     if "%DREX_QUICK_PROBE%"=="1" set "PROBE_FLAGS=--quick"
     "%DREX_BUILD_DIR%\drex_probe.exe" !PROBE_FLAGS! --output "%ROOT_DIR%\drex_hw_profile.json" --emit-header "%GEN_HDR%"
+    if errorlevel 1 exit /b !errorlevel!
+    rem Re-configure CMake so auto-ISA picks up the exact fastest `best_isa` from drex_hw_profile.json!
+    "%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
     if errorlevel 1 exit /b !errorlevel!
 )
 

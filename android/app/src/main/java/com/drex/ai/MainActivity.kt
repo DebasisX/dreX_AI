@@ -1,6 +1,7 @@
 package com.drex.ai
 
 import android.os.Bundle
+import android.system.Os
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -32,6 +33,12 @@ enum class DrexTab(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Expose extracted APK nativeLibraryDir to Qualcomm Hexagon DSP FastRPC (libQnnHtpV79Skel.so)
+        runCatching {
+            val nativeDir = applicationInfo.nativeLibraryDir
+            Os.setenv("ADSP_LIBRARY_PATH", "$nativeDir;/vendor/dsp/cdsp;/vendor/lib/rfsa/adsp;/system/lib/rfsa/adsp", true)
+            Os.setenv("LD_LIBRARY_PATH", "$nativeDir:/vendor/lib64:/system/vendor/lib64", true)
+        }
         enableEdgeToEdge()
         setContent {
             DrexTheme {

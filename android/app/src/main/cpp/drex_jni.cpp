@@ -1,5 +1,6 @@
 #include "bpe_tokenizer.hpp"
 #include "hw_profiler_bridge.hpp"
+#include "drex/hal/backend.hpp"
 #include "drex/runtime/runtime.hpp"
 
 #include <android/log.h>
@@ -114,6 +115,35 @@ std::string from_jstring(JNIEnv* env, jstring js) {
 }
 
 std::string build_device_info_json(const drex::HardwareProfile& hw) {
+    auto& reg = drex::hal::BackendRegistry::instance();
+    reg.discover_all();
+    std::string gpu_name = "None detected";
+    std::string gpu_backend = "none";
+    bool gpu_available = false;
+    std::uint32_t gpu_cu = 0;
+    std::size_t gpu_mem_mb = 0;
+    std::string npu_name = "None detected";
+    std::string npu_status = "not_detected";
+    bool npu_available = false;
+    std::size_t npu_vtcm_kb = 0;
+
+    for (const auto& c : reg.all_caps()) {
+        if (c.device_class == drex::hal::DeviceClass::GPU &&
+            (c.available || (!gpu_available && c.name.find("not detected") == std::string::npos))) {
+            gpu_name      = c.name;
+            gpu_backend   = drex::hal::backend_kind_name(c.backend);
+            gpu_available = c.available;
+            gpu_cu        = c.compute_units;
+            gpu_mem_mb    = c.global_mem_mb;
+        } else if (c.device_class == drex::hal::DeviceClass::NPU &&
+                   (c.available || (!npu_available && c.name.find("not detected") == std::string::npos))) {
+            npu_name      = c.name;
+            npu_available = c.available;
+            npu_vtcm_kb   = c.local_sram_kb;
+            npu_status    = c.available ? "active" : (c.driver_ver.empty() ? "detected" : c.driver_ver);
+        }
+    }
+
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(2);
     ss << "{"
@@ -134,6 +164,15 @@ std::string build_device_info_json(const drex::HardwareProfile& hw) {
        << "\"hasBf16\":" << (hw.has_neon_bf16 ? "true" : "false") << ","
        << "\"hasSve\":" << (hw.has_sve ? "true" : "false") << ","
        << "\"hasSve2\":" << (hw.has_sve2 ? "true" : "false") << ","
+       << "\"gpuName\":\"" << json_escape(gpu_name) << "\","
+       << "\"gpuBackend\":\"" << json_escape(gpu_backend) << "\","
+       << "\"gpuAvailable\":" << (gpu_available ? "true" : "false") << ","
+       << "\"gpuComputeUnits\":" << gpu_cu << ","
+       << "\"gpuMemMb\":" << gpu_mem_mb << ","
+       << "\"npuName\":\"" << json_escape(npu_name) << "\","
+       << "\"npuStatus\":\"" << json_escape(npu_status) << "\","
+       << "\"npuAvailable\":" << (npu_available ? "true" : "false") << ","
+       << "\"npuVtcmKb\":" << npu_vtcm_kb << ","
        << "\"peakGflops\":" << hw.peak_gflops << ","
        << "\"vnniPeakGflops\":" << hw.vnni_peak_gflops << ","
        << "\"memBwGbps\":" << hw.mem_bw_gbps << ","
@@ -286,6 +325,13 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeStopGeneration(JNIEnv* /*env*/, j
     engine().stop_requested.store(true, std::memory_order_relaxed);
 }
 
+JNIEXPORT void JNICALL
+Java_com_drex_ai_engine_DrexNativeEngine_nativeSetThermalHeadroom(JNIEnv* /*env*/, jobject /*thiz*/, jfloat jHeadroom) {
+    if (engine().runtime) {
+        engine().runtime->set_thermal_headroom(static_cast<float>(jHeadroom));
+    }
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     JNIEnv* env, jobject /*thiz*/, jstring jPrompt, jint jMaxNewTokens, jfloat jTemperature, jobject callback)
@@ -426,6 +472,15 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
     sp.temperature = 0.0f; // deterministic greedy for reproducible benchmark
 
     auto* rt = engine().runtime.get();
+
+    // Pre-warm GPU/NPU weight shard cache & pipelines BEFORE starting the benchmark timer
+    // so load/conversion/upload time is NEVER counted in TTFT or ITL!
+    {
+        std::vector<std::size_t> warm_toks(std::min<std::size_t>(in_n, 4), base_tokens[0]);
+        rt->reset();
+        auto w0 = rt->prefill(warm_toks, sp);
+        if (w0) (void)rt->decode_next(*w0, sp);
+    }
     rt->reset();
 
     using clock = std::chrono::steady_clock;

@@ -1,0 +1,50 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+} pc;
+
+shared float smem[64];
+
+float load_bf16_x(uint idx) {
+    uint word = x_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+float load_bf16_w(uint idx) {
+    uint word = w_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+void main() {
+    uint n   = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (n >= pc.N_slice) return;
+
+    uint w_off = n * pc.K;
+    float sum = 0.0;
+    for (uint k = lid; k < pc.K; k += 64u) {
+        sum = fma(load_bf16_x(k), load_bf16_w(w_off + k), sum);
+    }
+    smem[lid] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) smem[lid] += smem[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        y_out[n] = smem[0] + ((pc.has_bias != 0) ? bias[pc.row_begin + n] : 0.0);
+    }
+}

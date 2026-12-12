@@ -55,6 +55,13 @@ android {
         compose = true
     }
 
+    packaging {
+        jniLibs {
+            // Required for Qualcomm Hexagon DSP FastRPC to load libQnnHtpV79Skel.so from nativeLibraryDir
+            useLegacyPackaging = true
+        }
+    }
+
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -78,4 +85,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.qualcomm.qti:qnn-runtime:2.53.0")
 }

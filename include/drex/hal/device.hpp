@@ -1,0 +1,170 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace drex::hal {
+
+// ============================================================================
+// DREX v4.0 Hardware Abstraction Layer (HAL) — Device & Accelerator Taxonomy
+// Zero external SDK dependencies; all GPU/NPU backends load via dlopen/LoadLibrary.
+// ============================================================================
+
+enum class DeviceClass : std::uint8_t {
+    CPU = 0,
+    GPU = 1,
+    NPU = 2,
+};
+
+enum class BackendKind : std::uint8_t {
+    CPU        = 0,
+    OpenCL     = 1, // Adreno 830, Mali, Intel Arc, AMD/NVIDIA OpenCL
+    CUDA       = 2, // NVIDIA Driver API + NVRTC
+    Vulkan     = 3, // Cross-platform Vulkan Compute
+    Metal      = 4, // Apple Silicon
+    QnnHtp     = 5, // Qualcomm Hexagon HTP NPU (Snapdragon 8 Elite v79 / 8 Gen3 v75)
+    DirectML   = 6, // Windows Copilot+ NPU / GPU
+    OpenVino   = 7, // Intel Core Ultra NPU / GPU
+    Hailo      = 8, // Hailo-8 / Hailo-8L / Hailo-10H NPU (Raspberry Pi AI HAT+ & PCIe)
+};
+
+enum class MemoryDomain : std::uint8_t {
+    HostRAM         = 0, // Standard CPU host RAM
+    DeviceLocalVRAM = 1, // Discrete PCIe GPU VRAM (separate address space)
+    UnifiedZeroCopy = 2, // UMA shared physical RAM (Android AHardwareBuffer/ION, Apple Metal Shared)
+    NpuTcm          = 3, // On-chip NPU SRAM / Qualcomm VTCM
+};
+
+inline const char* device_class_name(DeviceClass c) noexcept {
+    switch (c) {
+        case DeviceClass::CPU: return "cpu";
+        case DeviceClass::GPU: return "gpu";
+        case DeviceClass::NPU: return "npu";
+        default:               return "unknown";
+    }
+}
+
+inline const char* backend_kind_name(BackendKind k) noexcept {
+    switch (k) {
+        case BackendKind::CPU:      return "cpu";
+        case BackendKind::OpenCL:   return "opencl";
+        case BackendKind::CUDA:     return "cuda";
+        case BackendKind::Vulkan:   return "vulkan";
+        case BackendKind::Metal:    return "metal";
+        case BackendKind::QnnHtp:   return "qnn_htp";
+        case BackendKind::DirectML: return "directml";
+        case BackendKind::OpenVino: return "openvino";
+        case BackendKind::Hailo:    return "hailo";
+        default:                    return "unknown";
+    }
+}
+
+inline BackendKind parse_backend_kind(const std::string& s) noexcept {
+    if (s == "opencl")   return BackendKind::OpenCL;
+    if (s == "cuda")     return BackendKind::CUDA;
+    if (s == "vulkan")   return BackendKind::Vulkan;
+    if (s == "metal")    return BackendKind::Metal;
+    if (s == "qnn_htp")  return BackendKind::QnnHtp;
+    if (s == "directml") return BackendKind::DirectML;
+    if (s == "openvino") return BackendKind::OpenVino;
+    if (s == "hailo")    return BackendKind::Hailo;
+    return BackendKind::CPU;
+}
+
+inline const char* memory_domain_name(MemoryDomain m) noexcept {
+    switch (m) {
+        case MemoryDomain::HostRAM:         return "host_ram";
+        case MemoryDomain::DeviceLocalVRAM: return "device_vram";
+        case MemoryDomain::UnifiedZeroCopy: return "uma_zero_copy";
+        case MemoryDomain::NpuTcm:          return "npu_tcm";
+        default:                            return "unknown";
+    }
+}
+
+// Bitmask helpers for subset S subseteq {CPU, GPU, NPU} (values 1..7)
+inline constexpr std::uint8_t kMaskCPU = 1u << 0;
+inline constexpr std::uint8_t kMaskGPU = 1u << 1;
+inline constexpr std::uint8_t kMaskNPU = 1u << 2;
+
+struct AcceleratorCaps {
+    DeviceClass  device_class  = DeviceClass::CPU;
+    BackendKind  backend       = BackendKind::CPU;
+    MemoryDomain memory_domain = MemoryDomain::HostRAM;
+
+    std::uint32_t device_index = 0;
+    std::string   name         = "Unknown";
+    std::string   vendor       = "Unknown";
+    std::string   driver_ver   = "";
+
+    bool available             = false;
+    bool is_uma                = false;
+    bool supports_zero_copy    = false;
+    bool supports_fp16         = false;
+    bool supports_bf16         = false;
+    bool supports_int8_dp4a    = false;
+    bool supports_int4         = false;
+    bool supports_image2d      = false; // Adreno texture-cache weight streaming
+    bool supports_subgroups    = false;
+    bool supports_tensor_cores = false;
+    bool supports_graph_exec   = false; // CUDA Graphs / QNN Context Binary
+
+    std::uint32_t compute_units       = 0;
+    std::uint32_t max_clock_mhz       = 0;
+    std::uint32_t warp_or_subgroup    = 32;
+    std::size_t   global_mem_mb       = 0;
+    std::size_t   local_sram_kb       = 0; // Shared mem / GPU local mem / NPU VTCM
+    std::size_t   max_workgroup_size  = 256;
+};
+
+// Measured & autotuned per-accelerator performance metrics (persisted in drex_hw_profile.json v4)
+struct AcceleratorProfile {
+    AcceleratorCaps caps;
+
+    // Measured latency & interconnect metrics
+    double launch_latency_us   = 0.5;   // Empty kernel / graph dispatch round-trip (us)
+    double sync_latency_us     = 0.5;   // Host-device synchronization overhead (us)
+    double cache_flush_us      = 0.0;   // UMA cache clean/invalidate overhead (us)
+    double h2d_bw_gbps         = 0.0;   // Host -> Device transfer bandwidth (GB/s; 0 if UMA zero-copy)
+    double d2h_bw_gbps         = 0.0;   // Device -> Host transfer bandwidth (GB/s; 0 if UMA zero-copy)
+
+    // Measured isolated compute & memory ceilings
+    double peak_fp32_gflops    = 0.0;
+    double peak_fp16_gflops    = 0.0;
+    double peak_bf16_gflops    = 0.0;
+    double peak_int8_gops      = 0.0;
+    double peak_int4_gops      = 0.0;
+    double mem_bw_gbps         = 0.0;   // Isolated cold-DRAM / VRAM bandwidth (GB/s)
+    double thermal_derate      = 1.0;   // Sustained / Burst throughput ratio (0.4 .. 1.0)
+
+    // Autotuned kernel parameters (baked into drex_compiled_accel_config.hpp)
+    std::size_t tile_m         = 32;
+    std::size_t tile_n         = 64;
+    std::size_t tile_k         = 32;
+    std::size_t wg_x           = 16;
+    std::size_t wg_y           = 16;
+    std::size_t gemv_split_k   = 4;
+    std::size_t gemv_rows_wg   = 4;
+    std::size_t npu_chunk_m    = 128;   // Fixed-shape NPU prefill chunk length
+    bool        use_image2d    = false; // True if Adreno image2d_t beat global buffer
+
+    // Derived roofline ridge points (FLOP/byte)
+    double ridge_ai_fp16       = 16.0;
+    double ridge_ai_q8         = 32.0;
+    double ridge_ai_q4         = 64.0;
+};
+
+// Measured concurrent contention entry for active device subset mask (1..7)
+struct ContentionEntry {
+    std::uint8_t subset_mask      = 0; // Bitmask of kMaskCPU | kMaskGPU | kMaskNPU
+    double cpu_eff_gflops         = 0.0;
+    double gpu_eff_gflops         = 0.0;
+    double npu_eff_gflops         = 0.0;
+    double cpu_eff_bw_gbps        = 0.0;
+    double gpu_eff_bw_gbps        = 0.0;
+    double npu_eff_bw_gbps        = 0.0;
+    double aggregate_gflops       = 0.0;
+    double aggregate_bw_gbps      = 0.0;
+};
+
+} // namespace drex::hal

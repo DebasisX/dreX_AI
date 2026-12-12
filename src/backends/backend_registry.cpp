@@ -1,0 +1,36 @@
+#include "drex/hal/backend.hpp"
+
+namespace drex::hal {
+
+void BackendRegistry::discover_all() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (discovered_) return;
+    discovered_ = true;
+
+    // Registration priority (fastest native API first; profiler can override with empirical winner!):
+    //   GPU: CUDA (NVIDIA) -> Metal (Apple) -> OpenCL (Adreno image2d / iGPU) -> Vulkan Compute (universal)
+    //   NPU: QNN HTP (Snapdragon Hexagon) -> DirectML (Windows NPU) -> Hailo-8/8L/10H (Raspberry Pi AI HAT+ / PCIe)
+    auto try_add = [&](std::unique_ptr<IComputeBackend> b) {
+        if (!b) return;
+        (void)b->initialize(); // Safe: missing drivers simply leave is_available() == false
+        backends_.push_back(std::move(b));
+    };
+
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+    try_add(create_cuda_backend());
+#endif
+#if defined(__APPLE__)
+    try_add(create_metal_backend());
+#endif
+    try_add(create_opencl_backend());
+    try_add(create_vulkan_backend());
+    try_add(create_qnn_htp_backend());
+#if defined(_WIN32)
+    try_add(create_directml_backend());
+#endif
+#if !defined(__ANDROID__)
+    try_add(create_hailo_backend());
+#endif
+}
+
+} // namespace drex::hal

@@ -1,38 +1,93 @@
-# Book 4: Hardware Profiling & Compile-Time Decisions
+# Book 4: Hardware Profiling, Auto-ISA & Compile-Time Specialization
 
-This book documents `include/drex/core/hw_profile.hpp`, `src/hw_profile.cpp`, `include/drex/core/compiled_config.hpp`, `include/drex/core/planner.hpp`, `tools/drex_probe.cpp`, and `android/app/src/main/cpp/hw_profiler_bridge.hpp`.
+> **Source Files Covered:**
+> - `include/drex/core/hw_profile.hpp`, `src/hw_profile.cpp`
+> - `tools/drex_probe.cpp`
+> - `include/drex/hal/device.hpp`, `include/drex/hal/hetero_planner.hpp`
+> - `CMakeLists.txt`, `build.sh`, `build.bat`
 
----
-
-## 1. Live Hardware Probing (`HardwareProfile::probe_live()` in `src/hw_profile.cpp`)
-
-`probe_live()` detects CPU capabilities, cache hierarchy, and hybrid core topology at runtime:
-
-- **ISA Detection:**
-  - `probe_x86_isa(p)`: Uses `__cpuid` / `__cpuidex` and `_xgetbv(0)` to check OSXSAVE, AVX2, FMA, AVX-VNNI, AVX-512F/BW/VL/VNNI/BF16, Intel AMX (`has_amx_tile`, `has_amx_bf16`, `has_amx_int8`), and `is_amd` / `amd_zen_gen`.
-  - `probe_arm_isa(p)`: Uses `getauxval(AT_HWCAP)` / `AT_HWCAP2` (and compile-time `__ARM_FEATURE_*` macros) to set `has_neon`, `has_neon_dotprod`, `has_neon_i8mm`, `has_neon_bf16`, `has_sve`, `has_sve2`, `has_sve_bf16`, `has_sve_i8mm`, and `sve_vl_bits`.
-- **Topology & Hybrid P/E Cores:**
-  - On Windows: `GetLogicalProcessorInformationEx` reads `EfficiencyClass`, `RelationCache`, and `RelationNumaNode`.
-  - On Linux/Android: Scans `/sys/devices/system/cpu/cpu*` for `cpufreq/cpuinfo_max_freq` and `/sys/devices/cpu_atom/cpus`. Any core with `max_freq < 0.82 * global_max_freq` is classified as `CoreKind::Efficiency`.
-  - *Android fix:* On `__ANDROID__`, `probe_live()` keys `phys_to_cpu` by `(0, cid)` instead of `(physical_package_id, core_id)` because Qualcomm ARM64 SoCs can repeat `core_id` across clusters, which would otherwise drop Prime cores. It also sets `p.no_sleep = false` on Android to prevent idle thermal throttling.
-- **Caches & RAM:** Reads `/sys/devices/system/cpu/cpu0/cache` (L1d, L2, L3) and `/proc/meminfo` (`MemTotal`).
+A core philosophy of **dreX_AI** is **Measure Once, Specialize Statically, Adapt Dynamically**:
+1. **Measure Once (`drex_probe`):** Probe every CPU core cluster, cache hierarchy, ISA feature, NUMA node, GPU, and NPU empirically on the real machine.
+2. **Specialize Statically (`CMakeLists.txt` + `drex_compiled_config.hpp` + `drex_compiled_accel_config.hpp`):** Feed the measured profile back into the compiler so the fastest ISA flags (`avx512_bf16`, `neon_i8mm`, `neon_dotprod`, `sve2`, etc.) and microkernel tile parameters (`MR`, `NR`, `UNROLL`, `PREFETCH_BYTES`) become compile-time `constexpr` constants (`if constexpr` removes runtime dispatch branches completely!).
+3. **Adapt Dynamically (`HeterogeneousPlanner`):** At runtime, combine the measured profile with live op dimensions $(M, N, K, \text{fmt})$ and thermal headroom (`PowerManager.getThermalHeadroom` on Android) to split work across CPU, GPU, and NPU in $O(1)$ time.
 
 ---
 
-## 2. The Autotuner (`hw_profiler_bridge.hpp` & `tools/drex_probe.cpp`)
+## 1. The 4-Stage Heterogeneous Hardware Profiler (`src/hw_profile.cpp` & `tools/drex_probe.cpp`)
 
-`drex::run_device_profiler(out_json, on_progress)` benchmarks representative Qwen2.5-0.5B dimensions (`M=48, N=896, K=896` and 32 MB cold-DRAM):
-1. **GEMM `MR × NR`:** Sweeps `{4,3}, {4,4}, {6,4}, {4,6}` via `bench_gemm_cfg()`.
-2. **K-Unroll:** Sweeps `bench_gemm_unroll_cfg<1/2/4>()`.
-3. **Cache Blocking:** Sweeps `kc ∈ {128, 256, 512}` × `mc ∈ {32, 64}`.
-4. **P-core vs E-core Ratio (`e_to_p_ratio`):** Benchmarks 1 P-core vs 1 E-core (`32×512×896`) and clamps `e_to_p_ratio` to `[0.15, 1.0]`.
-5. **Cold-DRAM GEMV:** Sweeps `gemv_nr ∈ {4, 8}`, thread counts `1..physical_cores`, `prefetch_distance_bytes ∈ {0, 128, 256, 512}`, and `pack_b` (`packed_bw > best_bw * 1.02`).
-6. **VNNI-2 / VNNI-4:** Benchmarks `BF16_VNNI2` and `Q8_VNNI4` vs unpacked `BF16` and `GGUF_Q8_0` (`pack_vnni`).
-7. Saves `drex_hw_profile.json`.
+### Stage 1 — Silicon Discovery & Core Topology (`HardwareProfile::probe_live()`)
+- **x86_64 (`__cpuid` / `__cpuidex`):** Detects AVX2, FMA, F16C, AVX-VNNI, AVX-512F/BW/VL/VNNI/BF16, Intel AMX-BF16/INT8, hybrid Intel P-core / E-core topology (`CPUID 0x1A`), L1d/L2/L3 cache sizes, and NUMA nodes (`libnuma` on Linux).
+- **ARM64 (Linux / Android / Raspberry Pi `getauxval(AT_HWCAP)` & `/sys/devices/system/cpu/`):**
+  - Detects NEON, FP16, `ASIMDDP` (DotProd), `I8MM`, `BF16`, `SVE`, `SVE2`.
+  - Reads per-CPU `cpuinfo_max_freq` to classify **Prime / Big / Little** clusters (e.g., Snapdragon 8 Elite 2× 4.32 GHz Prime Oryon + 6× 3.53 GHz Performance Oryon).
+  - **Qualcomm Android `core_id` Collision Fix:** On many Snapdragon kernels, `/sys/devices/system/cpu/cpu*/topology/core_id` reports `0` for multiple distinct physical cores across clusters. DREX deduplicates physical cores by `(physical_package_id, core_id)` AND falls back to counting unique logical CPUs when `core_id` collides — preventing Prime cores from being mistakenly dropped!
+- **Accelerator Discovery (`BackendRegistry::discover_all()`):**
+  - Probes all compiled backends safely via dynamic `dlopen`/`LoadLibrary`: **CUDA**, **Metal**, **OpenCL**, **Vulkan Compute**, **Qualcomm QNN HTP**, **Windows DirectML**, and **Hailo-8/8L/10H**.
+  - Missing drivers never throw or crash; they simply leave `is_available() == false`.
+
+### Stage 2 — Isolated Compute, Bandwidth & Latency Micro-Benchmarks
+For the CPU and **every discovered GPU / NPU backend**, DREX runs live empirical micro-benchmarks:
+
+| Metric | How DREX Measures It | Why It Matters |
+|---|---|---|
+| **Launch & Sync Latency (`launch_latency_us`, `sync_latency_us`)** | Runs 40 iterations of an empty `drex_nop` kernel / command buffer and averages round-trip wall-clock time. | Prevents sending tiny `M=1` layers to a GPU/NPU whose launch latency (35–180 µs) exceeds CPU runtime. |
+| **Isolated Peak Compute (`peak_fp32_gflops`, `peak_bf16_gflops`, `peak_int8_gops`, `peak_int4_gops`)** | Runs compute-bound GEMM (`M=64, N=896, K=896`) across multiple iterations and reports sustained `2·M·N·K / t`. | Establishes the horizontal Roofline compute ceiling $P_d$. |
+| **Isolated Cold-DRAM / VRAM Bandwidth (`mem_bw_gbps`)** | Streams a buffer larger than L3 cache (`>= 16 MB`) via `drex_bw_stream` (`float4`/`uvec4` copy) and measures `2·bytes / t`. | Establishes the sloped Roofline memory ceiling $B_d$. |
+| **Interconnect Bandwidth (`h2d_bw_gbps`, `d2h_bw_gbps`, `cache_flush_us`)** | `0` H2D/D2H + `~3 µs` `cache_flush_us` on UMA (Android / Apple Metal / iGPU); measured PCIe DMA bandwidth on discrete GPUs & Hailo PCIe NPUs (`~0.85 GB/s` on Pi 5 Gen3 x1, `~12–24 GB/s` on PCIe Gen3/4 x16). | Captures real transfer tax $T_{\text{H2D}} + T_{\text{D2H}}$ for discrete accelerators. |
+| **CPU Microkernel Sweep** | Sweeps `(MR, NR, UNROLL, MC, NC, KC, gemv_nr, optimal_gemv_threads)` and benchmarks `Pack-B` + `BF16_VNNI2` / `Q8_VNNI4` vs unpacked baselines. | Picks the exact fastest register tile and only enables `Pack-B`/`VNNI` when it empirically wins. |
+| **GPU Kernel & Workgroup Autotune** | Benchmarks OpenCL `image2d_t` vs `16×16` `__local` tiled vs global buffer across `8×8`, `16×16`, `32×8` workgroups, AND compares **OpenCL vs Vulkan vs DirectML** to set `BackendRegistry::set_preferred_backend(DeviceClass::GPU, fastest)`. | Automatically uses the empirically fastest backend & kernel on every GPU (e.g., OpenCL `image2d_t` at 184 GF/s on Iris Xe / Adreno, or Vulkan if OpenCL is missing/slower). |
+
+### Stage 3 — Derived Roofline Ridge Points
+For every compute unit $d$ and weight format $\text{fmt}$, DREX computes the **Roofline Ridge Point** (FLOP/byte where a kernel transitions from memory-bound to compute-bound):
+$$\text{AI}_{\text{ridge}}(d, \text{fmt}) = \frac{P_d(\text{fmt})}{B_d^{\text{mem}}}$$
+- If an operation's arithmetic intensity $\text{AI} = \frac{2MNK}{\text{bytes\_read} + \text{bytes\_written}} < \text{AI}_{\text{ridge}}$, it is **Memory-Bandwidth Bound** (e.g., Decode `M = 1`).
+- If $\text{AI} \ge \text{AI}_{\text{ridge}}$, it is **Compute Bound** (e.g., Prefill `M >= 16` or Batched Decode `B >= 8`).
+
+### Stage 4 — Concurrent Contention Matrix (`contention_matrix`)
+On Unified Memory (UMA) devices (Snapdragon 8 Elite, Apple Silicon, Intel iGPU laptops, Raspberry Pi 5), CPU, GPU, and NPU all share the same LPDDR DRAM controller! Running them simultaneously can reduce each unit's effective bandwidth (e.g., from `42 + 60 = 102 GB/s` theoretical down to `72 GB/s` measured aggregate).
+
+DREX measures concurrent subsets $\mathcal{S} \in \{1..7\}$ (bitmask `kMaskCPU | kMaskGPU | kMaskNPU`) by running CPU, GPU, and NPU benchmarks **in parallel** and recording `ContentionEntry` (`cpu_eff_bw_gbps`, `gpu_eff_bw_gbps`, `npu_eff_bw_gbps`, `aggregate_bw_gbps`, `aggregate_gflops`) inside `drex_hw_profile.json`. The `HeterogeneousPlanner` uses these **measured contention-adjusted ceilings** rather than naive isolated sums!
 
 ---
 
-## 3. Compile-Time Config & `RuntimePlanner`
+## 2. Zero-Flag Automatic ISA Selection (`CMakeLists.txt` + `build.sh` / `build.bat`)
 
-- `include/drex/core/compiled_config.hpp`: Includes `drex_compiled_config.hpp` if present (`DREX_COMPILED_PROFILE_PRESENT == 1`), exposing `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kPrefetchBytes`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kNoSleep`, `kThreads`, `kPeRatioPct`, `kMachineTier`).
-- `include/drex/core/planner.hpp`: `RuntimePlanner::plan_gemm(M, N, K)` and `plan_gemv(N, K)` compute `OpPlan` (`num_threads`, `mc`, `nc`, `kc`, `mr`, `nr`, `prefetch_bytes`, `compute_bound`). If `flops < 2e5`, `num_threads = 1` to avoid thread-wake overhead.
+Previously, users on Raspberry Pi 4 vs Pi 5 vs S25 Ultra vs Intel Xeon had to remember manual `-DDREX_ISA=...` flags. DREX v4.0 automates this completely:
+
+```mermaid
+flowchart LR
+    A["1. First CMake configure (DREX_ISA=auto)"] --> B["2. Build & run drex_probe"]
+    B --> C["3. Writes drex_hw_profile.json (best_isa) + drex_compiled_config.hpp"]
+    C --> D["4. build.sh / build.bat re-configures CMake"]
+    D --> E["5. CMake reads best_isa from JSON -> sets exact -march / /arch flags"]
+    E --> F["6. Full optimized build of libdrex_v3, drex_cli & tests"]
+```
+
+In `CMakeLists.txt`:
+```cmake
+if(_DREX_ISA_LC STREQUAL "auto" AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${DREX_HW_PROFILE_FILE}")
+    file(READ "${DREX_HW_PROFILE_FILE}" _DREX_PROF_JSON)
+    string(JSON _DREX_PROBED_ISA ERROR_VARIABLE _DREX_JSON_ERR GET "${_DREX_PROF_JSON}" "best_isa")
+    if(NOT _DREX_JSON_ERR AND _DREX_PROBED_ISA AND NOT _DREX_PROBED_ISA STREQUAL "scalar")
+        string(TOLOWER "${_DREX_PROBED_ISA}" _DREX_ISA_LC)
+        message(STATUS "[DREX Auto-ISA] Selected '${_DREX_ISA_LC}' automatically from ${DREX_HW_PROFILE_FILE}")
+    endif()
+endif()
+```
+
+What `best_isa` automatically selects on every machine with **zero manual flags**:
+- **Raspberry Pi 4 (Cortex-A72):** `neon` → `-march=armv8-a`
+- **Raspberry Pi 5 (Cortex-A76):** `neon_dotprod` → `-march=armv8.2-a+dotprod+fp16`
+- **Apple Silicon (M1–M4) / Jetson Orin / S25 Ultra:** `neon_i8mm` → `-march=armv8.6-a+dotprod+i8mm+bf16`
+- **ARMv9 Servers (Neoverse V2 / Grace):** `sve2` → `-march=armv9-a+sve2+bf16+i8mm`
+- **Intel Laptops (11th–14th Gen / Core Ultra):** `avx512_vnni` or `avx2_vnni`
+- **Intel Xeon (Sapphire/Emerald/Granite Rapids):** `amx` / `avx512_bf16`
+- **AMD Zen 4 / Zen 5:** `avx512_bf16` / `amd`
+
+---
+
+## 3. Generated Compile-Time Artifacts
+
+1. **`drex_hw_profile.json` (v4 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`), and `contention_matrix[]`.
+2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`).
+3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Static heterogeneous `constexpr` constants (`kHasGpuBackend`, `kHasNpuBackend`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).

@@ -72,6 +72,116 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
 
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
+
+    // DREX v4.0: Wire Heterogeneous CPU+GPU+NPU planner & persistent weight shard cache!
+    if (opts_.enable_hetero && !hw.accelerators.empty()) {
+        auto& reg = hal::BackendRegistry::instance();
+        reg.discover_all();
+
+        // Select the empirically fastest GPU backend from the profile (switching only if unavailable)
+        double best_gpu_score = 0.0;
+        hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
+        bool found_gpu = false;
+        for (const auto& ap : hw.accelerators) {
+            if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
+            if (!reg.get(ap.caps.backend)) continue;
+            double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
+            if (!found_gpu || score > best_gpu_score) {
+                best_gpu_score = score;
+                best_gpu_kind  = ap.caps.backend;
+                found_gpu      = true;
+            }
+        }
+        if (found_gpu) {
+            reg.set_preferred_backend(hal::DeviceClass::GPU, best_gpu_kind);
+        }
+
+        hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
+        shard_cache_    = std::make_unique<hal::WeightShardCache>();
+        if (hetero_planner_->has_gpu() || hetero_planner_->has_npu()) {
+            // Keep model-level base weights raw so GPU/DirectML/NPU shards read zero-copy,
+            // while WeightShardCache packs ONLY the CPU disjoint slice into Pack-B / VNNI!
+            opts_.pack_b = false;
+            hetero_ctx_.planner = hetero_planner_.get();
+            hetero_ctx_.cache   = shard_cache_.get();
+            planner_->set_hetero_hook(
+                &hetero_ctx_,
+                [](void* vctx, void* vc, void* va, const void* vw, const float* bias,
+                   const RuntimePlanner& pl, void* vpool) {
+                    auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                    auto* C   = static_cast<mdspan2d<bf16>*>(vc);
+                    auto* A   = static_cast<mdspan2d<const bf16>*>(va);
+                    auto* W   = static_cast<const QuantLinearWeight*>(vw);
+                    auto* p   = static_cast<ThreadPool*>(vpool);
+                    hal::MultiDeviceDispatcher::execute_linear_bf16_out(
+                        *C, *A, *W, bias, pl, *p, ctx->planner, nullptr, nullptr, nullptr, ctx->cache);
+                });
+
+            // Wire 100% profile-guided Transfer-Aware Roofline GPU FlashAttention-2 offload
+            if (hetero_planner_->has_gpu()) {
+                planner_->set_flash_gqa_hook(
+                    &hetero_ctx_,
+                    [](void* vctx, void* vout, const void* vq, const void* vk, const void* vv,
+                       std::size_t seq_q, std::size_t past_len, std::size_t max_seq,
+                       std::size_t num_heads, std::size_t num_kv_heads, std::size_t head_dim) -> bool {
+                        if (head_dim > 256 || seq_q == 0 || num_heads == 0 || num_kv_heads == 0) return false;
+                        auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                        if (!ctx || !ctx->planner) return false;
+
+                        const auto& hw = ctx->planner->hw();
+                        const hal::AcceleratorProfile* gpu_prof = nullptr;
+                        auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
+                        if (!gpu || !gpu->is_available()) return false;
+                        for (const auto& ap : hw.accelerators) {
+                            if (ap.caps.available && ap.caps.backend == gpu->kind()) {
+                                gpu_prof = &ap;
+                                break;
+                            }
+                        }
+                        if (!gpu_prof) return false;
+
+                        // Profile-guided Roofline model: compare predicted T_cpu_us vs T_gpu_us
+                        const double avg_kv   = static_cast<double>(past_len) + 0.5 * static_cast<double>(seq_q);
+                        const double flops    = 4.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads)
+                                              * avg_kv * static_cast<double>(head_dim);
+                        const double q_bytes  = 2.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads) * static_cast<double>(head_dim);
+                        const double kv_bytes = 4.0 * static_cast<double>(num_kv_heads) * static_cast<double>(past_len + seq_q) * static_cast<double>(head_dim);
+                        const double tot_bytes = q_bytes * 2.0 + kv_bytes;
+
+                        const double cpu_gf = std::max(1.0, hw.peak_gflops);
+                        const double cpu_bw = std::max(1.0, hw.mem_bw_gbps);
+                        const double t_cpu_us = std::max(flops / (cpu_gf * 1e3), tot_bytes / (cpu_bw * 1e3));
+
+                        const double gpu_gf = std::max(1.0, gpu_prof->peak_fp32_gflops * gpu_prof->thermal_derate);
+                        const double gpu_bw = std::max(1.0, gpu_prof->mem_bw_gbps * gpu_prof->thermal_derate);
+                        double xfer_us = gpu_prof->cache_flush_us;
+                        if (!gpu_prof->caps.supports_zero_copy) {
+                            const double h2d = std::max(1.0, gpu_prof->h2d_bw_gbps);
+                            const double d2h = std::max(1.0, gpu_prof->d2h_bw_gbps);
+                            xfer_us = (q_bytes + kv_bytes) / (h2d * 1e3) + q_bytes / (d2h * 1e3);
+                        }
+                        const double t_gpu_us = gpu_prof->launch_latency_us + gpu_prof->sync_latency_us + xfer_us
+                                              + std::max(flops / (gpu_gf * 1e3), tot_bytes / (gpu_bw * 1e3));
+
+                        // Only offload when GPU is predicted >= 10% faster on this exact profiled silicon!
+                        if (t_gpu_us >= t_cpu_us * 0.90) return false;
+
+                        hal::FlashGqaDesc fd;
+                        fd.Out          = static_cast<bf16*>(vout);
+                        fd.Q            = static_cast<const bf16*>(vq);
+                        fd.K_cache      = static_cast<const bf16*>(vk);
+                        fd.V_cache      = static_cast<const bf16*>(vv);
+                        fd.seq_q        = seq_q;
+                        fd.past_len     = past_len;
+                        fd.max_seq      = max_seq;
+                        fd.num_heads    = num_heads;
+                        fd.num_kv_heads = num_kv_heads;
+                        fd.head_dim     = head_dim;
+                        return static_cast<bool>(gpu->execute_flash_gqa(fd));
+                    });
+            }
+        }
+    }
 }
 
 Result<std::unique_ptr<IModel>> DrexRuntime::load_model_impl(const std::filesystem::path& model_path) {
@@ -135,6 +245,7 @@ Result<std::unique_ptr<IModel>> DrexRuntime::load_model_cfg_impl(
 }
 
 Status DrexRuntime::load_model(const std::filesystem::path& model_path) {
+    if (shard_cache_) shard_cache_->clear();
     auto m = load_model_impl(model_path);
     if (!m) return std::unexpected(m.error());
     model_ = std::move(*m);
@@ -142,6 +253,7 @@ Status DrexRuntime::load_model(const std::filesystem::path& model_path) {
 }
 
 Status DrexRuntime::load_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
+    if (shard_cache_) shard_cache_->clear();
     auto m = load_model_cfg_impl(cfg, weights_path);
     if (!m) return std::unexpected(m.error());
     model_ = std::move(*m);

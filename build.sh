@@ -35,11 +35,14 @@ if [ "${DREX_REPROFILE:-0}" = "1" ]; then
     rm -f "$GEN_HDR"
 fi
 if [ ! -f "$GEN_HDR" ]; then
-    echo "[DREX v3 Build] Profiling CPU & emitting compile-time microkernel config..."
+    echo "[DREX v4 Build] Profiling CPU/GPU/NPU & emitting compile-time config..."
     cmake --build "$DREX_BUILD_DIR" -j"$JOBS" --target drex_probe
     PROBE_FLAGS=()
     [ "${DREX_QUICK_PROBE:-0}" = "1" ] && PROBE_FLAGS+=(--quick)
     "$DREX_BUILD_DIR/drex_probe" "${PROBE_FLAGS[@]}" --output "$ROOT_DIR/drex_hw_profile.json" --emit-header "$GEN_HDR"
+    # Re-configure CMake so auto-ISA picks up the exact fastest `best_isa` from drex_hw_profile.json!
+    cmake -S "$ROOT_DIR" -B "$DREX_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release \
+        -DDREX_BUILD_SHARED=ON -DDREX_ISA="$DREX_ISA" "${CMAKE_COMPILER_ARGS[@]}"
 fi
 
 if [ "$ACTION" = "shared" ]; then

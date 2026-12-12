@@ -128,7 +128,16 @@ data class DeviceHardwareInfo(
     val hasI8mm: Boolean = false,
     val hasBf16: Boolean = false,
     val hasSve: Boolean = false,
-    val hasSve2: Boolean = false
+    val hasSve2: Boolean = false,
+    val gpuName: String = "None detected",
+    val gpuBackend: String = "none",
+    val gpuAvailable: Boolean = false,
+    val gpuComputeUnits: Int = 0,
+    val gpuMemMb: Long = 0,
+    val npuName: String = "None detected",
+    val npuStatus: String = "not_detected",
+    val npuAvailable: Boolean = false,
+    val npuVtcmKb: Int = 0
 )
 
 data class TunedProfileInfo(
@@ -152,5 +161,13 @@ data class TunedProfileInfo(
     val optimalGemmThreads: Int = 0,
     val eToPRatio: Double = 0.6,
     val machineTier: String = "mid_range",
-    val ridgeAiQ8: Double = 0.0
+    val ridgeAiQ8: Double = 0.0,
+    val gpuName: String = "",
+    val gpuBackend: String = "",
+    val gpuPeakFp16Gflops: Double = 0.0,
+    val gpuMemBwGbps: Double = 0.0,
+    val gpuLaunchUs: Double = 0.0,
+    val gpuWg: String = "",
+    val aggCpuGpuGflops: Double = 0.0,
+    val aggCpuGpuBwGbps: Double = 0.0
 )

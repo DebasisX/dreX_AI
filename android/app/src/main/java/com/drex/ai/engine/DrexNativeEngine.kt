@@ -28,6 +28,7 @@ object DrexNativeEngine {
     ): String
     external fun nativeUnloadModel()
     external fun nativeStopGeneration()
+    external fun nativeSetThermalHeadroom(headroom: Float)
     external fun nativeGenerateChat(
         prompt: String,
         maxNewTokens: Int,

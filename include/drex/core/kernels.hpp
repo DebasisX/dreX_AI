@@ -171,6 +171,11 @@ inline void residual_add_bf16(mdspan2d<bf16> dst, mdspan2d<const bf16> src,
                 __m256 sum = _mm256_add_ps(simd::widen_bf16_8(dr + i), simd::widen_bf16_8(sr + i));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dr + i), simd::f32_to_bf16_8(sum));
             }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+            for (; i + 4 <= D; i += 4) {
+                float32x4_t sum = vaddq_f32(simd::widen_bf16_4(dr + i), simd::widen_bf16_4(sr + i));
+                vst1_u16(reinterpret_cast<std::uint16_t*>(dr + i), simd::f32_to_bf16_4(sum));
+            }
 #endif
             for (; i < D; ++i) dr[i] = bf16::from_float(dr[i].to_float() + sr[i].to_float());
         }
@@ -224,6 +229,22 @@ inline void gelu_tanh_inplace_bf16(std::span<bf16> data) noexcept {
         __m256 den = _mm256_add_ps(c_one, simd::fast_exp_avx2(_mm256_mul_ps(c_neg2, u)));
         __m256 out = _mm256_div_ps(x, den);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), simd::f32_to_bf16_8(out));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t c_one   = vdupq_n_f32(1.0f);
+    const float32x4_t c_s2pi  = vdupq_n_f32(kSqrt2OverPi);
+    const float32x4_t c_coeff = vdupq_n_f32(kCoeff);
+    const float32x4_t c_min   = vdupq_n_f32(-10.0f);
+    const float32x4_t c_max   = vdupq_n_f32(10.0f);
+    const float32x4_t c_neg2  = vdupq_n_f32(-2.0f);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t x  = simd::widen_bf16_4(p + i);
+        float32x4_t x3 = vmulq_f32(vmulq_f32(x, x), x);
+        float32x4_t u  = vmulq_f32(c_s2pi, vfmaq_f32(x, c_coeff, x3));
+        u = vminq_f32(c_max, vmaxq_f32(c_min, u));
+        float32x4_t den = vaddq_f32(c_one, simd::fast_exp_neon(vmulq_f32(c_neg2, u)));
+        float32x4_t out = vdivq_f32(x, den);
+        vst1_u16(reinterpret_cast<std::uint16_t*>(p + i), simd::f32_to_bf16_4(out));
     }
 #endif
     for (; i < n; ++i) {
@@ -284,6 +305,17 @@ inline void apply_rope_half_split_bf16(
         _mm_storeu_si128(reinterpret_cast<__m128i*>(hp + i),        simd::f32_to_bf16_8(r0));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(hp + i + half), simd::f32_to_bf16_8(r1));
     }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    for (; i + 4 <= half; i += 4) {
+        float32x4_t x0 = simd::widen_bf16_4(hp + i);
+        float32x4_t x1 = simd::widen_bf16_4(hp + i + half);
+        float32x4_t cv = vld1q_f32(cp + i);
+        float32x4_t sv = vld1q_f32(sp + i);
+        float32x4_t r0 = vfmsq_f32(vmulq_f32(x0, cv), x1, sv);
+        float32x4_t r1 = vfmaq_f32(vmulq_f32(x1, cv), x0, sv);
+        vst1_u16(reinterpret_cast<std::uint16_t*>(hp + i),        simd::f32_to_bf16_4(r0));
+        vst1_u16(reinterpret_cast<std::uint16_t*>(hp + i + half), simd::f32_to_bf16_4(r1));
+    }
 #endif
     for (; i < half; ++i) {
         float x0 = hp[i].to_float();
@@ -296,27 +328,84 @@ inline void apply_rope_half_split_bf16(
 }
 
 // ============================================================================
-// SIMD Dot Product (FP32 x BF16) & Scaled AXPY (acc += alpha * BF16)
-// Used by Online-Softmax Flash-GQA
+// SIMD Dot Product (FP32 x BF16), Scale & AXPY (AVX-512 / AVX2 / ARM64 NEON)
+// Used by Block-Tiled FlashAttention-2 GQA
 // ============================================================================
 inline float dot_f32_bf16(const float* __restrict a, const bf16* __restrict b, std::size_t n) noexcept {
     std::size_t i = 0;
     float sum = 0.0f;
 #if defined(__AVX512F__)
-    __m512 acc = _mm512_setzero_ps();
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (; i + 32 <= n; i += 32) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i),      simd::widen_bf16_16(b + i),      acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), simd::widen_bf16_16(b + i + 16), acc1);
+    }
     for (; i + 16 <= n; i += 16) {
-        acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), simd::widen_bf16_16(b + i), acc);
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), simd::widen_bf16_16(b + i), acc0);
     }
-    sum = simd::hsum_avx512(acc);
+    sum = simd::hsum_avx512(_mm512_add_ps(acc0, acc1));
 #elif defined(__AVX2__)
-    __m256 acc = _mm256_setzero_ps();
-    for (; i + 8 <= n; i += 8) {
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), simd::widen_bf16_8(b + i), acc);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     simd::widen_bf16_8(b + i),     acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), simd::widen_bf16_8(b + i + 8), acc1);
     }
-    sum = simd::hsum_avx2(acc);
+    for (; i + 8 <= n; i += 8) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), simd::widen_bf16_8(b + i), acc0);
+    }
+    sum = simd::hsum_avx2(_mm256_add_ps(acc0, acc1));
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i),     simd::widen_bf16_4(b + i));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(a + i + 4), simd::widen_bf16_4(b + i + 4));
+    }
+    for (; i + 4 <= n; i += 4) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(a + i), simd::widen_bf16_4(b + i));
+    }
+    sum = simd::hsum_neon(vaddq_f32(acc0, acc1));
 #endif
     for (; i < n; ++i) sum += a[i] * b[i].to_float();
     return sum;
+}
+
+inline void scale_f32(float* __restrict acc, float s, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if defined(__AVX512F__)
+    __m512 sv = _mm512_set1_ps(s);
+    for (; i + 16 <= n; i += 16) _mm512_storeu_ps(acc + i, _mm512_mul_ps(_mm512_loadu_ps(acc + i), sv));
+#elif defined(__AVX2__)
+    __m256 sv = _mm256_set1_ps(s);
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(acc + i, _mm256_mul_ps(_mm256_loadu_ps(acc + i), sv));
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t sv = vdupq_n_f32(s);
+    for (; i + 4 <= n; i += 4) vst1q_f32(acc + i, vmulq_f32(vld1q_f32(acc + i), sv));
+#endif
+    for (; i < n; ++i) acc[i] *= s;
+}
+
+inline void axpy_f32_bf16(float* __restrict acc, float weight, const bf16* __restrict v, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if defined(__AVX512F__)
+    __m512 wv = _mm512_set1_ps(weight);
+    for (; i + 16 <= n; i += 16) {
+        _mm512_storeu_ps(acc + i, _mm512_fmadd_ps(wv, simd::widen_bf16_16(v + i), _mm512_loadu_ps(acc + i)));
+    }
+#elif defined(__AVX2__)
+    __m256 wv = _mm256_set1_ps(weight);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(acc + i, _mm256_fmadd_ps(wv, simd::widen_bf16_8(v + i), _mm256_loadu_ps(acc + i)));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t wv = vdupq_n_f32(weight);
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(acc + i, vfmaq_f32(vld1q_f32(acc + i), wv, simd::widen_bf16_4(v + i)));
+    }
+#endif
+    for (; i < n; ++i) acc[i] += weight * v[i].to_float();
 }
 
 inline void axpy_rescale_f32_bf16(float* __restrict acc, float rescale,
@@ -336,12 +425,22 @@ inline void axpy_rescale_f32_bf16(float* __restrict acc, float rescale,
         __m256 cur = _mm256_mul_ps(_mm256_loadu_ps(acc + i), rv);
         _mm256_storeu_ps(acc + i, _mm256_fmadd_ps(wv, simd::widen_bf16_8(v + i), cur));
     }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t rv = vdupq_n_f32(rescale);
+    float32x4_t wv = vdupq_n_f32(weight);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t cur = vmulq_f32(vld1q_f32(acc + i), rv);
+        vst1q_f32(acc + i, vfmaq_f32(cur, wv, simd::widen_bf16_4(v + i)));
+    }
 #endif
     for (; i < n; ++i) acc[i] = acc[i] * rescale + weight * v[i].to_float();
 }
 
 // ============================================================================
-// Online-Softmax Flash-GQA Attention (Zero SxS score matrix allocation!)
+// FlashAttention-2 Block-Tiled Online-Softmax GQA (Zero SxS Matrix Allocation!)
+//   - Tiles KV sequence into blocks of B_c = 32 tokens.
+//   - Rescales output accumulator ONCE per 32 tokens (32x fewer rescales!).
+//   - Vectorized SIMD exp() over each tile (AVX-512 / AVX2 / ARM64 NEON).
 //   Q       : [seq_q, num_heads * head_dim] BF16
 //   K_cache : [num_kv_heads, max_seq, head_dim] BF16 (read-only up to past_len + seq_q)
 //   V_cache : [num_kv_heads, max_seq, head_dim] BF16
@@ -359,7 +458,19 @@ inline void flash_gqa_bf16(
     const RuntimePlanner& planner,
     ThreadPool& pool) noexcept
 {
+    constexpr std::size_t kTileBc = 32;
     const std::size_t seq_q = Q.extent(0);
+    const std::size_t max_seq = K_cache.extent(1);
+
+    // Optional GPU FlashAttention-2 offload for long-context / compute-heavy attention
+    if (auto fn = planner.flash_gqa_fn(); fn != nullptr && head_dim <= 256) {
+        if (fn(planner.flash_gqa_ctx(),
+               Out.data_handle(), Q.data_handle(), K_cache.data_handle(), V_cache.data_handle(),
+               seq_q, past_len, max_seq, num_heads, num_kv_heads, head_dim)) {
+            return;
+        }
+    }
+
     const std::size_t kv_group = num_heads / num_kv_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const std::size_t total_work = num_heads * seq_q;
@@ -368,7 +479,6 @@ inline void flash_gqa_bf16(
     const bf16* q_base = Q.data_handle();
     const bf16* k_base = K_cache.data_handle();
     const bf16* v_base = V_cache.data_handle();
-    const std::size_t max_seq = K_cache.extent(1);
     bf16* o_base = Out.data_handle();
 
     pool.parallel_for(total_work, 1, plan.num_threads,
@@ -377,6 +487,9 @@ inline void flash_gqa_bf16(
             static thread_local aligned_vector<float> acc;
             if (q_f32.size() < head_dim) q_f32.resize(head_dim);
             if (acc.size()   < head_dim) acc.resize(head_dim);
+
+            alignas(64) float scores[kTileBc];
+            alignas(64) float probs[kTileBc];
 
             for (std::size_t wi = w0; wi < w1; ++wi) {
                 const std::size_t h   = wi / seq_q;
@@ -394,22 +507,72 @@ inline void flash_gqa_bf16(
                 const bf16* kh_base = k_base + kvh * max_seq * head_dim;
                 const bf16* vh_base = v_base + kvh * max_seq * head_dim;
 
-                for (std::size_t t = 0; t < kv_len; ++t) {
-                    if (t + 2 < kv_len) {
-                        simd::prefetch_t0(kh_base + (t + 2) * head_dim);
-                        simd::prefetch_t0(vh_base + (t + 2) * head_dim);
+                for (std::size_t t0 = 0; t0 < kv_len; t0 += kTileBc) {
+                    const std::size_t tile_len = std::min(kTileBc, kv_len - t0);
+
+                    // 1. Compute Q * K^T scores for the B_c=32 tile & track tile max
+                    float m_tile = -std::numeric_limits<float>::max();
+                    for (std::size_t j = 0; j < tile_len; ++j) {
+                        const std::size_t t = t0 + j;
+                        if (t + 2 < kv_len) {
+                            simd::prefetch_t0(kh_base + (t + 2) * head_dim);
+                        }
+                        float s = dot_f32_bf16(q_f32.data(), kh_base + t * head_dim, head_dim) * scale;
+                        scores[j] = s;
+                        if (s > m_tile) m_tile = s;
                     }
-                    float score = dot_f32_bf16(q_f32.data(), kh_base + t * head_dim, head_dim) * scale;
-                    float m_new = std::max(m_max, score);
-                    float rescale = (l_sum > 0.0f) ? simd::fast_exp_scalar(m_max - m_new) : 0.0f;
-                    float p = simd::fast_exp_scalar(score - m_new);
-                    l_sum = l_sum * rescale + p;
-                    axpy_rescale_f32_bf16(acc.data(), rescale, p, vh_base + t * head_dim, head_dim);
+
+                    // 2. Single online-softmax rescale for the ENTIRE 32-token tile!
+                    const float m_new = std::max(m_max, m_tile);
+                    if (l_sum > 0.0f) {
+                        const float rescale = simd::fast_exp_scalar(m_max - m_new);
+                        l_sum *= rescale;
+                        scale_f32(acc.data(), rescale, head_dim);
+                    }
                     m_max = m_new;
+
+                    // 3. Vectorized exp(scores - m_new) across the tile
+                    std::size_t j = 0;
+#if defined(__AVX512F__)
+                    __m512 vm = _mm512_set1_ps(m_new);
+                    for (; j + 16 <= tile_len; j += 16) {
+                        __m512 p = simd::fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(scores + j), vm));
+                        _mm512_store_ps(probs + j, p);
+                        l_sum += simd::hsum_avx512(p);
+                    }
+#elif defined(__AVX2__)
+                    __m256 vm = _mm256_set1_ps(m_new);
+                    for (; j + 8 <= tile_len; j += 8) {
+                        __m256 p = simd::fast_exp_avx2(_mm256_sub_ps(_mm256_load_ps(scores + j), vm));
+                        _mm256_store_ps(probs + j, p);
+                        l_sum += simd::hsum_avx2(p);
+                    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+                    float32x4_t vm = vdupq_n_f32(m_new);
+                    for (; j + 4 <= tile_len; j += 4) {
+                        float32x4_t p = simd::fast_exp_neon(vsubq_f32(vld1q_f32(scores + j), vm));
+                        vst1q_f32(probs + j, p);
+                        l_sum += simd::hsum_neon(p);
+                    }
+#endif
+                    for (; j < tile_len; ++j) {
+                        float p = simd::fast_exp_scalar(scores[j] - m_new);
+                        probs[j] = p;
+                        l_sum += p;
+                    }
+
+                    // 4. Accumulate weighted V rows with pure FMA (no per-token rescale!)
+                    for (std::size_t jj = 0; jj < tile_len; ++jj) {
+                        const std::size_t t = t0 + jj;
+                        if (t + 2 < kv_len) {
+                            simd::prefetch_t0(vh_base + (t + 2) * head_dim);
+                        }
+                        axpy_f32_bf16(acc.data(), probs[jj], vh_base + t * head_dim, head_dim);
+                    }
                 }
 
                 const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-                for (std::size_t d = 0; d < head_dim; ++d) acc[d] *= inv_l;
+                scale_f32(acc.data(), inv_l, head_dim);
 
                 bf16* o_row = o_base + qi * (num_heads * head_dim) + h * head_dim;
                 simd::f32_to_bf16_row(acc.data(), o_row, head_dim);

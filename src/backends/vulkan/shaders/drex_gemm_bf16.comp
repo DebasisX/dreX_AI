@@ -1,0 +1,52 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+} pc;
+
+shared float As[16][16];
+shared float Bs[16][16];
+
+float load_bf16_x(uint idx) {
+    uint word = x_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+float load_bf16_w(uint idx) {
+    uint word = w_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint n  = gl_WorkGroupID.x * 16u + lx;
+    uint m  = gl_WorkGroupID.y * 16u + ly;
+
+    float acc = (n < pc.N_slice && m < pc.M && pc.has_bias != 0) ? bias[pc.row_begin + n] : 0.0;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        As[ly][lx] = (m < pc.M && (k0 + lx) < pc.K) ? load_bf16_x(m * pc.K + (k0 + lx)) : 0.0;
+        Bs[lx][ly] = (n < pc.N_slice && (k0 + ly) < pc.K) ? load_bf16_w(n * pc.K + (k0 + ly)) : 0.0;
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            acc = fma(As[ly][kk], Bs[lx][kk], acc);
+        }
+        barrier();
+    }
+    if (n < pc.N_slice && m < pc.M) {
+        y_out[m * pc.N_slice + n] = acc;
+    }
+}

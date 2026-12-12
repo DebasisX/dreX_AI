@@ -2105,6 +2105,16 @@ inline void linear_quant_bf16_out(
     const RuntimePlanner& planner,
     ThreadPool& pool) noexcept
 {
+    if (auto fn = planner.hetero_fn()) {
+        thread_local bool tls_in_hetero = false;
+        if (!tls_in_hetero) {
+            tls_in_hetero = true;
+            fn(planner.hetero_ctx(), &C, &A, &W, bias, planner, &pool);
+            tls_in_hetero = false;
+            return;
+        }
+    }
+
     if (W.is_pure_bf16()) {
         linear_bf16_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W.ptr), W.rows, W.cols),
                         bias, planner, pool);

@@ -1,0 +1,59 @@
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform PC { uint M; uint N_slice; uint K; uint row_begin; int has_bias; } pc;
+
+float load_bf16_x(uint idx) {
+    uint word = x_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+uint load_u8_w(uint b) { return (w_u32[b >> 2u] >> ((b & 3u) * 8u)) & 0xFFu; }
+int  load_i8_w(uint b) { uint v = load_u8_w(b); return (v >= 128u) ? (int(v) - 256) : int(v); }
+float fp16_to_f32(uint h) { return unpackHalf2x16(h).x; }
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uint m = gl_GlobalInvocationID.y;
+    if (n >= pc.N_slice || m >= pc.M) return;
+
+    uint nb = pc.K / 256u;
+    uint x_off = m * pc.K;
+    uint w_row = n * nb * 210u;
+    float acc = (pc.has_bias != 0) ? bias[pc.row_begin + n] : 0.0;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint blk = w_row + b * 210u;
+        uint ql_off = blk;
+        uint qh_off = blk + 128u;
+        uint sc_off = blk + 192u;
+        float d = fp16_to_f32(load_u8_w(blk + 208u) | (load_u8_w(blk + 209u) << 8u));
+        uint xb = x_off + b * 256u;
+        for (uint n128 = 0u; n128 < 2u; ++n128) {
+            uint qlp = ql_off + n128 * 64u;
+            uint qhp = qh_off + n128 * 32u;
+            uint scp = sc_off + n128 * 8u;
+            uint x128 = xb + n128 * 128u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint is = l / 16u;
+                uint ql0 = load_u8_w(qlp + l);
+                uint ql1 = load_u8_w(qlp + l + 32u);
+                uint qhv = load_u8_w(qhp + l);
+                int q1 = int((ql0 & 0xFu) | (((qhv >> 0u) & 3u) << 4u)) - 32;
+                int q2 = int((ql1 & 0xFu) | (((qhv >> 2u) & 3u) << 4u)) - 32;
+                int q3 = int((ql0 >> 4u)  | (((qhv >> 4u) & 3u) << 4u)) - 32;
+                int q4 = int((ql1 >> 4u)  | (((qhv >> 6u) & 3u) << 4u)) - 32;
+                acc = fma(load_bf16_x(x128 + l),       d * float(load_i8_w(scp + is + 0u)) * float(q1), acc);
+                acc = fma(load_bf16_x(x128 + l + 32u), d * float(load_i8_w(scp + is + 2u)) * float(q2), acc);
+                acc = fma(load_bf16_x(x128 + l + 64u), d * float(load_i8_w(scp + is + 4u)) * float(q3), acc);
+                acc = fma(load_bf16_x(x128 + l + 96u), d * float(load_i8_w(scp + is + 6u)) * float(q4), acc);
+            }
+        }
+    }
+    y_out[m * pc.N_slice + n] = acc;
+}

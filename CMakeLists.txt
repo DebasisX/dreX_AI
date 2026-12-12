@@ -38,6 +38,20 @@ set(DREX_LINK_LIBS "")
 
 string(TOLOWER "${DREX_ISA}" _DREX_ISA_LC)
 
+# Automatic ISA selection from hardware profile (`drex_hw_profile.json`) when DREX_ISA=auto!
+# Ensures Raspberry Pi 4 (neon), Pi 5 (neon_dotprod), Apple Silicon/S25 (neon_i8mm),
+# ARMv9 servers (sve2), laptops (avx2/avx2_vnni), and Xeons (avx512_bf16/amx) automatically
+# compile for the exact fastest ISA detected by `drex_probe` with ZERO manual flags.
+set(DREX_HW_PROFILE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/drex_hw_profile.json" CACHE FILEPATH "Optional hardware profile JSON for auto ISA selection")
+if(_DREX_ISA_LC STREQUAL "auto" AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${DREX_HW_PROFILE_FILE}")
+    file(READ "${DREX_HW_PROFILE_FILE}" _DREX_PROF_JSON)
+    string(JSON _DREX_PROBED_ISA ERROR_VARIABLE _DREX_JSON_ERR GET "${_DREX_PROF_JSON}" "best_isa")
+    if(NOT _DREX_JSON_ERR AND _DREX_PROBED_ISA AND NOT _DREX_PROBED_ISA STREQUAL "scalar")
+        string(TOLOWER "${_DREX_PROBED_ISA}" _DREX_ISA_LC)
+        message(STATUS "[DREX Auto-ISA] Selected '${_DREX_ISA_LC}' automatically from ${DREX_HW_PROFILE_FILE}")
+    endif()
+endif()
+
 if(MSVC)
     list(APPEND DREX_COMPILE_FLAGS /O2 /Oi /Ot /fp:fast /W4 /wd4100 /wd4244 /wd4267)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
@@ -89,11 +103,11 @@ else()
     elseif(_DREX_ISA_LC STREQUAL "neon_dotprod" OR _DREX_ISA_LC STREQUAL "dotprod")
         list(APPEND DREX_COMPILE_FLAGS -march=armv8.2-a+dotprod+fp16)
     elseif(_DREX_ISA_LC STREQUAL "neon")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8.2-a+fp16)
+        list(APPEND DREX_COMPILE_FLAGS -march=armv8-a)
     elseif(DREX_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING AND NOT ANDROID)
         list(APPEND DREX_COMPILE_FLAGS -march=native -mtune=native)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8.2-a+dotprod+fp16)
+        list(APPEND DREX_COMPILE_FLAGS -march=armv8-a)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
         list(APPEND DREX_COMPILE_FLAGS -mavx2 -mfma -mf16c)
     endif()
@@ -116,9 +130,9 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
         list(APPEND DREX_LINK_LIBS ${NUMA_LIB})
         add_compile_definitions(DREX_HAS_LIBNUMA)
     endif()
-    list(APPEND DREX_LINK_LIBS m)
+    list(APPEND DREX_LINK_LIBS m dl)
 elseif(ANDROID)
-    list(APPEND DREX_LINK_LIBS m)
+    list(APPEND DREX_LINK_LIBS m dl)
 endif()
 
 set(DREX_CORE_SOURCES
@@ -127,7 +141,30 @@ set(DREX_CORE_SOURCES
     src/models/qwen2.cpp
     src/models/qwen_image.cpp
     src/runtime.cpp
+    src/backends/backend_registry.cpp
+    src/backends/opencl/opencl_backend.cpp
+    src/backends/vulkan/vulkan_backend.cpp
+    src/backends/cuda/cuda_backend.cpp
+    src/backends/npu/qnn_htp_backend.cpp
+    src/backends/npu/directml_backend.cpp
+    src/backends/npu/hailo_backend.cpp
 )
+
+# Auto-detect HailoRT C++ SDK (e.g. `sudo apt install hailo-all` on Raspberry Pi OS)
+find_path(DREX_HAILORT_INCLUDE_DIR NAMES hailo/hailort.hpp PATHS /usr/include /usr/local/include)
+find_library(DREX_HAILORT_LIB NAMES hailort PATHS /usr/lib /usr/local/lib /usr/lib/aarch64-linux-gnu)
+if(DREX_HAILORT_INCLUDE_DIR AND DREX_HAILORT_LIB)
+    message(STATUS "[DREX Hailo NPU] Found HailoRT SDK (${DREX_HAILORT_LIB}) — enabling native VDevice + InferModel::run_async!")
+    add_compile_definitions(DREX_HAS_HAILORT=1)
+    include_directories(${DREX_HAILORT_INCLUDE_DIR})
+    list(APPEND DREX_LINK_LIBS ${DREX_HAILORT_LIB})
+else()
+    message(STATUS "[DREX Hailo NPU] HailoRT headers not installed — using zero-dependency dynamic probe fallback.")
+endif()
+if(APPLE)
+    list(APPEND DREX_CORE_SOURCES src/backends/metal/metal_backend.mm)
+    list(APPEND DREX_LINK_LIBS "-framework Metal" "-framework Foundation")
+endif()
 
 # ---------------------------------------------------------------------------
 # Static Core Library: drex_v3 (for tools & tests)
@@ -186,6 +223,10 @@ if(DREX_BUILD_TESTS)
     add_executable(test_drex_v3 tests/test_drex_v3.cpp)
     target_link_libraries(test_drex_v3 PRIVATE drex_v3)
     add_test(NAME test_drex_v3 COMMAND test_drex_v3)
+
+    add_executable(test_drex_v4_hetero tests/test_drex_v4_hetero.cpp)
+    target_link_libraries(test_drex_v4_hetero PRIVATE drex_v3)
+    add_test(NAME test_drex_v4_hetero COMMAND test_drex_v4_hetero)
 endif()
 
 # ---------------------------------------------------------------------------

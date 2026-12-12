@@ -202,8 +202,31 @@ public:
         return p;
     }
 
+    void set_hetero_hook(void* ctx, void (*fn)(void*, void*, void*, const void*, const float*, const RuntimePlanner&, void*)) noexcept {
+        hetero_ctx_ = ctx;
+        hetero_fn_  = fn;
+    }
+    void* hetero_ctx() const noexcept { return hetero_ctx_; }
+    void (*hetero_fn() const noexcept)(void*, void*, void*, const void*, const float*, const RuntimePlanner&, void*) {
+        return hetero_fn_;
+    }
+
+    using FlashGqaHookFn = bool (*)(void*, void*, const void*, const void*, const void*,
+                                    std::size_t, std::size_t, std::size_t,
+                                    std::size_t, std::size_t, std::size_t);
+    void set_flash_gqa_hook(void* ctx, FlashGqaHookFn fn) noexcept {
+        flash_gqa_ctx_ = ctx;
+        flash_gqa_fn_  = fn;
+    }
+    void*          flash_gqa_ctx() const noexcept { return flash_gqa_ctx_; }
+    FlashGqaHookFn flash_gqa_fn()  const noexcept { return flash_gqa_fn_; }
+
 private:
     HardwareProfile hw_;
+    void* hetero_ctx_ = nullptr;
+    void (*hetero_fn_)(void*, void*, void*, const void*, const float*, const RuntimePlanner&, void*) = nullptr;
+    void*          flash_gqa_ctx_ = nullptr;
+    FlashGqaHookFn flash_gqa_fn_  = nullptr;
 };
 
 } // namespace drex

@@ -18,6 +18,9 @@
 #  if __has_include("drex_compiled_config.hpp")
 #    include "drex_compiled_config.hpp"
 #  endif
+#  if __has_include("drex_compiled_accel_config.hpp")
+#    include "drex_compiled_accel_config.hpp"
+#  endif
 #endif
 
 #ifndef DREX_COMPILED_PROFILE_PRESENT
@@ -92,6 +95,29 @@ namespace drex::cfg {
 inline constexpr bool        kHasSve     = false;
 inline constexpr bool        kHasSve2    = false;
 inline constexpr std::size_t kSveVlBits  = 0;
+
+} // namespace drex::cfg
+#endif
+
+#ifndef DREX_COMPILED_ACCEL_PRESENT
+#define DREX_COMPILED_ACCEL_PRESENT 0
+namespace drex::cfg {
+
+inline constexpr bool         kHasCompiledAccel       = false;
+inline constexpr bool         kHasGpuBackend          = false;
+inline constexpr bool         kHasNpuBackend          = false;
+inline constexpr bool         kIsUmaZeroCopy          = false;
+inline constexpr std::size_t  kGpuTileM               = 32;
+inline constexpr std::size_t  kGpuTileN               = 64;
+inline constexpr std::size_t  kGpuTileK               = 32;
+inline constexpr std::size_t  kGpuWgX                 = 16;
+inline constexpr std::size_t  kGpuWgY                 = 16;
+inline constexpr std::size_t  kGpuSplitK              = 4;
+inline constexpr bool         kGpuUseImage2d          = false;
+inline constexpr std::size_t  kNpuChunkM              = 128;
+inline constexpr std::size_t  kNpuVtcmKb              = 0;
+inline constexpr std::uint8_t kDecodeOptimalMask      = 1; // kMaskCPU
+inline constexpr std::uint8_t kPrefillOptimalMask     = 1; // kMaskCPU
 
 } // namespace drex::cfg
 #endif

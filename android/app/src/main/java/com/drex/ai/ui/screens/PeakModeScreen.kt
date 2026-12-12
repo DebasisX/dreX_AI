@@ -151,12 +151,23 @@ fun PeakModeScreen(
                     TelemetryRow("Topology", "${dev.physicalCores} phys (${dev.pCores}P / ${dev.eCores}E) • ${dev.logicalCores} logical")
                     TelemetryRow("System RAM", "${dev.ramMb} MB")
                     TelemetryRow("Caches", "L1d ${dev.l1dKb}KB • L2 ${dev.l2Kb}KB • L3 ${dev.l3Kb}KB")
+                    TelemetryRow(
+                        "GPU Accelerator",
+                        if (dev.gpuAvailable) "${dev.gpuName} (${dev.gpuBackend.uppercase()}, ${dev.gpuComputeUnits} CU)"
+                        else dev.gpuName
+                    )
+                    TelemetryRow(
+                        "NPU Accelerator",
+                        if (dev.npuVtcmKb > 0) "${dev.npuName} (${dev.npuVtcmKb / 1024}MB VTCM)"
+                        else dev.npuName
+                    )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 2.dp)) {
                         if (dev.hasNeon) BadgePill("NEON", DrexColors.CyanPrimary)
                         if (dev.hasDotProd) BadgePill("DOTPROD", DrexColors.CyanPrimary)
                         if (dev.hasI8mm) BadgePill("I8MM", DrexColors.EmeraldGood)
                         if (dev.hasBf16) BadgePill("BF16", DrexColors.IndigoAccent)
-                        if (dev.hasSve2) BadgePill("SVE2", DrexColors.IndigoAccent)
+                        if (dev.gpuAvailable) BadgePill("OPENCL", DrexColors.EmeraldGood)
+                        if (dev.npuAvailable) BadgePill("HTP NPU", DrexColors.IndigoAccent)
                     }
                 }
             }
@@ -194,6 +205,17 @@ fun PeakModeScreen(
                         TelemetryRow("Optimal Threads", "GEMM=${prof.optimalGemmThreads} • GEMV=${prof.optimalGemvThreads}")
                         TelemetryRow("Pack-B / VNNI / NoSleep", "pack_b=${prof.packB} • vnni=${prof.packVnni} • no_sleep=${prof.noSleep}")
                         TelemetryRow("E:P Speed Weight", String.format("%.2f • tier=%s", prof.eToPRatio, prof.machineTier))
+                        if (prof.gpuName.isNotEmpty()) {
+                            TelemetryRow("Fastest GPU Backend", "${prof.gpuBackend.uppercase()} (${prof.gpuName})")
+                            TelemetryRow("GPU Peak FP16", String.format("%.1f GFLOP/s (WG %s)", prof.gpuPeakFp16Gflops, prof.gpuWg))
+                            TelemetryRow("GPU Bandwidth", String.format("%.2f GB/s • launch %.0f µs", prof.gpuMemBwGbps, prof.gpuLaunchUs))
+                        }
+                        if (prof.aggCpuGpuGflops > 0.0) {
+                            TelemetryRow("CPU+GPU Contended", String.format("%.1f GF/s • %.2f GB/s", prof.aggCpuGpuGflops, prof.aggCpuGpuBwGbps))
+                        }
+                        if (state.thermalHeadroom > 0f) {
+                            TelemetryRow("Thermal Headroom", String.format("%.0f%% of throttle limit", state.thermalHeadroom * 100f))
+                        }
                     }
                 }
             }

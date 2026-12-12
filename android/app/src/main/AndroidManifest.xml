@@ -12,6 +12,10 @@
         android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.DreXAI">
+        <!-- Grant native linker namespace access to Qualcomm Adreno OpenCL & Hexagon FastRPC on Android 12-15 -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL-pixel.so" android:required="false" />
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -1,6 +1,9 @@
 package com.drex.ai.ui
 
 import android.app.Application
+import android.content.Context
+import android.os.Build
+import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.drex.ai.data.*
@@ -42,6 +45,7 @@ data class DrexUiState(
     val isProfiling: Boolean = false,
     val profilerPercent: Int = 0,
     val profilerStage: String = "",
+    val thermalHeadroom: Float = 0f,
 
     val benchmarkRunning: Boolean = false,
     val benchStep: Int = 0,
@@ -61,6 +65,17 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     private val repo = ChatRepository(app.filesDir)
     private val hfClient = HuggingFaceClient(File(app.filesDir, "models"))
     private val profileFile = File(app.filesDir, "drex_hw_profile.json")
+    private val powerManager = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
+
+    private fun refreshThermalHeadroom() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val h = runCatching { powerManager?.getThermalHeadroom(10) ?: 0f }.getOrDefault(0f)
+            if (!h.isNaN() && h >= 0f) {
+                _ui.update { it.copy(thermalHeadroom = h) }
+                runCatching { DrexNativeEngine.nativeSetThermalHeadroom(h) }
+            }
+        }
+    }
 
     private val _ui = MutableStateFlow(DrexUiState())
     val ui: StateFlow<DrexUiState> = _ui.asStateFlow()
@@ -193,6 +208,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(isGenerating = true, streamingText = "") }
 
         generationJob = viewModelScope.launch(Dispatchers.IO) {
+            refreshThermalHeadroom()
             val acc = StringBuilder()
             val resJson = DrexNativeEngine.nativeGenerateChat(
                 prompt = prompt,
@@ -554,13 +570,64 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             hasI8mm = o.optBoolean("hasI8mm", false),
             hasBf16 = o.optBoolean("hasBf16", false),
             hasSve = o.optBoolean("hasSve", false),
-            hasSve2 = o.optBoolean("hasSve2", false)
+            hasSve2 = o.optBoolean("hasSve2", false),
+            gpuName = o.optString("gpuName", "None detected"),
+            gpuBackend = o.optString("gpuBackend", "none"),
+            gpuAvailable = o.optBoolean("gpuAvailable", false),
+            gpuComputeUnits = o.optInt("gpuComputeUnits", 0),
+            gpuMemMb = o.optLong("gpuMemMb", 0),
+            npuName = o.optString("npuName", "None detected"),
+            npuStatus = o.optString("npuStatus", "not_detected"),
+            npuAvailable = o.optBoolean("npuAvailable", false),
+            npuVtcmKb = o.optInt("npuVtcmKb", 0)
         )
     }
 
     private fun parseProfileInfo(json: String): TunedProfileInfo {
         if (json.isBlank()) return TunedProfileInfo(exists = false)
         val o = runCatching { JSONObject(json) }.getOrNull() ?: return TunedProfileInfo(exists = false)
+
+        var gpuName = ""
+        var gpuBackend = ""
+        var gpuFp16 = 0.0
+        var gpuBw = 0.0
+        var gpuLaunch = 0.0
+        var gpuWg = ""
+        var bestGpuScore = -1.0
+        val accArr = o.optJSONArray("accelerators")
+        if (accArr != null) {
+            for (i in 0 until accArr.length()) {
+                val a = accArr.optJSONObject(i) ?: continue
+                if (a.optString("device_class") == "gpu" && a.optBoolean("available", false)) {
+                    val fp16 = a.optDouble("peak_fp16_gflops", 0.0)
+                    val bw = a.optDouble("mem_bw_gbps", 0.0)
+                    val score = fp16 + bw * 10.0
+                    if (score > bestGpuScore) {
+                        bestGpuScore = score
+                        gpuName = a.optString("name", "")
+                        gpuBackend = a.optString("backend", "")
+                        gpuFp16 = fp16
+                        gpuBw = bw
+                        gpuLaunch = a.optDouble("launch_latency_us", 0.0)
+                        gpuWg = "${a.optInt("wg_x", 16)}x${a.optInt("wg_y", 16)}"
+                    }
+                }
+            }
+        }
+        var aggGf = 0.0
+        var aggBw = 0.0
+        val cmArr = o.optJSONArray("contention_matrix")
+        if (cmArr != null) {
+            for (i in 0 until cmArr.length()) {
+                val ce = cmArr.optJSONObject(i) ?: continue
+                if (ce.optInt("subset_mask") == 3) {
+                    aggGf = ce.optDouble("aggregate_gflops", 0.0)
+                    aggBw = ce.optDouble("aggregate_bw_gbps", 0.0)
+                    break
+                }
+            }
+        }
+
         return TunedProfileInfo(
             exists = true,
             bestIsa = o.optString("best_isa", "neon_i8mm"),
@@ -582,7 +649,15 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             optimalGemmThreads = o.optInt("optimal_gemm_threads", 0),
             eToPRatio = o.optDouble("e_to_p_ratio", 0.6),
             machineTier = o.optString("machine_tier", "mid_range"),
-            ridgeAiQ8 = o.optDouble("ridge_ai_q8", 0.0)
+            ridgeAiQ8 = o.optDouble("ridge_ai_q8", 0.0),
+            gpuName = gpuName,
+            gpuBackend = gpuBackend,
+            gpuPeakFp16Gflops = gpuFp16,
+            gpuMemBwGbps = gpuBw,
+            gpuLaunchUs = gpuLaunch,
+            gpuWg = gpuWg,
+            aggCpuGpuGflops = aggGf,
+            aggCpuGpuBwGbps = aggBw
         )
     }
 }

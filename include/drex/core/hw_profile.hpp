@@ -2,6 +2,7 @@
 
 #include "drex/core/compiled_config.hpp"
 #include "drex/core/status.hpp"
+#include "drex/hal/device.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -155,6 +156,11 @@ struct HardwareProfile {
 
     std::vector<CoreInfo> cores;
 
+    // DREX v4.0 Heterogeneous Accelerators (GPU / NPU) & Concurrent Contention Matrix
+    std::uint32_t profile_schema_version = 4;
+    std::vector<hal::AcceleratorProfile> accelerators;
+    std::vector<hal::ContentionEntry>    contention_matrix;
+
     // Live OS/CPUID probe fallback (if no drex_hw_profile.json is provided)
     static HardwareProfile probe_live();
 
@@ -166,6 +172,9 @@ struct HardwareProfile {
 
     // Emit compile-time constexpr configuration header (`drex_compiled_config.hpp`)
     Status emit_compiled_header(const std::filesystem::path& header_path) const;
+
+    // Emit compile-time heterogeneous accelerator header (`drex_compiled_accel_config.hpp`)
+    Status emit_compiled_accel_header(const std::filesystem::path& header_path) const;
 
     // Apply environment variable overrides (DREX_DTYPE, DREX_PACK_B, DREX_MR, DREX_NR,
     // DREX_UNROLL, DREX_PREFETCH_DIST, DREX_PE_RATIO, DREX_NO_SLEEP, DREX_THREADS, DREX_BATCH_SIZE)

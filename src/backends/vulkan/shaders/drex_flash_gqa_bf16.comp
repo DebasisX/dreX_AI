@@ -1,0 +1,141 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer QBuf { uint q_u32[]; };
+layout(std430, binding = 1) readonly  buffer KBuf { uint k_u32[]; };
+layout(std430, binding = 2) readonly  buffer VBuf { uint v_u32[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { float o_f32[]; };
+
+layout(push_constant) uniform PC {
+    uint seq_q;
+    uint past_len;
+    uint max_seq;
+    uint num_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    float scale;
+} pc;
+
+shared float smem[64];
+shared float tile_scores[32];
+shared float tile_meta[4]; // [0]=m_max, [1]=l_sum, [2]=rescale, [3]=inv_l
+
+float load_bf16_q(uint idx) {
+    uint w = q_u32[idx >> 1u];
+    uint b = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    return uintBitsToFloat(b << 16u);
+}
+float load_bf16_k(uint idx) {
+    uint w = k_u32[idx >> 1u];
+    uint b = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    return uintBitsToFloat(b << 16u);
+}
+float load_bf16_v(uint idx) {
+    uint w = v_u32[idx >> 1u];
+    uint b = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    return uintBitsToFloat(b << 16u);
+}
+
+void main() {
+    uint wi  = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint total_work = pc.num_heads * pc.seq_q;
+    if (wi >= total_work) return;
+
+    uint h   = wi / pc.seq_q;
+    uint qi  = wi % pc.seq_q;
+    uint kvh = h / (pc.num_heads / pc.num_kv_heads);
+    uint kv_len = pc.past_len + qi + 1u;
+
+    uint q_off  = (qi * pc.num_heads + h) * pc.head_dim;
+    uint kv_off = kvh * pc.max_seq * pc.head_dim;
+
+    // Each of 64 threads owns up to 4 elements of head_dim (supports head_dim <= 256)
+    float q_reg[4];
+    float acc_reg[4];
+    for (uint r = 0u; r < 4u; ++r) {
+        uint d = lid + r * 64u;
+        q_reg[r] = (d < pc.head_dim) ? load_bf16_q(q_off + d) : 0.0;
+        acc_reg[r] = 0.0;
+    }
+
+    if (lid == 0u) {
+        tile_meta[0] = -3.402823466e+38; // m_max
+        tile_meta[1] = 0.0;              // l_sum
+    }
+    barrier();
+
+    for (uint t0 = 0u; t0 < kv_len; t0 += 32u) {
+        uint tile_len = min(32u, kv_len - t0);
+
+        // 1. Compute Q * K^T for every key in this B_c=32 tile
+        for (uint j = 0u; j < tile_len; ++j) {
+            uint k_row = kv_off + (t0 + j) * pc.head_dim;
+            float psum = 0.0;
+            for (uint r = 0u; r < 4u; ++r) {
+                uint d = lid + r * 64u;
+                if (d < pc.head_dim) {
+                    psum = fma(q_reg[r], load_bf16_k(k_row + d), psum);
+                }
+            }
+            smem[lid] = psum;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (lid < s) smem[lid] += smem[lid + s];
+                barrier();
+            }
+            if (lid == 0u) {
+                tile_scores[j] = smem[0] * pc.scale;
+            }
+            barrier();
+        }
+
+        // 2. Online softmax block update (once per 32 tokens!)
+        if (lid == 0u) {
+            float m_tile = -3.402823466e+38;
+            for (uint j = 0u; j < tile_len; ++j) {
+                m_tile = max(m_tile, tile_scores[j]);
+            }
+            float m_old = tile_meta[0];
+            float l_old = tile_meta[1];
+            float m_new = max(m_old, m_tile);
+            float rescale = (l_old > 0.0) ? exp(m_old - m_new) : 0.0;
+            float l_new = l_old * rescale;
+            for (uint j = 0u; j < tile_len; ++j) {
+                float p = exp(tile_scores[j] - m_new);
+                tile_scores[j] = p;
+                l_new += p;
+            }
+            tile_meta[0] = m_new;
+            tile_meta[1] = l_new;
+            tile_meta[2] = rescale;
+        }
+        barrier();
+
+        float rescale = tile_meta[2];
+        for (uint r = 0u; r < 4u; ++r) {
+            acc_reg[r] *= rescale;
+        }
+
+        // 3. Accumulate weighted V rows across the tile
+        for (uint j = 0u; j < tile_len; ++j) {
+            float prob = tile_scores[j];
+            uint v_row = kv_off + (t0 + j) * pc.head_dim;
+            for (uint r = 0u; r < 4u; ++r) {
+                uint d = lid + r * 64u;
+                if (d < pc.head_dim) {
+                    acc_reg[r] = fma(prob, load_bf16_v(v_row + d), acc_reg[r]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    float inv_l = (tile_meta[1] > 0.0) ? (1.0 / tile_meta[1]) : 0.0;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint d = lid + r * 64u;
+        if (d < pc.head_dim) {
+            o_f32[q_off + d] = acc_reg[r] * inv_l;
+        }
+    }
+}

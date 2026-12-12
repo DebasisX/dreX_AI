@@ -18,6 +18,10 @@ add_library(drex_jni SHARED
     "${DREX_ROOT}/src/models/qwen2.cpp"
     "${DREX_ROOT}/src/models/qwen_image.cpp"
     "${DREX_ROOT}/src/runtime.cpp"
+    "${DREX_ROOT}/src/backends/backend_registry.cpp"
+    "${DREX_ROOT}/src/backends/opencl/opencl_backend.cpp"
+    "${DREX_ROOT}/src/backends/vulkan/vulkan_backend.cpp"
+    "${DREX_ROOT}/src/backends/npu/qnn_htp_backend.cpp"
 )
 
 target_include_directories(drex_jni PRIVATE
@@ -26,6 +30,13 @@ target_include_directories(drex_jni PRIVATE
 )
 
 target_compile_definitions(drex_jni PRIVATE NDEBUG)
+
+# Optional Qualcomm QNN SDK headers (when DREX_QNN_SDK_ROOT is provided, enables full QnnGraph HTP NPU execution)
+if(DEFINED DREX_QNN_SDK_ROOT AND EXISTS "${DREX_QNN_SDK_ROOT}/include/QNN/QnnInterface.h")
+    message(STATUS "[DREX v4 QNN] Enabling full QnnGraph Hexagon HTP NPU compilation from ${DREX_QNN_SDK_ROOT}")
+    target_include_directories(drex_jni PRIVATE "${DREX_QNN_SDK_ROOT}/include/QNN")
+    target_compile_definitions(drex_jni PRIVATE DREX_HAS_QNN_SDK=1)
+endif()
 
 target_compile_options(drex_jni PRIVATE
     -O3
@@ -44,4 +55,5 @@ target_link_libraries(drex_jni PRIVATE
     ${LOG_LIB}
     ${ANDROID_LIB}
     m
+    dl
 )

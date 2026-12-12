@@ -7,12 +7,15 @@
 #include "drex/core/planner.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/core/types.hpp"
+#include "drex/hal/backend.hpp"
+#include "drex/hal/hetero_planner.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -312,7 +315,72 @@ inline std::string run_device_profiler(
     hw.vnni_peak_gflops = std::max({hw.peak_gflops, gf_q8rm, gf_v4});
     hw.compute_roofline_metrics();
 
-    emit(95, "Saving tuned hardware profile...");
+    // 7. DREX v4.0 Heterogeneous Accelerator Discovery, Autotuning & Contention Matrix
+    // Benchmarks ALL available GPU backends (OpenCL + Vulkan) & NPU, and selects the FASTEST one!
+    emit(88, "Probing GPU (OpenCL + Vulkan) & NPU (Hexagon HTP)...");
+    hw.accelerators.clear();
+    hw.contention_matrix.clear();
+    auto& reg = drex::hal::BackendRegistry::instance();
+    reg.discover_all();
+
+    drex::hal::IComputeBackend* fastest_gpu = nullptr;
+    double best_gpu_score = -1.0;
+
+    for (auto* b : reg.available_backends()) {
+        auto prof_res = b->profile_device();
+        if (prof_res) {
+            if (b->device_class() == drex::hal::DeviceClass::GPU) {
+                double score = prof_res->peak_fp16_gflops + prof_res->mem_bw_gbps * 10.0;
+                if (score > best_gpu_score) {
+                    best_gpu_score = score;
+                    fastest_gpu    = b;
+                }
+            }
+            hw.accelerators.push_back(std::move(*prof_res));
+        }
+    }
+    if (fastest_gpu) {
+        reg.set_preferred_backend(drex::hal::DeviceClass::GPU, fastest_gpu->kind());
+    }
+    // Also record detected-but-inactive accelerators (e.g., Hexagon NPU awaiting QNN SDK libs)
+    for (const auto& c : reg.all_caps()) {
+        if (c.available) continue;
+        if (c.name.find("not detected") != std::string::npos) continue;
+        drex::hal::AcceleratorProfile info;
+        info.caps = c;
+        hw.accelerators.push_back(std::move(info));
+    }
+
+    // Measure concurrent CPU + Fastest-GPU contention on compute & cold-DRAM bandwidth (critical on UMA!)
+    if (fastest_gpu && fastest_gpu->is_available()) {
+        emit(92, "Measuring CPU + GPU concurrent contention & UMA bandwidth...");
+        drex::hal::ContentionEntry ce;
+        ce.subset_mask = drex::hal::kMaskCPU | drex::hal::kMaskGPU;
+
+        auto fut_gpu_gf = std::async(std::launch::async, [&]() {
+            auto r = fastest_gpu->bench_compute_gflops(64, 896, 896, 3);
+            return r ? *r : 0.0;
+        });
+        double cpu_gf = detail::bench_gemm_cfg(hw, pool, M, N, K, A, W, C, 3);
+        double gpu_gf = fut_gpu_gf.get();
+        ce.cpu_eff_gflops   = cpu_gf;
+        ce.gpu_eff_gflops   = gpu_gf;
+        ce.aggregate_gflops = cpu_gf + gpu_gf;
+
+        auto fut_gpu_bw = std::async(std::launch::async, [&]() {
+            auto r = fastest_gpu->bench_bandwidth_gbps(4096, 2048, 3);
+            return r ? *r : 0.0;
+        });
+        double cpu_bw = detail::bench_gemv_cfg(hw, pool, n_gemv, K, A1, W_big, C1, 3);
+        double gpu_bw = fut_gpu_bw.get();
+        ce.cpu_eff_bw_gbps   = cpu_bw;
+        ce.gpu_eff_bw_gbps   = gpu_bw;
+        ce.aggregate_bw_gbps = cpu_bw + gpu_bw;
+
+        hw.contention_matrix.push_back(ce);
+    }
+
+    emit(95, "Saving tuned v4 heterogeneous hardware profile...");
     if (out_json.has_parent_path()) {
         std::error_code ec;
         std::filesystem::create_directories(out_json.parent_path(), ec);
