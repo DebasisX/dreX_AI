@@ -137,7 +137,10 @@ public:
     static Result<std::unique_ptr<QwenImageDiT>> load(
         const QwenImageDiTConfig& cfg,
         const std::filesystem::path& weights_path,
-        bool prefetch = true);
+        bool prefetch = true,
+        WeightFormat runtime_quant = WeightFormat::Empty,
+        bool pack_b = cfg::kPackB,
+        ThreadPool* quant_pool = nullptr);
 
     const QwenImageDiTConfig& config() const noexcept { return cfg_; }
 
@@ -163,11 +166,25 @@ public:
         const RuntimePlanner& planner,
         ThreadPool& pool) const;
 
+    // Batched DiT denoise over `batch_size` latent grids packed as `[batch_size * grid_h * grid_w, in_channels]`
+    void forward_denoise_batch(
+        mdspan2d<bf16> velocity_out,
+        mdspan2d<const bf16> noisy_latents,
+        std::size_t batch_size,
+        std::size_t grid_h,
+        std::size_t grid_w,
+        std::size_t target_stream_id,
+        float timestep,
+        const DiTPrefixCache& prefix_cache,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) const;
+
 private:
     QwenImageDiT() = default;
 
     Result<void> bind_from_safetensors();
     Result<void> bind_from_gguf();
+    void apply_quant_and_pack(WeightFormat target_fmt, bool pack_b, ThreadPool* pool);
 
     void run_mlp(
         mdspan2d<bf16> out,
@@ -184,6 +201,7 @@ private:
     GgufArchive        gguf_archive_;
     std::vector<aligned_vector<bf16>> aux_bf16_;
     std::vector<aligned_vector<float>> aux_f32_;
+    std::vector<numa::NumaBuffer<std::uint8_t>> quant_arena_;
 
     QuantLinearWeight img_in_w_;
     const float*      img_in_b_ = nullptr;
@@ -235,6 +253,7 @@ struct ImageGenRequest {
     std::size_t width               = 512;
     std::size_t height              = 512;
     std::size_t num_inference_steps = 20;
+    std::size_t batch_size          = 1;    // Number of images generated in one batched DiT pass!
     float       true_cfg_scale      = 4.0f; // 1.0 = disable CFG (fast Turbo 8-step mode!)
     float       strength            = 0.75f; // Used in ImageToImage mode (0.0..1.0)
     std::uint64_t seed              = 42;
@@ -267,6 +286,7 @@ public:
         const std::filesystem::path& text_encoder_dir = "");
 
     Result<ImageBuffer> generate(const ImageGenRequest& req, ImageGenStats* stats_out = nullptr);
+    Result<std::vector<ImageBuffer>> generate_batch(const ImageGenRequest& req, ImageGenStats* stats_out = nullptr);
 
     const HardwareProfile& hw_profile() const noexcept { return planner_->hw(); }
     const QwenImageDiT*    dit() const noexcept        { return dit_.get(); }

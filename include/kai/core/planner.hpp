@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kai/core/compiled_config.hpp"
 #include "kai/core/hw_profile.hpp"
 
 #include <algorithm>
@@ -24,6 +25,8 @@ struct OpPlan {
     std::size_t nr = 4;
     std::size_t min_grain = 1;
     std::size_t prefetch_bytes = 256;
+    bool compute_bound = false;
+    cfg::MachineTier tier = cfg::kMachineTier;
 };
 
 // ============================================================================
@@ -39,20 +42,55 @@ public:
 
     const HardwareProfile& hw() const noexcept { return hw_; }
 
+    double ridge_ai_bf16() const noexcept {
+        return hw_.ridge_ai_bf16 > 0.0
+            ? hw_.ridge_ai_bf16
+            : static_cast<double>(cfg::kRidgeAiBf16X100) / 100.0;
+    }
+
+    double ridge_ai_q8() const noexcept {
+        return hw_.ridge_ai_q8 > 0.0
+            ? hw_.ridge_ai_q8
+            : static_cast<double>(cfg::kRidgeAiQ8X100) / 100.0;
+    }
+
+    bool is_compute_bound(std::size_t M, std::size_t N, std::size_t K,
+                          bool is_quant_8_or_4 = false) const noexcept {
+        if (M == 0 || N == 0 || K == 0) return false;
+        const double w_bytes = is_quant_8_or_4 ? 1.0 : 2.0;
+        const double bytes = static_cast<double>(M) * K * 2.0
+                           + static_cast<double>(N) * K * w_bytes
+                           + static_cast<double>(M) * N * 2.0;
+        const double flops = 2.0 * static_cast<double>(M) * N * K;
+        const double ai = flops / std::max(1.0, bytes);
+        const double ridge = is_quant_8_or_4 ? ridge_ai_q8() : ridge_ai_bf16();
+        return ai >= ridge;
+    }
+
     OpPlan plan_gemm(std::size_t M, std::size_t N, std::size_t K) const noexcept {
         OpPlan p;
-        p.mr = hw_.gemm_mr;
-        p.nr = hw_.gemm_nr;
-        p.prefetch_bytes = hw_.prefetch_distance_bytes;
+        p.tier = hw_.machine_tier;
+        if constexpr (cfg::kHasCompiledProfile) {
+            p.mr = cfg::kMr;
+            p.nr = cfg::kNr;
+            p.prefetch_bytes = cfg::kPrefetchBytes;
+        } else {
+            p.mr = hw_.gemm_mr;
+            p.nr = hw_.gemm_nr;
+            p.prefetch_bytes = hw_.prefetch_distance_bytes;
+        }
 
         if (M == 1) {
             return plan_gemv(N, K);
         }
 
         // Clamp blocking tiles to problem dimensions and hardware cache limits
-        p.kc = std::min(K, hw_.tile_kc);
-        p.mc = std::min(M, hw_.tile_mc);
-        p.nc = std::min(N, hw_.tile_nc);
+        constexpr std::size_t cfg_kc = cfg::kHasCompiledProfile ? cfg::kKc : 0;
+        constexpr std::size_t cfg_mc = cfg::kHasCompiledProfile ? cfg::kMc : 0;
+        constexpr std::size_t cfg_nc = cfg::kHasCompiledProfile ? cfg::kNc : 0;
+        p.kc = std::min(K, cfg_kc ? cfg_kc : hw_.tile_kc);
+        p.mc = std::min(M, cfg_mc ? cfg_mc : hw_.tile_mc);
+        p.nc = std::min(N, cfg_nc ? cfg_nc : hw_.tile_nc);
 
         // Align NC to microkernel NR for clean vectorization
         if (p.nc >= p.nr) p.nc = (p.nc / p.nr) * p.nr;
@@ -60,9 +98,20 @@ public:
         if (p.nc == 0) p.nc = N;
         if (p.kc == 0) p.kc = K;
 
+        p.compute_bound = is_compute_bound(M, N, K, false);
+
         // Compute total FLOPs = 2*M*N*K; avoid waking threads for tiny ops
         const double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-        std::size_t max_t = hw_.optimal_gemm_threads > 0 ? hw_.optimal_gemm_threads : hw_.physical_cores;
+        std::size_t max_t = p.compute_bound
+            ? (hw_.optimal_gemm_threads > 0 ? hw_.optimal_gemm_threads : hw_.physical_cores)
+            : (hw_.optimal_gemv_threads > 0 ? hw_.optimal_gemv_threads : hw_.physical_cores);
+        if (p.compute_bound && hw_.physical_cores > max_t) {
+            max_t = hw_.physical_cores;
+        }
+        // On HighEndServer / multi-socket systems, large GEMMs need all sockets for both BW & FLOPs
+        if (hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * K * 2 > hw_.l3_bytes)) {
+            max_t = std::max(max_t, hw_.physical_cores);
+        }
         if (flops < 2e5) {
             p.num_threads = 1;
         } else {
@@ -70,8 +119,12 @@ public:
             p.num_threads = std::clamp<std::size_t>(n_blocks, 1, max_t);
         }
 
-        // Dynamic grain in N-rows (multiple of NR) so P/E cores steal cleanly without false sharing
-        p.min_grain = std::max<std::size_t>(p.nr, 16);
+        // Dynamic grain in N-rows (multiple of NR) scaled by Roofline regime & machine tier
+        if (p.compute_bound && hw_.machine_tier != cfg::MachineTier::LowEnd) {
+            p.min_grain = std::max<std::size_t>(p.nr, 8);
+        } else {
+            p.min_grain = std::max<std::size_t>(p.nr, 16);
+        }
         return p;
     }
 
@@ -83,14 +136,26 @@ public:
     // scaling thread count accurately for small matrices and 4-bit/8-bit quantized rows.
     OpPlan plan_gemv_bytes(std::size_t N, std::size_t K, std::size_t row_bytes) const noexcept {
         OpPlan p;
+        p.tier = hw_.machine_tier;
+        p.compute_bound = false;
         p.mr = 1;
-        p.nr = hw_.gemv_nr;
+        if constexpr (cfg::kHasCompiledProfile) {
+            p.nr = cfg::kGemvNr;
+            p.kc = std::min(K, cfg::kKc);
+            p.nc = std::min(N, cfg::kNc);
+            p.prefetch_bytes = cfg::kPrefetchBytes;
+        } else {
+            p.nr = hw_.gemv_nr;
+            p.kc = std::min(K, hw_.tile_kc);
+            p.nc = std::min(N, hw_.tile_nc);
+            p.prefetch_bytes = hw_.prefetch_distance_bytes;
+        }
         p.mc = 1;
-        p.kc = std::min(K, hw_.tile_kc);
-        p.nc = std::min(N, hw_.tile_nc);
-        p.prefetch_bytes = hw_.prefetch_distance_bytes;
 
         std::size_t max_t = hw_.optimal_gemv_threads > 0 ? hw_.optimal_gemv_threads : hw_.physical_cores;
+        if (hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * row_bytes > hw_.l3_bytes)) {
+            max_t = std::max(max_t, hw_.physical_cores);
+        }
         std::size_t bytes = N * row_bytes;
         if (bytes < 16 * 1024) {
             p.num_threads = 1;
@@ -101,7 +166,9 @@ public:
             std::size_t useful = std::max<std::size_t>(1, N / 16);
             p.num_threads = std::clamp<std::size_t>(useful, 1, max_t);
         }
-        p.min_grain = std::max<std::size_t>(p.nr * 2, 16);
+        p.min_grain = (hw_.machine_tier == cfg::MachineTier::HighEndServer && N >= 1024)
+            ? std::max<std::size_t>(p.nr * 2, 32)
+            : std::max<std::size_t>(p.nr * 2, 16);
         return p;
     }
 

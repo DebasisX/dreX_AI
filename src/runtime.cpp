@@ -1,8 +1,12 @@
 #include "kai/runtime/runtime.hpp"
+#include "kai/models/qwen_image.hpp"
 #include "kai/runtime/c_api.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <fstream>
+#include <sstream>
 
 namespace kai {
 
@@ -57,6 +61,15 @@ KaiRuntime::KaiRuntime(const RuntimeOptions& opts) : opts_(opts) {
         hw = HardwareProfile::probe_live();
     }
 
+    if (opts_.runtime_quant == WeightFormat::Empty) {
+        opts_.runtime_quant = parse_weight_format(hw.target_dtype);
+        if (opts_.runtime_quant == WeightFormat::Empty) {
+            opts_.runtime_quant = default_compiled_weight_format();
+        }
+    }
+    if (!opts.pack_b && hw.pack_b) opts_.pack_b = true;
+    if (opts_.max_batch_size <= 1 && hw.batch_size > 1) opts_.max_batch_size = hw.batch_size;
+
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
 }
@@ -68,7 +81,8 @@ Result<std::unique_ptr<IModel>> KaiRuntime::load_model_impl(const std::filesyste
         if (!garch) return std::unexpected(garch.error());
         auto cfg = ModelConfig::from_gguf(*garch);
         if (!cfg) return std::unexpected(cfg.error());
-        return ModelRegistry::instance().create_from_gguf(*cfg, std::move(*garch), opts_.max_seq_len);
+        return ModelRegistry::instance().create_from_gguf(
+            *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
     }
 
     if (fs::is_directory(model_path)) {
@@ -87,11 +101,13 @@ Result<std::unique_ptr<IModel>> KaiRuntime::load_model_impl(const std::filesyste
             if (fs::exists(model_path / "config.json")) {
                 auto cfg = ModelConfig::from_json_file(model_path / "config.json");
                 if (!cfg) return std::unexpected(cfg.error());
-                return ModelRegistry::instance().create_from_gguf(*cfg, std::move(*garch), opts_.max_seq_len);
+                return ModelRegistry::instance().create_from_gguf(
+                    *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
             }
             auto cfg = ModelConfig::from_gguf(*garch);
             if (!cfg) return std::unexpected(cfg.error());
-            return ModelRegistry::instance().create_from_gguf(*cfg, std::move(*garch), opts_.max_seq_len);
+            return ModelRegistry::instance().create_from_gguf(
+                *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
         }
     }
 
@@ -107,13 +123,15 @@ Result<std::unique_ptr<IModel>> KaiRuntime::load_model_cfg_impl(
     if (std::filesystem::is_regular_file(weights_path) && weights_path.extension() == ".gguf") {
         auto garch = GgufArchive::open(weights_path, opts_.prefetch_mmap);
         if (!garch) return std::unexpected(garch.error());
-        return ModelRegistry::instance().create_from_gguf(cfg, std::move(*garch), opts_.max_seq_len);
+        return ModelRegistry::instance().create_from_gguf(
+            cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
     }
 
     auto archive = SafetensorsArchive::open(weights_path, opts_.prefetch_mmap);
     if (!archive) return std::unexpected(archive.error());
     return ModelRegistry::instance().create(cfg, std::move(*archive), opts_.max_seq_len,
-                                            opts_.runtime_quant, pool_.get());
+                                            opts_.runtime_quant, pool_.get(),
+                                            opts_.pack_b, opts_.max_batch_size);
 }
 
 Status KaiRuntime::load_model(const std::filesystem::path& model_path) {
@@ -150,6 +168,13 @@ Result<std::size_t> KaiRuntime::prefill(std::span<const std::size_t> tokens,
     return model_->prefill(tokens, sampling, *planner_, *pool_);
 }
 
+Result<std::vector<std::size_t>> KaiRuntime::prefill_batch(
+    std::span<const std::span<const std::size_t>> sequences,
+    const SamplingParams& sampling) {
+    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    return model_->prefill_batch(sequences, sampling, *planner_, *pool_);
+}
+
 Result<std::size_t> KaiRuntime::prefill_multimodal(std::span<const std::size_t> tokens,
                                                    mdspan2d<const bf16> image_patches,
                                                    std::array<std::size_t, 3> grid_thw,
@@ -162,6 +187,80 @@ Result<std::size_t> KaiRuntime::decode_next(std::size_t token_id,
                                             const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->decode_next(token_id, sampling, *planner_, *pool_);
+}
+
+Result<std::vector<std::size_t>> KaiRuntime::decode_batch(
+    std::span<const std::size_t> tokens,
+    const SamplingParams& sampling) {
+    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    return model_->decode_batch(tokens, sampling, *planner_, *pool_);
+}
+
+Result<std::vector<std::vector<std::size_t>>> KaiRuntime::generate_batch(
+    std::span<const std::span<const std::size_t>> prompt_sequences,
+    std::size_t max_new_tokens,
+    const SamplingParams& sampling,
+    GenerationStats* out_stats)
+{
+    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    const std::size_t B = prompt_sequences.size();
+    if (B == 0) return std::vector<std::vector<std::size_t>>{};
+    if (B == 1) {
+        auto r = generate(prompt_sequences[0], max_new_tokens, sampling, nullptr, out_stats);
+        if (!r) return std::unexpected(r.error());
+        return std::vector<std::vector<std::size_t>>{std::move(*r)};
+    }
+
+    model_->reset();
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+    auto first = model_->prefill_batch(prompt_sequences, sampling, *planner_, *pool_);
+    auto t1 = clock::now();
+    if (!first) return std::unexpected(first.error());
+
+    std::size_t prompt_tok_sum = 0;
+    for (const auto& s : prompt_sequences) prompt_tok_sum += s.size();
+
+    std::vector<std::vector<std::size_t>> outputs(B);
+    std::vector<std::size_t> cur_tokens(B);
+    std::vector<bool> done(B, false);
+    std::size_t gen_tok_sum = 0;
+
+    if (max_new_tokens > 0) {
+        for (std::size_t b = 0; b < B; ++b) {
+            cur_tokens[b] = (*first)[b];
+            outputs[b].push_back(cur_tokens[b]);
+            ++gen_tok_sum;
+            if (model_->is_eos(cur_tokens[b])) done[b] = true;
+        }
+    }
+
+    auto d0 = clock::now();
+    for (std::size_t step = 1; step < max_new_tokens; ++step) {
+        bool all_done = true;
+        for (std::size_t b = 0; b < B; ++b) if (!done[b]) all_done = false;
+        if (all_done) break;
+
+        auto nxt = model_->decode_batch(cur_tokens, sampling, *planner_, *pool_);
+        if (!nxt) return std::unexpected(nxt.error());
+        for (std::size_t b = 0; b < B; ++b) {
+            if (done[b]) continue;
+            cur_tokens[b] = (*nxt)[b];
+            outputs[b].push_back(cur_tokens[b]);
+            ++gen_tok_sum;
+            if (model_->is_eos(cur_tokens[b])) done[b] = true;
+        }
+    }
+    auto d1 = clock::now();
+
+    if (out_stats) {
+        *out_stats = GenerationStats{};
+        out_stats->prompt_tokens    = prompt_tok_sum;
+        out_stats->generated_tokens = gen_tok_sum;
+        out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+    }
+    return outputs;
 }
 
 Result<std::vector<std::size_t>> KaiRuntime::generate(
@@ -406,50 +505,70 @@ void KaiRuntime::reset() noexcept {
 struct kai_runtime_handle {
     std::unique_ptr<kai::KaiRuntime> rt;
     std::string last_error;
+    kai::GenerationStats last_stats{};
+};
+
+struct kai_image_handle {
+    std::unique_ptr<kai::QwenImagePipeline> pipe;
+    std::string last_error;
 };
 
 extern "C" {
 
-kai_runtime_t* kai_create(const char* hw_profile_json_path, size_t max_seq_len) {
+KAI_API kai_runtime_t* kai_create(const char* hw_profile_json_path, size_t max_seq_len) {
+    return kai_create_ex(hw_profile_json_path, max_seq_len, 0, nullptr, -1);
+}
+
+KAI_API kai_runtime_t* kai_create_ex(const char* hw_profile_json_path, size_t max_seq_len,
+                                     size_t max_batch_size, const char* target_dtype, int pack_b) {
     auto* h = new kai_runtime_handle();
     kai::RuntimeOptions opts;
     if (hw_profile_json_path && hw_profile_json_path[0] != '\0') {
         opts.hw_profile_path = hw_profile_json_path;
     }
     opts.max_seq_len = max_seq_len > 0 ? max_seq_len : 2048;
+    if (max_batch_size > 0) opts.max_batch_size = max_batch_size;
+    if (target_dtype && target_dtype[0] != '\0') {
+        opts.runtime_quant = kai::parse_weight_format(target_dtype);
+    }
+    if (pack_b >= 0) opts.pack_b = (pack_b != 0);
     h->rt = std::make_unique<kai::KaiRuntime>(opts);
     return h;
 }
 
-void kai_destroy(kai_runtime_t* h) {
+KAI_API void kai_destroy(kai_runtime_t* h) {
     delete h;
 }
 
-int kai_load_model(kai_runtime_t* h, const char* model_dir) {
+KAI_API int kai_load_model(kai_runtime_t* h, const char* model_dir) {
     if (!h || !model_dir) return -1;
     auto st = h->rt->load_model(model_dir);
     if (!st) { h->last_error = st.error().message; return -1; }
     return 0;
 }
 
-int kai_load_draft_model(kai_runtime_t* h, const char* draft_model_path) {
+KAI_API int kai_load_draft_model(kai_runtime_t* h, const char* draft_model_path) {
     if (!h || !draft_model_path) return -1;
     auto st = h->rt->load_draft_model(draft_model_path);
     if (!st) { h->last_error = st.error().message; return -1; }
     return 0;
 }
 
-int64_t kai_prefill(kai_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
+KAI_API int64_t kai_prefill(kai_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
     if (!h || !tokens || num_tokens == 0) return -1;
     std::vector<std::size_t> toks(tokens, tokens + num_tokens);
     kai::SamplingParams sp;
     sp.temperature = temperature;
+    auto t0 = std::chrono::steady_clock::now();
     auto res = h->rt->prefill(toks, sp);
+    auto t1 = std::chrono::steady_clock::now();
     if (!res) { h->last_error = res.error().message; return -1; }
+    h->last_stats.prompt_tokens = num_tokens;
+    h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return static_cast<int64_t>(*res);
 }
 
-int64_t kai_decode_next(kai_runtime_t* h, uint64_t token_id, float temperature) {
+KAI_API int64_t kai_decode_next(kai_runtime_t* h, uint64_t token_id, float temperature) {
     if (!h) return -1;
     kai::SamplingParams sp;
     sp.temperature = temperature;
@@ -458,17 +577,202 @@ int64_t kai_decode_next(kai_runtime_t* h, uint64_t token_id, float temperature) 
     return static_cast<int64_t>(*res);
 }
 
-void kai_reset(kai_runtime_t* h) {
-    if (h) h->rt->reset();
+KAI_API int kai_prefill_batch(kai_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
+                              size_t batch_size, float temperature, int64_t* out_next_tokens) {
+    if (!h || !flat_tokens || !seq_lens || !out_next_tokens || batch_size == 0) return -1;
+    std::vector<std::vector<std::size_t>> seqs(batch_size);
+    std::vector<std::span<const std::size_t>> spans;
+    spans.reserve(batch_size);
+    std::size_t off = 0;
+    for (size_t b = 0; b < batch_size; ++b) {
+        seqs[b].assign(flat_tokens + off, flat_tokens + off + seq_lens[b]);
+        spans.push_back(seqs[b]);
+        off += seq_lens[b];
+    }
+    kai::SamplingParams sp;
+    sp.temperature = temperature;
+    auto t0 = std::chrono::steady_clock::now();
+    auto res = h->rt->prefill_batch(spans, sp);
+    auto t1 = std::chrono::steady_clock::now();
+    if (!res) { h->last_error = res.error().message; return -1; }
+    for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
+    h->last_stats.prompt_tokens = off;
+    h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return 0;
 }
 
-int kai_is_eos(kai_runtime_t* h, uint64_t token_id) {
+KAI_API int kai_decode_batch(kai_runtime_t* h, const uint64_t* tokens, size_t batch_size,
+                             float temperature, int64_t* out_next_tokens) {
+    if (!h || !tokens || !out_next_tokens || batch_size == 0) return -1;
+    std::vector<std::size_t> toks(batch_size);
+    for (size_t b = 0; b < batch_size; ++b) toks[b] = static_cast<std::size_t>(tokens[b]);
+    kai::SamplingParams sp;
+    sp.temperature = temperature;
+    auto res = h->rt->decode_batch(toks, sp);
+    if (!res) { h->last_error = res.error().message; return -1; }
+    for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
+    return 0;
+}
+
+KAI_API int kai_generate_batch(kai_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
+                               size_t batch_size, size_t max_new_tokens, float temperature,
+                               uint64_t* out_tokens, size_t* out_lens) {
+    if (!h || !flat_prompts || !prompt_lens || !out_tokens || !out_lens || batch_size == 0) return -1;
+    std::vector<std::vector<std::size_t>> seqs(batch_size);
+    std::vector<std::span<const std::size_t>> spans;
+    spans.reserve(batch_size);
+    std::size_t off = 0;
+    for (size_t b = 0; b < batch_size; ++b) {
+        seqs[b].assign(flat_prompts + off, flat_prompts + off + prompt_lens[b]);
+        spans.push_back(seqs[b]);
+        off += prompt_lens[b];
+    }
+    kai::SamplingParams sp;
+    sp.temperature = temperature;
+    kai::GenerationStats st{};
+    auto res = h->rt->generate_batch(spans, max_new_tokens, sp, &st);
+    if (!res) { h->last_error = res.error().message; return -1; }
+    h->last_stats = st;
+    for (size_t b = 0; b < batch_size; ++b) {
+        const auto& o = (*res)[b];
+        out_lens[b] = o.size();
+        for (size_t i = 0; i < o.size(); ++i) {
+            out_tokens[b * max_new_tokens + i] = static_cast<uint64_t>(o[i]);
+        }
+    }
+    return 0;
+}
+
+KAI_API void kai_reset(kai_runtime_t* h) {
+    if (h) {
+        h->rt->reset();
+        h->last_stats = kai::GenerationStats{};
+    }
+}
+
+KAI_API int kai_is_eos(kai_runtime_t* h, uint64_t token_id) {
     if (!h || !h->rt->model()) return 0;
     return h->rt->model()->is_eos(static_cast<std::size_t>(token_id)) ? 1 : 0;
 }
 
-const char* kai_last_error(kai_runtime_t* h) {
+KAI_API int kai_get_stats(kai_runtime_t* h, kai_stats_t* out_stats) {
+    if (!h || !out_stats) return -1;
+    out_stats->prompt_tokens    = h->last_stats.prompt_tokens;
+    out_stats->generated_tokens = h->last_stats.generated_tokens;
+    out_stats->prefill_ms       = h->last_stats.prefill_ms;
+    out_stats->decode_ms        = h->last_stats.decode_ms;
+    out_stats->prefill_tok_s    = h->last_stats.prefill_tok_per_sec();
+    out_stats->decode_tok_s     = h->last_stats.decode_tok_per_sec();
+    return 0;
+}
+
+KAI_API int kai_get_compiled_config(char* out_buf, size_t buf_size) {
+    std::string j = kai::cfg::compiled_config_json();
+    if (!out_buf || buf_size == 0) return static_cast<int>(j.size());
+    std::size_t n = std::min(j.size(), buf_size - 1);
+    std::memcpy(out_buf, j.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int>(n);
+}
+
+KAI_API const char* kai_last_error(kai_runtime_t* h) {
     return h ? h->last_error.c_str() : "null handle";
+}
+
+KAI_API kai_image_t* kai_image_create(const char* hw_profile_json_path,
+                                      const char* dit_path, const char* dit_config,
+                                      const char* vae_dir, const char* text_encoder_dir,
+                                      const char* target_dtype, int pack_b) {
+    auto* h = new kai_image_handle();
+    kai::RuntimeOptions opts;
+    if (hw_profile_json_path && hw_profile_json_path[0] != '\0') opts.hw_profile_path = hw_profile_json_path;
+    if (target_dtype && target_dtype[0] != '\0') opts.runtime_quant = kai::parse_weight_format(target_dtype);
+    if (pack_b >= 0) opts.pack_b = (pack_b != 0);
+    h->pipe = std::make_unique<kai::QwenImagePipeline>(opts);
+
+    if (!dit_path || !vae_dir) {
+        h->last_error = "dit_path and vae_dir are required";
+        return h;
+    }
+    if ((!dit_config || dit_config[0] == '\0') && std::filesystem::is_directory(dit_path) &&
+        !std::filesystem::exists(std::filesystem::path(dit_path) / "config.json")) {
+        auto st = h->pipe->load_pipeline(dit_path);
+        if (!st) h->last_error = st.error().message;
+        return h;
+    }
+
+    auto dcfg = (dit_config && dit_config[0] != '\0')
+        ? kai::QwenImageDiTConfig::from_json_file(dit_config)
+        : kai::QwenImageDiTConfig::from_json_file(std::filesystem::path(dit_path) / "config.json");
+    if (!dcfg) { h->last_error = dcfg.error().message; return h; }
+
+    kai::VaeConfig vcfg{};
+    std::filesystem::path vae_cfg_p = std::filesystem::path(vae_dir) / "config.json";
+    if (std::filesystem::exists(vae_cfg_p)) {
+        std::ifstream vf(vae_cfg_p);
+        std::ostringstream vss;
+        vss << vf.rdbuf();
+        if (auto vp = kai::json::parse(vss.str()); vp && vp->is_object()) {
+            if (auto* v = vp->get("in_channels"))    vcfg.in_channels    = v->as_size(vcfg.in_channels);
+            if (auto* v = vp->get("out_channels"))   vcfg.out_channels   = v->as_size(vcfg.out_channels);
+            if (auto* v = vp->get("z_dim"))          vcfg.z_dim          = v->as_size(vcfg.z_dim);
+            if (auto* v = vp->get("base_dim"))       vcfg.base_dim       = v->as_size(vcfg.base_dim);
+            if (auto* v = vp->get("num_res_blocks")) vcfg.num_res_blocks = v->as_size(vcfg.num_res_blocks);
+            if (auto* v = vp->get("dim_mult"); v && v->is_array()) {
+                vcfg.dim_mult.clear();
+                for (const auto& e : v->as_array()) vcfg.dim_mult.push_back(e.as_size());
+            }
+        }
+    }
+
+    auto st = h->pipe->load_components(*dcfg, dit_path, vcfg, vae_dir, text_encoder_dir ? text_encoder_dir : "");
+    if (!st) h->last_error = st.error().message;
+    return h;
+}
+
+KAI_API int kai_image_t2i_batch(kai_image_t* img, const float* text_embeds_f32,
+                                size_t text_len, size_t text_dim,
+                                size_t width, size_t height, size_t steps,
+                                size_t batch_size, uint64_t seed, uint8_t* out_rgba_buf) {
+    if (!img || !img->pipe || !text_embeds_f32 || !out_rgba_buf || batch_size == 0) return -1;
+    kai::ImageGenRequest req;
+    req.mode = kai::ImageMode::TextToImage;
+    req.width = width;
+    req.height = height;
+    req.num_inference_steps = steps;
+    req.batch_size = batch_size;
+    req.true_cfg_scale = 1.0f;
+    req.seed = seed;
+    req.prompt_embeds_override.resize(text_len * text_dim);
+    kai::simd::f32_to_bf16_row(text_embeds_f32, req.prompt_embeds_override.data(), text_len * text_dim);
+
+    auto res = img->pipe->generate_batch(req);
+    if (!res) { img->last_error = res.error().message; return -1; }
+
+    auto to_u8 = [](float x) noexcept -> std::uint8_t {
+        int v = static_cast<int>((x * 0.5f + 0.5f) * 255.0f + 0.5f);
+        return static_cast<std::uint8_t>(std::clamp(v, 0, 255));
+    };
+    std::size_t off = 0;
+    for (const auto& buf : *res) {
+        const std::size_t px = buf.width * buf.height;
+        for (std::size_t i = 0; i < px; ++i) {
+            out_rgba_buf[off + i * 4 + 0] = to_u8(buf.data[0 * px + i]);
+            out_rgba_buf[off + i * 4 + 1] = to_u8(buf.channels > 1 ? buf.data[1 * px + i] : buf.data[i]);
+            out_rgba_buf[off + i * 4 + 2] = to_u8(buf.channels > 2 ? buf.data[2 * px + i] : buf.data[i]);
+            out_rgba_buf[off + i * 4 + 3] = buf.channels > 3 ? to_u8(buf.data[3 * px + i]) : 255;
+        }
+        off += px * 4;
+    }
+    return 0;
+}
+
+KAI_API void kai_image_destroy(kai_image_t* img) {
+    delete img;
+}
+
+KAI_API const char* kai_image_last_error(kai_image_t* img) {
+    return img ? img->last_error.c_str() : "null handle";
 }
 
 } // extern "C"

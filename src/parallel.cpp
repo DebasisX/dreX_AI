@@ -24,30 +24,58 @@
 
 namespace kai {
 
-void ThreadPool::pin_current_thread(std::uint32_t os_cpu_id) noexcept {
+void ThreadPool::pin_current_thread(std::uint32_t os_cpu_id, std::uint16_t processor_group) noexcept {
 #if defined(_WIN32)
-    if (os_cpu_id < 64) {
+    GROUP_AFFINITY ga{};
+    ga.Group = processor_group;
+    ga.Mask  = (KAFFINITY{1} << (os_cpu_id % 64u));
+    if (!SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr) && os_cpu_id < 64u) {
         SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR{1} << os_cpu_id));
     }
 #elif defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
+    (void)processor_group;
+    auto bind_set = [](std::size_t sz, const cpu_set_t* set) noexcept {
+#  if defined(__ANDROID__)
+        sched_setaffinity(0, sz, set);
+#  else
+        pthread_setaffinity_np(pthread_self(), sz, set);
+#  endif
+    };
     if (os_cpu_id < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
         CPU_SET(os_cpu_id, &set);
-        pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &set);
+        bind_set(sizeof(cpu_set_t), &set);
+    } else {
+        std::size_t alloc_sz = CPU_ALLOC_SIZE(os_cpu_id + 1);
+        cpu_set_t* set = CPU_ALLOC(os_cpu_id + 1);
+        if (set) {
+            CPU_ZERO_S(alloc_sz, set);
+            CPU_SET_S(os_cpu_id, alloc_sz, set);
+            bind_set(alloc_sz, set);
+            CPU_FREE(set);
+        }
     }
 #else
     (void)os_cpu_id;
+    (void)processor_group;
 #endif
 }
 
-ThreadPool::ThreadPool(const HardwareProfile& hw) {
+ThreadPool::ThreadPool(const HardwareProfile& hw)
+    : no_sleep_(hw.no_sleep),
+      numa_aware_(hw.numa_aware),
+      numa_nodes_(std::max<std::size_t>(1, hw.numa_nodes)) {
     workers_.reserve(hw.cores.size());
     for (const auto& c : hw.cores) {
-        workers_.push_back(WorkerMeta{c.os_cpu_id, c.numa_node, c.kind, c.speed_weight});
+        double w = c.speed_weight;
+        if (c.kind == CoreKind::Efficiency && hw.e_to_p_ratio > 0.0) {
+            w = hw.e_to_p_ratio;
+        }
+        workers_.push_back(WorkerMeta{c.os_cpu_id, c.numa_node, c.kind, w, c.processor_group});
     }
     if (workers_.empty()) {
-        workers_.push_back(WorkerMeta{0, 0, CoreKind::Performance, 1.0});
+        workers_.push_back(WorkerMeta{0, 0, CoreKind::Performance, 1.0, 0});
     }
 
     // Sort P-cores first (highest speed_weight first), then by NUMA node & CPU id.
@@ -60,9 +88,17 @@ ThreadPool::ThreadPool(const HardwareProfile& hw) {
         return a.os_cpu_id < b.os_cpu_id;
     });
 
+    if (hw.optimal_gemm_threads > 0 && hw.optimal_gemm_threads < workers_.size()) {
+        workers_.resize(hw.optimal_gemm_threads);
+    } else if constexpr (cfg::kThreads > 0) {
+        if (cfg::kThreads < workers_.size()) {
+            workers_.resize(cfg::kThreads);
+        }
+    }
+
     // Pin caller thread (worker 0) to the fastest physical P-core so Windows never
     // schedules worker 0 onto an SMT hyperthread sibling of workers 1..N-1!
-    pin_current_thread(workers_[0].os_cpu_id);
+    pin_current_thread(workers_[0].os_cpu_id, workers_[0].processor_group);
 
     // Spawn worker threads 1 .. N-1 (worker 0 runs inline on the calling thread)
     threads_.reserve(workers_.size() > 1 ? workers_.size() - 1 : 0);
@@ -111,30 +147,42 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
 }
 
 void ThreadPool::worker_loop(std::size_t worker_id) {
-    pin_current_thread(workers_[worker_id].os_cpu_id);
+    pin_current_thread(workers_[worker_id].os_cpu_id, workers_[worker_id].processor_group);
 
     std::uint64_t seen_gen = 0;
     constexpr int kSpinIterations = 12000;
 
     while (true) {
-        // Fast spin-wait keeps workers hot across layers & consecutive decoded tokens
         bool woke = false;
-        for (int s = 0; s < kSpinIterations; ++s) {
-            if (generation_.load(std::memory_order_acquire) != seen_gen) {
-                woke = true;
-                break;
+        if (no_sleep_) {
+            // Always-Active Zero-Sleep Mode: never park on mutex/CV, keep core warm!
+            while (!stop_.load(std::memory_order_acquire)) {
+                if (generation_.load(std::memory_order_acquire) != seen_gen) {
+                    woke = true;
+                    break;
+                }
+                KAI_CPU_PAUSE();
             }
-            KAI_CPU_PAUSE();
-        }
+            if (stop_.load(std::memory_order_acquire)) return;
+        } else {
+            // Hybrid spin-then-park fallback when KAI_NO_SLEEP=0
+            for (int s = 0; s < kSpinIterations; ++s) {
+                if (generation_.load(std::memory_order_acquire) != seen_gen) {
+                    woke = true;
+                    break;
+                }
+                KAI_CPU_PAUSE();
+            }
 
-        if (!woke) {
-            parked_count_.fetch_add(1, std::memory_order_seq_cst);
-            std::unique_lock<std::mutex> lk(sleep_mtx_);
-            sleep_cv_.wait(lk, [&]() {
-                return generation_.load(std::memory_order_acquire) != seen_gen ||
-                       stop_.load(std::memory_order_acquire);
-            });
-            parked_count_.fetch_sub(1, std::memory_order_relaxed);
+            if (!woke) {
+                parked_count_.fetch_add(1, std::memory_order_seq_cst);
+                std::unique_lock<std::mutex> lk(sleep_mtx_);
+                sleep_cv_.wait(lk, [&]() {
+                    return generation_.load(std::memory_order_acquire) != seen_gen ||
+                           stop_.load(std::memory_order_acquire);
+                });
+                parked_count_.fetch_sub(1, std::memory_order_relaxed);
+            }
         }
 
         if (stop_.load(std::memory_order_acquire)) return;

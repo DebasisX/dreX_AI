@@ -108,6 +108,7 @@ public:
     bool has_u64(const std::string& key) const noexcept { return kv_u64_.contains(key); }
     bool has_f32(const std::string& key) const noexcept { return kv_f32_.contains(key); }
     bool has_str(const std::string& key) const noexcept { return kv_str_.contains(key); }
+    bool has_str_array(const std::string& key) const noexcept { return kv_str_arr_.contains(key); }
 
     std::size_t get_u64(const std::string& key, std::size_t def = 0) const noexcept {
         auto it = kv_u64_.find(key);
@@ -122,6 +123,12 @@ public:
     std::string get_str(const std::string& key, const std::string& def = "") const {
         auto it = kv_str_.find(key);
         return it == kv_str_.end() ? def : it->second;
+    }
+
+    const std::vector<std::string>& get_str_array(const std::string& key) const noexcept {
+        static const std::vector<std::string> empty;
+        auto it = kv_str_arr_.find(key);
+        return it == kv_str_arr_.end() ? empty : it->second;
     }
 
     const std::unordered_map<std::string, GgufTensorView>& tensors() const noexcept { return tensors_; }
@@ -204,6 +211,31 @@ private:
             if (!c.read_str(key) || !c.read(vtype)) {
                 return fail(ErrorCode::ParseError, "Malformed GGUF KV entry");
             }
+            if (vtype == 9 && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges")) {
+                std::uint32_t etype = 0;
+                std::uint64_t count = 0;
+                if (!c.read(etype) || !c.read(count)) {
+                    return fail(ErrorCode::ParseError, "Malformed GGUF array header for: " + key);
+                }
+                if (etype == 8) {
+                    auto& vec = kv_str_arr_[key];
+                    vec.reserve(static_cast<std::size_t>(count));
+                    for (std::uint64_t j = 0; j < count; ++j) {
+                        std::string item;
+                        if (!c.read_str(item)) {
+                            return fail(ErrorCode::ParseError, "Malformed GGUF string array item for: " + key);
+                        }
+                        vec.push_back(std::move(item));
+                    }
+                } else {
+                    for (std::uint64_t j = 0; j < count; ++j) {
+                        if (!skip_gguf_value(c, etype)) {
+                            return fail(ErrorCode::ParseError, "Malformed GGUF array item for: " + key);
+                        }
+                    }
+                }
+                continue;
+            }
             std::string sv;
             std::uint64_t uv = 0;
             float fv = 0.0f;
@@ -280,9 +312,10 @@ private:
 
     MmapFile file_;
     std::unordered_map<std::string, GgufTensorView> tensors_;
-    std::unordered_map<std::string, std::uint64_t>  kv_u64_;
-    std::unordered_map<std::string, float>          kv_f32_;
-    std::unordered_map<std::string, std::string>    kv_str_;
+    std::unordered_map<std::string, std::uint64_t>             kv_u64_;
+    std::unordered_map<std::string, float>                     kv_f32_;
+    std::unordered_map<std::string, std::string>               kv_str_;
+    std::unordered_map<std::string, std::vector<std::string>>  kv_str_arr_;
 };
 
 } // namespace kai

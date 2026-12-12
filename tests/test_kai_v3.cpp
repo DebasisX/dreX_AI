@@ -8,6 +8,7 @@
 #include "kai/loader/safetensors.hpp"
 #include "kai/models/qwen2.hpp"
 #include "kai/models/qwen_image.hpp"
+#include "kai/runtime/c_api.h"
 #include "kai/runtime/runtime.hpp"
 
 #include <atomic>
@@ -72,6 +73,8 @@ std::vector<std::uint8_t> to_bf16_bytes(const std::vector<float>& vals) {
 } // namespace
 
 int main() {
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
     std::mt19937 rng(12345);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
 
@@ -1345,6 +1348,568 @@ int main() {
         std::filesystem::remove_all(tmp_dir);
     }
 
-    std::cout << "\nALL 15 KAI v3 TESTS PASSED!\n";
+    // ------------------------------------------------------------------
+    // 16. Pack-B (BF16_PACKED / F32_PACKED) & Universal FP32 -> BF16 / Q8_0 / Q4_0
+    // ------------------------------------------------------------------
+    {
+        const std::size_t M = 6, N = 76, K = 64; // non-multiple N=76 tests packed tail panel
+        aligned_vector<bf16> A(M * K);
+        std::vector<float> W_f32(N * K);
+        for (auto& x : A) x = bf16::from_float(dist(rng) * 0.4f);
+        for (auto& x : W_f32) x = dist(rng) * 0.4f;
+
+        QuantLinearWeight raw_f32 = QuantLinearWeight::from_f32(W_f32.data(), N, K);
+        std::vector<aligned_vector<std::uint8_t>> arena;
+
+        QuantLinearWeight w_bf16_p4 = convert_and_pack_weight(raw_f32, WeightFormat::BF16, true, arena, &pool, 4);
+        QuantLinearWeight w_bf16_p8 = convert_and_pack_weight(raw_f32, WeightFormat::BF16, true, arena, &pool, 8);
+        QuantLinearWeight w_f32_p8  = convert_and_pack_weight(raw_f32, WeightFormat::F32,  true, arena, &pool, 8);
+        QuantLinearWeight w_q8      = convert_and_pack_weight(raw_f32, WeightFormat::GGUF_Q8_0, false, arena, &pool);
+        QuantLinearWeight w_q4      = convert_and_pack_weight(raw_f32, WeightFormat::GGUF_Q4_0, false, arena, &pool);
+
+        CHECK(w_bf16_p4.format == WeightFormat::BF16_PACKED && w_bf16_p8.format == WeightFormat::BF16_PACKED, "Pack-B BF16 format mismatch");
+        CHECK(w_f32_p8.format == WeightFormat::F32_PACKED, "Pack-B F32 format mismatch");
+        CHECK(w_q8.format == WeightFormat::GGUF_Q8_0 && w_q4.format == WeightFormat::GGUF_Q4_0, "FP32->Q8_0/Q4_0 mismatch");
+
+        aligned_vector<float> C_f32p(M * N), C_b16p4(M * N), C_q8(M * N), C_q4(M * N);
+        aligned_vector<bf16>  C_b16p8(M * N);
+        ops::linear_quant_f32_out(mdspan2d<float>(C_f32p.data(), M, N),  mdspan2d<const bf16>(A.data(), M, K), w_f32_p8,  nullptr, planner, pool);
+        ops::linear_quant_f32_out(mdspan2d<float>(C_b16p4.data(), M, N), mdspan2d<const bf16>(A.data(), M, K), w_bf16_p4, nullptr, planner, pool);
+        ops::linear_quant_bf16_out(mdspan2d<bf16>(C_b16p8.data(), M, N),  mdspan2d<const bf16>(A.data(), M, K), w_bf16_p8, nullptr, planner, pool);
+        ops::linear_quant_f32_out(mdspan2d<float>(C_q8.data(), M, N),    mdspan2d<const bf16>(A.data(), M, K), w_q8,      nullptr, planner, pool);
+        ops::linear_quant_f32_out(mdspan2d<float>(C_q4.data(), M, N),    mdspan2d<const bf16>(A.data(), M, K), w_q4,      nullptr, planner, pool);
+
+        double err_f32 = 0.0, err_b16 = 0.0, err_b16_p8 = 0.0, err_q8 = 0.0, err_q4 = 0.0;
+        for (std::size_t m = 0; m < M; ++m) {
+            for (std::size_t n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (std::size_t k = 0; k < K; ++k) ref += A[m * K + k].to_float() * static_cast<double>(W_f32[n * K + k]);
+                err_f32    = std::max(err_f32,    std::abs(ref - C_f32p[m * N + n]));
+                err_b16    = std::max(err_b16,    std::abs(ref - C_b16p4[m * N + n]));
+                err_b16_p8 = std::max(err_b16_p8, std::abs(ref - C_b16p8[m * N + n].to_float()));
+                err_q8     = std::max(err_q8,     std::abs(ref - C_q8[m * N + n]));
+                err_q4     = std::max(err_q4,     std::abs(ref - C_q4[m * N + n]));
+            }
+        }
+        CHECK(err_f32 < 1e-4, "F32_PACKED accuracy error");
+        CHECK(err_b16 < 0.05 && err_b16_p8 < 0.08, "BF16_PACKED accuracy error");
+        CHECK(err_q8 < 0.08 && err_q4 < 0.65, "FP32->Q8_0/Q4_0 conversion error");
+        std::cout << "[PASS] 16. Pack-B (BF16/F32 NR=4,8) & FP32->BF16/Q8_0/Q4_0 (err_f32=" << err_f32 << ", err_q8=" << err_q8 << ")\n";
+    }
+
+    // ------------------------------------------------------------------
+    // 17. Zero-Idle Always-Active P:E Work-Stealing ThreadPool Stress Test
+    // ------------------------------------------------------------------
+    {
+        HardwareProfile steal_hw = hw;
+        steal_hw.no_sleep = true;
+        if (steal_hw.cores.size() >= 2) {
+            steal_hw.cores[1].kind = CoreKind::Efficiency;
+            steal_hw.cores[1].speed_weight = 0.4;
+        }
+        ThreadPool active_pool(steal_hw);
+        CHECK(active_pool.no_sleep(), "no_sleep mode should stay active");
+
+        constexpr std::size_t kItems = 256;
+        std::vector<std::atomic<int>> counts(kItems);
+        for (auto& c : counts) c.store(0, std::memory_order_relaxed);
+        std::atomic<std::size_t> max_wid{0};
+
+        active_pool.parallel_for_static(kItems, 4, active_pool.num_workers(),
+            [&](std::size_t b, std::size_t e, std::size_t wid) {
+                std::size_t prev = max_wid.load(std::memory_order_relaxed);
+                while (wid > prev && !max_wid.compare_exchange_weak(prev, wid)) {}
+                // Heavy intentional skew on first half to trigger work-stealing from peers
+                if (b < kItems / 4) {
+                    volatile double acc = 0.0;
+                    for (int s = 0; s < 500; ++s) acc += s * 0.001;
+                }
+                for (std::size_t i = b; i < e; ++i) counts[i].fetch_add(1, std::memory_order_relaxed);
+            });
+
+        for (std::size_t i = 0; i < kItems; ++i) {
+            CHECK(counts[i].load() == 1, "Work-stealing skipped or duplicated index " + std::to_string(i));
+        }
+        std::cout << "[PASS] 17. Zero-Idle Always-Active P:E Work-Stealing ThreadPool (256/256 exact)\n";
+    }
+
+    // ------------------------------------------------------------------
+    // 18 & 20. Full Batched (B=3) Inference + Pack-B/FP32 Conversion + C API
+    // ------------------------------------------------------------------
+    {
+        auto tmp_dir = std::filesystem::temp_directory_path() / "kai_v3_test_batch";
+        std::filesystem::create_directories(tmp_dir);
+
+        // Save mini Qwen3.5 Hybrid model in FP32 to verify FP32->BF16 + Pack-B + B=3 batching together!
+        ModelConfig cfg;
+        cfg.model_type              = "qwen3_5_text";
+        cfg.vocab_size              = 64;
+        cfg.hidden_size             = 32;
+        cfg.intermediate_size       = 64;
+        cfg.num_hidden_layers       = 2;
+        cfg.num_attention_heads     = 2;
+        cfg.num_key_value_heads     = 1;
+        cfg.head_dim                = 16;
+        cfg.max_position_embeddings = 128;
+        cfg.eos_token_ids           = {999999}; // disable early EOS so exact step length matches
+        cfg.rms_norm_zero_centered  = true;
+        cfg.full_attention_interval = 2; // layer 0 = DeltaNet, layer 1 = Full GQA!
+        cfg.linear_num_key_heads    = 2;
+        cfg.linear_num_value_heads  = 2;
+        cfg.linear_key_head_dim     = 16;
+        cfg.linear_value_head_dim   = 16;
+        cfg.linear_conv_kernel_dim  = 3;
+
+        {
+            std::ofstream cf(tmp_dir / "config.json");
+            cf << "{\n"
+               << "  \"model_type\": \"qwen3_5_text\",\n"
+               << "  \"vocab_size\": 64,\n  \"hidden_size\": 32,\n  \"intermediate_size\": 64,\n"
+               << "  \"num_hidden_layers\": 2,\n  \"num_attention_heads\": 2,\n  \"num_key_value_heads\": 1,\n"
+               << "  \"head_dim\": 16,\n  \"max_position_embeddings\": 128,\n"
+               << "  \"full_attention_interval\": 2,\n"
+               << "  \"linear_num_key_heads\": 2,\n  \"linear_num_value_heads\": 2,\n"
+               << "  \"linear_key_head_dim\": 16,\n  \"linear_value_head_dim\": 16,\n"
+               << "  \"linear_conv_kernel_dim\": 3\n"
+               << "}\n";
+        }
+
+        auto rand_f32 = [&](std::size_t n, float sc = 0.08f) {
+            std::vector<float> v(n);
+            for (auto& x : v) x = dist(rng) * sc;
+            std::vector<std::uint8_t> out(n * 4);
+            std::memcpy(out.data(), v.data(), n * 4);
+            return out;
+        };
+        auto ones_f32 = [&](std::size_t n) {
+            std::vector<float> v(n, 1.0f);
+            std::vector<std::uint8_t> out(n * 4);
+            std::memcpy(out.data(), v.data(), n * 4);
+            return out;
+        };
+
+        std::vector<std::tuple<std::string, std::string, std::vector<std::size_t>, std::vector<std::uint8_t>>> tensors;
+        tensors.emplace_back("model.embed_tokens.weight", "F32", std::vector<std::size_t>{64, 32}, rand_f32(64 * 32));
+        tensors.emplace_back("model.norm.weight", "F32", std::vector<std::size_t>{32}, ones_f32(32));
+        for (int l = 0; l < 2; ++l) {
+            std::string lp = "model.layers." + std::to_string(l) + ".";
+            tensors.emplace_back(lp + "input_layernorm.weight", "F32", std::vector<std::size_t>{32}, ones_f32(32));
+            tensors.emplace_back(lp + "post_attention_layernorm.weight", "F32", std::vector<std::size_t>{32}, ones_f32(32));
+            tensors.emplace_back(lp + "mlp.gate_proj.weight", "F32", std::vector<std::size_t>{64, 32}, rand_f32(64 * 32));
+            tensors.emplace_back(lp + "mlp.up_proj.weight",   "F32", std::vector<std::size_t>{64, 32}, rand_f32(64 * 32));
+            tensors.emplace_back(lp + "mlp.down_proj.weight", "F32", std::vector<std::size_t>{32, 64}, rand_f32(32 * 64));
+            if (l == 0) {
+                tensors.emplace_back(lp + "linear_attn.in_proj_qkv.weight", "F32", std::vector<std::size_t>{96, 32}, rand_f32(96 * 32));
+                tensors.emplace_back(lp + "linear_attn.in_proj_z.weight",   "F32", std::vector<std::size_t>{32, 32}, rand_f32(32 * 32));
+                tensors.emplace_back(lp + "linear_attn.in_proj_a.weight",   "F32", std::vector<std::size_t>{2, 32},  rand_f32(2 * 32));
+                tensors.emplace_back(lp + "linear_attn.in_proj_b.weight",   "F32", std::vector<std::size_t>{2, 32},  rand_f32(2 * 32));
+                tensors.emplace_back(lp + "linear_attn.conv1d.weight",      "F32", std::vector<std::size_t>{96, 1, 3}, rand_f32(96 * 3));
+                tensors.emplace_back(lp + "linear_attn.A_log",              "F32", std::vector<std::size_t>{2}, ones_f32(2));
+                tensors.emplace_back(lp + "linear_attn.dt_bias",            "F32", std::vector<std::size_t>{2}, rand_f32(2, 0.01f));
+                tensors.emplace_back(lp + "linear_attn.norm.weight",        "F32", std::vector<std::size_t>{16}, ones_f32(16));
+                tensors.emplace_back(lp + "linear_attn.out_proj.weight",    "F32", std::vector<std::size_t>{32, 32}, rand_f32(32 * 32));
+            } else {
+                tensors.emplace_back(lp + "self_attn.q_proj.weight", "F32", std::vector<std::size_t>{32, 32}, rand_f32(32 * 32));
+                tensors.emplace_back(lp + "self_attn.k_proj.weight", "F32", std::vector<std::size_t>{16, 32}, rand_f32(16 * 32));
+                tensors.emplace_back(lp + "self_attn.v_proj.weight", "F32", std::vector<std::size_t>{16, 32}, rand_f32(16 * 32));
+                tensors.emplace_back(lp + "self_attn.o_proj.weight", "F32", std::vector<std::size_t>{32, 32}, rand_f32(32 * 32));
+            }
+        }
+        write_safetensors(tmp_dir / "model.safetensors", tensors);
+
+        // Test 18: Runtime loaded with dtype=BF16 + pack_b=true, B=3 vs independent B=1 runs!
+        {
+            RuntimeOptions bo;
+            bo.max_seq_len    = 64;
+            bo.runtime_quant  = WeightFormat::BF16;
+            bo.max_batch_size = 3;
+            bo.pack_b         = true;
+            KaiRuntime rt(bo);
+            CHECK(rt.load_model(tmp_dir).has_value(), "Failed to load FP32 model with BF16+PackB");
+
+            std::vector<std::size_t> p0 = {1, 5, 9};
+            std::vector<std::size_t> p1 = {2, 11, 17, 23};
+            std::vector<std::size_t> p2 = {7, 14};
+
+            auto r0 = rt.generate(p0, 5, SamplingParams{});
+            auto r1 = rt.generate(p1, 5, SamplingParams{});
+            auto r2 = rt.generate(p2, 5, SamplingParams{});
+            CHECK(r0 && r1 && r2, "B=1 baseline generate failed");
+
+            std::vector<std::span<const std::size_t>> batch_prompts = {p0, p1, p2};
+            auto br = rt.generate_batch(batch_prompts, 5, SamplingParams{});
+            CHECK(br.has_value() && br->size() == 3, "B=3 generate_batch failed");
+            CHECK((*br)[0] == *r0 && (*br)[1] == *r1 && (*br)[2] == *r2,
+                  "Batched (B=3) Hybrid DeltaNet+GQA+PackB tokens diverged from B=1 baselines!");
+            std::cout << "[PASS] 18. Full Batching (B=3) Bit-Exact Match vs B=1 (FP32->BF16 + Pack-B + Hybrid DeltaNet)\n";
+        }
+
+        // Test 20: Expanded C ABI (`kai_create_ex`, `kai_generate_batch`, `kai_get_stats`, `kai_get_compiled_config`)
+        {
+            char cfg_json[1024]{};
+            int jlen = kai_get_compiled_config(cfg_json, sizeof(cfg_json));
+            CHECK(jlen > 10 && std::string(cfg_json).find("compiled_profile") != std::string::npos,
+                  "kai_get_compiled_config returned invalid JSON");
+
+            kai_runtime_t* ch = kai_create_ex("", 64, 2, "q8_0", 0);
+            CHECK(ch != nullptr, "kai_create_ex returned null");
+            CHECK(kai_load_model(ch, tmp_dir.string().c_str()) == 0, kai_last_error(ch));
+
+            uint64_t flat[5] = {1, 5, 9, 2, 11};
+            size_t   lens[2] = {3, 2};
+            uint64_t out_toks[8]{};
+            size_t   out_lens[2]{};
+            CHECK(kai_generate_batch(ch, flat, lens, 2, 4, 0.0f, out_toks, out_lens) == 0, kai_last_error(ch));
+            CHECK(out_lens[0] == 4 && out_lens[1] == 4, "kai_generate_batch output length mismatch");
+
+            kai_stats_t cst{};
+            CHECK(kai_get_stats(ch, &cst) == 0 && cst.prompt_tokens == 5 && cst.generated_tokens == 8,
+                  "kai_get_stats mismatch");
+            kai_destroy(ch);
+            std::cout << "[PASS] 20. Expanded C ABI Shared-Lib Interface (kai_create_ex / generate_batch / compiled_config)\n";
+        }
+
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    // ------------------------------------------------------------------
+    // 19. Batched (B=2) Qwen-Image-2.1 T2I Pipeline Verification
+    // ------------------------------------------------------------------
+    {
+        auto tmp_dir = std::filesystem::temp_directory_path() / "kai_v3_test_image_batch";
+        std::filesystem::create_directories(tmp_dir / "transformer");
+        std::filesystem::create_directories(tmp_dir / "vae");
+
+        auto rand_vec = [&](std::size_t n, float scale = 0.04f) {
+            std::vector<float> v(n);
+            for (auto& x : v) x = dist(rng) * scale;
+            return v;
+        };
+
+        {
+            std::ofstream cf(tmp_dir / "transformer" / "config.json");
+            cf << "{\n"
+               << "  \"_class_name\": \"QwenImage21Transformer2DModel\",\n"
+               << "  \"patch_size\": 1,\n  \"in_channels\": 16,\n  \"out_channels\": 16,\n"
+               << "  \"num_layers\": 1,\n  \"attention_head_dim\": 16,\n  \"num_attention_heads\": 2,\n"
+               << "  \"context_in_dim\": 16,\n  \"mlp_ratio\": 2.0,\n  \"axes_dims_rope\": [4, 6, 6]\n"
+               << "}\n";
+            const std::size_t D = 32, C_IN = 16, CTX = 16, MLP = 64, FREQ = 32;
+            std::vector<std::tuple<std::string, std::string, std::vector<std::size_t>, std::vector<std::uint8_t>>> dt;
+            dt.emplace_back("img_in.weight", "BF16", std::vector<std::size_t>{D, C_IN}, to_bf16_bytes(rand_vec(D * C_IN)));
+            dt.emplace_back("txt_in.weight", "BF16", std::vector<std::size_t>{D, CTX},  to_bf16_bytes(rand_vec(D * CTX)));
+            dt.emplace_back("time_text_embed.timestep_embedder.linear_1.weight", "BF16", std::vector<std::size_t>{D, FREQ}, to_bf16_bytes(rand_vec(D * FREQ)));
+            dt.emplace_back("time_text_embed.timestep_embedder.linear_2.weight", "BF16", std::vector<std::size_t>{D, D},    to_bf16_bytes(rand_vec(D * D)));
+            dt.emplace_back("transformer_blocks.0.img_mod.1.weight",     "BF16", std::vector<std::size_t>{6 * D, D}, to_bf16_bytes(rand_vec(6 * D * D)));
+            dt.emplace_back("transformer_blocks.0.attn.to_q.weight",     "BF16", std::vector<std::size_t>{D, D},     to_bf16_bytes(rand_vec(D * D)));
+            dt.emplace_back("transformer_blocks.0.attn.to_k.weight",     "BF16", std::vector<std::size_t>{D, D},     to_bf16_bytes(rand_vec(D * D)));
+            dt.emplace_back("transformer_blocks.0.attn.to_v.weight",     "BF16", std::vector<std::size_t>{D, D},     to_bf16_bytes(rand_vec(D * D)));
+            dt.emplace_back("transformer_blocks.0.attn.to_out.0.weight", "BF16", std::vector<std::size_t>{D, D},     to_bf16_bytes(rand_vec(D * D)));
+            dt.emplace_back("transformer_blocks.0.img_mlp.gate_layer.weight", "BF16", std::vector<std::size_t>{MLP, D}, to_bf16_bytes(rand_vec(MLP * D)));
+            dt.emplace_back("transformer_blocks.0.img_mlp.proj.weight",       "BF16", std::vector<std::size_t>{MLP, D}, to_bf16_bytes(rand_vec(MLP * D)));
+            dt.emplace_back("transformer_blocks.0.img_mlp.out.weight",        "BF16", std::vector<std::size_t>{D, MLP}, to_bf16_bytes(rand_vec(D * MLP)));
+            dt.emplace_back("norm_out.linear.weight", "BF16", std::vector<std::size_t>{2 * D, D}, to_bf16_bytes(rand_vec(2 * D * D)));
+            dt.emplace_back("proj_out.weight",        "BF16", std::vector<std::size_t>{C_IN, D},  to_bf16_bytes(rand_vec(C_IN * D)));
+            write_safetensors(tmp_dir / "transformer" / "model.safetensors", dt);
+        }
+        {
+            std::ofstream vf(tmp_dir / "vae" / "config.json");
+            vf << "{\n  \"in_channels\": 4, \"out_channels\": 4, \"z_dim\": 4, \"base_dim\": 8, \"dim_mult\": [1, 1], \"num_res_blocks\": 1\n}\n";
+            const std::size_t B = 8, Z = 4;
+            std::vector<std::tuple<std::string, std::string, std::vector<std::size_t>, std::vector<std::uint8_t>>> vt;
+            vt.emplace_back("decoder.conv_in.weight", "BF16", std::vector<std::size_t>{B, Z, 1, 3, 3}, to_bf16_bytes(rand_vec(B * Z * 9)));
+            vt.emplace_back("decoder.up_blocks.0.resnets.0.conv1.weight", "BF16", std::vector<std::size_t>{B, B, 1, 3, 3}, to_bf16_bytes(rand_vec(B * B * 9)));
+            vt.emplace_back("decoder.up_blocks.0.resnets.0.conv2.weight", "BF16", std::vector<std::size_t>{B, B, 1, 3, 3}, to_bf16_bytes(rand_vec(B * B * 9)));
+            vt.emplace_back("decoder.up_blocks.0.upsample.conv.weight",   "BF16", std::vector<std::size_t>{B, B, 3, 3},    to_bf16_bytes(rand_vec(B * B * 9)));
+            vt.emplace_back("decoder.up_blocks.1.resnets.0.conv1.weight", "BF16", std::vector<std::size_t>{B, B, 1, 3, 3}, to_bf16_bytes(rand_vec(B * B * 9)));
+            vt.emplace_back("decoder.up_blocks.1.resnets.0.conv2.weight", "BF16", std::vector<std::size_t>{B, B, 1, 3, 3}, to_bf16_bytes(rand_vec(B * B * 9)));
+            vt.emplace_back("decoder.conv_out.weight", "BF16", std::vector<std::size_t>{4, B, 1, 3, 3}, to_bf16_bytes(rand_vec(4 * B * 9)));
+            write_safetensors(tmp_dir / "vae" / "model.safetensors", vt);
+        }
+
+        {
+            RuntimeOptions io;
+            io.max_seq_len = 64;
+            io.pack_b = true;
+            QwenImagePipeline pipe(io);
+            CHECK(pipe.load_pipeline(tmp_dir).has_value(), "Batched QwenImagePipeline load failed");
+
+            ImageGenRequest req;
+            req.mode = ImageMode::TextToImage;
+            req.width = 16; req.height = 16;
+            req.num_inference_steps = 2;
+            req.true_cfg_scale = 1.0f;
+            req.batch_size = 2;
+            req.seed = 100;
+            req.prompt_embeds_override.assign(3 * 16, bf16::from_float(0.05f));
+
+            auto imgs = pipe.generate_batch(req);
+            CHECK(imgs.has_value() && imgs->size() == 2, "Qwen-Image-2.1 generate_batch B=2 failed");
+            CHECK((*imgs)[0].valid() && (*imgs)[1].valid(), "Batched image buffer invalid");
+            CHECK((*imgs)[0].data != (*imgs)[1].data, "Batched images with distinct seeds should differ");
+        }
+
+        std::filesystem::remove_all(tmp_dir);
+        std::cout << "[PASS] 19. Batched (B=2) Qwen-Image-2.1 T2I Pipeline + Pack-B\n";
+    }
+
+    // ------------------------------------------------------------------
+    // 21. VNNI-2 (BF16_VNNI2) & VNNI-4 (Q8_VNNI4) Kernels + E2E Runtime
+    // ------------------------------------------------------------------
+    {
+        for (std::size_t K_dim : {std::size_t{63}, std::size_t{128}}) {
+            const std::size_t M = 7, N = 77;
+            aligned_vector<bf16> A(M * K_dim);
+            aligned_vector<bf16> W_bf16(N * K_dim);
+            for (auto& x : A)      x = bf16::from_float(dist(rng) * 0.4f);
+            for (auto& x : W_bf16) x = bf16::from_float(dist(rng) * 0.4f);
+
+            QuantLinearWeight raw_b16(mdspan2d<const bf16>(W_bf16.data(), N, K_dim));
+            std::vector<aligned_vector<std::uint8_t>> arena;
+            QuantLinearWeight v2_8  = convert_and_pack_weight(raw_b16, WeightFormat::BF16_VNNI2, true, arena, &pool, 8);
+            QuantLinearWeight v2_16 = convert_and_pack_weight(raw_b16, WeightFormat::BF16_VNNI2, true, arena, &pool, 16);
+            CHECK(v2_8.format == WeightFormat::BF16_VNNI2 && v2_16.format == WeightFormat::BF16_VNNI2, "BF16_VNNI2 format mismatch");
+
+            aligned_vector<float> C8(M * N), C16(M * N), C1_8(N), C1_16(N);
+            ops::linear_quant_f32_out(mdspan2d<float>(C8.data(), M, N),    mdspan2d<const bf16>(A.data(), M, K_dim), v2_8,  nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(C16.data(), M, N),   mdspan2d<const bf16>(A.data(), M, K_dim), v2_16, nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(C1_8.data(), 1, N),  mdspan2d<const bf16>(A.data(), 1, K_dim), v2_8,  nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(C1_16.data(), 1, N), mdspan2d<const bf16>(A.data(), 1, K_dim), v2_16, nullptr, planner, pool);
+
+            double err_v2 = 0.0;
+            for (std::size_t m = 0; m < M; ++m) {
+                for (std::size_t n = 0; n < N; ++n) {
+                    double ref = 0.0;
+                    for (std::size_t k = 0; k < K_dim; ++k) ref += A[m * K_dim + k].to_float() * W_bf16[n * K_dim + k].to_float();
+                    err_v2 = std::max(err_v2, std::abs(ref - C8[m * N + n]));
+                    err_v2 = std::max(err_v2, std::abs(ref - C16[m * N + n]));
+                    if (m == 0) {
+                        err_v2 = std::max(err_v2, std::abs(ref - C1_8[n]));
+                        err_v2 = std::max(err_v2, std::abs(ref - C1_16[n]));
+                    }
+                }
+            }
+            CHECK(err_v2 < 1e-4, "BF16_VNNI2 numerical error too high");
+        }
+
+        // Q8_VNNI4 (NR=8 & NR=16) vs GGUF_Q8_0 & FP64 reference
+        {
+            const std::size_t M = 7, N = 77, K_q = 128;
+            aligned_vector<bf16> A(M * K_q);
+            std::vector<float> W_f32(N * K_q);
+            for (auto& x : A)     x = bf16::from_float(dist(rng) * 0.4f);
+            for (auto& x : W_f32) x = dist(rng) * 0.4f;
+
+            QuantLinearWeight raw_f32 = QuantLinearWeight::from_f32(W_f32.data(), N, K_q);
+            std::vector<aligned_vector<std::uint8_t>> arena;
+            QuantLinearWeight q8_rm = convert_and_pack_weight(raw_f32, WeightFormat::GGUF_Q8_0, false, arena, &pool);
+            QuantLinearWeight v4_8  = convert_and_pack_weight(q8_rm,   WeightFormat::Q8_VNNI4,  true,  arena, &pool, 8);
+            QuantLinearWeight v4_16 = convert_and_pack_weight(raw_f32, WeightFormat::Q8_VNNI4,  true,  arena, &pool, 16);
+            CHECK(v4_8.format == WeightFormat::Q8_VNNI4 && v4_16.format == WeightFormat::Q8_VNNI4, "Q8_VNNI4 format mismatch");
+
+            aligned_vector<float> C_rm(M * N), C_v4_8(M * N), C_v4_16(M * N), C1_16(N);
+            ops::linear_quant_f32_out(mdspan2d<float>(C_rm.data(), M, N),    mdspan2d<const bf16>(A.data(), M, K_q), q8_rm, nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(C_v4_8.data(), M, N),  mdspan2d<const bf16>(A.data(), M, K_q), v4_8,  nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(C_v4_16.data(), M, N), mdspan2d<const bf16>(A.data(), M, K_q), v4_16, nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(C1_16.data(), 1, N),   mdspan2d<const bf16>(A.data(), 1, K_q), v4_16, nullptr, planner, pool);
+
+            double max_diff_q8 = 0.0, max_err_fp64 = 0.0;
+            for (std::size_t m = 0; m < M; ++m) {
+                for (std::size_t n = 0; n < N; ++n) {
+                    max_diff_q8 = std::max(max_diff_q8, std::abs(static_cast<double>(C_rm[m * N + n]) - C_v4_8[m * N + n]));
+                    max_diff_q8 = std::max(max_diff_q8, std::abs(static_cast<double>(C_rm[m * N + n]) - C_v4_16[m * N + n]));
+                    if (m == 0) max_diff_q8 = std::max(max_diff_q8, std::abs(static_cast<double>(C_rm[n]) - C1_16[n]));
+                    double ref = 0.0;
+                    for (std::size_t k = 0; k < K_q; ++k) ref += A[m * K_q + k].to_float() * static_cast<double>(W_f32[n * K_q + k]);
+                    max_err_fp64 = std::max(max_err_fp64, std::abs(ref - C_v4_16[m * N + n]));
+                }
+            }
+            CHECK(max_diff_q8 < 5e-2 && max_err_fp64 < 0.08, "Q8_VNNI4 numerical discrepancy vs Q8_0 / FP64");
+
+            // E2E Runtime B=1 vs B=3 on FP32 dense model loaded as bf16_vnni2 & q8_vnni4
+            auto tmp_dir = std::filesystem::temp_directory_path() / "kai_v3_test_vnni_pack";
+            std::filesystem::create_directories(tmp_dir);
+            {
+                ModelConfig mc;
+                mc.model_type = "qwen2"; mc.vocab_size = 64; mc.hidden_size = 32;
+                mc.intermediate_size = 64; mc.num_hidden_layers = 2;
+                mc.num_attention_heads = 2; mc.num_key_value_heads = 1; mc.head_dim = 16;
+                mc.max_position_embeddings = 128; mc.eos_token_ids = {999999};
+                {
+                    std::ofstream cf(tmp_dir / "config.json");
+                    cf << "{\"model_type\":\"qwen2\",\"vocab_size\":64,\"hidden_size\":32,"
+                       << "\"intermediate_size\":64,\"num_hidden_layers\":2,\"num_attention_heads\":2,"
+                       << "\"num_key_value_heads\":1,\"head_dim\":16,\"max_position_embeddings\":128}\n";
+                }
+
+                auto rf32 = [&](std::size_t cnt) {
+                    std::vector<float> v(cnt);
+                    for (auto& x : v) x = dist(rng) * 0.04f;
+                    std::vector<std::uint8_t> b(cnt * 4);
+                    std::memcpy(b.data(), v.data(), cnt * 4);
+                    return b;
+                };
+                auto of32 = [&](std::size_t cnt) {
+                    std::vector<float> v(cnt, 1.0f);
+                    std::vector<std::uint8_t> b(cnt * 4);
+                    std::memcpy(b.data(), v.data(), cnt * 4);
+                    return b;
+                };
+                std::vector<std::tuple<std::string, std::string, std::vector<std::size_t>, std::vector<std::uint8_t>>> ts;
+                ts.emplace_back("model.embed_tokens.weight", "F32", std::vector<std::size_t>{64, 32}, rf32(64 * 32));
+                ts.emplace_back("model.norm.weight", "F32", std::vector<std::size_t>{32}, of32(32));
+                for (int l = 0; l < 2; ++l) {
+                    std::string lp = "model.layers." + std::to_string(l) + ".";
+                    ts.emplace_back(lp + "input_layernorm.weight", "F32", std::vector<std::size_t>{32}, of32(32));
+                    ts.emplace_back(lp + "post_attention_layernorm.weight", "F32", std::vector<std::size_t>{32}, of32(32));
+                    ts.emplace_back(lp + "self_attn.q_proj.weight", "F32", std::vector<std::size_t>{32, 32}, rf32(32 * 32));
+                    ts.emplace_back(lp + "self_attn.k_proj.weight", "F32", std::vector<std::size_t>{16, 32}, rf32(16 * 32));
+                    ts.emplace_back(lp + "self_attn.v_proj.weight", "F32", std::vector<std::size_t>{16, 32}, rf32(16 * 32));
+                    ts.emplace_back(lp + "self_attn.o_proj.weight", "F32", std::vector<std::size_t>{32, 32}, rf32(32 * 32));
+                    ts.emplace_back(lp + "mlp.gate_proj.weight", "F32", std::vector<std::size_t>{64, 32}, rf32(64 * 32));
+                    ts.emplace_back(lp + "mlp.up_proj.weight",   "F32", std::vector<std::size_t>{64, 32}, rf32(64 * 32));
+                    ts.emplace_back(lp + "mlp.down_proj.weight", "F32", std::vector<std::size_t>{32, 64}, rf32(32 * 64));
+                }
+                write_safetensors(tmp_dir / "model.safetensors", ts);
+
+                for (WeightFormat wf : {WeightFormat::BF16_VNNI2, WeightFormat::Q8_VNNI4}) {
+                    RuntimeOptions vo;
+                    vo.max_seq_len = 64;
+                    vo.runtime_quant = wf;
+                    vo.max_batch_size = 3;
+                    vo.pack_b = true;
+                    KaiRuntime vrt(vo);
+                    auto lres = vrt.load_model(tmp_dir);
+                    CHECK(lres.has_value(), lres.error().message);
+                    std::vector<std::size_t> p0 = {1, 4, 8}, p1 = {2, 5, 9, 13}, p2 = {3, 7};
+                    auto g0 = vrt.generate(p0, 4, SamplingParams{});
+                    auto g1 = vrt.generate(p1, 4, SamplingParams{});
+                    auto g2 = vrt.generate(p2, 4, SamplingParams{});
+                    std::vector<std::span<const std::size_t>> bp = {p0, p1, p2};
+                    auto gb = vrt.generate_batch(bp, 4, SamplingParams{});
+                    CHECK(g0 && g1 && g2 && gb, "VNNI runtime generation failed");
+                    CHECK((*gb)[0] == *g0 && (*gb)[1] == *g1 && (*gb)[2] == *g2, "VNNI batched B=3 vs B=1 diverged");
+                }
+            }
+            std::filesystem::remove_all(tmp_dir);
+            std::cout << "[PASS] 21. VNNI-2 (BF16_VNNI2) & VNNI-4 (Q8_VNNI4) Kernels + E2E Batching (q8_diff="
+                      << max_diff_q8 << ")\n";
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 22. Multi-Socket NUMA Support (`KAI_NUMA`, Local-First Stealing,
+    //     VirtualAllocExNuma/libnuma Allocator & Sharded Weight/KV Pages)
+    // ------------------------------------------------------------------
+    {
+        // A) Simulated 2-socket HardwareProfile -> NUMA-local-first work-stealing
+        HardwareProfile numa_hw = hw;
+        numa_hw.numa_nodes = 2;
+        numa_hw.numa_aware = true;
+        for (std::size_t i = 0; i < numa_hw.cores.size(); ++i) {
+            numa_hw.cores[i].numa_node = static_cast<std::uint32_t>(i >= numa_hw.cores.size() / 2 ? 1 : 0);
+        }
+        ThreadPool numa_pool(numa_hw);
+        CHECK(numa_pool.numa_aware() && numa_pool.numa_nodes() == 2, "ThreadPool NUMA mode not enabled");
+
+        constexpr std::size_t kItems = 512;
+        std::vector<std::atomic<int>> hits(kItems);
+        for (auto& h : hits) h.store(0, std::memory_order_relaxed);
+        numa_pool.parallel_for_static(kItems, 4, numa_pool.num_workers(),
+            [&](std::size_t b, std::size_t e, std::size_t) {
+                if (b < kItems / 4) {
+                    volatile double s = 0.0;
+                    for (int k = 0; k < 400; ++k) s += k * 0.001;
+                }
+                for (std::size_t i = b; i < e; ++i) hits[i].fetch_add(1, std::memory_order_relaxed);
+            });
+        for (std::size_t i = 0; i < kItems; ++i) {
+            CHECK(hits[i].load() == 1, "NUMA local-first work-stealing missed or duplicated index " + std::to_string(i));
+        }
+
+        // B) Explicit node-bound allocation (VirtualAllocExNuma / numa_alloc_onnode)
+        std::vector<float, AlignedAllocator<float>> node0_vec(2048, 3.25f, AlignedAllocator<float>(0));
+        CHECK((reinterpret_cast<std::uintptr_t>(node0_vec.data()) % 64) == 0, "NUMA node allocation not 64B aligned");
+        CHECK(std::abs(node0_vec[0] - 3.25f) < 1e-6f && std::abs(node0_vec[2047] - 3.25f) < 1e-6f,
+              "NUMA node allocation read/write check failed");
+
+        // C) Sharded weight conversion + NUMA-first-touched KVCache + NumaBuffer deferred commit
+        std::vector<float> wf32(128 * 64, 0.05f);
+        QuantLinearWeight qsrc = QuantLinearWeight::from_f32(wf32.data(), 128, 64);
+        std::vector<numa::NumaBuffer<std::uint8_t>> numa_arena;
+        QuantLinearWeight w_sharded = convert_and_pack_weight(qsrc, WeightFormat::BF16_VNNI2, true, numa_arena, &numa_pool);
+        CHECK(w_sharded.format == WeightFormat::BF16_VNNI2 && !numa_arena.empty() && numa_arena[0].size() >= 4096,
+              "NUMA-sharded NumaBuffer weight packing failed");
+
+        KVCache kv_numa(2, 2, 128, 32, 2, true);
+        kv_numa.numa_first_touch(numa_pool);
+        CHECK(kv_numa.batch_size() == 2 && kv_numa.num_layers() == 2, "NUMA KVCache invalid");
+        kv_numa.k_layer(1, 1).data_handle()[5 * 32] = bf16::from_float(1.5f);
+        CHECK(std::abs(kv_numa.k_layer_const(1, 1).data_handle()[5 * 32].to_float() - 1.5f) < 1e-2f,
+              "Deferred NUMA KVCache read/write failed");
+
+        // D) Roofline Ridge-Point & MachineTier classification across LowEnd / MidRange / HighEndServer
+        HardwareProfile low_hw = hw;
+        low_hw.numa_nodes = 1; low_hw.physical_cores = 2; low_hw.p_core_count = 2; low_hw.e_core_count = 0;
+        low_hw.peak_gflops = 60.0; low_hw.vnni_peak_gflops = 90.0; low_hw.mem_bw_gbps = 20.0; low_hw.local_mem_bw_gbps = 20.0;
+        low_hw.compute_roofline_metrics();
+        CHECK(low_hw.machine_tier == cfg::MachineTier::LowEnd, "Expected LowEnd machine tier");
+        CHECK(low_hw.ridge_batch_bf16 == 3, "Expected LowEnd BF16 ridge batch = 3");
+
+        HardwareProfile srv_hw = hw;
+        srv_hw.numa_nodes = 2; srv_hw.physical_cores = 64; srv_hw.p_core_count = 64; srv_hw.e_core_count = 0;
+        srv_hw.peak_gflops = 8000.0; srv_hw.vnni_peak_gflops = 16000.0; srv_hw.mem_bw_gbps = 400.0; srv_hw.local_mem_bw_gbps = 200.0;
+        srv_hw.compute_roofline_metrics();
+        CHECK(srv_hw.machine_tier == cfg::MachineTier::HighEndServer, "Expected HighEndServer tier");
+        RuntimePlanner srv_plan(srv_hw);
+        CHECK(!srv_plan.is_compute_bound(1, 4096, 4096, false), "M=1 GEMV should be memory-bound");
+        CHECK(srv_plan.is_compute_bound(64, 4096, 4096, false), "M=64 BF16 GEMM should be compute-bound above ridge");
+
+        std::cout << "[PASS] 22. NUMA NumaBuffer Deferred Commit, KV-Head Sharding, Row-mbind & Roofline Ridge Tiers\n";
+    }
+
+    // ------------------------------------------------------------------
+    // 23. ARM64 NEON / DotProd / I8MM / SVE / SVE2 ISA, Packing & Roofline
+    // ------------------------------------------------------------------
+    {
+        CHECK(parse_isa_name("sve2") == IsaLevel::SVE2, "Expected SVE2 parse");
+        CHECK(parse_isa_name("sve") == IsaLevel::SVE, "Expected SVE parse");
+        CHECK(parse_isa_name("neon_i8mm") == IsaLevel::NEON_I8MM, "Expected NEON_I8MM parse");
+        CHECK(parse_isa_name("neon_dotprod") == IsaLevel::NEON_DotProd, "Expected NEON_DotProd parse");
+        CHECK(std::string(isa_name(IsaLevel::SVE2)) == "sve2", "Expected sve2 isa_name");
+        CHECK(IsaLevel::SVE2 < IsaLevel::AVX2_FMA, "ARM ISAs must sort strictly below x86 AVX2_FMA");
+
+        // Verify XOR-0x80 identity used by ARM dotprod/SVE Q8_VNNI4 kernels against (u8 - 128)
+        for (int u = 0; u < 256; ++u) {
+            const int ref = u - 128;
+            const auto xor_s8 = static_cast<std::int8_t>(static_cast<std::uint8_t>(u) ^ 0x80u);
+            CHECK(static_cast<int>(xor_s8) == ref, "Q8_VNNI4 XOR-0x80 signed identity mismatch");
+        }
+
+        // Verify ARM mobile (NEON DotProd) vs ARMv9 SVE2 (256-bit VL) Roofline scaling
+        HardwareProfile mob_arm;
+        mob_arm.has_neon = true;
+        mob_arm.has_neon_dotprod = true;
+        mob_arm.best_isa = IsaLevel::NEON_DotProd;
+        mob_arm.physical_cores = 8; mob_arm.p_core_count = 4; mob_arm.e_core_count = 4;
+        mob_arm.e_to_p_ratio = 0.45;
+        mob_arm.mem_bw_gbps = 51.2;
+        mob_arm.compute_roofline_metrics();
+        CHECK(mob_arm.peak_gflops > 0.0 && mob_arm.vnni_peak_gflops > mob_arm.peak_gflops,
+              "ARM NEON DotProd should boost VNNI/int8 peak over FP");
+
+        HardwareProfile sve2_arm = mob_arm;
+        sve2_arm.has_sve = true; sve2_arm.has_sve2 = true; sve2_arm.has_sve_i8mm = true;
+        sve2_arm.sve_vl_bits = 256;
+        sve2_arm.best_isa = IsaLevel::SVE2;
+        sve2_arm.peak_gflops = 0.0; sve2_arm.vnni_peak_gflops = 0.0;
+        sve2_arm.compute_roofline_metrics();
+        CHECK(sve2_arm.peak_gflops > mob_arm.peak_gflops,
+              "256-bit SVE2 should scale peak GFLOP/s above 128-bit NEON");
+
+        std::cout << "[PASS] 23. ARM64 NEON / DotProd / I8MM / SVE / SVE2 ISA, VNNI XOR-0x80 & Roofline\n";
+    }
+
+    std::cout << "\nALL 23 KAI v3 TESTS PASSED!\n";
     return 0;
 }

@@ -140,9 +140,12 @@ void print_usage() {
         "  --cfg <scale>            True CFG scale (default: 4.0; set 1.0 to disable CFG)\n"
         "  --strength <0..1>        Denoising strength for --mode i2i (default: 0.75)\n"
         "  --seed <uint64>          Random seed (default: 42)\n\n"
-        "LLM / VLM Options:\n"
+        "LLM / VLM & Performance Options:\n"
         "  --model, -m <dir|gguf>   HF model directory OR standalone quantized .gguf file!\n"
-        "  --quant <bf16|q8_0|q4_0> Instant in-RAM quantization for any HF safetensors model\n"
+        "  --dtype <fmt>            Target compute/storage precision (auto, bf16, f32, q8_0, q4_0)\n"
+        "  --quant <bf16|q8_0|q4_0> Alias for --dtype\n"
+        "  --pack-b / --no-pack-b   Enable/disable NR-interleaved Pack-B weights\n"
+        "  --batch <N>              Batch size B >= 1 (LLM & Qwen-Image-2.1, default from profile)\n"
         "  --draft-model <dir|gguf> Optional draft model for Speculative Decoding (e.g. Q4_0 .gguf)\n"
         "  --speculative            Enable Speculative Decoding (uses --draft-model or N-gram lookup)\n"
         "  --draft-k <K>            Draft tokens per speculative step (default: 4)\n"
@@ -176,11 +179,17 @@ int main(int argc, char** argv) {
     float strength      = 0.75f;
     std::uint64_t seed  = 42;
 
-    std::size_t max_new = 64;
-    std::size_t max_seq = 2048;
-    float temperature   = 0.0f;
-    bool speculative    = false;
-    std::size_t draft_k = 4;
+    std::size_t max_new    = 64;
+    std::size_t max_seq    = 2048;
+    std::size_t batch_size = kai::cfg::kDefaultBatchSize;
+    if (const char* eb = std::getenv("KAI_BATCH_SIZE"); eb && eb[0]) {
+        int bval = std::atoi(eb);
+        if (bval > 0) batch_size = static_cast<std::size_t>(bval);
+    }
+    int pack_b_cli         = -1; // -1 = inherit from compiled config / env
+    float temperature      = 0.0f;
+    bool speculative       = false;
+    std::size_t draft_k    = 4;
     std::string quant_str;
 
     for (int i = 1; i < argc; ++i) {
@@ -226,8 +235,14 @@ int main(int argc, char** argv) {
             speculative = true;
         } else if (std::strcmp(a, "--draft-k") == 0 && i + 1 < argc) {
             draft_k = std::stoull(argv[++i]);
-        } else if (std::strcmp(a, "--quant") == 0 && i + 1 < argc) {
+        } else if ((std::strcmp(a, "--quant") == 0 || std::strcmp(a, "--dtype") == 0) && i + 1 < argc) {
             quant_str = argv[++i];
+        } else if (std::strcmp(a, "--pack-b") == 0) {
+            pack_b_cli = 1;
+        } else if (std::strcmp(a, "--no-pack-b") == 0) {
+            pack_b_cli = 0;
+        } else if (std::strcmp(a, "--batch") == 0 && i + 1 < argc) {
+            batch_size = std::max<std::size_t>(1, std::stoull(argv[++i]));
         } else if (std::strcmp(a, "--width") == 0 && i + 1 < argc) {
             width = std::stoull(argv[++i]);
         } else if (std::strcmp(a, "--height") == 0 && i + 1 < argc) {
@@ -267,10 +282,12 @@ int main(int argc, char** argv) {
     kai::RuntimeOptions opts;
     opts.hw_profile_path = profile_path;
     opts.max_seq_len     = max_seq;
-    if (quant_str == "q8_0" || quant_str == "Q8_0" || quant_str == "q8") {
-        opts.runtime_quant = kai::WeightFormat::GGUF_Q8_0;
-    } else if (quant_str == "q4_0" || quant_str == "Q4_0" || quant_str == "q4") {
-        opts.runtime_quant = kai::WeightFormat::GGUF_Q4_0;
+    opts.max_batch_size  = batch_size;
+    if (pack_b_cli >= 0) opts.pack_b = (pack_b_cli != 0);
+    if (!quant_str.empty()) {
+        std::string ql = quant_str;
+        for (char& c : ql) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        opts.runtime_quant = kai::parse_weight_format(ql);
     }
 
     // ========================================================================
@@ -309,6 +326,7 @@ int main(int argc, char** argv) {
         req.width               = width;
         req.height              = height;
         req.num_inference_steps = steps;
+        req.batch_size          = batch_size;
         req.true_cfg_scale      = cfg_scale;
         req.strength            = strength;
         req.seed                = seed;
@@ -373,22 +391,27 @@ int main(int argc, char** argv) {
         };
 
         std::cout << "[KAI v3 Image] Running mode=" << mode << " (" << width << "x" << height
-                  << ", steps=" << steps << ", cfg=" << cfg_scale << ")...\n";
+                  << ", batch=" << batch_size << ", steps=" << steps << ", cfg=" << cfg_scale << ")...\n";
         kai::ImageGenStats stats;
-        auto out_img = pipe.generate(req, &stats);
-        if (!out_img) {
-            std::cerr << "[KAI v3 Image] Generation error: " << out_img.error().message << "\n";
+        auto out_imgs = pipe.generate_batch(req, &stats);
+        if (!out_imgs) {
+            std::cerr << "[KAI v3 Image] Generation error: " << out_imgs.error().message << "\n";
             return 1;
         }
 
-        auto save_st = out_img->save_any(out_image_path, python_exe);
-        if (!save_st) {
-            std::cerr << "[KAI v3 Image] Save error: " << save_st.error().message << "\n";
-            return 1;
+        for (std::size_t b = 0; b < out_imgs->size(); ++b) {
+            fs::path op(out_image_path);
+            std::string save_p = (out_imgs->size() == 1)
+                ? out_image_path
+                : (op.stem().string() + "_" + std::to_string(b) + op.extension().string());
+            auto save_st = (*out_imgs)[b].save_any(save_p, python_exe);
+            if (!save_st) {
+                std::cerr << "[KAI v3 Image] Save error: " << save_st.error().message << "\n";
+                return 1;
+            }
+            std::cout << "[KAI v3 Image] Saved -> " << save_p << "\n";
         }
-
-        std::cout << "[KAI v3 Image] Saved -> " << out_image_path << "\n"
-                  << "  Cond Encode : " << stats.cond_encode_ms << " ms\n"
+        std::cout << "  Cond Encode : " << stats.cond_encode_ms << " ms\n"
                   << "  VAE Encode  : " << stats.vae_encode_ms << " ms\n"
                   << "  Prefix KV   : " << stats.prefix_kv_ms << " ms (cached once across all " << stats.steps_executed << " steps!)\n"
                   << "  DiT Denoise : " << stats.denoise_ms << " ms (" << stats.steps_executed << " steps)\n"
@@ -502,19 +525,34 @@ int main(int argc, char** argv) {
     }
 
     kai::GenerationStats stats;
-    std::cout << "[KAI v3] Generated token IDs: ";
-    auto on_tok = [](std::size_t id) { std::cout << id << " " << std::flush; };
-    kai::Result<std::vector<std::size_t>> gen = speculative
-        ? rt.generate_speculative(prompt, max_new, sp, kai::SpeculativeParams{true, draft_k}, on_tok, &stats)
-        : rt.generate(prompt, max_new, sp, on_tok, &stats);
-    std::cout << "\n";
+    if (batch_size > 1) {
+        std::vector<std::span<const std::size_t>> batch_prompts(batch_size, prompt);
+        auto bgen = rt.generate_batch(batch_prompts, max_new, sp, &stats);
+        if (!bgen) {
+            std::cerr << "[KAI v3] Batched generation error: " << bgen.error().message << "\n";
+            return 1;
+        }
+        std::cout << "[KAI v3] Batch (" << batch_size << ") Sample[0] tokens: ";
+        for (std::size_t id : (*bgen)[0]) std::cout << id << " ";
+        std::cout << "\n";
+        if (!prompt_text.empty()) {
+            decode_with_python(python_exe, helper_script, tokenizer_path, (*bgen)[0]);
+        }
+    } else {
+        std::cout << "[KAI v3] Generated token IDs: ";
+        auto on_tok = [](std::size_t id) { std::cout << id << " " << std::flush; };
+        kai::Result<std::vector<std::size_t>> gen = speculative
+            ? rt.generate_speculative(prompt, max_new, sp, kai::SpeculativeParams{true, draft_k}, on_tok, &stats)
+            : rt.generate(prompt, max_new, sp, on_tok, &stats);
+        std::cout << "\n";
 
-    if (!gen) {
-        std::cerr << "[KAI v3] Generation error: " << gen.error().message << "\n";
-        return 1;
-    }
-    if (!prompt_text.empty()) {
-        decode_with_python(python_exe, helper_script, tokenizer_path, *gen);
+        if (!gen) {
+            std::cerr << "[KAI v3] Generation error: " << gen.error().message << "\n";
+            return 1;
+        }
+        if (!prompt_text.empty()) {
+            decode_with_python(python_exe, helper_script, tokenizer_path, *gen);
+        }
     }
 
     std::cout << "[KAI v3] Prefill: " << stats.prompt_tokens << " tok in " << stats.prefill_ms

@@ -1,0 +1,19 @@
+                        -HC:\Users\debas\Desktop\kai_v3\android\app\src\main\cpp
+-DCMAKE_SYSTEM_NAME=Android
+-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+-DCMAKE_SYSTEM_VERSION=29
+-DANDROID_PLATFORM=android-29
+-DANDROID_ABI=arm64-v8a
+-DCMAKE_ANDROID_ARCH_ABI=arm64-v8a
+-DANDROID_NDK=C:\android-ndk-r27c
+-DCMAKE_ANDROID_NDK=C:\android-ndk-r27c
+-DCMAKE_TOOLCHAIN_FILE=C:\android-ndk-r27c\build\cmake\android.toolchain.cmake
+-DCMAKE_MAKE_PROGRAM=C:\Android\Sdk\cmake\3.22.1\bin\ninja.exe
+-DCMAKE_LIBRARY_OUTPUT_DIRECTORY=C:\Users\debas\Desktop\kai_v3\android\app\build\intermediates\cxx\Debug\95w4d6r4\obj\arm64-v8a
+-DCMAKE_RUNTIME_OUTPUT_DIRECTORY=C:\Users\debas\Desktop\kai_v3\android\app\build\intermediates\cxx\Debug\95w4d6r4\obj\arm64-v8a
+-DCMAKE_BUILD_TYPE=Debug
+-BC:\Users\debas\Desktop\kai_v3\android\app\.cxx\Debug\95w4d6r4\arm64-v8a
+-GNinja
+-DANDROID_STL=c++_shared
+                        Build command args: []
+                        Version: 2

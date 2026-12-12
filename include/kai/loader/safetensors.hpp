@@ -6,6 +6,7 @@
 #include "kai/loader/mmap_file.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -26,6 +27,22 @@ enum class DType : std::uint8_t {
     U8,
     I32,
 };
+
+inline float f16_to_f32_scalar(std::uint16_t h) noexcept {
+    std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
+    std::uint32_t exp  = (h >> 10) & 0x1Fu;
+    std::uint32_t mant = h & 0x03FFu;
+    if (exp == 0) {
+        if (mant == 0) return std::bit_cast<float>(sign);
+        while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+        ++exp;
+        mant &= ~0x0400u;
+    } else if (exp == 31) {
+        return std::bit_cast<float>(sign | 0x7F800000u | (mant << 13));
+    }
+    std::uint32_t u = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    return std::bit_cast<float>(u);
+}
 
 inline DType parse_dtype(std::string_view s) noexcept {
     if (s == "BF16")    return DType::BF16;
@@ -153,7 +170,7 @@ public:
         return it->second;
     }
 
-    // Zero-copy BF16 2D view; falls back to one-time conversion ONLY if stored as F32 on disk
+    // Zero-copy BF16 2D view; falls back to one-time conversion ONLY if stored as F32/F16 on disk
     Result<mdspan2d<const bf16>> get_bf16_2d(const std::string& name) {
         auto tv = get(name);
         if (!tv) return std::unexpected(tv.error());
@@ -165,6 +182,15 @@ public:
             aligned_vector<bf16> conv(n);
             const float* src = reinterpret_cast<const float*>(tv->ptr);
             for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            const bf16* p = conv.data();
+            converted_bf16_.push_back(std::move(conv));
+            return mdspan2d<const bf16>(p, tv->shape[0], tv->shape[1]);
+        }
+        if (tv->dtype == DType::F16 && tv->shape.size() == 2) {
+            std::size_t n = tv->numel();
+            aligned_vector<bf16> conv(n);
+            const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(tv->ptr);
+            for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(f16_to_f32_scalar(src[i]));
             const bf16* p = conv.data();
             converted_bf16_.push_back(std::move(conv));
             return mdspan2d<const bf16>(p, tv->shape[0], tv->shape[1]);
@@ -182,11 +208,16 @@ public:
         if (tv->dtype == DType::BF16) {
             return mdspan2d<const bf16>(reinterpret_cast<const bf16*>(tv->ptr), rows, cols);
         }
-        if (tv->dtype == DType::F32) {
+        if (tv->dtype == DType::F32 || tv->dtype == DType::F16) {
             std::size_t n = tv->numel();
             aligned_vector<bf16> conv(n);
-            const float* src = reinterpret_cast<const float*>(tv->ptr);
-            for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            if (tv->dtype == DType::F32) {
+                const float* src = reinterpret_cast<const float*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            } else {
+                const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(f16_to_f32_scalar(src[i]));
+            }
             const bf16* p = conv.data();
             converted_bf16_.push_back(std::move(conv));
             return mdspan2d<const bf16>(p, rows, cols);
@@ -205,11 +236,16 @@ public:
             return mdspan3d<const bf16>(reinterpret_cast<const bf16*>(tv->ptr),
                                         tv->shape[0], tv->shape[1], tv->shape[2]);
         }
-        if (tv->dtype == DType::F32) {
+        if (tv->dtype == DType::F32 || tv->dtype == DType::F16) {
             std::size_t n = tv->numel();
             aligned_vector<bf16> conv(n);
-            const float* src = reinterpret_cast<const float*>(tv->ptr);
-            for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            if (tv->dtype == DType::F32) {
+                const float* src = reinterpret_cast<const float*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            } else {
+                const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(f16_to_f32_scalar(src[i]));
+            }
             const bf16* p = conv.data();
             converted_bf16_.push_back(std::move(conv));
             return mdspan3d<const bf16>(p, tv->shape[0], tv->shape[1], tv->shape[2]);
@@ -224,11 +260,16 @@ public:
         if (tv->dtype == DType::BF16) {
             return tv->as_1d<bf16>(); // ZERO COPY!
         }
-        if (tv->dtype == DType::F32 && tv->shape.size() == 1) {
+        if ((tv->dtype == DType::F32 || tv->dtype == DType::F16) && tv->shape.size() == 1) {
             std::size_t n = tv->numel();
             aligned_vector<bf16> conv(n);
-            const float* src = reinterpret_cast<const float*>(tv->ptr);
-            for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            if (tv->dtype == DType::F32) {
+                const float* src = reinterpret_cast<const float*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(src[i]);
+            } else {
+                const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = bf16::from_float(f16_to_f32_scalar(src[i]));
+            }
             const bf16* p = conv.data();
             converted_bf16_.push_back(std::move(conv));
             return mdspan1d<const bf16>(p, tv->shape[0]);
@@ -243,11 +284,16 @@ public:
         if (tv->dtype == DType::F32) {
             return tv->as_1d<float>(); // ZERO COPY!
         }
-        if (tv->dtype == DType::BF16 && tv->shape.size() == 1) {
+        if ((tv->dtype == DType::BF16 || tv->dtype == DType::F16) && tv->shape.size() == 1) {
             std::size_t n = tv->numel();
             aligned_vector<float> conv(n);
-            const bf16* src = reinterpret_cast<const bf16*>(tv->ptr);
-            for (std::size_t i = 0; i < n; ++i) conv[i] = src[i].to_float();
+            if (tv->dtype == DType::BF16) {
+                const bf16* src = reinterpret_cast<const bf16*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = src[i].to_float();
+            } else {
+                const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(tv->ptr);
+                for (std::size_t i = 0; i < n; ++i) conv[i] = f16_to_f32_scalar(src[i]);
+            }
             const float* p = conv.data();
             converted_f32_.push_back(std::move(conv));
             return mdspan1d<const float>(p, tv->shape[0]);

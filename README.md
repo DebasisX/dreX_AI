@@ -1,382 +1,380 @@
-# KAI v3 — Ultra-Clean, Zero-Copy, Hardware-Probed CPU AI Runtime (LLM / VLM / Qwen-Image-2.1)
+# KAI v3 — Compile-Time Profile-Guided, Zero-Copy, Multi-ISA CPU AI Engine
 
-KAI v3 is a clean-slate C++23/C++26 CPU inference runtime engineered for maximum throughput, minimal memory footprint, and zero architectural bloat across **LLMs, Multimodal VLMs, and Diffusion / Flow-Matching Image Models**. It eliminates matrix class hierarchies, static hardcoded planners, and load-time weight bloat in favor of:
-
-- **Zero matrix classes**: only 64-byte aligned `std::vector` (`kai::aligned_vector<T>`) + C++23 `std::mdspan` views.
-- **Strict zero-copy `.safetensors` & `.gguf` weight streaming**:
-  - `.safetensors` (`BF16`, `F16`, `F32`, `FP8 E4M3`, `INT8`) and standalone `.gguf` (`BF16`, `F16`, `F32`, `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `Q4_0`) files are memory-mapped (`mmap` / `MapViewOfFile`) and consumed directly by SIMD microkernels across **both LLMs and Image DiTs**—zero `config.json` needed for `.gguf` models.
-  - Optional instant in-RAM quantization (`--quant q8_0` / `--quant q4_0`) converts any HuggingFace `.safetensors` directory in parallel at load time (~50–100 ms, zero external scripts) to unlock **2.5×–3.4×** faster CPU decode via **AVX-512 VNNI (`vpdpbusd`)** INT8 microkernels.
-- **Generalized Lossless Speculative Decoding**:
-  - Supports **Draft-Model Speculative Decoding** (`--draft-model <dir|gguf>`) and **Zero-RAM N-Gram Prompt-Lookup Speculative Decoding** (`--speculative`), verifying `K + 1` tokens in a single compute-bound GEMM pass (`forward_verify_batch` + zero-logits-buffer `linear_batch_argmax_quant`) with $O(1)$ KV-cache rewind.
-- **Hardware-probed autotuning**: a native probe (`kai_probe` / `scripts/probe_hardware.py`) inspects CPU ISA, NUMA topology, L1d/L2/L3 cache sizes, and P/E core layout, empirically benchmarks GEMM tiles and true cold-DRAM bandwidth ($\ge 8\times$ L3), and writes `kai_hw_profile.json` for dynamic runtime planning.
-- **Lock-free P-core / E-core parallelism**: a persistent physical-core-pinned thread pool (including caller Worker 0 pinned to P-core 0) with lock-free spin-wait dispatch, zero-atomic `parallel_for_static` for uniform GEMV rows, and P/E speed-weighted guided work stealing.
-- **Full Qwen LLM/VLM + Qwen-Image-2.1 support**:
-  - **LLM & VLM** (0.5B to 397B): Qwen2, Qwen2.5, Qwen2-VL, Qwen2.5-VL, Qwen3, Qwen3-MoE, Qwen3-VL, Qwen3.5, Qwen3.5-MoE, Qwen3.6, and Qwen3.8.
-  - **Image Generation & Omni Editing**: **Qwen-Image-2.1** ([`chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized`](https://huggingface.co/chatrlabs/Qwen-Image-2.1-Uncensored-Omni-Quantized) & `Qwen/Qwen-Image-2.1`) supporting **Text-to-Image (`t2i`)**, **Image-to-Image (`i2i`)**, and **Multi-Image Omni Editing (`edit`)** with `t=0` Block-Causal Prefix KV-Caching and RGBA alpha support.
+KAI v3 is a C++23/C++26 CPU inference engine built for **LLMs, Multimodal VLMs, and Diffusion / Flow-Matching Image Models** (`Qwen2/2.5`, `Qwen2-VL/2.5-VL`, `Qwen3/Qwen3-MoE`, `Qwen3.5/3.6/3.8 Hybrid DeltaNet`, and `Qwen-Image-2.1`). It pairs strict zero-copy `mmap` weight streaming and universal on-load quantization/packing with **compile-time profile-guided specialization**, **zero-idle spin work-stealing parallelism**, **multi-ISA SIMD/AMX/AMD microkernels**, **full multi-sequence batching (`B >= 1`)**, and a **shared library (`kai_v3.dll` / `libkai_v3.so`) with Python ctypes bindings**.
 
 ---
 
 ## Table of Contents
 
-1. [Repository Structure](#1-repository-structure)
-2. [How Everything Works (Architecture & Dataflow)](#2-how-everything-works-architecture--dataflow)
-3. [How All Optimizations Work](#3-how-all-optimizations-work)
-4. [Supported Model Families & Benchmarks](#4-supported-model-families--benchmarks)
-5. [How to Add New Kernels & Microkernels](#5-how-to-add-new-kernels--microkernels)
-6. [How to Write & Wire Up New Components](#6-how-to-write--wire-up-new-components)
-7. [How to Write & Wire Up New Models](#7-how-to-write--wire-up-new-models)
-8. [How to Build, Probe, Test, and Run End-to-End](#8-how-to-build-probe-test-and-run-end-to-end)
+1. [Key Capabilities & Design Philosophy](#1-key-capabilities--design-philosophy)
+2. [Repository Structure](#2-repository-structure)
+3. [How Compile-Time Profile-Guided Optimization Works](#3-how-compile-time-profile-guided-optimization-works)
+4. [Microkernels, Multi-ISA Support & Pack-B Weight Layout](#4-microkernels-multi-isa-support--pack-b-weight-layout)
+5. [Zero-Idle P:E-Weighted Work-Stealing ThreadPool](#5-zero-idle-pe-weighted-work-stealing-threadpool)
+6. [Universal Precision Paths & Full `B >= 1` Batching](#6-universal-precision-paths--full-b--1-batching)
+7. [Quick-Start Scripts (`.bat` & `.sh`) & Environment Variables](#7-quick-start-scripts-bat--sh--environment-variables)
+8. [Shared Library C ABI & Python Bindings](#8-shared-library-c-abi--python-bindings)
+9. [Verified Models, Test Suites & Measured Benchmarks](#9-verified-models-test-suites--measured-benchmarks)
+10. [How to Extend Kernels, Components, and Models](#10-how-to-extend-kernels-components-and-models)
 
 ---
 
-## 1. Repository Structure
+## 1. Key Capabilities & Design Philosophy
+
+- **Zero matrix abstractions**: 64-byte aligned `kai::aligned_vector<T>` buffers and C++23 `std::mdspan` views (`mdspan1d`, `mdspan2d`, `mdspan3d`)—no matrix class hierarchies or hidden copies.
+- **Compile-time hardware & environment specialization**: `kai_probe` sweeps microkernel shapes (`4x3`, `4x4`, `6x4`, `4x6`), `K`-unroll factors (`1, 2, 4`), L1/L2/L3 cache tiles `(MC, NC, KC)`, prefetch distances, `Pack-B` vs unpacked GEMV cold-DRAM bandwidth, and P:E core ratios—then fuses user `KAI_*` environment overrides into a generated header (`generated/kai_compiled_config.hpp`) compiled directly into `constexpr` dispatch paths so runtime execution has zero tuning branch overhead.
+- **Cross-platform builds & scripts**: Native Windows `.bat` (`build.bat`, `run.bat`, `bench.bat`) and Linux/macOS `.sh` (`build.sh`, `run.sh`, `bench.sh`) workflows building both `kai_v3_static` and shared library targets (`kai_v3.dll` / `libkai_v3.so`), CLI (`kai_cli`), probe (`kai_probe`), and tests (`test_kai_v3`).
+- **Multi-ISA kernels**:
+  - **Intel AMX** (`__AMX_TILE__`, `__AMX_BF16__`, `_tile_dpbf16ps` with OS XSAVE tile permission validation and automatic AVX-512 fallback)
+  - **AVX-512** (`AVX-512F`, `AVX-512 VNNI`, `AVX-512 BF16` `_mm512_dpbf16_ps`)
+  - **AVX2 / FMA / AVX-VNNI** (`_mm256_dpbusd_epi32` INT8 quantized streaming)
+  - **AMD Zen 1–5** CPUID detection + CCX L3 shared-cache sizing & prefetch tuning
+  - **ARM64 & Android (`aarch64`)**: Hardware-probed (`getauxval`) **ARMv9 SVE2 (`svbfdot_f32`, `svusdot_s32`)**, **VLA SVE (`svmla_f32_m`, `svdot_s32`)**, **NEON `i8mm` / `bf16` / `dotprod` (`vbfdotq_f32`, `vusdotq_s32`, `vdotq_s32`)** across `BF16_VNNI2`, `Q8_VNNI4`, `Q4_0`, `Q8_0`, `Pack-B`, and Android big.LITTLE P/E-core frequency scheduling
+  - Portable C++23 scalar fallback
+- **Universal on-load precision & layout paths**: Seamlessly executes zero-copy `mmap` weights (`.safetensors` `BF16`/`F16`/`F32`/`FP8 E4M3`/`INT8` and standalone `.gguf` `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K`/`Q4_0`/`BF16`/`F16`/`F32`) or converts any checkpoint—even an `FP32` Safetensors model—on load into `BF16`, `F32`, `Q8_0`, or `Q4_0`, optionally interleaved into cache-sequential **`Pack-B` (`BF16_PACKED` / `F32_PACKED`)** panels.
+- **Zero-idle always-active `ThreadPool`**: Keeps threads spinning (`KAI_NO_SLEEP=1` default) so worker threads never park/sleep between tight micro-ops, dispatches without `std::mutex`/`condition_variable` overhead, and balances heterogeneous P/E cores using per-worker cache-aligned `WorkSlot` steal queues weighted by empirical P:E speed ratios.
+- **Full `B >= 1` Batching across all 5 model families**: Batched prefill, batched multi-sequence decode, batched `KVCache`, batched `GqaAttention`, batched `GatedDeltaNet` recurrent states, and batched `QwenImageDiT::forward_denoise_batch` + `QwenImagePipeline::generate_batch`.
+- **Lossless Speculative Decoding**: Both draft-model (`--draft-model`) and zero-RAM N-gram prompt-lookup (`--speculative`) with single-pass `M = K + 1` batch verification and $O(1)$ `KVCache::rewind()`.
+
+---
+
+## 2. Repository Structure
 
 ```text
 kai_v3/
-├── CMakeLists.txt                     # C++23/C++26 build + auto Intel oneAPI DLL staging on Windows
-├── README.md
-├── kai_hw_profile.json                # Generated by kai_probe / probe_hardware.py
-├── scripts/
-│   ├── probe_hardware.py              # Cross-platform probe & autotuner driver
-│   ├── kai_io_helper.py               # Python HuggingFace AutoTokenizer (Jinja2) & Pillow RGBA bridge
-│   └── quantize_to_gguf.py            # Fast NumPy HF .safetensors -> GGUF v3 (Q4_0 / Q4_K / Q8_0) converter
+├── CMakeLists.txt                   # Builds kai_v3_static, kai_v3.dll/.so, kai_probe, kai_cli, test_kai_v3
+├── build.bat / build.sh             # Cross-platform build + Intel DLL staging + hardware probe
+├── build-android.bat / build-android.sh # Android NDK arm64-v8a cross-build (NEON / DotProd / I8MM / SVE / SVE2)
+├── run.bat   / run.sh               # 4-phase runner: probe -> env init -> compile -> execute model
+├── bench.bat / bench.sh             # Automated benchmark suite across all models via shared library
+├── kai_hw_profile.json              # Machine-specific autotuned JSON profile
 ├── include/kai/
 │   ├── core/
-│   │   ├── types.hpp                  # bf16, AlignedAllocator (64B + NUMA), aligned_vector, mdspan1d/2d/3d/strided
-│   │   ├── status.hpp                 # Result<T> / Status (std::expected<T, Error>)
-│   │   ├── hw_profile.hpp             # HardwareProfile struct + live probe + JSON I/O
-│   │   ├── planner.hpp                # Dynamic RuntimePlanner (byte-aware GEMV, short-ctx attention, GEMM tiles)
-│   │   ├── parallel.hpp               # Lock-free spin-wait ThreadPool (parallel_for & parallel_for_static)
-│   │   ├── simd_ops.hpp               # AVX-512 / AVX2+FMA / scalar primitives (widen, RNE bf16, fast_exp)
-│   │   ├── microkernels.hpp           # Zero-copy A*W^T GEMM (MRxNR), GEMV (NR=4/8), VNNI INT8 dot
-│   │   ├── gemm.hpp                   # Cache-blocked parallel linear, fused Gate+Up+SwiGLU, fused LM-Head Argmax
-│   │   ├── quant_weights.hpp          # Unified BF16/F16/FP8/INT8/GGUF (Q8_0,Q6_K,Q5_K,Q4_K,Q4_0) + AVX-512 VNNI,
-│   │   │                              # single-barrier Fused QKV, Fused SwiGLU, Batch Argmax & RAM quantizer
-│   │   └── kernels.hpp                # RMSNorm, fused Residual+RMSNorm, RoPE, GELU, Online-Softmax Flash-GQA
+│   │   ├── compiled_config.hpp      # Compile-time constexpr constants + compiled_config_json()
+│   │   ├── hw_profile.hpp           # HardwareProfile, ISA enum, AMD Zen detection, env overrides, header emitter
+│   │   ├── planner.hpp              # RuntimePlanner (constant-folded when kai_compiled_config.hpp exists)
+│   │   ├── parallel.hpp             # Always-active spin ThreadPool + WorkSlot P:E work-stealing
+│   │   ├── microkernels.hpp         # Parameterized A*W^T GEMM (MRxNR), GEMV, K_UNROLL & AVX-512 BF16/VNNI
+│   │   ├── amx_kernels.hpp          # Intel AMX tile config, OS permission check, BF16 (_tile_dpbf16ps) & INT8 (_tile_dpbsud)
+│   │   ├── pack_b.hpp               # Linear Pack-B, VNNI-2 (BF16_VNNI2) & VNNI-4 (Q8_VNNI4) packing + kernels
+│   │   ├── quant_weights.hpp        # QuantLinearWeight, convert_and_pack_weight(), GGUF/VNNI/Pack-B ops
+│   │   ├── gemm.hpp                 # Cache-blocked parallel linear, Fused SwiGLU & LM-head Argmax
+│   │   ├── kernels.hpp              # RMSNorm, Residual+RMSNorm, RoPE, GELU, Online-Softmax Flash-GQA
+│   │   ├── simd_ops.hpp             # Cross-ISA SIMD primitives (AVX-512 / AVX2 / scalar)
+│   │   ├── status.hpp               # Result<T> / Status (std::expected)
+│   │   ├── numa_mem.hpp             # Windows VirtualAllocExNuma & Linux mbind/numa_alloc_onnode + page sharding
+│   │   └── types.hpp                # bf16, aligned_vector (64B + NUMA), mdspan1d/2d/3d/strided
 │   ├── loader/
-│   │   ├── json_lite.hpp              # Lightweight in-place JSON parser (zero external deps)
-│   │   ├── mmap_file.hpp              # Cross-platform zero-copy mmap (Windows + POSIX)
-│   │   ├── safetensors.hpp            # Zero-copy single & sharded .safetensors archive (BF16/F16/F32/FP8/INT8)
-│   │   └── gguf.hpp                   # Zero-copy .gguf v2/v3 archive (F32/F16/BF16/Q8_0/Q6_K/Q5_K/Q4_K/Q4_0)
+│   │   ├── json_lite.hpp            # Lightweight in-place JSON parser
+│   │   ├── mmap_file.hpp            # Zero-copy POSIX/Windows file mmap
+│   │   ├── safetensors.hpp          # Zero-copy Safetensors loader (+ F16 fallback conversion)
+│   │   └── gguf.hpp                 # Zero-copy GGUF v2/v3 archive
 │   ├── components/
-│   │   ├── model_config.hpp           # ModelConfig parsed from HF config.json OR directly from GGUF metadata
-│   │   ├── kv_cache.hpp               # Contiguous [layers, kv_heads, max_seq, head_dim] KV cache + O(1) rewind()
-│   │   ├── embedding.hpp              # Zero-copy BF16 & quantized GGUF/Safetensors token embedding lookup
-│   │   ├── rms_norm.hpp               # Standard & zero-centered (1+w) RMSNorm + inline M=1 fast path
-│   │   ├── rope.hpp                   # 1D RoPE, Partial RoPE, and 3D Multimodal M-RoPE
-│   │   ├── nd_rope.hpp                # 3-Axis Diffusion Axial RoPE ([16, 56, 56] for Qwen-Image-2.1)
-│   │   ├── gqa_attention.hpp          # Single-barrier Fused QKV GQA, QK-Norm, OutGate, M-RoPE, Flash-GQA
-│   │   ├── gated_deltanet.hpp         # Gated DeltaNet linear attention (O(1) state, BF16 & Quantized)
-│   │   ├── swiglu_ffn.hpp             # Unified BF16 & Quantized Fused Gate+Up+SwiGLU + Down projection
-│   │   ├── gelu_ffn.hpp               # SIMD GELU FFN (ViT & DiT MLP blocks)
-│   │   ├── moe_ffn.hpp                # Sparse MoE (packed 3D & unstacked experts + shared expert)
-│   │   ├── vision_encoder.hpp         # Qwen2-VL/2.5-VL/3-VL ViT + 2D RoPE + 2x2 Spatial Patch Merger
-│   │   ├── timestep_embed.hpp         # Sinusoidal Fourier + 2-layer SiLU diffusion timestep embedder
-│   │   ├── adaln_norm.hpp             # AdaLN-Zero / AdaLN-Continuous 6-way modulation & gated residual
-│   │   ├── flow_euler_scheduler.hpp   # FlowMatchEulerDiscreteScheduler (dynamic mu shift + I2I strength)
-│   │   ├── image_io.hpp               # Planar RGBA/RGB ImageBuffer, resize, native PPM/PAM + Pillow PNG/JPG/WebP
-│   │   ├── vae_qwen_image.hpp         # AutoencoderKLQwenImage (4-ch RGBA <-> 16-ch <-> 64-ch 2x2 packed latents)
-│   │   └── lm_head.hpp                # Unified BF16 & Quantized LM head + Single/Batch Argmax + Top-K/Top-P
+│   │   ├── model_config.hpp         # Auto-detect HF config.json or GGUF metadata
+│   │   ├── kv_cache.hpp             # Batched KVCache [B, layers, kv_heads, max_seq, head_dim] + rewind()
+│   │   ├── gqa_attention.hpp        # Single-barrier Fused QKV + M-RoPE + forward_batch()
+│   │   ├── gated_deltanet.hpp       # O(1) recurrent linear attention + forward_batch()
+│   │   ├── vision_encoder.hpp       # ViT + 2D RoPE + 2x2 Spatial Patch Merger
+│   │   ├── vae_qwen_image.hpp       # AutoencoderKLQwenImage (RGBA <-> packed latents)
+│   │   ├── moe_ffn.hpp / swiglu_ffn.hpp / gelu_ffn.hpp / adaln_norm.hpp
+│   │   └── embedding.hpp / rms_norm.hpp / rope.hpp / nd_rope.hpp / timestep_embed.hpp / flow_euler_scheduler.hpp / image_io.hpp / lm_head.hpp
 │   ├── models/
-│   │   ├── model_base.hpp             # Generic IModel (+ speculative forward_verify_batch & rewind) & ModelRegistry
-│   │   ├── qwen2.hpp                  # Unified All-Qwen LLM/VLM (.safetensors + .gguf + inter-layer fusion)
-│   │   └── qwen_image.hpp             # QwenImageDiT (with t=0 Prefix KV-Cache) & QwenImagePipeline (T2I/I2I/Edit)
+│   │   ├── model_base.hpp           # IModel interface (single & batch prefill/decode, speculative verify)
+│   │   ├── qwen2.hpp                # Unified Dense / MoE / Hybrid DeltaNet / VL model
+│   │   └── qwen_image.hpp           # QwenImageDiT (prefix KV-cache, forward_denoise_batch) & QwenImagePipeline
 │   └── runtime/
-│       ├── runtime.hpp                # KaiRuntime (HF dir, standalone .gguf, --quant, & speculative decoding)
-│       └── c_api.h                    # Flat C ABI for Python / FFI bindings
+│       ├── runtime.hpp              # KaiRuntime (single, batch, speculative, draft-model)
+│       └── c_api.h                  # Flat C ABI exported by kai_v3.dll / libkai_v3.so
 ├── src/
-│   ├── hw_profile.cpp                 # OS topology probe (sysfs / Windows API / CPUID) + JSON serializer
-│   ├── parallel.cpp                   # Lock-free ThreadPool + Worker-0 & worker thread OS core pinning
-│   ├── runtime.cpp                    # KaiRuntime, Draft-Model & N-Gram Speculative Decoding, C ABI
+│   ├── hw_profile.cpp               # CPUID + OS topology probe + env overrides + C++ header codegen
+│   ├── parallel.cpp                 # Lock-free always-active work-stealing ThreadPool implementation
+│   ├── runtime.cpp                  # KaiRuntime + full C ABI (kai_create_ex, kai_generate_batch, kai_image_*)
 │   └── models/
-│       ├── qwen2.cpp                  # Unified Qwen LLM/VLM Safetensors & GGUF loader + fused forward passes
-│       └── qwen_image.cpp             # Qwen-Image-2.1 DiT & T2I / I2I / OmniEdit pipeline (+ GGUF text encoder)
+│       ├── qwen2.cpp                # Unified Qwen LLM/VLM loader & batched layer execution
+│       └── qwen_image.cpp           # Qwen-Image-2.1 DiT, T2I/I2I/OmniEdit & batched denoising
+├── python/
+│   └── kai_v3.py                    # Zero-dependency ctypes wrapper (KaiRuntime, KaiImagePipeline, compiled_config)
+├── scripts/
+│   ├── synth_models.py              # Pure-Python deterministic Safetensors test/bench generator (all 5 families)
+│   ├── bench_models.py              # Shared-library benchmark runner across all models + real checkpoints
+│   ├── probe_hardware.py            # Probe wrapper
+│   ├── kai_io_helper.py             # HuggingFace tokenizer & Pillow bridge
+│   └── quantize_to_gguf.py          # Offline HF Safetensors -> GGUF (Q4_0 / Q4_K / Q8_0) converter
 ├── tools/
-│   ├── kai_probe.cpp                  # Native C++ hardware probe + GEMM & cold-DRAM GEMV autotuner
-│   └── kai_cli.cpp                    # Unified CLI (t2i, i2i, edit, llm/vlm, --quant, --speculative, --draft-model)
+│   ├── kai_probe.cpp                # Hardware probe & microkernel autotuner + --emit-header
+│   └── kai_cli.cpp                  # CLI (t2i, i2i, edit, llm, --batch, --quant, --speculative, --draft-model)
 └── tests/
-    └── test_kai_v3.cpp                # 15 unit & E2E verification tests (all Qwen LLM/VLM, GGUF, Speculative, DiT)
+    ├── test_kai_v3.cpp              # 21 C++ unit & E2E verification tests (incl. VNNI-2 / VNNI-4)
+    └── test_python_shared.py        # 10 shared-library Python tests across all 5 model families + batching
 ```
 
 ---
 
-## 2. How Everything Works (Architecture & Dataflow)
+## 3. How Compile-Time Profile-Guided Optimization Works
+
+Traditional runtimes defer tile sizes, unroll depths, prefetch distances, and thread policies to runtime branches on every kernel call. KAI v3 resolves those decisions **before compilation**:
 
 ```text
-  config.json + *.safetensors  OR  *.gguf       kai_hw_profile.json (from kai_probe)
-                  │                                             │
-                  ▼                                             ▼
-    SafetensorsArchive / GgufArchive (mmap)              HardwareProfile
-    (ZERO copies! QuantLinearWeight views)                      │
-                  │                                             ▼
-                  ▼                                   RuntimePlanner + ThreadPool
-       ModelRegistry::create[_from_gguf]         (Pinned P-cores, lock-free spin barrier)
-                  │                                             │
-                  └─────────────────────┬───────────────────────┘
-                                        ▼
-                                   KaiRuntime
-          ┌─────────────────────────────┼─────────────────────────────┐
-          │ prefill()                   │ decode_next()               │ generate_speculative()
-          ▼                             ▼                             ▼
-   [TokenEmbedding]              [Single Lookup]          [Draft K via DraftModel or N-Gram]
-          │                             │                             │
-          └─────────────────────────────┴─────────────────────────────┘
+  [1] kai_probe (CPUID + L1/L2/L3 + Microkernel & Bandwidth Sweeps)
+                       │
+                       ▼  (merged with KAI_* environment overrides)
+         kai_hw_profile.json  +  build-intel/generated/kai_compiled_config.hpp
                                         │
-          ▼  Layer 0 Input RMSNorm -> For each layer l = 0 .. L-1:
-    ┌────────────────────────────────────────────────────────────────────┐
-    │ 1. Attention:                                                      │
-    │    • Single-Barrier Fused Q+K+V (BF16 or AVX-512 VNNI Quantized)   │
-    │    • Inline QK-Norm + RoPE / 3D M-RoPE -> Online-Softmax Flash-GQA │
-    │    • OR Gated DeltaNet (linear_attention, O(1) recurrent state)    │
-    │ 2. Fused Residual Add + Post-Attention RMSNorm                     │
-    │ 3. MLP:                                                            │
-    │    • Single-Barrier Fused Gate+Up+SwiGLU + Down (BF16 / Quantized) │
-    │    • OR Sparse MoE (Top-K routing + optional Shared Expert)        │
-    │ 4. Inter-Layer Fused Residual Add + Layer (l+1) Input RMSNorm!     │
-    └────────────────────────────────────────────────────────────────────┘
+                                        ▼  (#if __has_include("kai_compiled_config.hpp"))
+                         kai::cfg::kMr, kNr, kGemvNr, kUnroll,
+                         kPrefetchBytes, kMc, kNc, kKc, kPackB,
+                         kPackVnni, kNoSleep, kThreads, kPeRatioPct
                                         │
                                         ▼
-       Final RMSNorm -> LM Head (Fused Single/Batch Argmax or Top-K/Top-P)
+               CMake (-march / -QxAVX512 / -DKAI_ISA_*) compiles:
+               • microkernels.hpp / pack_b.hpp (template constexpr loops)
+               • planner.hpp (zero-overhead constant-folded tile plans)
+               • kai_v3.dll / libkai_v3.so + kai_cli
 ```
 
-### Memory Ownership Rules
-- **Weights**: Owned by `SafetensorsArchive` or `GgufArchive` (backed by OS `mmap` / `MapViewOfFile` pages), or optional `quant_arena_` when `--quant` is requested. Every linear operator holds a lightweight `QuantLinearWeight` descriptor.
-- **Activations & Scratch**: Pre-allocated once in `aligned_vector<bf16>` buffers (`hidden_`, `norm_buf_`, `delta_buf_`, `GqaScratch`, `FfnScratch`) and reused across every layer and every token.
-- **State**:
-  - `KVCache`: Contiguous `aligned_vector<bf16>` shaped `[num_full_attn_layers, num_kv_heads, max_seq_len, head_dim]` with $O(1)$ `rewind(seq_len)` for lossless speculative rollback. On hybrid 3:1 Qwen 3.5 / 3.6 / 3.8 models, KV cache is only allocated for the 25% full-attention layers (saving 75% KV RAM).
-  - `DeltaNetState`: Fixed $O(1)$ per-layer recurrent state (`conv_buf` + `ssm_buf`).
-  - `DiTPrefixCache`: Contiguous `[32, prefix_len, 4096]` K/V cache storing $t = 0$ text and reference condition image representations across all denoising steps in Qwen-Image-2.1.
+1. **Autotuning & Override Merge (`hw_profile.cpp` / `kai_probe.cpp`)**:
+   - Empirically benchmarks `4x3`, `4x4`, `6x4`, and `4x6` GEMM register tiles, sweeps `K_UNROLL` (`1`, `2`, `4`), measures cold-DRAM GEMV bandwidth (`> 8x L3`) for unpacked streaming vs `Pack-B`, sweeps **`VNNI-2` (`BF16_VNNI2` vs unpacked BF16)** and **`VNNI-4` (`Q8_VNNI4` vs row-major `Q8_0`)** GEMMs (`M=32, N=1024, K=1024`), and probes heterogeneous P/E core throughput (`e_to_p_ratio`).
+   - Calls `apply_env_overrides()` so explicit user settings (`KAI_DTYPE`, `KAI_PACK_B`, `KAI_PACK_VNNI`, `KAI_UNROLL`, etc.) override auto-selected choices deterministically.
+2. **Codegen Header (`emit_compiled_header()`)**:
+   - Writes `build-intel/generated/kai_compiled_config.hpp` defining `KAI_COMPILED_PROFILE 1` and compile-time `constexpr` constants in namespace `kai::cfg`.
+3. **Runtime Inspection**:
+   - `kai::cfg::compiled_config_json()` / C ABI `kai_get_compiled_config()` / Python `compiled_config()` returns the exact parameters baked into the compiled binary.
 
 ---
 
-## 3. How All Optimizations Work
+## 4. Microkernels, Multi-ISA Support, `Pack-B`, and VNNI-2 / VNNI-4 Packing
 
-### 3.1 Zero-Copy `A × W^T` & AVX-512 VNNI Quantized Weight Streaming
-HuggingFace `.safetensors` and `.gguf` store linear weights row-major as `[out_features, in_features]` (`[N, K]`). KAI v3 computes `C[M, N] = A[M, K] × W[N, K]^T` directly from `mmap`:
-- **BF16 Decode (`M = 1`, memory-bandwidth bound)**: `gemv_nt_micro_f32_bf16<NR>` (`NR = 4` or `8`) streams `NR` contiguous rows with 2× K-unrolling and software prefetching, achieving **93.8% of measured cold-DRAM bandwidth** (`23.2 GB/s` out of `24.7 GB/s` on a 4-core `i7-1165G7`).
-- **Quantized `Q4_0` & `Q8_0` AVX-512 VNNI (`vpdpbusd`)**: Activation rows are quantized once per op into 32-element `ActBlockQ8` blocks (`float d`, precomputed zero-point sum offsets `d_sum8` / `d_sum128`, `int8_t qs[32]`). Four weight rows are dotted simultaneously using hardware `_mm256_dpbusd_epi32` (`u8 × s8 -> i32`, 32 weights per instruction) and hardware `F16C` `_mm_cvtph_ps` (converting 4 FP16 scales in 1 instruction), completely eliminating 512-bit Port-5 byte-sign-extension stalls.
-- **Multi-Format Support**: `QuantLinearWeight` seamlessly executes `BF16`, `F16`, `F32`, `FP8 E4M3`, `INT8`, `GGUF Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, and `Q4_0`—including `MR×4` register-blocked quantized GEMM tiles during prefill and speculative batch verification.
+### 4.1 Dynamic `MR x NR` & `K_UNROLL` Parameterized Microkernels
+- In [`include/kai/core/microkernels.hpp`](include/kai/core/microkernels.hpp), hot GEMM and GEMV inner loops are templated on `K_UNROLL = cfg::kUnroll`, `PREFETCH_BYTES = cfg::kPrefetchBytes`, and register tile `MR x NR`. Because these are compile-time constants (`if constexpr`), the compiler eliminates branch checks, emits optimal FMA accumulation chains, and schedules software `PREFETCHT0` instructions at the probed byte distance.
+- On CPUs with `__AVX512BF16__`, GEMM tiles automatically use native `_mm512_dpbf16_ps` paired BF16 dot instructions.
+- On Intel AMX-capable CPUs (`__AMX_TILE__` + `__AMX_BF16__` / `__AMX_INT8__`), [`include/kai/core/amx_kernels.hpp`](include/kai/core/amx_kernels.hpp) verifies OS XSAVE tile permission (via `GetEnabledXStateFeatures` on Windows or `arch_prctl` on Linux) before dispatching `_tile_dpbf16ps` (`BF16_VNNI2`) or `_tile_dpbsud` (INT8 TMUL), seamlessly falling back to AVX-512 when OS permission or tile alignment is absent.
+- On AMD CPUs (`AuthenticAMD`), [`src/hw_profile.cpp`](src/hw_profile.cpp) parses CPUID family/model to identify **Zen 1 through Zen 5**, determines CCX L3 topology, and sets cache-aware `(MC, NC, KC)` tiling.
 
-### 3.2 Generalized Small-Model Barrier & Layer-Boundary Fusion
-Small models (`0.5B–1.5B`) execute ~170 narrow ops per token where thread-pool synchronization can dominate compute:
-1. **Lock-Free Spin-Wait `ThreadPool` + Worker-0 Pinning** (`src/parallel.cpp`):
-   - Pins **all** workers—including caller Worker 0—to distinct physical P-cores first, preventing OS SMT core collisions.
-   - Tracks `parked_count_` atomically (`seq_cst` Dekker protocol) so `dispatch_team` skips `std::mutex` and `notify_all()` syscalls completely while workers are spinning, and invokes closures via raw function pointers instead of `std::function`.
-   - Provides `parallel_for_static` for uniform-row-cost GEMV/QKV/SwiGLU/Argmax dispatches—zero atomic cursor contention and 100% sequential cache-line streaming per core.
-2. **Single-Barrier Fused Q+K+V** (`fused_qkv_quant_bf16_out`): Widens `A[M, K]` once and partitions `[0, N_q + N_k + N_v)` across threads in a **single barrier**, eliminating 2 barriers and 2 widenings per layer.
-3. **Inter-Layer Fused Residual + Next-Layer Input RMSNorm** (`Qwen2Model::run_layers`): Fuses layer $l$'s post-MLP residual add directly with layer $l+1$'s `input_norm` (`forward_fused_residual`), saving $L - 1$ memory passes and dispatches per token.
-4. **Short-Context Inline Fast Paths** (`planner.hpp`, `rms_norm.hpp`, `gqa_attention.hpp`): Runs `M = 1` RMSNorm, RoPE, KV scatter, and short-context Flash-GQA (`num_heads * seq_len < 2048`) inline on P-core 0 without waking worker threads for ~2 µs L1-resident tasks.
+### 4.2 Persistent Linear `Pack-B`, `BF16_VNNI2`, and `Q8_VNNI4` Layouts ([`pack_b.hpp`](file:///c:/Users/debas/Desktop/kai_v3/include/kai/core/pack_b.hpp))
+HuggingFace `.safetensors` store row-major `W[N, K]`, where reading `NR` rows simultaneously across `k` splits L2/TLB hardware prefetch streams:
 
-### 3.3 Generalized Lossless Speculative Decoding
-Single-token BF16 decode is capped by physical RAM bandwidth ($\approx \text{BW} / \text{ModelBytes}$). `KaiRuntime::generate_speculative` breaks the memory wall losslessly (`max_diff = 0`) in two modes:
-- **Draft-Model Mode (`--draft-model <dir|gguf>`)**: Uses a compact quantized/smaller draft `IModel` to propose $K$ tokens, then verifies `[cur_tok, d_0, ..., d_{K-1}]` on the target model in **one `M = K + 1` GEMM pass** (`forward_verify_batch`).
-- **Zero-RAM N-Gram Prompt-Lookup Mode (`--speculative` alone)**: Scans `(prompt + generated)` history for matching 4-gram/3-gram suffixes to propose up to $K$ continuation tokens at zero memory cost, falling back to zero-overhead single-token decode when no suffix matches.
-- **Zero-Logits-Buffer Batch Argmax (`linear_batch_argmax_quant`)**: Streams `[vocab_size, hidden]` (`151936 × H`) from RAM **once** across all $K + 1$ verification tokens without allocating or writing a `[K + 1, 151936]` logits matrix, followed by $O(1)$ `KVCache::rewind` on partial acceptance.
-
-### 3.4 Qwen-Image-2.1 `t=0` Prefix KV-Cache & Quantized Text/DiT Streaming
-- **`causal_condition` Prefix KV-Cache (`DiTPrefixCache`)**: Computes text + 1–10 reference condition image K/V representations **once at $t = 0$** across all 32 DiT layers, cutting denoising step FLOPs by 40–75%.
-- **GGUF DiT + GGUF Text Encoder Support**: Both `--dit` and `--text-encoder` accept `.safetensors` directories or standalone quantized `.gguf` files.
+- **Linear `Pack-B` (`BF16_PACKED` / `F32_PACKED`)**: Reorganizes `W[N, K]` into `ceil(N / NR)` panels of `[K, NR]` (`b_panel[k * NR + r]`), turning `NR` strided streams into 1 sequential unit-stride stream per panel.
+- **`VNNI-2` Packing (`BF16_VNNI2`, `NR = 16` AVX-512/AMX or `8` AVX2)**:
+  - Layout: `[ceil(N / NR), (K + 1) / 2, NR, 2]` storing adjacent `(2k, 2k+1)` BF16 weight pairs per output lane.
+  - Matches Intel AMX `_tile_dpbf16ps` (`64B` per `2-K` step) and AVX-512 BF16 `_mm512_dpbf16_ps` 1:1 with zero extra permutation.
+  - Even on AVX-512F / AVX2 CPUs without `_mm512_dpbf16_ps` (such as Tiger Lake `i7-1165G7`), ONE 512-bit load `_mm512_loadu_si512` unpacks two `K`-slices (`k0` via `_mm512_slli_epi32(v, 16)`, `k1` via `_mm512_and_epi32(v, 0xFFFF0000)`) across 16 outputs simultaneously—boosting `M=32, N=1024, K=1024` GEMM from **230.9 GFLOP/s** (unpacked) to **280.3 GFLOP/s** (`+21.4%`) and raising real `Qwen2.5-0.5B` `B=4` decode from **84.50 tok/s** to **114.67 tok/s** (`+35.7%`).
+- **`VNNI-4` Packing (`Q8_VNNI4`, `NR = 16` AVX-512 VNNI or `8` AVX-VNNI/AVX2)**:
+  - Layout per 32-`K` block inside each `NR`-wide panel: `[float scales[NR]]` followed by `uint8_t qs_u8[8][NR][4]`, where each `int8` weight quad `[4q..4q+3]` is stored shifted by `+128` (`u8`) so **ONE 64-byte load + broadcast `int32` activation quad** drives `_mm512_dpbusd_epi32` (`u8 * s8 -> i32`) across 16 outputs with zero horizontal reductions (plus exact `ab.d_sum128` offset subtraction per block).
+  - Supports both on-load quantization (`F32`/`BF16`/`F16` -> `Q8_VNNI4`) and direct zero-dequantization repacking from `GGUF Q8_0` (`convert_and_pack_weight`), delivering **698.9 tok/s `B=1` prefill** (`2.84×` vs `q8_0`) and **176.38 tok/s `B=4` decode** (`2.0×` vs `q8_0`) on real `Qwen2.5-0.5B-Instruct`.
 
 ---
 
-## 4. Supported Model Families & Benchmarks
+## 5. Zero-Idle P:E-Weighted Work-Stealing ThreadPool
 
-All models auto-configure from HuggingFace `config.json` **or** standalone `.gguf` headers:
+Small models execute over 150 tiny kernels per token; sleeping OS worker threads in condition variables destroys tail latency.
 
-| `model_type` / `_class_name` | Attention | Norm | MLP | Modality / Formats |
-| :--- | :--- | :--- | :--- | :--- |
-| `qwen2`, `qwen2.5` | Fused QKV GQA + Bias + RoPE | RMSNorm | Dense SwiGLU | Text (`BF16`/`F16`/`FP8`/`INT8`/`GGUF`) |
-| `qwen2_moe` | Fused QKV GQA + Bias + RoPE | RMSNorm | Sparse MoE + Shared Expert | Text (`BF16`/`Quant`) |
-| `qwen2_vl`, `qwen2_5_vl` | Fused QKV GQA + 3D M-RoPE | RMSNorm | Dense SwiGLU | ViT + 2×2 Merger |
-| `qwen3`, `qwen3_vl` | Fused QKV GQA + QK-Norm + (M-)RoPE | RMSNorm | Dense SwiGLU | Text / ViT (`BF16`/`GGUF`) |
-| `qwen3_moe`, `qwen3_vl_moe` | Fused QKV GQA + QK-Norm + (M-)RoPE | RMSNorm | Sparse MoE (3D packed or unstacked) | Text / ViT |
-| `qwen3_5*`, `qwen3_6*`, `qwen3_8*` | 3:1 **Gated DeltaNet** + **Gated GQA** + Partial M-RoPE | Zero-Centered `(1+w)` | Dense SwiGLU or Sparse MoE | Text / ViT |
-| `QwenImage21Transformer2DModel` | 32-Layer Block-Causal DiT + `t=0` Prefix KV-Cache | AdaLN-Zero / Cont. | Split/Fused SwiGLU or GELU | **T2I**, **I2I**, **OmniEdit** (`BF16`/`FP8`/`INT8`/`GGUF`) |
-
-### Measured CPU Benchmarks (`Qwen2.5-0.5B-Instruct`, Laptop `i7-1165G7` 4P Cores, `24.7 GB/s` Cold DRAM)
-
-| Mode / Checkpoint | Footprint | Prefill | Decode | Efficiency / Speedup |
-| :--- | ---: | ---: | ---: | :--- |
-| **Zero-Copy `BF16` Safetensors** (default) | 988 MB | 173.7 tok/s | **23.4 tok/s** | **93.8%** of physical `25.0 tok/s` RAM ceiling |
-| **HF Safetensors + `--quant q8_0`** (VNNI) | 525 MB | **340.2 tok/s** | **47.5 tok/s** | **2.0×** faster decode, BF16-grade quality |
-| **HF Safetensors + `--quant q4_0`** (VNNI) | 346 MB | **287.2 tok/s** | **65.1 tok/s** | **2.8×** faster decode (64 tok in `0.98 s`) |
-| **Standalone `Q4_0` `.gguf`** (pure 4-bit) | 278 MB | 222.1 tok/s | **52.6 tok/s** | Zero `config.json`, instant `mmap` load |
-| **`BF16` + `--speculative`** (prompt-lookup) | 988 MB | 213.7 tok/s | **74.5 tok/s** | **3.2×** faster, 100% lossless BF16 tokens |
-| **`Q8_0` `.gguf` + `--speculative`** | 525 MB | 235.1 tok/s | **118.1 tok/s** | **5.0×** faster decode |
+- **Always-Active Spin Mode (`KAI_NO_SLEEP=1`, default `true`)** in [`include/kai/core/parallel.hpp`](include/kai/core/parallel.hpp) & [`src/parallel.cpp`](src/parallel.cpp):
+  - All workers—including caller **Worker 0** pinned to P-core 0—spin with `_mm_pause()` on atomic epoch generation counters (`active_gen_`), bypassing kernel `std::mutex` / `condition_variable` syscalls completely so threads never go idle between model layers or ops.
+  - Note: A process exiting or switching pools cleanly shuts workers down when `ThreadPool` is destroyed (`stop_ = true`), keeping zero leaked background threads.
+- **P:E-Weighted & NUMA-Local-First Dynamic `WorkSlot` Work-Stealing**:
+  - Instead of a single contended global atomic cursor or fixed static chunks that stall when one core hits an OS interrupt or E-core latency, each worker owns a cache-line padded (`alignas(64)`) `WorkSlot` initialized with a **P:E capacity weight** (`KAI_PE_RATIO`, default `60%` for E-cores relative to P-cores).
+  - Once a P-core finishes its own range `[cur, end)`, it steals **half of the remaining items** from **same-NUMA-node peers first** before crossing sockets (`numa_aware_`), guaranteeing 100% core utilization without needless remote-socket cache traffic.
+- **Full Multi-Socket NUMA Awareness (`KAI_NUMA`, auto-enabled when `numa_nodes > 1`)**:
+  - **Topology & Processor-Group Affinity**: Maps per-core NUMA nodes + Windows `processor_group` masks (`SetThreadGroupAffinity`, scaling beyond 64 logical CPUs) and Linux `CPU_ALLOC` (>1024 CPUs) in [`src/hw_profile.cpp`](file:///c:/Users/debas/Desktop/kai_v3/src/hw_profile.cpp) and [`src/parallel.cpp`](file:///c:/Users/debas/Desktop/kai_v3/src/parallel.cpp).
+  - **Zero-Worker-0-Init Sharded Allocation (`NumaBuffer<T>`)**: Uses [`numa::NumaBuffer`](file:///c:/Users/debas/Desktop/kai_v3/include/kai/core/numa_mem.hpp) (`VirtualAlloc(MEM_RESERVE)` on Windows / `mmap` on Linux + parallel per-worker `VirtualAllocExNuma(MEM_COMMIT)` or `mbind(MPOL_BIND)`) so large packed weights and KV tensors never fault first on Worker 0 before workers touch their slices.
+  - **Zero-Copy `mmap` Row & KV-Head Sharding**: Binds unmodified `mmap` weight row slices per socket via [`numa::bind_tensor_rows_by_workers`](file:///c:/Users/debas/Desktop/kai_v3/include/kai/core/numa_mem.hpp) and shards [`KVCache`](file:///c:/Users/debas/Desktop/kai_v3/include/kai/components/kv_cache.hpp) (`commit_by_kv_head`) across `(batch, layer, kv_head)` blocks so GQA attention heads read local DRAM during long-context decode.
+- **Roofline Ridge-Point Probing & Machine-Tier Adaptation**:
+  - [`tools/kai_probe.cpp`](file:///c:/Users/debas/Desktop/kai_v3/tools/kai_probe.cpp) and `HardwareProfile::compute_roofline_metrics()` measure peak FP/BF16 GFLOP/s, VNNI-4 GFLOP/s, aggregate DRAM bandwidth (`mem_bw_gbps`), and single-socket local bandwidth (`local_mem_bw_gbps`) to compute exact Arithmetic Intensity ridge points (`ridge_ai_bf16 = Peak / BW`, `ridge_batch_bf16 = ceil(I*)`, `ridge_ai_q8`, `ridge_batch_q8`).
+  - Automatically classifies hosts into `MachineTier` (`low_end`, `mid_range`, `high_end_server`), bakes `KAI_COMPILED_ROOFLINE_PRESENT` constants into `kai_compiled_config.hpp` (`kai_get_compiled_config()` in the shared library), and drives [`RuntimePlanner`](file:///c:/Users/debas/Desktop/kai_v3/include/kai/core/planner.hpp) (`is_compute_bound`, thread count, and work-stealing `min_grain`) for peak memory-bound and compute-bound utilization across laptops, desktops, and multi-socket servers.
 
 ---
 
-## 5. How to Add New Kernels & Microkernels
+## 6. Universal Precision Paths & Full `B >= 1` Batching
 
-1. **Add SIMD primitives** in [`include/kai/core/simd_ops.hpp`](include/kai/core/simd_ops.hpp).
-2. **Add GEMM/GEMV or quantized microkernels** in [`include/kai/core/microkernels.hpp`](include/kai/core/microkernels.hpp) or [`include/kai/core/quant_weights.hpp`](include/kai/core/quant_weights.hpp).
-3. **Register candidate tile sizes** in [`tools/kai_probe.cpp`](include/kai_probe.cpp) and re-run `kai_probe` so `kai_hw_profile.json` empirically selects the fastest kernel on the target CPU.
-4. **Verify numerically** in [`tests/test_kai_v3.cpp`](tests/test_kai_v3.cpp) against an FP64 scalar reference (including non-multiple tail dimensions).
+### 6.1 Universal On-Load Precision & Layout Engine (`convert_and_pack_weight`)
+Defined in [`include/kai/core/quant_weights.hpp`](include/kai/core/quant_weights.hpp):
+- Every linear layer in Dense LLMs, VLMs, Qwen3-MoE, Qwen3.5 Hybrid DeltaNet, and Qwen-Image-2.1 DiT passes through `convert_and_pack_weight(W, target_fmt, pack_b, arena, pool)`:
+  - Zero-copy `mmap` when the on-disk format already matches the requested runtime format (`KAI_DTYPE=auto`).
+  - Parallel in-RAM conversion from any source format (`F32`, `F16`, `BF16`) to **`bf16`**, **`bf16_vnni2`**, **`f32`**, **`q8_0`**, **`q8_vnni4`**, or **`q4_0`**, plus linear **`Pack-B`** interleaving (`bf16_packed`, `f32_packed`) or direct `GGUF Q8_0 -> Q8_VNNI4` repacking.
+  - Example: An `FP32` HuggingFace checkpoint on disk can be run directly in `BF16 + Pack-B`, `Q8_0`, or `Q4_0` purely via `KAI_DTYPE` or `--quant` / `dtype=` without converting files on disk.
 
----
-
-## 6. How to Write & Wire Up New Components
-
-Every component in `include/kai/components/` follows 4 rules:
-1. **Non-owning `QuantLinearWeight` / `mdspan` views**: accept `QuantLinearWeight` (which implicitly constructs from `mdspan2d<const bf16>` zero-copy AND supports all GGUF/FP8/INT8 formats automatically).
-2. **Reusable external scratch**: pass a `Scratch` struct owning `aligned_vector<T>` so zero heap allocations occur in `forward()`.
-3. **Planner + Pool injection**: accept `const RuntimePlanner& planner, ThreadPool& pool`.
-4. **Zero copies**: read inputs and write outputs via `mdspan2d`.
+### 6.2 Full Multi-Sequence Batching (`B >= 1`)
+- **KV Cache ([`include/kai/components/kv_cache.hpp`](include/kai/components/kv_cache.hpp))**: Stores per-sequence KV slots `[B, layers, kv_heads, max_seq, head_dim]` with `ensure_batch_size(B)` and per-slot length tracking (`seq_len(b)`).
+- **Attention & Linear Attention**: `GqaAttention::forward_batch` and `GatedDeltaNet::forward_batch` process `B` active sequences simultaneously in shared `M = B` GEMMs (turning memory-bound `M = 1` GEMVs into register-blocked `MR x NR` GEMMs!) while updating each sequence's independent causal/recurrent state—verified bit-exact (`max_diff = 0`) against independent `B = 1` runs.
+- **Image Diffusion ([`src/models/qwen_image.cpp`](src/models/qwen_image.cpp))**: `QwenImageDiT::forward_denoise_batch` locks the `t=0` prefix KV cache once across all `B` latent trajectories and denoises `M = B * img_seq` patches together with distinct per-item seeds, feeding `QwenImagePipeline::generate_batch`.
 
 ---
 
-## 7. How to Write & Wire Up New Models
+## 7. Quick-Start Scripts (`.bat` & `.sh`) & Environment Variables
 
-Adding a new architecture (e.g., `llama`, `mistral`, `gemma3`, `phi4`) requires **4 steps**:
-1. **Extend `ModelConfig`** (`from_json_file` and `from_gguf`) in [`include/kai/components/model_config.hpp`](include/kai/components/model_config.hpp) if new fields are needed.
-2. **Implement `kai::IModel`** in `include/kai/models/my_model.hpp` & `src/models/my_model.cpp` (implementing `prefill`, `decode_next`, `forward_logits`, and optionally `supports_speculative` / `rewind` / `forward_verify_batch`).
-3. **Register in `ModelRegistry`** (`register_model(type, safetensors_factory, gguf_factory)`).
-4. **Add an E2E test** in [`tests/test_kai_v3.cpp`](tests/test_kai_v3.cpp).
+### 7.1 Environment Variables (Applied at Profile/Compile Time & Runtime)
 
----
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `KAI_DTYPE` | `auto` | Target runtime weight format: `auto`, `bf16`, `bf16_vnni2`, `f32`, `q8_0`, `q8_vnni4`, `q4_0`, `bf16_packed`, `f32_packed` |
+| `KAI_PACK_B` | `0` (probed) | Force `NR`-interleaved Pack-B layout (`1` = enable, `0` = disable) |
+| `KAI_PACK_VNNI` | `1` (probed) | Enable `BF16_VNNI2` / `Q8_VNNI4` VNNI-2/VNNI-4 panel packing when `pack_b=1` (`1` = enable, `0` = disable) |
+| `KAI_NO_SLEEP` | `1` | Keep worker threads spinning (`1` = always active zero-idle spin, `0` = park when idle) |
+| `KAI_NUMA` | auto (`numa_nodes > 1`) | Force multi-socket NUMA mode (`1` = local-first stealing + sharded weights/`KVCache` + `mbind`/`VirtualAllocExNuma`, `0` = off) |
+| `KAI_ISA` | `auto` | Force ISA target: `auto`, `avx2`, `avx2_vnni`, `avx512f`, `avx512_vnni`, `amx`, `neon`, `neon_dotprod`, `neon_i8mm`, `sve`, `sve2`, `scalar` |
+| `KAI_THREADS` | auto (`physical_cores`) | Total worker threads including Worker 0 |
+| `KAI_PE_RATIO` | `0.60` (60%) | E-core throughput weight relative to P-cores for dynamic work partitioning & stealing |
+| `KAI_BATCH_SIZE` | `1` | Default compiled batch capacity (`B`) |
+| `KAI_MR`, `KAI_NR`, `KAI_GEMV_NR` | probed | Override GEMM `MR x NR` and GEMV `NR` microkernel widths |
+| `KAI_UNROLL` | probed (`1, 2, 4`) | Inner K-loop unroll factor compiled into microkernels |
+| `KAI_PREFETCH_DIST` | probed (`256`) | Software prefetch distance in bytes (`0` disables prefetch) |
+| `KAI_MC`, `KAI_NC`, `KAI_KC` | probed | L2/L3/L1 cache tile sizes |
+| `KAI_REPROFILE` | `0` (`1` in `run`) | Force re-running `kai_probe` and regenerating `kai_compiled_config.hpp` |
+| `KAI_QUICK_PROBE` | `0` (`1` default in `run`) | Fast micro-sweep mode for rapid build-and-run iteration |
+| `KAI_BUILD_DIR` | `build-intel` / `build` | Custom CMake build directory |
 
-## 8. How to Build, Probe, Test, and Run End-to-End
+### 7.2 Cross-Platform Workflow Examples
 
-### 8.1 Build
-
-**Linux / WSL (CMake + Clang or GCC):**
+**Build static library, shared library (`.dll` / `.so`), CLI, probe & tests:**
+```powershell
+# Windows (Intel oneAPI icx-cl, auto-stages svml_dispmd.dll & libmmd.dll into build-intel/)
+.\build.bat shared          # Build only build-intel\kai_v3.dll
+.\build.bat all             # Probe hardware -> generate config header -> build everything
+```
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-```
+# Linux / macOS
+./build.sh shared           # Build only build/libkai_v3.so (or .dylib)
+./build.sh all              # Probe hardware -> generate config header -> build everything
 
-**Windows (MSVC, C++23):**
+# Android ARM64 (NDK cross-compile: neon, neon_dotprod, neon_i8mm, sve, sve2)
+KAI_ISA=sve2 ANDROID_NDK_HOME=/path/to/android-ndk ./build-android.sh all
+```
 ```powershell
-cmake -S . -B build-msvc -G "Visual Studio 17 2022" -A x64
-cmake --build build-msvc --config Release --parallel
+# Windows -> Android ARM64 NDK cross-compile
+set ANDROID_NDK_HOME=C:\Android\Sdk\ndk\27.0.12077973&& set KAI_ISA=neon_dotprod&& .\build-android.bat all
 ```
 
-**Windows (Intel oneAPI `icx-cl`, C++26 + AVX-512 VNNI):**
-```bat
-call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-"C:\Program Files\CMake\bin\cmake.exe" -S . -B build-intel -G "NMake Makefiles" -DCMAKE_CXX_COMPILER=icx-cl -DCMAKE_BUILD_TYPE=Release
-"C:\Program Files\CMake\bin\cmake.exe" --build build-intel --config Release
-```
-CMake automatically copies `svml_dispmd.dll` and `libmmd.dll` into `build-intel/` after linking, so `.\build-intel\kai_cli.exe`, `.\build-intel\kai_probe.exe`, and `.\build-intel\test_kai_v3.exe` run directly in any standard PowerShell or Command Prompt window **without** needing `setvars.bat` on `PATH`.
-
-### 8.2 Probe Hardware & Autotune (Run Once Per Machine)
+**Run any model with automatic 4-phase Hardware Profile -> Env Init -> Specialized Build -> Execution:**
 ```powershell
-.\build-intel\kai_probe.exe --output kai_hw_profile.json
-```
-Writes `kai_hw_profile.json` containing your ISA flags, physical P/E core layout, autotuned `MR×NR` GEMM microkernel, `(MC, NC, KC)` cache tiles, and true cold-DRAM bandwidth.
+# Windows: force Q8_0 on-load quantization for a BF16 HuggingFace folder
+set KAI_DTYPE=q8_0&& set KAI_PACK_B=0&& .\run.bat qwen2.5-0.5b --python .\env\Scripts\python.exe --prompt "Explain BLIS cache blocking in 2 sentences." --max-tokens 64 --temp 0.0
 
-### 8.3 Run Verification Test Suite (15 Tests)
+# Synthetic or local alias examples:
+.\run.bat qwen3-moe --batch 2 --max-tokens 16
+.\run.bat qwen3.5-hybrid --batch 4 --max-tokens 16
+```
+```bash
+# Linux / macOS
+KAI_DTYPE=bf16 KAI_PACK_B=1 ./run.sh qwen3-moe --batch 4 --max-tokens 16
+```
+*(When given a model alias such as `qwen2-dense-fp32`, `qwen3-moe`, `qwen3.5-hybrid`, `qwen2-vl`, or `qwen-image-2.1` that does not exist locally on disk, `run.bat` / `run.sh` automatically generates a compact synthetic checkpoint in `synth_models/` via `scripts/synth_models.py`.)*
+
+**Benchmark models through the shared library:**
+```powershell
+.\bench.bat all
+.\bench.bat qwen2-dense-fp32
+```
+```bash
+./bench.sh all
+```
+
+---
+
+## 8. Shared Library C ABI & Python Bindings
+
+### 8.1 Flat C ABI ([`include/kai/runtime/c_api.h`](include/kai/runtime/c_api.h))
+Exported with `KAI_API` (`__declspec(dllexport)` / `__attribute__((visibility("default")))`) by `kai_v3.dll` / `libkai_v3.so`:
+- **Introspection**: `kai_get_compiled_config(buf, cap)`
+- **LLM / VLM Runtime**:
+  - `kai_create_ex(hw_profile_json, max_seq_len, max_batch_size, dtype, pack_b)` (plus backward-compatible `kai_create`)
+  - `kai_load_model(handle, model_path)` / `kai_destroy(handle)` / `kai_last_error(handle)`
+  - `kai_prefill_batch(...)`, `kai_decode_batch(...)`, `kai_generate_batch(...)`
+  - `kai_get_stats(handle, &kai_stats_t)`
+- **Diffusion / Qwen-Image-2.1**:
+  - `kai_image_create(hw_profile_json, dit_path, dit_config, vae_dir, text_encoder_dir, dtype, pack_b)`
+  - `kai_image_t2i_batch(...)`, `kai_image_destroy(handle)`, `kai_image_last_error(handle)`
+
+### 8.2 Python Wrapper ([`python/kai_v3.py`](python/kai_v3.py))
+Zero external dependencies (uses standard library `ctypes`):
+
+```python
+from python.kai_v3 import KaiRuntime, KaiImagePipeline, compiled_config
+
+print(compiled_config())  # Inspect baked MR/NR, unroll, ISA, pack_b, no_sleep, threads
+
+with KaiRuntime(max_seq_len=512, max_batch_size=4, dtype="q8_0", pack_b=False) as rt:
+    rt.load_model("./Qwen2.5-0.5B-Instruct")
+    outputs = rt.generate_batch([[1, 2, 3], [4, 5, 6, 7]], max_new_tokens=32, temperature=0.0)
+    print(outputs, rt.stats())
+```
+
+---
+
+## 9. Verified Models, Test Suites & Measured Benchmarks
+
+### 9.1 Running All Verification Tests
+
+**C++ Suite (22 tests):**
 ```powershell
 .\build-intel\test_kai_v3.exe
 ```
-Verifies all 15 unit & E2E tests:
-1. Zero-copy `A×W^T` GEMM & GEMV microkernels (incl. non-multiple tails) vs FP64
-2. Fused Gate+Up+SwiGLU vs FP64
-3. Fused Residual+RMSNorm vs FP64
-4. Online-Softmax Flash-GQA vs FP64
+Verifies:
+1–4. GEMM/GEMV microkernels, Fused Gate+Up+SwiGLU, Fused Residual+RMSNorm, Flash-GQA vs FP64
 5. Heterogeneous P/E-core dynamic weighted scheduler
-6. Zero-copy mmap pointer identity + Qwen2.5 E2E prefill/decode consistency (`max_diff = 0`)
-7. Qwen3-MoE (QK-Norm + packed 3D experts + shared expert, `max_diff = 0`)
-8. Qwen3.5 / 3.6 / 3.8 Hybrid (3:1 Gated DeltaNet + Gated Full Attention + zero-centered RMSNorm, `max_diff = 0`)
-9. Qwen2-VL / Qwen2.5-VL Multimodal (ViT + 2D RoPE + 2×2 Patch Merger + 3D M-RoPE)
-10. SIMD GELU kernel and `GeluFfn` component
-11. Zero-copy Quantized Kernels (`INT8` scaled safetensors & `GGUF Q8_0` mmap)
-12. End-to-End **Qwen-Image-2.1 Pipeline** (`TextToImage` + `ImageToImage` + Multi-Image `OmniEdit` + Prefix KV-Cache + RGBA `.pam` round-trip)
-13. Vectorized `GGUF Q4_0` / `Q4_K` / `Q6_K` microkernels & speculative batch argmax vs FP64 (`err_q4 = 0`)
-14. Standalone zero-copy `GGUF Q4_0` `Qwen2Model` E2E without `config.json` (`max_diff = 0`)
-15. Lossless Speculative Decoding (`Q4_0 -> BF16` draft-model & N-gram prompt-lookup, bit-exact match with greedy baseline)
+6. Zero-copy mmap + Qwen2.5 prefill/decode KV-cache consistency (`max_diff=0`)
+7. Qwen3-MoE (QK-Norm + packed 3D experts + shared expert, `max_diff=0`)
+8. Qwen3.5 / 3.6 / 3.8 Hybrid (3:1 Gated DeltaNet + Gated Full Attn, `max_diff=0`)
+9. Qwen2-VL / Qwen2.5-VL Multimodal (ViT + 2D RoPE + 2x2 Merger + 3D M-RoPE)
+10–11. SIMD GELU & Zero-copy Quantized kernels (`INT8` & `GGUF Q8_0`)
+12. Qwen-Image-2.1 Pipeline (`T2I` + `I2I` + Multi-Image `OmniEdit` + Prefix KV-Cache + RGBA I/O)
+13–15. Vectorized `Q4_0`/`Q4_K`/`Q6_K` kernels, Standalone `GGUF Q4_0` E2E, Lossless Speculative Decoding (`accepted=10/10`)
+16. `Pack-B` (`BF16`/`F32`, `NR=4,8`) & universal `FP32 -> BF16/Q8_0/Q4_0` conversion
+17. Zero-Idle Always-Active P:E Work-Stealing `ThreadPool` (`256/256 exact`)
+18. Full Batching (`B=3`) bit-exact match vs `B=1` (`FP32->BF16 + Pack-B + Hybrid DeltaNet`)
+19. Batched (`B=2`) Qwen-Image-2.1 T2I Pipeline + `Pack-B`
+20. Expanded C ABI Shared-Lib Interface (`kai_create_ex`, `kai_generate_batch`, `kai_get_stats`, `kai_get_compiled_config`)
+21. VNNI-2 (`BF16_VNNI2`, odd `K=63` & `K=128`) & VNNI-4 (`Q8_VNNI4` vs `Q8_0` & FP64) kernels + E2E `B=3` batching
+22. Multi-socket NUMA & Roofline support (`KAI_NUMA`, local-first stealing, `NumaBuffer` deferred commit without Worker-0 zero-init, `commit_by_kv_head`, `bind_tensor_rows_by_workers`, and `LowEnd`/`HighEndServer` Roofline Ridge-Point checks)
+23. ARM64 NEON / DotProd / I8MM / SVE / SVE2 ISA parsing, `Q8_VNNI4` XOR-0x80 signed identity, and mobile-vs-SVE2 Roofline scaling
 
-### 8.4 Run an LLM / VLM End-to-End (`BF16`, `--quant`, `.gguf`, and Speculative Decoding)
-
-Install Python tokenizer/image dependencies once in `.\env` (auto-detected by `kai_cli`):
+**Python Shared-Library Suite (10 end-to-end checks via `kai_v3.dll` / `libkai_v3.so`):**
 ```powershell
-.\env\Scripts\pip.exe install transformers jinja2 pillow numpy huggingface_hub
+.\env\Scripts\python.exe -u .\tests\test_python_shared.py
 ```
+Verifies `B=1` vs `B=3` bit-exact batching across `qwen2-dense-fp32` (`-> BF16+PackB`, `BF16_VNNI2`, `Q8_0`, `Q8_VNNI4`, `Q4_0`, `F32+PackB`), `qwen3-moe`, `qwen3.5-hybrid`, `qwen2-vl`, and `B=2` batched `qwen-image-2.1` T2I via the compiled shared library.
 
-1. **Instant On-Load Quantization on Any HuggingFace Folder (`--quant q8_0` or `--quant q4_0`)**:
-   ```powershell
-   .\env\Scripts\hf.exe download Qwen/Qwen2.5-0.5B-Instruct --local-dir .\Qwen2.5-0.5B-Instruct
+### 9.2 Freshly Measured Benchmarks (`i7-1165G7`, 4P/0E Cores, `avx512_vnni`, `MR=6, NR=4, unroll=2, pack_vnni=1`)
 
-   # Near-lossless Q8_0 (~340 tok/s prefill, ~48 tok/s decode on 4-core laptop CPU)
-   .\build-intel\kai_cli.exe `
-       --mode llm `
-       --model .\Qwen2.5-0.5B-Instruct `
-       --quant q8_0 `
-       --profile kai_hw_profile.json `
-       --prompt "Explain BLIS cache blocking in 2 sentences." `
-       --max-tokens 64 --temp 0.0
+Measured via `.\bench.bat all` (`scripts/bench_models.py` through `kai_v3.dll`):
 
-   # Maximum speed Q4_0 (~65 tok/s decode)
-   .\build-intel\kai_cli.exe `
-       --mode llm `
-       --model .\Qwen2.5-0.5B-Instruct `
-       --quant q4_0 `
-       --prompt "Explain BLIS cache blocking in 2 sentences." `
-       --max-tokens 64 --temp 0.0
-   ```
+| Model | Path / Format | Batch `B` | Prefill | Decode / Throughput | Wall |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `qwen2-dense-fp32` (synth) | `f32` | 1 | 60,491.5 tok/s | 33,458.80 tok/s | 1.3 ms |
+| `qwen2-dense-fp32` (synth) | `f32` | 4 | 72,108.6 tok/s | 43,511.76 tok/s | 4.0 ms |
+| `qwen2-dense-fp32` (synth) | `bf16` | 1 | 88,300.2 tok/s | 41,251.29 tok/s | 1.0 ms |
+| `qwen2-dense-fp32` (synth) | `bf16` | 4 | 122,970.5 tok/s | 62,075.65 tok/s | 2.6 ms |
+| `qwen2-dense-fp32` (synth) | `bf16+packb` | 4 | 176,187.2 tok/s | 74,597.87 tok/s | 2.1 ms |
+| `qwen2-dense-fp32` (synth) | `bf16_vnni2` | 1 | 167,714.9 tok/s | **51,020.41 tok/s** | 0.7 ms |
+| `qwen2-dense-fp32` (synth) | `bf16_vnni2` | 4 | 165,652.9 tok/s | 89,938.17 tok/s | 1.9 ms |
+| `qwen2-dense-fp32` (synth) | `q8_0` | 1 | 131,741.5 tok/s | 47,971.22 tok/s | 0.8 ms |
+| `qwen2-dense-fp32` (synth) | `q8_vnni4` | 1 | **233,406.3 tok/s** | 46,367.85 tok/s | 0.7 ms |
+| `qwen2-dense-fp32` (synth) | `q8_vnni4` | 4 | 37,493.8 tok/s | **101,716.47 tok/s** | 4.4 ms |
+| `qwen2-dense-fp32` (synth) | `q4_0` | 4 | 113,104.2 tok/s | 49,789.95 tok/s | 3.1 ms |
+| `qwen3-moe` (synth) | `bf16` | 4 | 59,024.3 tok/s | 46,396.98 tok/s | 4.3 ms |
+| `qwen3-moe` (synth) | `q8_0` | 4 | 64,555.2 tok/s | **49,296.50 tok/s** | 4.0 ms |
+| `qwen3.5-hybrid` (synth) | `bf16` | 4 | **71,000.7 tok/s** | 42,769.31 tok/s | 4.1 ms |
+| `qwen3.5-hybrid` (synth) | `bf16+packb` | 4 | 33,313.4 tok/s | **50,769.47 tok/s** | 5.9 ms |
+| `qwen2-vl` (synth) | `bf16` | 4 | 304,182.5 tok/s | **143,734.09 tok/s** | 1.1 ms |
+| `qwen2-vl` (synth) | `q8_0` | 1 | **338,983.1 tok/s** | 115,495.67 tok/s | 0.3 ms |
+| `qwen-image-2.1` (synth, 32x32 4-step) | `bf16` | 2 | — | 503.92 img/s | 3.97 ms |
+| `qwen-image-2.1` (synth, 32x32 4-step) | `bf16_vnni2+packb` | 1 | — | **558.78 img/s** | 1.79 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `bf16` | 1 | 256.3 tok/s | 27.06 tok/s | 1,012.0 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `bf16` | 4 | 312.6 tok/s | 84.50 tok/s | 1,545.7 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `bf16_vnni2` | 1 | 179.4 tok/s | 26.55 tok/s | 1,082.3 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `bf16_vnni2` | 4 | 336.0 tok/s | **114.67 tok/s** | 1,218.2 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `q8_0` | 1 | 246.5 tok/s | 47.90 tok/s | 630.9 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `q8_0` | 4 | 236.4 tok/s | 88.82 tok/s | 1,622.5 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `q8_vnni4` | 1 | **698.9 tok/s** | **55.09 tok/s** | 481.5 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `q8_vnni4` | 4 | **767.0 tok/s** | **176.38 tok/s** | 711.3 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `q4_0` | 1 | 124.3 tok/s | 39.45 tok/s | 865.8 ms |
+| **`Qwen2.5-0.5B-Instruct` (real)** | `q4_0` | 4 | 144.0 tok/s | 95.42 tok/s | 1,895.0 ms |
 
-2. **Standalone Zero-Copy `.gguf` Checkpoint (Instant `mmap`, Zero RAM Quantization Step)**:
-   ```powershell
-   # Convert any local HF safetensors folder to .gguf (q4_0, q4_k, or q8_0)
-   .\env\Scripts\python.exe .\scripts\quantize_to_gguf.py `
-       --model .\Qwen2.5-0.5B-Instruct `
-       --out .\Qwen2.5-0.5B-Instruct\qwen2.5-0.5b-q8_0.gguf `
-       --qtype q8_0
+On real `Qwen2.5-0.5B-Instruct`, **`q8_vnni4` + VNNI-4 packing** reaches **698.9 tok/s (`B=1`) prefill**, **55.09 tok/s single-stream decode**, and **176.38 tok/s (`B=4`) batched decode** on a 4-core laptop CPU (`i7-1165G7`, `37.2 GB/s` cold DRAM bandwidth), while **`bf16_vnni2`** boosts `B=4` BF16 batched decode from **84.50 tok/s** to **114.67 tok/s** (`+35.7%`).
 
-   .\build-intel\kai_cli.exe `
-       --mode llm `
-       --model .\Qwen2.5-0.5B-Instruct\qwen2.5-0.5b-q8_0.gguf `
-       --tokenizer .\Qwen2.5-0.5B-Instruct `
-       --speculative `
-       --prompt "Explain BLIS cache blocking in 2 sentences." `
-       --max-tokens 64 --temp 0.0
-   ```
+---
 
-3. **Lossless Draft-Model Speculative Decoding (`--draft-model`)**:
-   Pair a compact quantized draft model (e.g., `0.5B Q4_0`) with a larger target model (e.g., `1.5B` / `3B` / `7B`):
-   ```powershell
-   .\build-intel\kai_cli.exe `
-       --mode llm `
-       --model .\Qwen2.5-1.5B-Instruct `
-       --draft-model .\Qwen2.5-0.5B-Instruct\qwen2.5-0.5b-q4_0.gguf `
-       --draft-k 5 `
-       --prompt "Explain BLIS cache blocking in 2 sentences."
-   ```
+## 10. How to Extend Kernels, Components, and Models
 
-4. **Multimodal VLM Prompt (`--image`)**:
-   ```powershell
-   .\build-intel\kai_cli.exe `
-       --mode llm `
-       --model .\Qwen2.5-VL-3B-Instruct `
-       --image .\diagram.png `
-       --prompt "Summarize every component in this architecture diagram." `
-       --max-tokens 128 --temp 0.0
-   ```
-
-### 8.5 Run Qwen-Image-2.1 End-to-End (`t2i`, `i2i`, and `edit`)
-
-To use a standalone quantized DiT `.gguf` without downloading the full 14.2 GB BF16 DiT weights, fetch only the remaining pipeline components (`transformer/config.json`, `vae/*`, `text_encoder/*`, `processor/*` — note `hf.exe` requires one `--include` flag per pattern, and `Qwen/Qwen-Image-2.1` stores its tokenizer in `processor/`):
-
-```powershell
-.\env\Scripts\hf.exe download Qwen/Qwen-Image-2.1 `
-    --include "transformer/config.json" `
-    --include "vae/*" `
-    --include "text_encoder/*" `
-    --include "processor/*" `
-    --local-dir .\Qwen-Image-2.1
-
-.\build-intel\kai_cli.exe `
-    --mode t2i `
-    --dit .\Qwen-Image-2.1-Quant\qwen-image-2.1-step90000-Q8_0.gguf `
-    --dit-config .\Qwen-Image-2.1\transformer\config.json `
-    --vae .\Qwen-Image-2.1\vae `
-    --text-encoder .\Qwen-Image-2.1\text_encoder `
-    --tokenizer .\Qwen-Image-2.1\processor `
-    --profile kai_hw_profile.json `
-    --prompt "A cinematic snowy mountain cabin under aurora borealis, crisp 8k photography" `
-    --neg-prompt "blurry, low quality, artifacts" `
-    --width 512 --height 512 --steps 20 --cfg 4.0 `
-    --out cabin_t2i.png
-```
-*(Tip: `--text-encoder` also accepts a quantized Qwen3-VL `.gguf` checkpoint, and for 8-step Turbo checkpoints pass `--steps 8 --cfg 1.0` to double denoising throughput.)*
+1. **New SIMD / AMX / Packed Microkernels**: Add primitives in [`include/kai/core/simd_ops.hpp`](include/kai/core/simd_ops.hpp), templates in [`include/kai/core/microkernels.hpp`](include/kai/core/microkernels.hpp) or [`include/kai/core/pack_b.hpp`](include/kai/core/pack_b.hpp), register tuning sweeps in [`tools/kai_probe.cpp`](tools/kai_probe.cpp), and verify against FP64 in [`tests/test_kai_v3.cpp`](tests/test_kai_v3.cpp).
+2. **New Components**: Accept `QuantLinearWeight`, external `Scratch`, `RuntimePlanner`, and `ThreadPool`; use `mdspan2d` views and provide `forward_batch` where sequence state exists.
+3. **New Models**: Extend [`include/kai/components/model_config.hpp`](include/kai/components/model_config.hpp), implement `IModel` (`prefill_batch`, `decode_batch`, `forward_logits`, `apply_quant_and_pack`), register in `ModelRegistry`, and add C++ + Python shared-library tests.

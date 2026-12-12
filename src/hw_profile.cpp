@@ -1,8 +1,11 @@
 #include "kai/core/hw_profile.hpp"
+#include "kai/core/compiled_config.hpp"
 #include "kai/loader/json_lite.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -18,6 +21,13 @@
 #include <windows.h>
 #elif defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+#  if defined(__linux__)
+#    include <sys/auxv.h>
+#  endif
+#  if defined(__ARM_FEATURE_SVE)
+#    include <arm_sve.h>
+#  endif
 #endif
 
 namespace kai {
@@ -49,6 +59,19 @@ void probe_x86_isa(HardwareProfile& p) noexcept {
     if (max_leaf >= 1) {
         cpuid_ex(1, 0, r);
         p.has_fma = (r[2] & (1u << 12)) != 0;
+        // Extract CPU family + model for AMD Zen detection
+        if (p.cpu_vendor == "AuthenticAMD") {
+            p.is_amd = true;
+            std::uint32_t base_fam = (r[0] >> 8) & 0xFu;
+            std::uint32_t ext_fam  = (r[0] >> 20) & 0xFFu;
+            std::uint32_t fam      = (base_fam == 0xFu) ? (base_fam + ext_fam) : base_fam;
+            std::uint32_t base_mod = (r[0] >> 4) & 0xFu;
+            std::uint32_t ext_mod  = (r[0] >> 16) & 0xFu;
+            std::uint32_t model    = (base_fam >= 6u) ? ((ext_mod << 4) | base_mod) : base_mod;
+            if (fam == 0x1Au)      p.amd_zen_gen = 5; // Zen 5
+            else if (fam == 0x19u) p.amd_zen_gen = (model >= 0x60u) ? 4 : 3; // Zen 4 / Zen 3
+            else if (fam == 0x17u) p.amd_zen_gen = (model >= 0x30u) ? 2 : 1; // Zen 2 / Zen 1
+        }
     }
     if (max_leaf >= 7) {
         cpuid_ex(7, 0, r);
@@ -56,6 +79,8 @@ void probe_x86_isa(HardwareProfile& p) noexcept {
         p.has_avx512f     = (r[1] & (1u << 16)) != 0;
         p.has_avx512_vnni = (r[2] & (1u << 11)) != 0;
         p.has_amx_bf16    = (r[3] & (1u << 22)) != 0;
+        p.has_amx_tile    = (r[3] & (1u << 24)) != 0;
+        p.has_amx_int8    = (r[3] & (1u << 25)) != 0;
 
         cpuid_ex(7, 1, r);
         p.has_avx_vnni    = (r[0] & (1u << 4)) != 0;
@@ -75,11 +100,101 @@ void probe_x86_isa(HardwareProfile& p) noexcept {
         p.cpu_model = s;
     }
 
-    if (p.has_amx_bf16)         p.best_isa = IsaLevel::AMX_BF16;
+    if (p.has_amx_tile && p.has_amx_bf16) p.best_isa = IsaLevel::AMX_BF16;
+    else if (p.has_amx_tile && p.has_amx_int8) p.best_isa = IsaLevel::AMX_INT8;
     else if (p.has_avx512_bf16) p.best_isa = IsaLevel::AVX512_BF16;
+    else if (p.has_avx512_vnni) p.best_isa = IsaLevel::AVX512_VNNI;
     else if (p.has_avx512f)     p.best_isa = IsaLevel::AVX512F;
+    else if (p.has_avx_vnni)    p.best_isa = IsaLevel::AVX2_VNNI;
     else if (p.has_avx2 && p.has_fma) p.best_isa = IsaLevel::AVX2_FMA;
     else                        p.best_isa = IsaLevel::Scalar;
+}
+#endif
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+void probe_arm_isa(HardwareProfile& p) noexcept {
+    p.cpu_vendor = "ARM";
+    p.has_neon = true;
+
+#if defined(__linux__)
+#  ifndef KAI_HWCAP_ASIMDDP
+#    define KAI_HWCAP_ASIMDDP (1ULL << 20)
+#  endif
+#  ifndef KAI_HWCAP_SVE
+#    define KAI_HWCAP_SVE (1ULL << 22)
+#  endif
+#  ifndef KAI_HWCAP2_SVE2
+#    define KAI_HWCAP2_SVE2 (1ULL << 1)
+#  endif
+#  ifndef KAI_HWCAP2_SVEI8MM
+#    define KAI_HWCAP2_SVEI8MM (1ULL << 9)
+#  endif
+#  ifndef KAI_HWCAP2_SVEBF16
+#    define KAI_HWCAP2_SVEBF16 (1ULL << 12)
+#  endif
+#  ifndef KAI_HWCAP2_I8MM
+#    define KAI_HWCAP2_I8MM (1ULL << 13)
+#  endif
+#  ifndef KAI_HWCAP2_BF16
+#    define KAI_HWCAP2_BF16 (1ULL << 14)
+#  endif
+    const unsigned long hwcap  = getauxval(AT_HWCAP);
+    const unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    if (hwcap  & KAI_HWCAP_ASIMDDP) p.has_neon_dotprod = true;
+    if (hwcap  & KAI_HWCAP_SVE)     p.has_sve          = true;
+    if (hwcap2 & KAI_HWCAP2_SVE2)   p.has_sve2         = true;
+    if (hwcap2 & KAI_HWCAP2_SVEI8MM) p.has_sve_i8mm    = true;
+    if (hwcap2 & KAI_HWCAP2_SVEBF16) p.has_sve_bf16    = true;
+    if (hwcap2 & KAI_HWCAP2_I8MM)   p.has_neon_i8mm    = true;
+    if (hwcap2 & KAI_HWCAP2_BF16)   p.has_neon_bf16    = true;
+#endif
+
+#if defined(__ARM_FEATURE_DOTPROD)
+    p.has_neon_dotprod = true;
+#endif
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    p.has_neon_i8mm = true;
+#endif
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    p.has_neon_bf16 = true;
+#endif
+#if defined(__ARM_FEATURE_SVE)
+    p.has_sve = true;
+    p.sve_vl_bits = svcntb() * 8;
+#endif
+#if defined(__ARM_FEATURE_SVE2)
+    p.has_sve2 = true;
+#endif
+#if defined(__ARM_FEATURE_SVE_BF16)
+    p.has_sve_bf16 = true;
+#endif
+#if defined(__ARM_FEATURE_SVE_MATMUL_INT8)
+    p.has_sve_i8mm = true;
+#endif
+
+    if (p.has_sve && p.sve_vl_bits == 0) p.sve_vl_bits = 128;
+
+    if (p.has_sve2)              p.best_isa = IsaLevel::SVE2;
+    else if (p.has_sve)          p.best_isa = IsaLevel::SVE;
+    else if (p.has_neon_i8mm)    p.best_isa = IsaLevel::NEON_I8MM;
+    else if (p.has_neon_dotprod) p.best_isa = IsaLevel::NEON_DotProd;
+    else                         p.best_isa = IsaLevel::NEON;
+
+    // Best-effort ARM CPU model string from /proc/cpuinfo
+    if (p.cpu_model == "Unknown") {
+        std::ifstream f("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("Hardware", 0) == 0 || line.rfind("model name", 0) == 0) {
+                auto pos = line.find(':');
+                if (pos != std::string::npos) {
+                    std::string val = line.substr(pos + 1);
+                    while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(val.begin());
+                    if (!val.empty()) { p.cpu_model = val; break; }
+                }
+            }
+        }
+    }
 }
 #endif
 
@@ -91,19 +206,38 @@ std::size_t round_down_mult(std::size_t v, std::size_t m) noexcept {
 } // namespace
 
 void HardwareProfile::derive_cache_tiles_from_hierarchy() noexcept {
-    // Choose default microkernel register tile by ISA
-    if (best_isa >= IsaLevel::AVX512F) {
-        gemm_mr = 6;
-        gemm_nr = 4;
-        gemv_nr = 8;
-    } else if (best_isa == IsaLevel::AVX2_FMA) {
-        gemm_mr = 4;
-        gemm_nr = 4;
-        gemv_nr = 4;
+    // Choose default microkernel register tile by ISA + AMD Zen generation
+    if (is_amd && amd_zen_gen == 4 && best_isa >= IsaLevel::AVX512F) {
+        // AMD Zen 4 double-pumps 256-bit execution pipelines: 4x6 + unroll=2 hits dual FMA pipes cleanly
+        gemm_mr  = 4;
+        gemm_nr  = 6;
+        gemv_nr  = 8;
+        k_unroll = 2;
+    } else if (best_isa >= IsaLevel::AVX512F) {
+        gemm_mr  = 6;
+        gemm_nr  = 4;
+        gemv_nr  = 8;
+        k_unroll = 2;
+    } else if (best_isa >= IsaLevel::AVX2_FMA) {
+        gemm_mr  = 4;
+        gemm_nr  = 4;
+        gemv_nr  = 4;
+        k_unroll = 2;
+    } else if (has_sve) {
+        gemm_mr  = 6;
+        gemm_nr  = 4;
+        gemv_nr  = (sve_vl_bits >= 256) ? 16 : 8;
+        k_unroll = 2;
+    } else if (has_neon) {
+        gemm_mr  = 4;
+        gemm_nr  = 4;
+        gemv_nr  = 8;
+        k_unroll = 2;
     } else {
-        gemm_mr = 4;
-        gemm_nr = 4;
-        gemv_nr = 4;
+        gemm_mr  = 4;
+        gemm_nr  = 4;
+        gemv_nr  = 4;
+        k_unroll = 1;
     }
 
     // Analytical BLIS-style cache blocking for A[M,K] * W[N,K]^T (BF16 weights = 2B, FP32 A-panel = 4B):
@@ -118,13 +252,139 @@ void HardwareProfile::derive_cache_tiles_from_hierarchy() noexcept {
     std::size_t mc = round_down_mult(l2_budget / (tile_kc * 4), gemm_mr);
     tile_mc = std::clamp<std::size_t>(mc, 32, 256);
 
-    // 3. L3 holds: NC * KC * 2B per core share <= 50% of L3 / physical_cores
-    std::size_t l3_per_core = std::max<std::size_t>(262144, l3_bytes / std::max<std::size_t>(1, physical_cores));
+    // 3. L3 holds: NC * KC * 2B per core share <= 50% of L3 / ccx_cores
+    // On AMD Zen multi-CCX CPUs, each CCX shares up to 8 cores (or 4 on Zen 1/2).
+    std::size_t eff_l3_cores = physical_cores;
+    if (is_amd) {
+        std::size_t ccx_cores = (amd_zen_gen <= 2) ? 4 : 8;
+        eff_l3_cores = std::min(physical_cores, ccx_cores);
+    }
+    std::size_t l3_per_core = std::max<std::size_t>(262144, l3_bytes / std::max<std::size_t>(1, eff_l3_cores));
     std::size_t nc = round_down_mult((l3_per_core / 2) / (tile_kc * 2), 32);
     tile_nc = std::clamp<std::size_t>(nc, 64, 512);
 
     if (optimal_gemm_threads == 0) optimal_gemm_threads = physical_cores;
     if (optimal_gemv_threads == 0) optimal_gemv_threads = physical_cores;
+}
+
+void HardwareProfile::compute_roofline_metrics() noexcept {
+    // 1. Estimate peak FP/BF16 and VNNI compute if hardware benchmarks have not populated them yet
+    if (peak_gflops <= 0.0) {
+        double per_core_est = 32.0;
+        if (has_amx_bf16) per_core_est = 256.0;
+        else if (has_avx512f) per_core_est = 64.0;
+        else if (has_avx2) per_core_est = 32.0;
+        else if (has_sve) per_core_est = 28.0 * std::max(1.0, static_cast<double>(sve_vl_bits) / 128.0);
+        else if (has_neon) per_core_est = has_neon_bf16 ? 32.0 : 24.0;
+        double eff_cores = static_cast<double>(p_core_count) + e_to_p_ratio * static_cast<double>(e_core_count);
+        if (eff_cores <= 0.0) eff_cores = static_cast<double>(std::max<std::size_t>(1, physical_cores));
+        peak_gflops = (p_core_gflops > 0.0) ? (p_core_gflops * eff_cores) : (per_core_est * eff_cores);
+    }
+    if (vnni_peak_gflops <= 0.0) {
+        if (has_amx_int8) vnni_peak_gflops = peak_gflops * 2.0;
+        else if (has_avx512_vnni || has_avx_vnni) vnni_peak_gflops = peak_gflops * 1.5;
+        else if (has_sve_i8mm || has_neon_i8mm) vnni_peak_gflops = peak_gflops * 2.0;
+        else if (has_sve || has_neon_dotprod) vnni_peak_gflops = peak_gflops * 1.5;
+        else vnni_peak_gflops = peak_gflops;
+    }
+
+    // 2. Ensure realistic DRAM bandwidth floor when running purely from probe_live()
+    if (mem_bw_gbps <= 0.0) {
+        mem_bw_gbps = 20.0 * static_cast<double>(std::max<std::size_t>(1, numa_nodes));
+    }
+    if (local_mem_bw_gbps <= 0.0) {
+        local_mem_bw_gbps = mem_bw_gbps / static_cast<double>(std::max<std::size_t>(1, numa_nodes));
+    }
+
+    // 3. Roofline Ridge Point: I* = Peak_FLOPs / Peak_BW (FLOP/byte)
+    //    For BF16 GEMM (W=2B/elem): AI ~= M -> ridge_batch_bf16 = ceil(I*_bf16)
+    //    For Q8/Q4 GEMM (W~1B/elem): AI ~= 2*M -> ridge_batch_q8 = ceil(I*_q8 / 2)
+    const double bw = std::max(1.0, mem_bw_gbps);
+    ridge_ai_bf16 = std::max(1.0, peak_gflops) / bw;
+    ridge_ai_q8   = std::max(1.0, vnni_peak_gflops) / bw;
+    ridge_batch_bf16 = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(ridge_ai_bf16)));
+    ridge_batch_q8   = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(ridge_ai_q8 * 0.5)));
+
+    // 4. Classify machine tier so runtime scheduling adapts across low-end, mid-range, and server hosts
+    if (numa_nodes > 1 || physical_cores >= 16 || mem_bw_gbps >= 100.0) {
+        machine_tier = MachineTier::HighEndServer;
+    } else if (physical_cores >= 6 || mem_bw_gbps >= 35.0) {
+        machine_tier = MachineTier::MidRange;
+    } else {
+        machine_tier = MachineTier::LowEnd;
+    }
+}
+
+void HardwareProfile::apply_env_overrides() noexcept {
+    auto get_u = [](const char* name) -> std::size_t {
+        const char* v = std::getenv(name);
+        if (!v || !v[0]) return 0;
+        long long x = std::atoll(v);
+        return x > 0 ? static_cast<std::size_t>(x) : 0;
+    };
+    auto get_b = [](const char* name, bool def, bool* present = nullptr) -> bool {
+        const char* v = std::getenv(name);
+        if (!v || !v[0]) {
+            if (present) *present = false;
+            return def;
+        }
+        if (present) *present = true;
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return (s == "1" || s == "true" || s == "yes" || s == "on");
+    };
+
+    if (auto v = get_u("KAI_MR"))            gemm_mr = std::clamp<std::size_t>(v, 1, 8);
+    if (auto v = get_u("KAI_NR"))            gemm_nr = std::clamp<std::size_t>(v, 1, 8);
+    if (auto v = get_u("KAI_GEMV_NR"))       gemv_nr = std::clamp<std::size_t>(v, 1, 16);
+    if (auto v = get_u("KAI_UNROLL"))        k_unroll = std::clamp<std::size_t>(v, 1, 4);
+    if (const char* v = std::getenv("KAI_PREFETCH_DIST"); v && v[0]) {
+        prefetch_distance_bytes = static_cast<std::size_t>(std::max(0, std::atoi(v)));
+    }
+    if (auto v = get_u("KAI_MC"))            tile_mc = v;
+    if (auto v = get_u("KAI_NC"))            tile_nc = v;
+    if (auto v = get_u("KAI_KC"))            tile_kc = v;
+    if (auto v = get_u("KAI_THREADS")) {
+        optimal_gemm_threads = v;
+        optimal_gemv_threads = v;
+    }
+    if (auto v = get_u("KAI_BATCH_SIZE"))    batch_size = v;
+
+    bool has_pb = false;
+    bool pb = get_b("KAI_PACK_B", pack_b, &has_pb);
+    if (has_pb) pack_b = pb;
+
+    bool has_pv = false;
+    bool pv = get_b("KAI_PACK_VNNI", pack_vnni, &has_pv);
+    if (has_pv) pack_vnni = pv;
+
+    bool has_ns = false;
+    bool ns = get_b("KAI_NO_SLEEP", no_sleep, &has_ns);
+    if (has_ns) no_sleep = ns;
+
+    bool has_numa = false;
+    bool na = get_b("KAI_NUMA", numa_aware, &has_numa);
+    if (has_numa) numa_aware = na;
+
+    if (const char* v = std::getenv("KAI_DTYPE"); v && v[0]) {
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        target_dtype = s;
+    }
+    if (const char* v = std::getenv("KAI_ISA"); v && v[0]) {
+        std::string s(v);
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s != "auto") best_isa = parse_isa_name(s);
+    }
+    if (const char* v = std::getenv("KAI_PE_RATIO"); v && v[0]) {
+        double r = std::atof(v);
+        if (r > 0.05 && r <= 2.0) {
+            e_to_p_ratio = r;
+            for (auto& c : cores) {
+                if (c.kind == CoreKind::Efficiency) c.speed_weight = r;
+            }
+        }
+    }
 }
 
 HardwareProfile HardwareProfile::probe_live() {
@@ -134,9 +394,7 @@ HardwareProfile HardwareProfile::probe_live() {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     probe_x86_isa(p);
 #elif defined(__aarch64__) || defined(__ARM_NEON)
-    p.cpu_vendor = "ARM";
-    p.has_neon = true;
-    p.best_isa = IsaLevel::NEON;
+    probe_arm_isa(p);
 #endif
 
 #if defined(__linux__)
@@ -274,17 +532,21 @@ HardwareProfile HardwareProfile::probe_live() {
             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
         std::size_t offset = 0;
         std::uint8_t max_eff = 0;
-        struct RawCore { std::uint32_t cpu_id; std::uint8_t eff; };
+        struct RawCore { std::uint32_t cpu_id; std::uint32_t bit; std::uint16_t group; std::uint8_t eff; };
+        struct NumaMask { std::uint16_t group; KAFFINITY mask; std::uint32_t node; };
         std::vector<RawCore> raw_cores;
+        std::vector<NumaMask> numa_masks;
         std::set<std::uint32_t> numa_nodes_set;
 
         while (offset < len) {
             auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + offset);
             if (info->Relationship == RelationProcessorCore) {
-                KAFFINITY mask = info->Processor.GroupMask[0].Mask;
+                const std::uint16_t grp = info->Processor.GroupMask[0].Group;
+                const KAFFINITY mask = info->Processor.GroupMask[0].Mask;
                 DWORD bit = 0;
                 if (_BitScanForward64(&bit, mask)) {
-                    raw_cores.push_back({static_cast<std::uint32_t>(bit), info->Processor.EfficiencyClass});
+                    raw_cores.push_back({static_cast<std::uint32_t>(grp) * 64u + static_cast<std::uint32_t>(bit),
+                                         static_cast<std::uint32_t>(bit), grp, info->Processor.EfficiencyClass});
                     max_eff = std::max(max_eff, info->Processor.EfficiencyClass);
                 }
             } else if (info->Relationship == RelationCache) {
@@ -294,6 +556,9 @@ HardwareProfile HardwareProfile::probe_live() {
                 else if (c.Level == 3) p.l3_bytes = c.CacheSize;
             } else if (info->Relationship == RelationNumaNode) {
                 numa_nodes_set.insert(info->NumaNode.NodeNumber);
+                numa_masks.push_back({info->NumaNode.GroupMask.Group,
+                                      info->NumaNode.GroupMask.Mask,
+                                      static_cast<std::uint32_t>(info->NumaNode.NodeNumber)});
             }
             offset += info->Size;
         }
@@ -304,7 +569,14 @@ HardwareProfile HardwareProfile::probe_live() {
         for (const auto& rc : raw_cores) {
             CoreInfo ci;
             ci.os_cpu_id = rc.cpu_id;
+            ci.processor_group = rc.group;
             ci.numa_node = 0;
+            for (const auto& nm : numa_masks) {
+                if (nm.group == rc.group && (nm.mask & (KAFFINITY{1} << rc.bit)) != 0) {
+                    ci.numa_node = nm.node;
+                    break;
+                }
+            }
             bool is_e = (max_eff > 0 && rc.eff < max_eff);
             ci.kind = is_e ? CoreKind::Efficiency : CoreKind::Performance;
             ci.speed_weight = is_e ? p.e_to_p_ratio : 1.0;
@@ -328,7 +600,39 @@ HardwareProfile HardwareProfile::probe_live() {
         }
     }
 
-    p.derive_cache_tiles_from_hierarchy();
+    if constexpr (cfg::kHasCompiledProfile) {
+        p.e_to_p_ratio            = static_cast<double>(cfg::kPeRatioPct) / 100.0;
+        p.pack_b                  = cfg::kPackB;
+        p.pack_vnni               = cfg::kPackVnni;
+        p.no_sleep                = cfg::kNoSleep;
+        p.numa_aware              = cfg::kNumaAware;
+        p.k_unroll                = cfg::kUnroll;
+        p.target_dtype            = cfg::kTargetDtypeName;
+        p.batch_size              = cfg::kDefaultBatchSize;
+        p.gemm_mr                 = cfg::kMr;
+        p.gemm_nr                 = cfg::kNr;
+        p.gemv_nr                 = cfg::kGemvNr;
+        p.tile_mc                 = cfg::kMc;
+        p.tile_nc                 = cfg::kNc;
+        p.tile_kc                 = cfg::kKc;
+        p.prefetch_distance_bytes = cfg::kPrefetchBytes;
+        if constexpr (cfg::kThreads > 0) {
+            p.optimal_gemm_threads = cfg::kThreads;
+            p.optimal_gemv_threads = cfg::kThreads;
+        }
+        if constexpr (cfg::kPeakGflopsX10 > 0)     p.peak_gflops      = static_cast<double>(cfg::kPeakGflopsX10) / 10.0;
+        if constexpr (cfg::kVnniPeakGflopsX10 > 0) p.vnni_peak_gflops = static_cast<double>(cfg::kVnniPeakGflopsX10) / 10.0;
+        if constexpr (cfg::kMemBwGbpsX10 > 0)      p.mem_bw_gbps      = static_cast<double>(cfg::kMemBwGbpsX10) / 10.0;
+        p.machine_tier = cfg::kMachineTier;
+        for (auto& c : p.cores) {
+            if (c.kind == CoreKind::Efficiency) c.speed_weight = p.e_to_p_ratio;
+        }
+    } else {
+        p.derive_cache_tiles_from_hierarchy();
+        p.numa_aware = (p.numa_nodes > 1);
+    }
+    p.compute_roofline_metrics();
+    p.apply_env_overrides();
     return p;
 }
 
@@ -354,8 +658,20 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
     if (auto* v = root.get("has_avx512f"))     p.has_avx512f     = v->as_bool(p.has_avx512f);
     if (auto* v = root.get("has_avx512_bf16")) p.has_avx512_bf16 = v->as_bool(p.has_avx512_bf16);
     if (auto* v = root.get("has_avx512_vnni")) p.has_avx512_vnni = v->as_bool(p.has_avx512_vnni);
+    if (auto* v = root.get("has_amx_tile"))    p.has_amx_tile    = v->as_bool(p.has_amx_tile);
     if (auto* v = root.get("has_amx_bf16"))    p.has_amx_bf16    = v->as_bool(p.has_amx_bf16);
+    if (auto* v = root.get("has_amx_int8"))    p.has_amx_int8    = v->as_bool(p.has_amx_int8);
     if (auto* v = root.get("has_neon"))        p.has_neon        = v->as_bool(p.has_neon);
+    if (auto* v = root.get("has_neon_dotprod")) p.has_neon_dotprod = v->as_bool(p.has_neon_dotprod);
+    if (auto* v = root.get("has_neon_i8mm"))   p.has_neon_i8mm   = v->as_bool(p.has_neon_i8mm);
+    if (auto* v = root.get("has_neon_bf16"))   p.has_neon_bf16   = v->as_bool(p.has_neon_bf16);
+    if (auto* v = root.get("has_sve"))         p.has_sve         = v->as_bool(p.has_sve);
+    if (auto* v = root.get("has_sve2"))        p.has_sve2        = v->as_bool(p.has_sve2);
+    if (auto* v = root.get("has_sve_bf16"))    p.has_sve_bf16    = v->as_bool(p.has_sve_bf16);
+    if (auto* v = root.get("has_sve_i8mm"))    p.has_sve_i8mm    = v->as_bool(p.has_sve_i8mm);
+    if (auto* v = root.get("sve_vl_bits"))     p.sve_vl_bits     = v->as_size(p.sve_vl_bits);
+    if (auto* v = root.get("is_amd"))          p.is_amd          = v->as_bool(p.is_amd);
+    if (auto* v = root.get("amd_zen_gen"))     p.amd_zen_gen     = v->as_size(p.amd_zen_gen);
 
     if (auto* v = root.get("physical_cores")) p.physical_cores = v->as_size(p.physical_cores);
     if (auto* v = root.get("logical_cores"))  p.logical_cores  = v->as_size(p.logical_cores);
@@ -368,18 +684,38 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
     if (auto* v = root.get("l2_bytes"))  p.l2_bytes  = v->as_size(p.l2_bytes);
     if (auto* v = root.get("l3_bytes"))  p.l3_bytes  = v->as_size(p.l3_bytes);
 
-    if (auto* v = root.get("gemm_mr")) p.gemm_mr = v->as_size(p.gemm_mr);
-    if (auto* v = root.get("gemm_nr")) p.gemm_nr = v->as_size(p.gemm_nr);
-    if (auto* v = root.get("gemv_nr")) p.gemv_nr = v->as_size(p.gemv_nr);
-    if (auto* v = root.get("tile_mc")) p.tile_mc = v->as_size(p.tile_mc);
-    if (auto* v = root.get("tile_nc")) p.tile_nc = v->as_size(p.tile_nc);
-    if (auto* v = root.get("tile_kc")) p.tile_kc = v->as_size(p.tile_kc);
+    if (auto* v = root.get("gemm_mr"))  p.gemm_mr  = v->as_size(p.gemm_mr);
+    if (auto* v = root.get("gemm_nr"))  p.gemm_nr  = v->as_size(p.gemm_nr);
+    if (auto* v = root.get("gemv_nr"))  p.gemv_nr  = v->as_size(p.gemv_nr);
+    if (auto* v = root.get("k_unroll")) p.k_unroll = v->as_size(p.k_unroll);
+    if (auto* v = root.get("tile_mc"))  p.tile_mc  = v->as_size(p.tile_mc);
+    if (auto* v = root.get("tile_nc"))  p.tile_nc  = v->as_size(p.tile_nc);
+    if (auto* v = root.get("tile_kc"))  p.tile_kc  = v->as_size(p.tile_kc);
     if (auto* v = root.get("prefetch_distance_bytes")) p.prefetch_distance_bytes = v->as_size(p.prefetch_distance_bytes);
+    if (auto* v = root.get("pack_b"))       p.pack_b       = v->as_bool(p.pack_b);
+    if (auto* v = root.get("pack_vnni"))    p.pack_vnni    = v->as_bool(p.pack_vnni);
+    if (auto* v = root.get("no_sleep"))     p.no_sleep     = v->as_bool(p.no_sleep);
+    if (auto* v = root.get("numa_aware"))   p.numa_aware   = v->as_bool(p.numa_aware);
+    if (auto* v = root.get("target_dtype")) p.target_dtype = v->as_string_or(p.target_dtype);
+    if (auto* v = root.get("batch_size"))   p.batch_size   = v->as_size(p.batch_size);
 
     if (auto* v = root.get("p_core_gflops")) p.p_core_gflops = v->as_double(p.p_core_gflops);
     if (auto* v = root.get("e_core_gflops")) p.e_core_gflops = v->as_double(p.e_core_gflops);
     if (auto* v = root.get("e_to_p_ratio"))  p.e_to_p_ratio  = v->as_double(p.e_to_p_ratio);
     if (auto* v = root.get("mem_bw_gbps"))   p.mem_bw_gbps   = v->as_double(p.mem_bw_gbps);
+    if (auto* v = root.get("local_mem_bw_gbps")) p.local_mem_bw_gbps = v->as_double(p.local_mem_bw_gbps);
+    if (auto* v = root.get("peak_gflops"))       p.peak_gflops       = v->as_double(p.peak_gflops);
+    if (auto* v = root.get("vnni_peak_gflops"))  p.vnni_peak_gflops  = v->as_double(p.vnni_peak_gflops);
+    if (auto* v = root.get("ridge_ai_bf16"))     p.ridge_ai_bf16     = v->as_double(p.ridge_ai_bf16);
+    if (auto* v = root.get("ridge_ai_q8"))       p.ridge_ai_q8       = v->as_double(p.ridge_ai_q8);
+    if (auto* v = root.get("ridge_batch_bf16"))  p.ridge_batch_bf16  = v->as_size(p.ridge_batch_bf16);
+    if (auto* v = root.get("ridge_batch_q8"))    p.ridge_batch_q8    = v->as_size(p.ridge_batch_q8);
+    if (auto* v = root.get("machine_tier")) {
+        std::string t = v->as_string_or("mid_range");
+        if (t == "low_end") p.machine_tier = MachineTier::LowEnd;
+        else if (t == "high_end_server") p.machine_tier = MachineTier::HighEndServer;
+        else p.machine_tier = MachineTier::MidRange;
+    }
     if (auto* v = root.get("optimal_gemv_threads")) p.optimal_gemv_threads = v->as_size(p.optimal_gemv_threads);
     if (auto* v = root.get("optimal_gemm_threads")) p.optimal_gemm_threads = v->as_size(p.optimal_gemm_threads);
 
@@ -388,14 +724,17 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
         for (const auto& elem : v->as_array()) {
             if (!elem.is_object()) continue;
             CoreInfo ci;
-            if (auto* x = elem.get("os_cpu_id"))    ci.os_cpu_id    = static_cast<std::uint32_t>(x->as_size());
-            if (auto* x = elem.get("numa_node"))    ci.numa_node    = static_cast<std::uint32_t>(x->as_size());
-            if (auto* x = elem.get("kind"))         ci.kind         = (x->as_string_or("P") == "E") ? CoreKind::Efficiency : CoreKind::Performance;
-            if (auto* x = elem.get("speed_weight")) ci.speed_weight = x->as_double(1.0);
+            if (auto* x = elem.get("os_cpu_id"))       ci.os_cpu_id       = static_cast<std::uint32_t>(x->as_size());
+            if (auto* x = elem.get("numa_node"))       ci.numa_node       = static_cast<std::uint32_t>(x->as_size());
+            if (auto* x = elem.get("processor_group")) ci.processor_group = static_cast<std::uint16_t>(x->as_size());
+            if (auto* x = elem.get("kind"))            ci.kind            = (x->as_string_or("P") == "E") ? CoreKind::Efficiency : CoreKind::Performance;
+            if (auto* x = elem.get("speed_weight"))    ci.speed_weight    = x->as_double(1.0);
             p.cores.push_back(ci);
         }
     }
 
+    p.compute_roofline_metrics();
+    p.apply_env_overrides();
     return p;
 }
 
@@ -422,8 +761,20 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
     f << "  \"has_avx512f\": " << (has_avx512f ? "true" : "false") << ",\n";
     f << "  \"has_avx512_bf16\": " << (has_avx512_bf16 ? "true" : "false") << ",\n";
     f << "  \"has_avx512_vnni\": " << (has_avx512_vnni ? "true" : "false") << ",\n";
+    f << "  \"has_amx_tile\": " << (has_amx_tile ? "true" : "false") << ",\n";
     f << "  \"has_amx_bf16\": " << (has_amx_bf16 ? "true" : "false") << ",\n";
+    f << "  \"has_amx_int8\": " << (has_amx_int8 ? "true" : "false") << ",\n";
     f << "  \"has_neon\": " << (has_neon ? "true" : "false") << ",\n";
+    f << "  \"has_neon_dotprod\": " << (has_neon_dotprod ? "true" : "false") << ",\n";
+    f << "  \"has_neon_i8mm\": " << (has_neon_i8mm ? "true" : "false") << ",\n";
+    f << "  \"has_neon_bf16\": " << (has_neon_bf16 ? "true" : "false") << ",\n";
+    f << "  \"has_sve\": " << (has_sve ? "true" : "false") << ",\n";
+    f << "  \"has_sve2\": " << (has_sve2 ? "true" : "false") << ",\n";
+    f << "  \"has_sve_bf16\": " << (has_sve_bf16 ? "true" : "false") << ",\n";
+    f << "  \"has_sve_i8mm\": " << (has_sve_i8mm ? "true" : "false") << ",\n";
+    f << "  \"sve_vl_bits\": " << sve_vl_bits << ",\n";
+    f << "  \"is_amd\": " << (is_amd ? "true" : "false") << ",\n";
+    f << "  \"amd_zen_gen\": " << amd_zen_gen << ",\n";
     f << "  \"physical_cores\": " << physical_cores << ",\n";
     f << "  \"logical_cores\": " << logical_cores << ",\n";
     f << "  \"p_core_count\": " << p_core_count << ",\n";
@@ -437,14 +788,29 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
     f << "  \"gemm_mr\": " << gemm_mr << ",\n";
     f << "  \"gemm_nr\": " << gemm_nr << ",\n";
     f << "  \"gemv_nr\": " << gemv_nr << ",\n";
+    f << "  \"k_unroll\": " << k_unroll << ",\n";
     f << "  \"tile_mc\": " << tile_mc << ",\n";
     f << "  \"tile_nc\": " << tile_nc << ",\n";
     f << "  \"tile_kc\": " << tile_kc << ",\n";
     f << "  \"prefetch_distance_bytes\": " << prefetch_distance_bytes << ",\n";
+    f << "  \"pack_b\": " << (pack_b ? "true" : "false") << ",\n";
+    f << "  \"pack_vnni\": " << (pack_vnni ? "true" : "false") << ",\n";
+    f << "  \"no_sleep\": " << (no_sleep ? "true" : "false") << ",\n";
+    f << "  \"numa_aware\": " << (numa_aware ? "true" : "false") << ",\n";
+    f << "  \"target_dtype\": \"" << esc(target_dtype) << "\",\n";
+    f << "  \"batch_size\": " << batch_size << ",\n";
     f << "  \"p_core_gflops\": " << p_core_gflops << ",\n";
     f << "  \"e_core_gflops\": " << e_core_gflops << ",\n";
     f << "  \"e_to_p_ratio\": " << e_to_p_ratio << ",\n";
     f << "  \"mem_bw_gbps\": " << mem_bw_gbps << ",\n";
+    f << "  \"local_mem_bw_gbps\": " << local_mem_bw_gbps << ",\n";
+    f << "  \"peak_gflops\": " << peak_gflops << ",\n";
+    f << "  \"vnni_peak_gflops\": " << vnni_peak_gflops << ",\n";
+    f << "  \"ridge_ai_bf16\": " << ridge_ai_bf16 << ",\n";
+    f << "  \"ridge_ai_q8\": " << ridge_ai_q8 << ",\n";
+    f << "  \"ridge_batch_bf16\": " << ridge_batch_bf16 << ",\n";
+    f << "  \"ridge_batch_q8\": " << ridge_batch_q8 << ",\n";
+    f << "  \"machine_tier\": \"" << machine_tier_name(machine_tier) << "\",\n";
     f << "  \"optimal_gemv_threads\": " << optimal_gemv_threads << ",\n";
     f << "  \"optimal_gemm_threads\": " << optimal_gemm_threads << ",\n";
     f << "  \"cores\": [\n";
@@ -452,12 +818,104 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
         const auto& c = cores[i];
         f << "    {\"os_cpu_id\": " << c.os_cpu_id
           << ", \"numa_node\": " << c.numa_node
+          << ", \"processor_group\": " << c.processor_group
           << ", \"kind\": \"" << (c.kind == CoreKind::Efficiency ? "E" : "P") << "\""
           << ", \"speed_weight\": " << c.speed_weight << "}"
           << (i + 1 < cores.size() ? "," : "") << "\n";
     }
     f << "  ]\n";
     f << "}\n";
+    return {};
+}
+
+Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header_path) const {
+    if (header_path.has_parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(header_path.parent_path(), ec);
+    }
+    std::ofstream f(header_path);
+    if (!f) return fail(ErrorCode::IoError, "Cannot write compiled config header: " + header_path.string());
+
+    std::string dt_enum = "CompiledDtype::Auto";
+    std::string dt_str  = target_dtype.empty() ? "auto" : target_dtype;
+    if (dt_str == "bf16") dt_enum = "CompiledDtype::BF16";
+    else if (dt_str == "bf16_vnni2" || dt_str == "bf16_vnni") { dt_enum = "CompiledDtype::BF16_VNNI2"; dt_str = "bf16_vnni2"; }
+    else if (dt_str == "f32" || dt_str == "fp32") { dt_enum = "CompiledDtype::F32"; dt_str = "f32"; }
+    else if (dt_str == "f16" || dt_str == "fp16") { dt_enum = "CompiledDtype::F16"; dt_str = "f16"; }
+    else if (dt_str == "q8_0") dt_enum = "CompiledDtype::Q8_0";
+    else if (dt_str == "q8_vnni4" || dt_str == "q8_vnni" || dt_str == "int8_vnni4" || dt_str == "q8_packed") {
+        dt_enum = "CompiledDtype::Q8_VNNI4"; dt_str = "q8_vnni4";
+    }
+    else if (dt_str == "q4_0") dt_enum = "CompiledDtype::Q4_0";
+    else { dt_enum = "CompiledDtype::Auto"; dt_str = "auto"; }
+
+    const std::size_t pe_pct = static_cast<std::size_t>(std::clamp(e_to_p_ratio, 0.05, 2.0) * 100.0 + 0.5);
+    const std::size_t unroll = std::clamp<std::size_t>(k_unroll, 1, 4);
+    const std::size_t bs     = std::max<std::size_t>(1, batch_size);
+
+    std::string tier_enum = "MachineTier::MidRange";
+    if (machine_tier == MachineTier::LowEnd) tier_enum = "MachineTier::LowEnd";
+    else if (machine_tier == MachineTier::HighEndServer) tier_enum = "MachineTier::HighEndServer";
+
+    const std::size_t pk_x10   = static_cast<std::size_t>(std::max(0.0, peak_gflops) * 10.0 + 0.5);
+    const std::size_t vpk_x10  = static_cast<std::size_t>(std::max(0.0, vnni_peak_gflops) * 10.0 + 0.5);
+    const std::size_t bw_x10   = static_cast<std::size_t>(std::max(0.0, mem_bw_gbps) * 10.0 + 0.5);
+    const std::size_t rbf_x100 = static_cast<std::size_t>(std::max(0.0, ridge_ai_bf16) * 100.0 + 0.5);
+    const std::size_t rq8_x100 = static_cast<std::size_t>(std::max(0.0, ridge_ai_q8) * 100.0 + 0.5);
+
+    f << "// Auto-generated by kai_probe — DO NOT EDIT MANUALLY\n";
+    f << "#pragma once\n\n";
+    f << "#ifndef KAI_COMPILED_PROFILE_PRESENT\n";
+    f << "#define KAI_COMPILED_PROFILE_PRESENT 1\n";
+    f << "#ifndef KAI_COMPILED_ROOFLINE_PRESENT\n";
+    f << "#define KAI_COMPILED_ROOFLINE_PRESENT 1\n";
+    f << "#endif\n";
+    f << "#ifndef KAI_COMPILED_ARM_PRESENT\n";
+    f << "#define KAI_COMPILED_ARM_PRESENT 1\n";
+    f << "#endif\n\n";
+    f << "namespace kai::cfg {\n\n";
+    f << "enum class CompiledDtype : int {\n";
+    f << "    Auto = 0,\n    BF16 = 1,\n    F32  = 2,\n    F16  = 3,\n    Q8_0 = 4,\n    Q4_0 = 5,\n    BF16_VNNI2 = 6,\n    Q8_VNNI4   = 7,\n";
+    f << "};\n\n";
+    f << "enum class MachineTier : int {\n";
+    f << "    LowEnd        = 0,\n    MidRange      = 1,\n    HighEndServer = 2,\n";
+    f << "};\n\n";
+    f << "inline constexpr bool        kHasCompiledProfile = true;\n";
+    f << "inline constexpr std::size_t kMr                 = " << gemm_mr << ";\n";
+    f << "inline constexpr std::size_t kNr                 = " << gemm_nr << ";\n";
+    f << "inline constexpr std::size_t kGemvNr             = " << gemv_nr << ";\n";
+    f << "inline constexpr std::size_t kUnroll             = " << unroll << ";\n";
+    f << "inline constexpr std::size_t kPrefetchBytes      = " << prefetch_distance_bytes << ";\n";
+    f << "inline constexpr std::size_t kMc                 = " << tile_mc << ";\n";
+    f << "inline constexpr std::size_t kNc                 = " << tile_nc << ";\n";
+    f << "inline constexpr std::size_t kKc                 = " << tile_kc << ";\n";
+    f << "inline constexpr bool        kPackB              = " << (pack_b ? "true" : "false") << ";\n";
+    f << "inline constexpr bool        kPackVnni           = " << (pack_vnni ? "true" : "false") << ";\n";
+    f << "inline constexpr bool        kNoSleep            = " << (no_sleep ? "true" : "false") << ";\n";
+    f << "inline constexpr bool        kNumaAware          = " << (numa_aware ? "true" : "false") << ";\n";
+    f << "inline constexpr std::size_t kNumaNodes          = " << std::max<std::size_t>(1, numa_nodes) << ";\n";
+    f << "inline constexpr std::size_t kThreads            = " << optimal_gemm_threads << ";\n";
+    f << "inline constexpr std::size_t kPeRatioPct         = " << pe_pct << ";\n";
+    f << "inline constexpr bool        kIsAmd              = " << (is_amd ? "true" : "false") << ";\n";
+    f << "inline constexpr std::size_t kAmdZenGen          = " << amd_zen_gen << ";\n";
+    f << "inline constexpr CompiledDtype kTargetDtype      = " << dt_enum << ";\n";
+    f << "inline constexpr const char* kTargetDtypeName    = \"" << dt_str << "\";\n";
+    f << "inline constexpr std::size_t kDefaultBatchSize   = " << bs << ";\n";
+    f << "inline constexpr const char* kCompiledIsaName    = \"" << isa_name(best_isa) << "\";\n";
+    f << "inline constexpr std::size_t kPeakGflopsX10      = " << pk_x10 << ";\n";
+    f << "inline constexpr std::size_t kVnniPeakGflopsX10  = " << vpk_x10 << ";\n";
+    f << "inline constexpr std::size_t kMemBwGbpsX10       = " << bw_x10 << ";\n";
+    f << "inline constexpr std::size_t kRidgeAiBf16X100    = " << rbf_x100 << ";\n";
+    f << "inline constexpr std::size_t kRidgeAiQ8X100      = " << rq8_x100 << ";\n";
+    f << "inline constexpr std::size_t kRidgeBatchBf16     = " << std::max<std::size_t>(1, ridge_batch_bf16) << ";\n";
+    f << "inline constexpr std::size_t kRidgeBatchQ8       = " << std::max<std::size_t>(1, ridge_batch_q8) << ";\n";
+    f << "inline constexpr MachineTier kMachineTier        = " << tier_enum << ";\n";
+    f << "inline constexpr const char* kMachineTierName    = \"" << machine_tier_name(machine_tier) << "\";\n";
+    f << "inline constexpr bool        kHasSve             = " << (has_sve ? "true" : "false") << ";\n";
+    f << "inline constexpr bool        kHasSve2            = " << (has_sve2 ? "true" : "false") << ";\n";
+    f << "inline constexpr std::size_t kSveVlBits          = " << sve_vl_bits << ";\n";
+    f << "\n} // namespace kai::cfg\n\n";
+    f << "#endif // KAI_COMPILED_PROFILE_PRESENT\n";
     return {};
 }
 

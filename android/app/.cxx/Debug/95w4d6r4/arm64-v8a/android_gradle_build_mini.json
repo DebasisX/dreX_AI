@@ -1,0 +1,27 @@
+{
+  "buildFiles": [
+    "C:\\Users\\debas\\Desktop\\kai_v3\\android\\app\\src\\main\\cpp\\CMakeLists.txt"
+  ],
+  "cleanCommandsComponents": [
+    [
+      "C:\\Android\\Sdk\\cmake\\3.22.1\\bin\\ninja.exe",
+      "-C",
+      "C:\\Users\\debas\\Desktop\\kai_v3\\android\\app\\.cxx\\Debug\\95w4d6r4\\arm64-v8a",
+      "clean"
+    ]
+  ],
+  "buildTargetsCommandComponents": [
+    "C:\\Android\\Sdk\\cmake\\3.22.1\\bin\\ninja.exe",
+    "-C",
+    "C:\\Users\\debas\\Desktop\\kai_v3\\android\\app\\.cxx\\Debug\\95w4d6r4\\arm64-v8a",
+    "{LIST_OF_TARGETS_TO_BUILD}"
+  ],
+  "libraries": {
+    "drex_jni::@6890427a1f51a3e7e1df": {
+      "artifactName": "drex_jni",
+      "abi": "arm64-v8a",
+      "output": "C:\\Users\\debas\\Desktop\\kai_v3\\android\\app\\build\\intermediates\\cxx\\Debug\\95w4d6r4\\obj\\arm64-v8a\\libdrex_jni.so",
+      "runtimeFiles": []
+    }
+  }
+}

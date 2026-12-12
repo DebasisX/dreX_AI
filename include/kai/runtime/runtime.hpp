@@ -2,6 +2,7 @@
 
 #include "kai/components/lm_head.hpp"
 #include "kai/components/model_config.hpp"
+#include "kai/core/compiled_config.hpp"
 #include "kai/core/hw_profile.hpp"
 #include "kai/core/parallel.hpp"
 #include "kai/core/planner.hpp"
@@ -19,9 +20,11 @@ namespace kai {
 
 struct RuntimeOptions {
     std::filesystem::path hw_profile_path; // Optional path to kai_hw_profile.json (live probe if empty/missing)
-    std::size_t max_seq_len = 2048;        // KV cache capacity
-    bool prefetch_mmap      = true;        // Advise OS to prefetch mmap pages
-    WeightFormat runtime_quant = WeightFormat::Empty; // Optional fast on-load quantization (GGUF_Q8_0 / GGUF_Q4_0)
+    std::size_t max_seq_len    = 2048;     // KV cache capacity per sequence
+    bool prefetch_mmap         = true;     // Advise OS to prefetch mmap pages
+    WeightFormat runtime_quant = WeightFormat::Empty; // Empty -> resolved from compiled/env KAI_DTYPE
+    std::size_t max_batch_size = cfg::kDefaultBatchSize; // Batched inference slot capacity
+    bool pack_b                = cfg::kPackB; // Optional NR-interleaved Pack-B weights
 };
 
 struct SpeculativeParams {
@@ -67,6 +70,11 @@ public:
     Result<std::size_t> prefill(std::span<const std::size_t> tokens,
                                 const SamplingParams& sampling = {});
 
+    // Batched Prefill across B independent sequences
+    Result<std::vector<std::size_t>> prefill_batch(
+        std::span<const std::span<const std::size_t>> sequences,
+        const SamplingParams& sampling = {});
+
     // Multimodal prefill (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6)
     Result<std::size_t> prefill_multimodal(std::span<const std::size_t> tokens,
                                            mdspan2d<const bf16> image_patches,
@@ -77,12 +85,23 @@ public:
     Result<std::size_t> decode_next(std::size_t token_id,
                                     const SamplingParams& sampling = {});
 
+    // Batched decode across B sequences -> returns B next tokens
+    Result<std::vector<std::size_t>> decode_batch(std::span<const std::size_t> tokens,
+                                                  const SamplingParams& sampling = {});
+
     // Standard generation loop (automatically uses draft_model_ if loaded!)
     Result<std::vector<std::size_t>> generate(
         std::span<const std::size_t> prompt_tokens,
         std::size_t max_new_tokens,
         const SamplingParams& sampling = {},
         const std::function<void(std::size_t)>& on_token = nullptr,
+        GenerationStats* out_stats = nullptr);
+
+    // Batched generation loop across B prompts concurrently!
+    Result<std::vector<std::vector<std::size_t>>> generate_batch(
+        std::span<const std::span<const std::size_t>> prompt_sequences,
+        std::size_t max_new_tokens,
+        const SamplingParams& sampling = {},
         GenerationStats* out_stats = nullptr);
 
     // Speculative generation loop: supports BOTH Draft-Model Speculative Decoding

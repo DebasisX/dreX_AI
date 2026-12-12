@@ -1,0 +1,10 @@
+# ninja log v5
+35	6777	8187450836985278	CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/kai_v3/src/parallel.cpp.o	1a98723189042104
+1	12285	8187450891984149	CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/kai_v3/src/hw_profile.cpp.o	3ae8738b334e8c59
+60	19289	8187450961875248	CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/kai_v3/src/runtime.cpp.o	ab9cd8b91b33bd7f
+23	27783	8187451046548234	CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/kai_v3/src/models/qwen2.cpp.o	74ef7b681f11e989
+47	28986	8187451058717442	CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/kai_v3/src/models/qwen_image.cpp.o	1e122e68dc50e616
+13	24758	8187451908983142	CMakeFiles/drex_jni.dir/drex_jni.cpp.o	2fadf97e40553cf8
+24760	24920	8187451910664292	C:/Users/debas/Desktop/kai_v3/android/app/build/intermediates/cxx/Debug/95w4d6r4/obj/arm64-v8a/libdrex_jni.so	e54bb4bbe76f87b2
+26	21426	8187468399253217	CMakeFiles/drex_jni.dir/drex_jni.cpp.o	2fadf97e40553cf8
+21426	21657	8187468401728137	C:/Users/debas/Desktop/kai_v3/android/app/build/intermediates/cxx/Debug/95w4d6r4/obj/arm64-v8a/libdrex_jni.so	e54bb4bbe76f87b2

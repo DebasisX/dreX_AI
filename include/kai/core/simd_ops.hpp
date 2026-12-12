@@ -11,6 +11,11 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#  if defined(__ARM_FEATURE_SVE)
+#    include <arm_sve.h>
+#  endif
 #endif
 
 namespace kai::simd {
@@ -125,6 +130,73 @@ inline float hsum_avx2(__m256 v) noexcept {
 }
 #endif
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+inline float32x4_t widen_bf16_4(const bf16* ptr) noexcept {
+    uint16x4_t raw = vld1_u16(reinterpret_cast<const std::uint16_t*>(ptr));
+    uint32x4_t u32 = vshll_n_u16(raw, 16);
+    return vreinterpretq_f32_u32(u32);
+}
+
+inline uint16x4_t f32_to_bf16_4(float32x4_t v) noexcept {
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
+    return vreinterpret_u16_bf16(vcvt_bf16_f32(v));
+#else
+    uint32x4_t bits  = vreinterpretq_u32_f32(v);
+    uint32x4_t lsb   = vandq_u32(vshrq_n_u32(bits, 16), vdupq_n_u32(1));
+    uint32x4_t rnd   = vaddq_u32(vaddq_u32(bits, lsb), vdupq_n_u32(0x7FFF));
+    uint32x4_t nan_m = vmvnq_u32(vceqq_f32(v, v));
+    uint32x4_t bf    = vbslq_u32(nan_m, vdupq_n_u32(0x7FC0), vshrq_n_u32(rnd, 16));
+    return vmovn_u32(bf);
+#endif
+}
+
+inline float32x4_t fast_exp_neon(float32x4_t x) noexcept {
+    x = vmaxq_f32(x, vdupq_n_f32(-87.3f));
+    x = vminq_f32(x, vdupq_n_f32(88.7f));
+    const float32x4_t inv_ln2 = vdupq_n_f32(1.4426950408889634f);
+    const float32x4_t ln2_hi  = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2_lo  = vdupq_n_f32(-2.12194440e-4f);
+    float32x4_t fx = vrndnq_f32(vmulq_f32(x, inv_ln2));
+    float32x4_t r  = vfmsq_f32(x, fx, ln2_hi);
+    r              = vfmsq_f32(r, fx, ln2_lo);
+    float32x4_t p  = vdupq_n_f32(0.008333334f);
+    p = vfmaq_f32(vdupq_n_f32(0.041666668f), p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.16666667f),  p, r);
+    p = vfmaq_f32(vdupq_n_f32(0.5f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    p = vfmaq_f32(vdupq_n_f32(1.0f),         p, r);
+    int32x4_t n    = vcvtq_s32_f32(fx);
+    int32x4_t pow2 = vshlq_n_s32(vaddq_s32(n, vdupq_n_s32(127)), 23);
+    return vmulq_f32(p, vreinterpretq_f32_s32(pow2));
+}
+
+inline float hsum_neon(float32x4_t v) noexcept {
+#if defined(__aarch64__)
+    return vaddvq_f32(v);
+#else
+    float32x2_t r = vadd_f32(vget_low_f32(v), vget_high_f32(v));
+    r = vpadd_f32(r, r);
+    return vget_lane_f32(r, 0);
+#endif
+}
+#endif
+
+#if defined(__ARM_FEATURE_SVE)
+inline svfloat32_t widen_bf16_sve(svbool_t pg, const bf16* ptr) noexcept {
+    svuint32_t u32 = svld1uh_u32(pg, reinterpret_cast<const std::uint16_t*>(ptr));
+    return svreinterpret_f32_u32(svlsl_n_u32_x(pg, u32, 16));
+}
+
+inline svuint32_t f32_to_bf16_u32_sve(svbool_t pg, svfloat32_t v) noexcept {
+    svuint32_t bits = svreinterpret_u32_f32(v);
+    svuint32_t lsb  = svand_n_u32_x(pg, svlsr_n_u32_x(pg, bits, 16), 1u);
+    svuint32_t rnd  = svadd_u32_x(pg, svadd_u32_x(pg, bits, lsb), svdup_n_u32(0x7FFFu));
+    svuint32_t bf   = svlsr_n_u32_x(pg, rnd, 16);
+    svbool_t nan_p  = svcmpne_f32(pg, v, v);
+    return svsel_u32(nan_p, svdup_n_u32(0x7FC0u), bf);
+}
+#endif
+
 // ============================================================================
 // Bulk conversion helpers (BF16 <-> FP32)
 // ============================================================================
@@ -137,6 +209,17 @@ inline void bf16_to_f32_row(const bf16* __restrict src, float* __restrict dst, s
 #elif defined(__AVX2__)
     for (; i + 8 <= n; i += 8) {
         _mm256_storeu_ps(dst + i, widen_bf16_8(src + i));
+    }
+#elif defined(__ARM_FEATURE_SVE)
+    const std::size_t vl = svcntw();
+    for (; i < n; i += vl) {
+        svbool_t pg = svwhilelt_b32(i, n);
+        svst1_f32(pg, dst + i, widen_bf16_sve(pg, src + i));
+    }
+    return;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        vst1q_f32(dst + i, widen_bf16_4(src + i));
     }
 #endif
     for (; i < n; ++i) dst[i] = src[i].to_float();
@@ -152,6 +235,18 @@ inline void f32_to_bf16_row(const float* __restrict src, bf16* __restrict dst, s
     for (; i + 8 <= n; i += 8) {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), f32_to_bf16_8(_mm256_loadu_ps(src + i)));
     }
+#elif defined(__ARM_FEATURE_SVE)
+    const std::size_t vl = svcntw();
+    for (; i < n; i += vl) {
+        svbool_t pg = svwhilelt_b32(i, n);
+        svfloat32_t v = svld1_f32(pg, src + i);
+        svst1h_u32(pg, reinterpret_cast<std::uint16_t*>(dst + i), f32_to_bf16_u32_sve(pg, v));
+    }
+    return;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    for (; i + 4 <= n; i += 4) {
+        vst1_u16(reinterpret_cast<std::uint16_t*>(dst + i), f32_to_bf16_4(vld1q_f32(src + i)));
+    }
 #endif
     for (; i < n; ++i) dst[i] = bf16::from_float(src[i]);
 }
@@ -159,6 +254,8 @@ inline void f32_to_bf16_row(const float* __restrict src, bf16* __restrict dst, s
 inline void prefetch_t0(const void* p) noexcept {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
     _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 3);
 #else
     (void)p;
 #endif

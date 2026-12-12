@@ -1,9 +1,12 @@
 #pragma once
 
+#include "kai/core/compiled_config.hpp"
+#include "kai/core/numa_mem.hpp"
 #include "kai/core/status.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -122,6 +125,11 @@ public:
 #ifdef MADV_HUGEPAGE
         ::madvise(mapped, f.size_, MADV_HUGEPAGE);
 #endif
+        {
+            const char* nv = std::getenv("KAI_NUMA");
+            const bool use_numa = nv ? (nv[0] == '1') : cfg::kNumaAware;
+            if (use_numa) numa::advise_interleave(mapped, f.size_);
+        }
         if (prefetch) {
 #ifdef MADV_WILLNEED
             ::madvise(mapped, f.size_, MADV_WILLNEED);

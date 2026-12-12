@@ -48,6 +48,38 @@ public:
         return prefill(tokens, sampling, planner, pool);
     }
 
+    // Batched Prefill across B independent sequences -> returns B next predicted token IDs
+    virtual Result<std::vector<std::size_t>> prefill_batch(
+        std::span<const std::span<const std::size_t>> sequences,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool)
+    {
+        if (sequences.empty()) return std::vector<std::size_t>{};
+        if (sequences.size() == 1) {
+            auto r = prefill(sequences[0], sampling, planner, pool);
+            if (!r) return std::unexpected(r.error());
+            return std::vector<std::size_t>{*r};
+        }
+        return fail(ErrorCode::UnsupportedModel, "prefill_batch not implemented for this model");
+    }
+
+    // Batched Decode across B active sequences -> returns B next predicted token IDs
+    virtual Result<std::vector<std::size_t>> decode_batch(
+        std::span<const std::size_t> tokens,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool)
+    {
+        if (tokens.empty()) return std::vector<std::size_t>{};
+        if (tokens.size() == 1) {
+            auto r = decode_next(tokens[0], sampling, planner, pool);
+            if (!r) return std::unexpected(r.error());
+            return std::vector<std::size_t>{*r};
+        }
+        return fail(ErrorCode::UnsupportedModel, "decode_batch not implemented for this model");
+    }
+
     // Decode 1 token -> returns next predicted token ID
     virtual Result<std::size_t> decode_next(
         std::size_t token_id,
@@ -68,6 +100,7 @@ public:
     virtual bool supports_speculative() const noexcept { return false; }
 
     virtual void rewind(std::size_t new_seq_len) noexcept { (void)new_seq_len; }
+    virtual std::size_t batch_size() const noexcept { return 1; }
 
     virtual Result<std::vector<std::size_t>> forward_verify_batch(
         std::span<const std::size_t> batch_tokens,
@@ -105,12 +138,17 @@ using ModelFactoryFn = std::function<Result<std::unique_ptr<IModel>>(
     SafetensorsArchive&& archive,
     std::size_t max_seq_len,
     WeightFormat runtime_quant,
+    bool pack_b,
+    std::size_t max_batch_size,
     ThreadPool* quant_pool)>;
 
 using GgufModelFactoryFn = std::function<Result<std::unique_ptr<IModel>>(
     const ModelConfig& cfg,
     GgufArchive&& archive,
-    std::size_t max_seq_len)>;
+    std::size_t max_seq_len,
+    bool pack_b,
+    std::size_t max_batch_size,
+    ThreadPool* quant_pool)>;
 
 class ModelRegistry {
 public:
@@ -129,27 +167,32 @@ public:
         SafetensorsArchive&& archive,
         std::size_t max_seq_len,
         WeightFormat runtime_quant = WeightFormat::Empty,
-        ThreadPool* quant_pool = nullptr) const
+        ThreadPool* quant_pool = nullptr,
+        bool pack_b = cfg::kPackB,
+        std::size_t max_batch_size = cfg::kDefaultBatchSize) const
     {
         auto it = factories_.find(cfg.model_type);
         if (it == factories_.end()) {
             return fail(ErrorCode::UnsupportedModel,
                         "No model factory registered for model_type: " + cfg.model_type);
         }
-        return it->second(cfg, std::move(archive), max_seq_len, runtime_quant, quant_pool);
+        return it->second(cfg, std::move(archive), max_seq_len, runtime_quant, pack_b, max_batch_size, quant_pool);
     }
 
     Result<std::unique_ptr<IModel>> create_from_gguf(
         const ModelConfig& cfg,
         GgufArchive&& archive,
-        std::size_t max_seq_len) const
+        std::size_t max_seq_len,
+        bool pack_b = cfg::kPackB,
+        std::size_t max_batch_size = cfg::kDefaultBatchSize,
+        ThreadPool* quant_pool = nullptr) const
     {
         auto it = gguf_factories_.find(cfg.model_type);
         if (it == gguf_factories_.end()) {
             return fail(ErrorCode::UnsupportedModel,
                         "No GGUF model factory registered for model_type: " + cfg.model_type);
         }
-        return it->second(cfg, std::move(archive), max_seq_len);
+        return it->second(cfg, std::move(archive), max_seq_len, pack_b, max_batch_size, quant_pool);
     }
 
 private:

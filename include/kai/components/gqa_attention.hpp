@@ -165,6 +165,120 @@ public:
             w_.wo, nullptr, planner, pool);
     }
 
+    // Batched GQA across B independent sequences packed into x[sum(seq_lens), hidden]
+    // Executes ONE batched QKV projection + ONE batched O projection across all B sequences!
+    void forward_batch(
+        mdspan2d<const bf16> x,
+        mdspan2d<bf16> out,
+        std::size_t kv_layer_idx,
+        KVCache& kv_cache,
+        const RotaryEmbedding& rope,
+        GqaScratch& scratch,
+        const RuntimePlanner& planner,
+        ThreadPool& pool,
+        std::span<const std::size_t> seq_lens,
+        std::span<const std::array<std::size_t, 3>> pos3d = {}) const noexcept
+    {
+        if (seq_lens.size() <= 1) {
+            forward(x, out, kv_layer_idx, kv_cache, rope, scratch, planner, pool, pos3d);
+            return;
+        }
+        const std::size_t B          = seq_lens.size();
+        const std::size_t total_tok  = x.extent(0);
+        const std::size_t q_dim      = num_heads_ * head_dim_;
+        const std::size_t q_proj_dim = w_.wq.rows;
+        const std::size_t kv_dim     = num_kv_heads_ * head_dim_;
+        const bool gated             = w_.has_output_gate && (q_proj_dim == 2 * q_dim);
+
+        scratch.ensure(total_tok, q_proj_dim, q_dim, kv_dim);
+
+        mdspan2d<bf16> Q_raw(scratch.q_buf.data(), total_tok, q_proj_dim);
+        mdspan2d<bf16> K(scratch.k_buf.data(), total_tok, kv_dim);
+        mdspan2d<bf16> V(scratch.v_buf.data(), total_tok, kv_dim);
+        mdspan2d<bf16> A(scratch.attn_out.data(), total_tok, q_dim);
+
+        // 1. Batched single-barrier Fused QKV projection (weight streaming amortized across all B sequences!)
+        ops::fused_qkv_quant_bf16_out(Q_raw, K, V, x,
+                                      w_.wq, w_.bq, w_.wk, w_.bk, w_.wv, w_.bv,
+                                      planner, pool);
+
+        static thread_local aligned_vector<bf16> gate_buf;
+        if (gated) {
+            if (gate_buf.size() < total_tok * q_dim) gate_buf.resize(total_tok * q_dim);
+            for (std::size_t t = 0; t < total_tok; ++t) {
+                const bf16* src = Q_raw.data_handle() + t * q_proj_dim;
+                bf16* q_dst = scratch.q_buf.data() + t * q_dim;
+                bf16* g_dst = gate_buf.data() + t * q_dim;
+                for (std::size_t h = 0; h < num_heads_; ++h) {
+                    std::memcpy(g_dst + h * head_dim_, src + (2 * h + 1) * head_dim_, head_dim_ * sizeof(bf16));
+                    std::memmove(q_dst + h * head_dim_, src + (2 * h) * head_dim_, head_dim_ * sizeof(bf16));
+                }
+            }
+        }
+        mdspan2d<bf16> Q(scratch.q_buf.data(), total_tok, q_dim);
+
+        // 2. Per-batch QK-Norm, RoPE, KV scatter, and Flash-GQA
+        std::size_t offset = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            const std::size_t seq_b = seq_lens[b];
+            const std::size_t past  = kv_cache.seq_len(b);
+            auto k_layer = kv_cache.k_layer(kv_layer_idx, b);
+            auto v_layer = kv_cache.v_layer(kv_layer_idx, b);
+            const std::size_t max_seq = k_layer.extent(1);
+
+            for (std::size_t t = 0; t < seq_b; ++t) {
+                const std::size_t gt  = offset + t;
+                const std::size_t pos = past + t;
+                const bool use_3d     = (gt < pos3d.size());
+
+                for (std::size_t h = 0; h < num_heads_; ++h) {
+                    std::span<bf16> qh(Q.data_handle() + gt * q_dim + h * head_dim_, head_dim_);
+                    if (w_.q_norm.valid()) w_.q_norm.apply_in_place(qh);
+                    if (use_3d) rope.apply_head_3d(qh, pos3d[gt]);
+                    else        rope.apply_head(qh, pos);
+                }
+                for (std::size_t kvh = 0; kvh < num_kv_heads_; ++kvh) {
+                    std::span<bf16> kh(K.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_);
+                    if (w_.k_norm.valid()) w_.k_norm.apply_in_place(kh);
+                    if (use_3d) rope.apply_head_3d(kh, pos3d[gt]);
+                    else        rope.apply_head(kh, pos);
+
+                    bf16* k_dst = k_layer.data_handle() + (kvh * max_seq + pos) * head_dim_;
+                    bf16* v_dst = v_layer.data_handle() + (kvh * max_seq + pos) * head_dim_;
+                    std::memcpy(k_dst, kh.data(), head_dim_ * sizeof(bf16));
+                    std::memcpy(v_dst, V.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_ * sizeof(bf16));
+                }
+            }
+
+            ops::flash_gqa_bf16(
+                mdspan2d<bf16>(A.data_handle() + offset * q_dim, seq_b, q_dim),
+                mdspan2d<const bf16>(Q.data_handle() + offset * q_dim, seq_b, q_dim),
+                kv_cache.k_layer_const(kv_layer_idx, b),
+                kv_cache.v_layer_const(kv_layer_idx, b),
+                past, num_heads_, num_kv_heads_, head_dim_,
+                planner, pool);
+
+            offset += seq_b;
+        }
+
+        if (gated) {
+            bf16* ap = A.data_handle();
+            const bf16* gp = gate_buf.data();
+            const std::size_t total = total_tok * q_dim;
+            for (std::size_t i = 0; i < total; ++i) {
+                float g = gp[i].to_float();
+                float sig = 1.0f / (1.0f + simd::fast_exp_scalar(-g));
+                ap[i] = bf16::from_float(ap[i].to_float() * sig);
+            }
+        }
+
+        // 3. Batched Output projection: out = A * Wo^T
+        ops::linear_quant_bf16_out(
+            out,
+            mdspan2d<const bf16>(A.data_handle(), total_tok, q_dim),
+            w_.wo, nullptr, planner, pool);
+    }
+
 private:
     std::size_t num_heads_    = 0;
     std::size_t num_kv_heads_ = 0;

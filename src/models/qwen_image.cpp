@@ -62,7 +62,10 @@ const bf16* opt_vec_bf16_st(SafetensorsArchive& arch, const std::string& key, st
 Result<std::unique_ptr<QwenImageDiT>> QwenImageDiT::load(
     const QwenImageDiTConfig& cfg,
     const std::filesystem::path& weights_path,
-    bool prefetch)
+    bool prefetch,
+    WeightFormat runtime_quant,
+    bool pack_b,
+    ThreadPool* quant_pool)
 {
     auto m = std::unique_ptr<QwenImageDiT>(new QwenImageDiT());
     m->cfg_  = cfg;
@@ -74,6 +77,7 @@ Result<std::unique_ptr<QwenImageDiT>> QwenImageDiT::load(
         m->gguf_archive_ = std::move(*ga);
         auto st = m->bind_from_gguf();
         if (!st) return std::unexpected(st.error());
+        m->apply_quant_and_pack(runtime_quant, pack_b, quant_pool);
         return m;
     }
 
@@ -82,7 +86,29 @@ Result<std::unique_ptr<QwenImageDiT>> QwenImageDiT::load(
     m->st_archive_ = std::move(*sa);
     auto st = m->bind_from_safetensors();
     if (!st) return std::unexpected(st.error());
+    m->apply_quant_and_pack(runtime_quant, pack_b, quant_pool);
     return m;
+}
+
+void QwenImageDiT::apply_quant_and_pack(WeightFormat target_fmt, bool pack_b, ThreadPool* pool) {
+    if (target_fmt == WeightFormat::Empty && !pack_b) return;
+    auto cp = [&](QuantLinearWeight& w) {
+        if (w.valid()) {
+            w = convert_and_pack_weight(w, target_fmt, pack_b, quant_arena_, pool);
+        }
+    };
+    cp(img_in_w_);
+    cp(txt_in_w_);
+    cp(norm_out_mod_w_);
+    cp(proj_out_w_);
+    for (auto& b : blocks_) {
+        cp(b.img_mod_w);
+        cp(b.txt_mod_w);
+        cp(b.to_q_w); cp(b.to_k_w); cp(b.to_v_w); cp(b.to_out_w);
+        cp(b.add_q_w); cp(b.add_k_w); cp(b.add_v_w); cp(b.to_add_out_w);
+        cp(b.mlp_gate_w); cp(b.mlp_up_w); cp(b.mlp_down_w);
+        cp(b.txt_mlp_fc1_w); cp(b.txt_mlp_fc2_w);
+    }
 }
 
 Result<void> QwenImageDiT::bind_from_safetensors() {
@@ -504,16 +530,14 @@ void QwenImageDiT::build_prefix_cache(
         // Block-Causal Online-Softmax Flash-Attention over prefix
         pool.parallel_for(NH * total_prefix, 1, planner.plan_attention(NH * total_prefix, total_prefix).num_threads,
             [&](std::size_t w0, std::size_t w1, std::size_t) {
-                static thread_local aligned_vector<float> q_f32, acc;
-                if (q_f32.size() < HD) q_f32.resize(HD);
-                if (acc.size()   < HD) acc.resize(HD);
+                aligned_vector<float> q_f32(HD), acc(HD);
                 for (std::size_t wi = w0; wi < w1; ++wi) {
                     std::size_t h  = wi / total_prefix;
                     std::size_t qi = wi % total_prefix;
                     std::size_t kv_end = token_visible_end[qi];
 
                     simd::bf16_to_f32_row(q_buf.data() + qi * D + h * HD, q_f32.data(), HD);
-                    std::fill(acc.begin(), acc.begin() + HD, 0.0f);
+                    std::fill(acc.begin(), acc.end(), 0.0f);
                     float m_max = -std::numeric_limits<float>::max();
                     float l_sum = 0.0f;
 
@@ -576,7 +600,25 @@ void QwenImageDiT::forward_denoise(
     const RuntimePlanner& planner,
     ThreadPool& pool) const
 {
-    const std::size_t N_img  = noisy_latents.extent(0);
+    forward_denoise_batch(velocity_out, noisy_latents, 1, grid_h, grid_w,
+                          target_stream_id, timestep, prefix_cache, planner, pool);
+}
+
+void QwenImageDiT::forward_denoise_batch(
+    mdspan2d<bf16> velocity_out,
+    mdspan2d<const bf16> noisy_latents,
+    std::size_t batch_size,
+    std::size_t grid_h,
+    std::size_t grid_w,
+    std::size_t target_stream_id,
+    float timestep,
+    const DiTPrefixCache& prefix_cache,
+    const RuntimePlanner& planner,
+    ThreadPool& pool) const
+{
+    const std::size_t B      = std::max<std::size_t>(1, batch_size);
+    const std::size_t N_per  = grid_h * grid_w;
+    const std::size_t N_img  = noisy_latents.extent(0); // B * N_per
     const std::size_t P_len  = prefix_cache.prefix_len;
     const std::size_t D      = cfg_.inner_dim();
     const std::size_t NH     = cfg_.num_attention_heads;
@@ -599,17 +641,16 @@ void QwenImageDiT::forward_denoise(
     bf16* attn_out_ptr = scratch_.attn_out.data();
     bf16* delta_ptr    = scratch_.delta.data();
 
-    // 1. Project noisy target image patches via img_in
+    // 1. Project batched noisy target image patches via img_in (`M = B * N_per`)
     ops::linear_quant_bf16_out(mdspan2d<bf16>(hidden_ptr, N_img, D),
                                noisy_latents, img_in_w_, img_in_b_, planner, pool);
 
-    // 2. Build 3D Axial RoPE frequencies for target image grid (grid_h x grid_w)
-    std::vector<std::array<float, 3>> img_coords(N_img);
+    // 2. Build 3D Axial RoPE frequencies for target image grid (grid_h x grid_w) repeated for each batch item
+    std::vector<std::array<float, 3>> img_coords(N_per);
     const float sid = static_cast<float>(target_stream_id);
-    for (std::size_t i = 0; i < N_img; ++i) {
+    for (std::size_t i = 0; i < N_per; ++i) {
         img_coords[i] = {sid, static_cast<float>(i / grid_w), static_cast<float>(i % grid_w)};
     }
-    (void)grid_h;
     const auto rope_freqs = rope_.build(img_coords);
 
     // 3. Compute dynamic timestep embedding temb(timestep)
@@ -617,7 +658,7 @@ void QwenImageDiT::forward_denoise(
     time_embed_.forward(timestep, temb, planner, pool);
     AdaModParams6 mod;
 
-    // 4. Run 32 DiT layers ONLY on `N_img` tokens, attending to `[prefix_cache | k_img, v_img]`!
+    // 4. Run DiT layers across `M = B * N_per` tokens (attending within each batch item + shared prefix KV!)
     for (std::size_t l = 0; l < blocks_.size(); ++l) {
         const auto& blk = blocks_[l];
         compute_ada_mod6(temb, blk.img_mod_w, blk.img_mod_b, mod, planner, pool);
@@ -640,6 +681,7 @@ void QwenImageDiT::forward_denoise(
         pool.parallel_for(N_img, 1, planner.plan_elementwise(N_img, D).num_threads,
             [&](std::size_t t0, std::size_t t1, std::size_t) {
                 for (std::size_t t = t0; t < t1; ++t) {
+                    const std::size_t local_t = t % N_per;
                     bf16* qt = q_img_ptr + t * D;
                     bf16* kt = k_img_ptr + t * D;
                     if (blk.norm_q.valid()) {
@@ -650,8 +692,8 @@ void QwenImageDiT::forward_denoise(
                         for (std::size_t h = 0; h < NH; ++h)
                             blk.norm_k.apply_in_place(std::span<bf16>(kt + h * HD, HD));
                     }
-                    const float* cr = rope_freqs.cos_buf.data() + t * rope_freqs.half_dim;
-                    const float* sr = rope_freqs.sin_buf.data() + t * rope_freqs.half_dim;
+                    const float* cr = rope_freqs.cos_buf.data() + local_t * rope_freqs.half_dim;
+                    const float* sr = rope_freqs.sin_buf.data() + local_t * rope_freqs.half_dim;
                     AxialRopeTable::apply_token_heads(qt, NH, HD, cr, sr);
                     AxialRopeTable::apply_token_heads(kt, NH, HD, cr, sr);
                 }
@@ -660,23 +702,23 @@ void QwenImageDiT::forward_denoise(
         const bf16* k_pref = P_len > 0 ? prefix_cache.k_layer(l) : nullptr;
         const bf16* v_pref = P_len > 0 ? prefix_cache.v_layer(l) : nullptr;
 
-        // Online-Softmax Flash-Attention over [Prefix Cache (P_len) + Target Image (N_img)]!
-        pool.parallel_for(NH * N_img, 1, planner.plan_attention(NH * N_img, P_len + N_img).num_threads,
+        // Online-Softmax Flash-Attention per batch item over [Prefix Cache (P_len) + Item Image (N_per)]!
+        pool.parallel_for(NH * N_img, 1, planner.plan_attention(NH * N_img, P_len + N_per).num_threads,
             [&](std::size_t w0, std::size_t w1, std::size_t) {
-                static thread_local aligned_vector<float> q_f32, acc;
-                if (q_f32.size() < HD) q_f32.resize(HD);
-                if (acc.size()   < HD) acc.resize(HD);
+                aligned_vector<float> q_f32(HD), acc(HD);
 
                 for (std::size_t wi = w0; wi < w1; ++wi) {
                     std::size_t h  = wi / N_img;
                     std::size_t qi = wi % N_img;
+                    std::size_t b_idx = qi / N_per;
+                    std::size_t img_base = b_idx * N_per;
+                    (void)B;
                     simd::bf16_to_f32_row(q_img_ptr + qi * D + h * HD, q_f32.data(), HD);
 
-                    std::fill(acc.begin(), acc.begin() + HD, 0.0f);
+                    std::fill(acc.begin(), acc.end(), 0.0f);
                     float m_max = -std::numeric_limits<float>::max();
                     float l_sum = 0.0f;
 
-                    // Attend over locked Prefix KV-Cache
                     for (std::size_t t = 0; t < P_len; ++t) {
                         const bf16* kt = k_pref + t * D + h * HD;
                         const bf16* vt = v_pref + t * D + h * HD;
@@ -689,10 +731,10 @@ void QwenImageDiT::forward_denoise(
                         m_max = m_new;
                     }
 
-                    // Attend bidirectionally over Target Image tokens
-                    for (std::size_t t = 0; t < N_img; ++t) {
-                        const bf16* kt = k_img_ptr + t * D + h * HD;
-                        const bf16* vt = v_img_ptr + t * D + h * HD;
+                    for (std::size_t t = 0; t < N_per; ++t) {
+                        const std::size_t gt = img_base + t;
+                        const bf16* kt = k_img_ptr + gt * D + h * HD;
+                        const bf16* vt = v_img_ptr + gt * D + h * HD;
                         float s = ops::dot_f32_bf16(q_f32.data(), kt, HD) * scale_attn;
                         float m_new = std::max(m_max, s);
                         float resc  = (l_sum > 0.0f) ? simd::fast_exp_scalar(m_max - m_new) : 0.0f;
@@ -733,7 +775,7 @@ void QwenImageDiT::forward_denoise(
                                 mod.gate2(), planner, pool);
     }
 
-    // 5. Final AdaLNContinuous (`norm_out`: SiLU(temb) -> [scale, shift]) + `proj_out` -> velocity
+    // 5. Final AdaLNContinuous + `proj_out` -> velocity
     aligned_vector<bf16> silu_t(temb.size());
     for (std::size_t i = 0; i < temb.size(); ++i) {
         float x = temb[i].to_float();
@@ -745,7 +787,6 @@ void QwenImageDiT::forward_denoise(
         mdspan2d<const bf16>(silu_t.data(), 1, silu_t.size()),
         norm_out_mod_w_, norm_out_mod_b_, planner, pool);
 
-    // Diffusers AdaLayerNormContinuous chunks into (scale, shift)
     const float* out_scale = out_mod.data();
     const float* out_shift = out_mod.data() + D;
     modulate_norm_bf16(
@@ -840,7 +881,11 @@ Status QwenImagePipeline::load_components(
     const std::filesystem::path& vae_weights_path,
     const std::filesystem::path& text_encoder_dir)
 {
-    auto dit = QwenImageDiT::load(dit_cfg, dit_weights_path, opts_.prefetch_mmap);
+    WeightFormat eff_q = (opts_.runtime_quant != WeightFormat::Empty)
+        ? opts_.runtime_quant
+        : default_compiled_weight_format();
+    auto dit = QwenImageDiT::load(dit_cfg, dit_weights_path, opts_.prefetch_mmap,
+                                  eff_q, opts_.pack_b, pool_.get());
     if (!dit) return std::unexpected(dit.error());
     dit_ = std::move(*dit);
 
@@ -856,7 +901,8 @@ Status QwenImagePipeline::load_components(
             if (!garch) return std::unexpected(garch.error());
             auto tcfg = ModelConfig::from_gguf(*garch);
             if (!tcfg) return std::unexpected(tcfg.error());
-            auto tm = ModelRegistry::instance().create_from_gguf(*tcfg, std::move(*garch), opts_.max_seq_len);
+            auto tm = ModelRegistry::instance().create_from_gguf(
+                *tcfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, 1, pool_.get());
             if (!tm) return std::unexpected(tm.error());
             text_encoder_ = std::move(*tm);
         } else if (std::filesystem::exists(text_encoder_dir / "config.json")) {
@@ -864,7 +910,8 @@ Status QwenImagePipeline::load_components(
             if (!tcfg) return std::unexpected(tcfg.error());
             auto tarch = SafetensorsArchive::open(text_encoder_dir, opts_.prefetch_mmap);
             if (!tarch) return std::unexpected(tarch.error());
-            auto tm = ModelRegistry::instance().create(*tcfg, std::move(*tarch), opts_.max_seq_len);
+            auto tm = ModelRegistry::instance().create(
+                *tcfg, std::move(*tarch), opts_.max_seq_len, eff_q, pool_.get(), opts_.pack_b, 1);
             if (!tm) return std::unexpected(tm.error());
             text_encoder_ = std::move(*tm);
         }
@@ -919,21 +966,33 @@ Result<aligned_vector<bf16>> QwenImagePipeline::encode_prompt(
 }
 
 Result<ImageBuffer> QwenImagePipeline::generate(const ImageGenRequest& req, ImageGenStats* stats_out) {
+    ImageGenRequest single = req;
+    single.batch_size = 1;
+    auto imgs = generate_batch(single, stats_out);
+    if (!imgs) return std::unexpected(imgs.error());
+    return std::move((*imgs)[0]);
+}
+
+Result<std::vector<ImageBuffer>> QwenImagePipeline::generate_batch(
+    const ImageGenRequest& req, ImageGenStats* stats_out)
+{
     if (!dit_ || !vae_.valid()) {
         return fail(ErrorCode::NotInitialized, "QwenImagePipeline not initialized");
     }
     using clock = std::chrono::steady_clock;
     ImageGenStats stats{};
 
-    const std::size_t cdim = dit_->config().context_in_dim;
-    const std::size_t pack = dit_->config().vae_pack_size * dit_->config().patch_size;
-    const std::size_t vae_ds = vae_.config().spatial_downsample_factor() * pack;
+    const std::size_t B        = std::max<std::size_t>(1, req.batch_size);
+    const std::size_t cdim     = dit_->config().context_in_dim;
+    const std::size_t pack     = dit_->config().vae_pack_size * dit_->config().patch_size;
+    const std::size_t vae_ds   = vae_.config().spatial_downsample_factor() * pack;
     const std::size_t target_h = std::max<std::size_t>(vae_ds, (req.height / vae_ds) * vae_ds);
     const std::size_t target_w = std::max<std::size_t>(vae_ds, (req.width  / vae_ds) * vae_ds);
     const std::size_t grid_h   = target_h / vae_ds;
     const std::size_t grid_w   = target_w / vae_ds;
     const std::size_t img_seq  = grid_h * grid_w;
     const std::size_t in_ch    = dit_->config().in_channels;
+    const std::size_t lat_per_img = img_seq * in_ch;
 
     // 1. Encode Text / Multimodal Prompt Embeddings
     auto t0 = clock::now();
@@ -996,7 +1055,7 @@ Result<ImageBuffer> QwenImagePipeline::generate(const ImageGenRequest& req, Imag
     auto v1 = clock::now();
     stats.vae_encode_ms = std::chrono::duration<double, std::milli>(v1 - v0).count();
 
-    // 3. Build Step-0 Locked Prefix KV-Cache(s) (computed ONCE for the entire generation!)
+    // 3. Build Step-0 Locked Prefix KV-Cache(s) (computed ONCE for all B images & all steps!)
     auto p0 = clock::now();
     DiTPrefixCache cond_prefix, uncond_prefix;
     dit_->build_prefix_cache(
@@ -1010,19 +1069,23 @@ Result<ImageBuffer> QwenImagePipeline::generate(const ImageGenRequest& req, Imag
     auto p1 = clock::now();
     stats.prefix_kv_ms = std::chrono::duration<double, std::milli>(p1 - p0).count();
 
-    // 4. Flow-Matching Euler Denoising Loop
+    // 4. Batched Flow-Matching Euler Denoising Loop (`M = B * img_seq` tokens per step!)
     float eff_strength = (req.mode == ImageMode::ImageToImage) ? req.strength : 1.0f;
     auto sched = scheduler_.build_schedule(req.num_inference_steps, img_seq, eff_strength);
     stats.steps_executed = sched.timesteps.size();
 
-    aligned_vector<bf16> latents;
-    FlowMatchEulerScheduler::init_latents(
-        latents, img_seq * in_ch, req.seed,
-        (req.mode == ImageMode::ImageToImage) ? i2i_clean_latents.data() : nullptr,
-        sched.sigmas[0]);
+    aligned_vector<bf16> latents(B * lat_per_img);
+    aligned_vector<bf16> tmp_lat;
+    for (std::size_t b = 0; b < B; ++b) {
+        FlowMatchEulerScheduler::init_latents(
+            tmp_lat, lat_per_img, req.seed + b,
+            (req.mode == ImageMode::ImageToImage) ? i2i_clean_latents.data() : nullptr,
+            sched.sigmas[0]);
+        std::memcpy(latents.data() + b * lat_per_img, tmp_lat.data(), lat_per_img * sizeof(bf16));
+    }
 
-    aligned_vector<bf16> vel_cond(img_seq * in_ch);
-    aligned_vector<bf16> vel_uncond(do_cfg ? img_seq * in_ch : 0);
+    aligned_vector<bf16> vel_cond(B * lat_per_img);
+    aligned_vector<bf16> vel_uncond(do_cfg ? B * lat_per_img : 0);
 
     const std::size_t target_sid = cond_seq + ref_latent_views.size() + 1;
     auto d0 = clock::now();
@@ -1030,17 +1093,17 @@ Result<ImageBuffer> QwenImagePipeline::generate(const ImageGenRequest& req, Imag
         auto s0 = clock::now();
         const float t_cur = sched.timesteps[s];
 
-        dit_->forward_denoise(
-            mdspan2d<bf16>(vel_cond.data(), img_seq, in_ch),
-            mdspan2d<const bf16>(latents.data(), img_seq, in_ch),
-            grid_h, grid_w, target_sid, t_cur, cond_prefix, *planner_, *pool_);
+        dit_->forward_denoise_batch(
+            mdspan2d<bf16>(vel_cond.data(), B * img_seq, in_ch),
+            mdspan2d<const bf16>(latents.data(), B * img_seq, in_ch),
+            B, grid_h, grid_w, target_sid, t_cur, cond_prefix, *planner_, *pool_);
 
         if (do_cfg) {
             const std::size_t u_sid = uncond_seq + ref_latent_views.size() + 1;
-            dit_->forward_denoise(
-                mdspan2d<bf16>(vel_uncond.data(), img_seq, in_ch),
-                mdspan2d<const bf16>(latents.data(), img_seq, in_ch),
-                grid_h, grid_w, u_sid, t_cur, uncond_prefix, *planner_, *pool_);
+            dit_->forward_denoise_batch(
+                mdspan2d<bf16>(vel_uncond.data(), B * img_seq, in_ch),
+                mdspan2d<const bf16>(latents.data(), B * img_seq, in_ch),
+                B, grid_h, grid_w, u_sid, t_cur, uncond_prefix, *planner_, *pool_);
 
             const float cfg = req.true_cfg_scale;
             for (std::size_t i = 0; i < vel_cond.size(); ++i) {
@@ -1060,14 +1123,20 @@ Result<ImageBuffer> QwenImagePipeline::generate(const ImageGenRequest& req, Imag
     auto d1 = clock::now();
     stats.denoise_ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
 
-    // 5. Decode Final Latents via AutoencoderKLQwenImage -> RGBA / RGB ImageBuffer
+    // 5. Decode all B Final Latents via AutoencoderKLQwenImage -> RGBA ImageBuffers
     auto dec0 = clock::now();
-    ImageBuffer final_img = vae_.decode_from_patches(latents, grid_h, grid_w, pack, *planner_, *pool_);
+    std::vector<ImageBuffer> out_imgs;
+    out_imgs.reserve(B);
+    aligned_vector<bf16> one_lat(lat_per_img);
+    for (std::size_t b = 0; b < B; ++b) {
+        std::memcpy(one_lat.data(), latents.data() + b * lat_per_img, lat_per_img * sizeof(bf16));
+        out_imgs.push_back(vae_.decode_from_patches(one_lat, grid_h, grid_w, pack, *planner_, *pool_));
+    }
     auto dec1 = clock::now();
     stats.vae_decode_ms = std::chrono::duration<double, std::milli>(dec1 - dec0).count();
 
     if (stats_out) *stats_out = stats;
-    return final_img;
+    return out_imgs;
 }
 
 } // namespace kai

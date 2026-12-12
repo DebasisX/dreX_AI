@@ -1,5 +1,7 @@
 #pragma once
 
+#include "kai/core/numa_mem.hpp"
+
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -15,10 +17,6 @@
 #if __has_include(<mdspan>)
 #include <mdspan>
 #endif
-#endif
-
-#if defined(KAI_HAS_LIBNUMA) && defined(__linux__)
-#include <numa.h>
 #endif
 
 namespace kai {
@@ -71,44 +69,12 @@ struct AlignedAllocator {
 
     [[nodiscard]] T* allocate(std::size_t n) {
         if (n == 0) return nullptr;
-        std::size_t bytes = n * sizeof(T);
-        std::size_t aligned_bytes = (bytes + Alignment - 1) & ~(Alignment - 1);
-
-#if defined(KAI_HAS_LIBNUMA) && defined(__linux__)
-        if (numa_node >= 0 && numa_available() != -1) {
-            void* p = numa_alloc_onnode(aligned_bytes, numa_node);
-            if (!p) throw std::bad_alloc();
-            return static_cast<T*>(p);
-        }
-#endif
-#if defined(_WIN32)
-        void* p = _aligned_malloc(aligned_bytes, Alignment);
-        if (!p) throw std::bad_alloc();
-        return static_cast<T*>(p);
-#else
-        void* p = nullptr;
-        if (posix_memalign(&p, Alignment, aligned_bytes) != 0 || !p) {
-            throw std::bad_alloc();
-        }
-        return static_cast<T*>(p);
-#endif
+        return static_cast<T*>(numa::alloc_on_node(n * sizeof(T), Alignment, numa_node));
     }
 
     void deallocate(T* p, std::size_t n) noexcept {
         if (!p) return;
-#if defined(KAI_HAS_LIBNUMA) && defined(__linux__)
-        if (numa_node >= 0 && numa_available() != -1) {
-            std::size_t bytes = n * sizeof(T);
-            std::size_t aligned_bytes = (bytes + Alignment - 1) & ~(Alignment - 1);
-            numa_free(p, aligned_bytes);
-            return;
-        }
-#endif
-#if defined(_WIN32)
-        _aligned_free(p);
-#else
-        std::free(p);
-#endif
+        numa::free_on_node(p, n * sizeof(T), Alignment, numa_node);
     }
 
     template <typename U>

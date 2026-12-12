@@ -1,0 +1,366 @@
+"""KAI v3 Python Shared Library Bindings (`ctypes` over `kai_v3.dll` / `libkai_v3.so`)."""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import platform
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, List, Optional, Sequence
+
+
+def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
+    if lib_path:
+        p = Path(lib_path)
+        if p.exists():
+            return p
+        raise FileNotFoundError(f"KAI shared library not found at: {p}")
+
+    env_p = os.environ.get("KAI_SHARED_LIB")
+    if env_p and Path(env_p).exists():
+        return Path(env_p)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    is_win = platform.system() == "Windows"
+    names = ["kai_v3.dll"] if is_win else ["libkai_v3.so", "libkai_v3.dylib"]
+
+    search_dirs = [
+        repo_root / "build-intel",
+        repo_root / "build",
+        repo_root / "build-linux",
+        repo_root / "build-intel" / "Release",
+        repo_root / "build" / "Release",
+        Path.cwd() / "build-intel",
+        Path.cwd() / "build",
+    ]
+    for d in search_dirs:
+        for nm in names:
+            cand = d / nm
+            if cand.exists():
+                return cand
+    raise FileNotFoundError(
+        f"Could not locate {names[0]} in {[str(d) for d in search_dirs]}. "
+        "Run ./build.sh shared (Linux) or .\\build.bat shared (Windows) first."
+    )
+
+
+class KaiStats(ctypes.Structure):
+    _fields_ = [
+        ("prompt_tokens", ctypes.c_uint64),
+        ("generated_tokens", ctypes.c_uint64),
+        ("prefill_ms", ctypes.c_double),
+        ("decode_ms", ctypes.c_double),
+        ("prefill_tok_s", ctypes.c_double),
+        ("decode_tok_s", ctypes.c_double),
+    ]
+
+
+@dataclass
+class StatsSummary:
+    prompt_tokens: int
+    generated_tokens: int
+    prefill_ms: float
+    decode_ms: float
+    prefill_tok_s: float
+    decode_tok_s: float
+
+
+class _KaiCLib:
+    _instance: Optional["_KaiCLib"] = None
+
+    def __init__(self, lib_path: Optional[str | os.PathLike[str]] = None) -> None:
+        self.path = _find_shared_lib(lib_path)
+        if platform.system() == "Windows":
+            os.add_dll_directory(str(self.path.parent.resolve()))
+            intel_bin = Path(r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin")
+            if intel_bin.exists():
+                os.add_dll_directory(str(intel_bin))
+        lib = ctypes.CDLL(str(self.path))
+        self.lib = lib
+
+        vp = ctypes.c_void_p
+        cp = ctypes.c_char_p
+        u64p = ctypes.POINTER(ctypes.c_uint64)
+        szp = ctypes.POINTER(ctypes.c_size_t)
+        i64p = ctypes.POINTER(ctypes.c_int64)
+        fp = ctypes.POINTER(ctypes.c_float)
+        u8p = ctypes.POINTER(ctypes.c_uint8)
+
+        lib.kai_create.argtypes = [cp, ctypes.c_size_t]
+        lib.kai_create.restype = vp
+
+        lib.kai_create_ex.argtypes = [cp, ctypes.c_size_t, ctypes.c_size_t, cp, ctypes.c_int]
+        lib.kai_create_ex.restype = vp
+
+        lib.kai_destroy.argtypes = [vp]
+        lib.kai_destroy.restype = None
+
+        lib.kai_load_model.argtypes = [vp, cp]
+        lib.kai_load_model.restype = ctypes.c_int
+
+        lib.kai_load_draft_model.argtypes = [vp, cp]
+        lib.kai_load_draft_model.restype = ctypes.c_int
+
+        lib.kai_prefill.argtypes = [vp, u64p, ctypes.c_size_t, ctypes.c_float]
+        lib.kai_prefill.restype = ctypes.c_int64
+
+        lib.kai_decode_next.argtypes = [vp, ctypes.c_uint64, ctypes.c_float]
+        lib.kai_decode_next.restype = ctypes.c_int64
+
+        lib.kai_prefill_batch.argtypes = [vp, u64p, szp, ctypes.c_size_t, ctypes.c_float, i64p]
+        lib.kai_prefill_batch.restype = ctypes.c_int
+
+        lib.kai_decode_batch.argtypes = [vp, u64p, ctypes.c_size_t, ctypes.c_float, i64p]
+        lib.kai_decode_batch.restype = ctypes.c_int
+
+        lib.kai_generate_batch.argtypes = [
+            vp, u64p, szp, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_float, u64p, szp
+        ]
+        lib.kai_generate_batch.restype = ctypes.c_int
+
+        lib.kai_reset.argtypes = [vp]
+        lib.kai_reset.restype = None
+
+        lib.kai_is_eos.argtypes = [vp, ctypes.c_uint64]
+        lib.kai_is_eos.restype = ctypes.c_int
+
+        lib.kai_get_stats.argtypes = [vp, ctypes.POINTER(KaiStats)]
+        lib.kai_get_stats.restype = ctypes.c_int
+
+        lib.kai_get_compiled_config.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        lib.kai_get_compiled_config.restype = ctypes.c_int
+
+        lib.kai_last_error.argtypes = [vp]
+        lib.kai_last_error.restype = cp
+
+        lib.kai_image_create.argtypes = [cp, cp, cp, cp, cp, cp, ctypes.c_int]
+        lib.kai_image_create.restype = vp
+
+        lib.kai_image_t2i_batch.argtypes = [
+            vp, fp, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t,
+            ctypes.c_size_t, ctypes.c_size_t, ctypes.c_uint64, u8p
+        ]
+        lib.kai_image_t2i_batch.restype = ctypes.c_int
+
+        lib.kai_image_destroy.argtypes = [vp]
+        lib.kai_image_destroy.restype = None
+
+        lib.kai_image_last_error.argtypes = [vp]
+        lib.kai_image_last_error.restype = cp
+
+
+def get_clib(lib_path: Optional[str | os.PathLike[str]] = None) -> _KaiCLib:
+    if lib_path is None:
+        if _KaiCLib._instance is None:
+            _KaiCLib._instance = _KaiCLib(None)
+        return _KaiCLib._instance
+    return _KaiCLib(lib_path)
+
+
+def compiled_config(lib_path: Optional[str | os.PathLike[str]] = None) -> dict:
+    clib = get_clib(lib_path)
+    buf = ctypes.create_string_buffer(1024)
+    n = clib.lib.kai_get_compiled_config(buf, len(buf))
+    if n <= 0:
+        return {}
+    return json.loads(buf.raw[:n].decode("utf-8"))
+
+
+class KaiRuntime:
+    """High-level Python interface to `kai_v3.dll` / `libkai_v3.so`."""
+
+    def __init__(
+        self,
+        hw_profile_json: Optional[str | os.PathLike[str]] = None,
+        max_seq_len: int = 2048,
+        max_batch_size: int = 1,
+        dtype: str = "auto",
+        pack_b: Optional[bool] = None,
+        lib_path: Optional[str | os.PathLike[str]] = None,
+    ) -> None:
+        self._clib = get_clib(lib_path)
+        pb_flag = -1 if pack_b is None else (1 if pack_b else 0)
+        prof = str(hw_profile_json).encode("utf-8") if hw_profile_json else b""
+        dt = dtype.encode("utf-8") if dtype else b""
+        self._handle = self._clib.lib.kai_create_ex(prof, max_seq_len, max_batch_size, dt, pb_flag)
+        if not self._handle:
+            raise RuntimeError("kai_create_ex failed")
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            self._clib.lib.kai_destroy(h)
+            self._handle = None
+
+    def __enter__(self) -> "KaiRuntime":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def last_error(self) -> str:
+        msg = self._clib.lib.kai_last_error(self._handle)
+        return msg.decode("utf-8", errors="replace") if msg else ""
+
+    def load_model(self, model_path: str | os.PathLike[str]) -> None:
+        rc = self._clib.lib.kai_load_model(self._handle, str(model_path).encode("utf-8"))
+        if rc != 0:
+            raise RuntimeError(f"kai_load_model failed: {self.last_error()}")
+
+    def load_draft_model(self, draft_path: str | os.PathLike[str]) -> None:
+        rc = self._clib.lib.kai_load_draft_model(self._handle, str(draft_path).encode("utf-8"))
+        if rc != 0:
+            raise RuntimeError(f"kai_load_draft_model failed: {self.last_error()}")
+
+    def prefill(self, tokens: Sequence[int], temperature: float = 0.0) -> int:
+        arr = (ctypes.c_uint64 * len(tokens))(*tokens)
+        tok = self._clib.lib.kai_prefill(self._handle, arr, len(tokens), float(temperature))
+        if tok < 0:
+            raise RuntimeError(f"kai_prefill failed: {self.last_error()}")
+        return int(tok)
+
+    def decode_next(self, token_id: int, temperature: float = 0.0) -> int:
+        tok = self._clib.lib.kai_decode_next(self._handle, int(token_id), float(temperature))
+        if tok < 0:
+            raise RuntimeError(f"kai_decode_next failed: {self.last_error()}")
+        return int(tok)
+
+    def prefill_batch(self, sequences: Sequence[Sequence[int]], temperature: float = 0.0) -> List[int]:
+        bsz = len(sequences)
+        flat: List[int] = []
+        lens = [len(s) for s in sequences]
+        for s in sequences:
+            flat.extend(s)
+        c_flat = (ctypes.c_uint64 * len(flat))(*flat)
+        c_lens = (ctypes.c_size_t * bsz)(*lens)
+        c_out = (ctypes.c_int64 * bsz)()
+        rc = self._clib.lib.kai_prefill_batch(self._handle, c_flat, c_lens, bsz, float(temperature), c_out)
+        if rc != 0:
+            raise RuntimeError(f"kai_prefill_batch failed: {self.last_error()}")
+        return [int(c_out[i]) for i in range(bsz)]
+
+    def decode_batch(self, tokens: Sequence[int], temperature: float = 0.0) -> List[int]:
+        bsz = len(tokens)
+        c_in = (ctypes.c_uint64 * bsz)(*tokens)
+        c_out = (ctypes.c_int64 * bsz)()
+        rc = self._clib.lib.kai_decode_batch(self._handle, c_in, bsz, float(temperature), c_out)
+        if rc != 0:
+            raise RuntimeError(f"kai_decode_batch failed: {self.last_error()}")
+        return [int(c_out[i]) for i in range(bsz)]
+
+    def generate_batch(
+        self,
+        prompts: Sequence[Sequence[int]],
+        max_new_tokens: int = 32,
+        temperature: float = 0.0,
+    ) -> List[List[int]]:
+        bsz = len(prompts)
+        flat: List[int] = []
+        lens = [len(p) for p in prompts]
+        for p in prompts:
+            flat.extend(p)
+        c_flat = (ctypes.c_uint64 * len(flat))(*flat)
+        c_plens = (ctypes.c_size_t * bsz)(*lens)
+        c_out = (ctypes.c_uint64 * (bsz * max_new_tokens))()
+        c_olens = (ctypes.c_size_t * bsz)()
+        rc = self._clib.lib.kai_generate_batch(
+            self._handle, c_flat, c_plens, bsz, max_new_tokens, float(temperature), c_out, c_olens
+        )
+        if rc != 0:
+            raise RuntimeError(f"kai_generate_batch failed: {self.last_error()}")
+        res: List[List[int]] = []
+        for b in range(bsz):
+            n = int(c_olens[b])
+            res.append([int(c_out[b * max_new_tokens + i]) for i in range(n)])
+        return res
+
+    def reset(self) -> None:
+        self._clib.lib.kai_reset(self._handle)
+
+    def is_eos(self, token_id: int) -> bool:
+        return bool(self._clib.lib.kai_is_eos(self._handle, int(token_id)))
+
+    def stats(self) -> StatsSummary:
+        st = KaiStats()
+        self._clib.lib.kai_get_stats(self._handle, ctypes.byref(st))
+        return StatsSummary(
+            prompt_tokens=int(st.prompt_tokens),
+            generated_tokens=int(st.generated_tokens),
+            prefill_ms=float(st.prefill_ms),
+            decode_ms=float(st.decode_ms),
+            prefill_tok_s=float(st.prefill_tok_s),
+            decode_tok_s=float(st.decode_tok_s),
+        )
+
+
+class KaiImagePipeline:
+    """High-level Python interface to batched Qwen-Image-2.1 via shared library."""
+
+    def __init__(
+        self,
+        dit_path: str | os.PathLike[str],
+        vae_dir: str | os.PathLike[str],
+        dit_config: Optional[str | os.PathLike[str]] = None,
+        text_encoder_dir: Optional[str | os.PathLike[str]] = None,
+        hw_profile_json: Optional[str | os.PathLike[str]] = None,
+        dtype: str = "auto",
+        pack_b: Optional[bool] = None,
+        lib_path: Optional[str | os.PathLike[str]] = None,
+    ) -> None:
+        self._clib = get_clib(lib_path)
+        pb = -1 if pack_b is None else (1 if pack_b else 0)
+        h = self._clib.lib.kai_image_create(
+            str(hw_profile_json).encode("utf-8") if hw_profile_json else b"",
+            str(dit_path).encode("utf-8"),
+            str(dit_config).encode("utf-8") if dit_config else b"",
+            str(vae_dir).encode("utf-8"),
+            str(text_encoder_dir).encode("utf-8") if text_encoder_dir else b"",
+            dtype.encode("utf-8") if dtype else b"",
+            pb,
+        )
+        self._handle = h
+        if not h:
+            raise RuntimeError("kai_image_create returned null")
+        err = self._clib.lib.kai_image_last_error(h)
+        if err:
+            msg = err.decode("utf-8", errors="replace")
+            if msg:
+                self.close()
+                raise RuntimeError(f"kai_image_create failed: {msg}")
+
+    def __del__(self) -> None:
+        self.close()
+
+    def close(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            self._clib.lib.kai_image_destroy(h)
+            self._handle = None
+
+    def t2i_batch(
+        self,
+        text_embeds_flat: Iterable[float],
+        text_len: int,
+        text_dim: int,
+        width: int = 32,
+        height: int = 32,
+        steps: int = 4,
+        batch_size: int = 1,
+        seed: int = 42,
+    ) -> bytes:
+        embeds_list = list(text_embeds_flat)
+        c_emb = (ctypes.c_float * len(embeds_list))(*embeds_list)
+        out_bytes = batch_size * width * height * 4
+        c_out = (ctypes.c_uint8 * out_bytes)()
+        rc = self._clib.lib.kai_image_t2i_batch(
+            self._handle, c_emb, text_len, text_dim, width, height, steps, batch_size, seed, c_out
+        )
+        if rc != 0:
+            err = self._clib.lib.kai_image_last_error(self._handle).decode("utf-8", errors="replace")
+            raise RuntimeError(f"kai_image_t2i_batch failed: {err}")
+        return bytes(c_out)

@@ -118,9 +118,11 @@ Result<VisionEncoder> load_vision_encoder(const ModelConfig& cfg, SafetensorsArc
     return VisionEncoder(vc, std::move(vw));
 }
 
-Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& arch, const std::string& lp) {
+template <typename LoadFn, typename ConvFn>
+Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& arch, const std::string& lp,
+                                    LoadFn&& load_w, ConvFn&& conv_w) {
     MoeWeights mw;
-    auto rg = QuantLinearWeight::from_safetensors(arch, lp + "mlp.gate.weight");
+    auto rg = load_w(lp + "mlp.gate.weight", WeightFormat::Empty);
     if (!rg) return std::unexpected(rg.error());
     mw.router_gate = *rg;
 
@@ -143,17 +145,17 @@ Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& 
             const bf16* u_ptr = g_ptr + inter * H;
             const bf16* d_ptr = dn->data_handle() + e * dn_stride;
             mw.experts.push_back(SwigluWeights{
-                mdspan2d<const bf16>(g_ptr, inter, H),
-                mdspan2d<const bf16>(u_ptr, inter, H),
-                mdspan2d<const bf16>(d_ptr, H, inter)
+                conv_w(QuantLinearWeight(mdspan2d<const bf16>(g_ptr, inter, H))),
+                conv_w(QuantLinearWeight(mdspan2d<const bf16>(u_ptr, inter, H))),
+                conv_w(QuantLinearWeight(mdspan2d<const bf16>(d_ptr, H, inter)))
             });
         }
     } else {
         for (std::size_t e = 0; e < E; ++e) {
             const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-            auto wg = QuantLinearWeight::from_safetensors(arch, ep + "gate_proj.weight");
-            auto wu = QuantLinearWeight::from_safetensors(arch, ep + "up_proj.weight");
-            auto wd = QuantLinearWeight::from_safetensors(arch, ep + "down_proj.weight");
+            auto wg = load_w(ep + "gate_proj.weight", WeightFormat::Empty);
+            auto wu = load_w(ep + "up_proj.weight",   WeightFormat::Empty);
+            auto wd = load_w(ep + "down_proj.weight", WeightFormat::Empty);
             if (!wg) return std::unexpected(wg.error());
             if (!wu) return std::unexpected(wu.error());
             if (!wd) return std::unexpected(wd.error());
@@ -163,15 +165,15 @@ Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& 
 
     if (arch.contains(lp + "mlp.shared_expert.gate_proj.weight")) {
         mw.has_shared_expert = true;
-        auto sg = QuantLinearWeight::from_safetensors(arch, lp + "mlp.shared_expert.gate_proj.weight");
-        auto su = QuantLinearWeight::from_safetensors(arch, lp + "mlp.shared_expert.up_proj.weight");
-        auto sd = QuantLinearWeight::from_safetensors(arch, lp + "mlp.shared_expert.down_proj.weight");
+        auto sg = load_w(lp + "mlp.shared_expert.gate_proj.weight", WeightFormat::Empty);
+        auto su = load_w(lp + "mlp.shared_expert.up_proj.weight",   WeightFormat::Empty);
+        auto sd = load_w(lp + "mlp.shared_expert.down_proj.weight", WeightFormat::Empty);
         if (!sg) return std::unexpected(sg.error());
         if (!su) return std::unexpected(su.error());
         if (!sd) return std::unexpected(sd.error());
         mw.shared_expert = SwigluWeights{*sg, *su, *sd};
         if (arch.contains(lp + "mlp.shared_expert_gate.weight")) {
-            auto sgg = QuantLinearWeight::from_safetensors(arch, lp + "mlp.shared_expert_gate.weight");
+            auto sgg = load_w(lp + "mlp.shared_expert_gate.weight", WeightFormat::Empty);
             if (!sgg) return std::unexpected(sgg.error());
             mw.shared_expert_gate = *sgg;
         }
@@ -187,20 +189,25 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
     SafetensorsArchive&& archive,
     std::size_t max_seq_len,
     WeightFormat runtime_quant,
-    ThreadPool* quant_pool)
+    ThreadPool* quant_pool,
+    bool pack_b,
+    std::size_t max_batch_size)
 {
     auto model = std::unique_ptr<Qwen2Model>(new Qwen2Model());
     model->cfg_ = cfg;
     model->archive_ = std::move(archive);
 
-    auto load_w = [&](const std::string& key, WeightFormat fmt_override = WeightFormat::Empty) -> Result<QuantLinearWeight> {
+    auto conv_w = [&](const QuantLinearWeight& raw, WeightFormat fmt_override = WeightFormat::Empty,
+                      bool allow_pack = true) -> QuantLinearWeight {
+        WeightFormat target = (fmt_override != WeightFormat::Empty) ? fmt_override : runtime_quant;
+        return convert_and_pack_weight(raw, target, allow_pack && pack_b, model->quant_arena_, quant_pool);
+    };
+
+    auto load_w = [&](const std::string& key, WeightFormat fmt_override = WeightFormat::Empty,
+                      bool allow_pack = true) -> Result<QuantLinearWeight> {
         auto w = QuantLinearWeight::from_safetensors(model->archive_, key);
         if (!w) return std::unexpected(w.error());
-        WeightFormat target = (fmt_override != WeightFormat::Empty) ? fmt_override : runtime_quant;
-        if (target != WeightFormat::Empty) {
-            *w = quantize_bf16_weight_in_ram(*w, target, model->quant_arena_, quant_pool);
-        }
-        return w;
+        return conv_w(*w, fmt_override, allow_pack);
     };
 
     const std::string tp = detect_text_prefix(model->archive_);
@@ -213,9 +220,9 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
         model->vision_ = std::move(*vis);
     }
 
-    // Keep embeddings/tied LM head in Q8_0 when runtime_quant == Q4_0 for crisp vocabulary accuracy!
+    // Keep embeddings unwrapped (allow_pack = false) for O(1) row lookup, converted if Q4_0 -> Q8_0
     const WeightFormat emb_q = (runtime_quant == WeightFormat::GGUF_Q4_0) ? WeightFormat::GGUF_Q8_0 : runtime_quant;
-    auto emb = load_w(tp + "embed_tokens.weight", emb_q);
+    auto emb = load_w(tp + "embed_tokens.weight", emb_q, false);
     if (!emb) return std::unexpected(emb.error());
     model->embedding_ = TokenEmbedding(*emb);
 
@@ -224,15 +231,19 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
     model->final_norm_ = RMSNorm(*fnorm, cfg.rms_norm_eps, zc);
 
     if (model->archive_.contains("lm_head.weight")) {
-        auto lm = load_w("lm_head.weight", emb_q);
+        auto lm = load_w("lm_head.weight", emb_q, true);
         if (!lm) return std::unexpected(lm.error());
         model->lm_head_ = LmHead(*lm);
     } else if (model->archive_.contains("language_model.lm_head.weight")) {
-        auto lm = load_w("language_model.lm_head.weight", emb_q);
+        auto lm = load_w("language_model.lm_head.weight", emb_q, true);
         if (!lm) return std::unexpected(lm.error());
         model->lm_head_ = LmHead(*lm);
-    } else {
+    } else if (!pack_b) {
         model->lm_head_ = LmHead(*emb);
+    } else {
+        auto lm = load_w(tp + "embed_tokens.weight", emb_q, true);
+        if (!lm) return std::unexpected(lm.error());
+        model->lm_head_ = LmHead(*lm);
     }
 
     model->layers_.reserve(cfg.num_hidden_layers);
@@ -348,7 +359,7 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
 
         if (cfg.is_moe() && model->archive_.contains(lp + "mlp.gate.weight")) {
             layer.is_moe = true;
-            auto mw = load_moe_weights(cfg, model->archive_, lp);
+            auto mw = load_moe_weights(cfg, model->archive_, lp, load_w, conv_w);
             if (!mw) return std::unexpected(mw.error());
             layer.moe_ffn = MoeFfn(cfg.num_experts_per_tok, cfg.norm_topk_prob, std::move(*mw));
         } else {
@@ -365,15 +376,19 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
         model->layers_.push_back(std::move(layer));
     }
 
+    const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
     model->rope_ = RotaryEmbedding(eff_max_seq, cfg.rotary_dim(), cfg.rope_theta,
                                    cfg.has_mrope, cfg.mrope_section);
+    const bool defer_kv_numa = (quant_pool && quant_pool->numa_aware());
     model->kv_cache_ = KVCache(std::max<std::size_t>(1, num_full_attn_layers),
-                               cfg.num_key_value_heads, eff_max_seq, cfg.head_dim);
+                               cfg.num_key_value_heads, eff_max_seq, cfg.head_dim, eff_batch, defer_kv_numa);
+    if (defer_kv_numa) model->kv_cache_.numa_first_touch(*quant_pool);
+    model->num_dn_layers_ = num_linear_attn_layers;
 
     if (num_linear_attn_layers > 0) {
         const std::size_t cdim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
                                  cfg.linear_num_value_heads * cfg.linear_value_head_dim;
-        model->dn_states_.resize(num_linear_attn_layers);
+        model->dn_states_.resize(eff_batch * num_linear_attn_layers);
         for (auto& st : model->dn_states_) {
             st.init(cdim, cfg.linear_conv_kernel_dim,
                     cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim);
@@ -390,24 +405,33 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
 Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
     const ModelConfig& cfg,
     GgufArchive&& archive,
-    std::size_t max_seq_len)
+    std::size_t max_seq_len,
+    bool pack_b,
+    std::size_t max_batch_size,
+    ThreadPool* quant_pool)
 {
     auto model = std::unique_ptr<Qwen2Model>(new Qwen2Model());
     model->cfg_ = cfg;
+    model->archive_ = SafetensorsArchive{};
     model->gguf_archive_ = std::move(archive);
 
     auto& g = model->gguf_archive_;
     const std::size_t eff_max_seq = std::min(max_seq_len, cfg.max_position_embeddings);
     const bool zc = cfg.rms_norm_zero_centered;
 
-    auto get_lin = [&](const std::string& k1, const std::string& k2 = "") -> Result<QuantLinearWeight> {
+    auto get_lin = [&](const std::string& k1, const std::string& k2 = "", bool allow_pack = true) -> Result<QuantLinearWeight> {
         const std::string& k = g.contains(k1) ? k1 : k2;
         if (k.empty() || !g.contains(k)) {
             return fail(ErrorCode::InvalidArgument, "Missing GGUF weight tensor: " + k1);
         }
         auto tv = g.get(k);
         if (!tv) return std::unexpected(tv.error());
-        return QuantLinearWeight::from_gguf(*tv);
+        auto qw = QuantLinearWeight::from_gguf(*tv);
+        if (!qw) return std::unexpected(qw.error());
+        if (allow_pack && pack_b) {
+            return convert_and_pack_weight(*qw, qw->format, true, model->quant_arena_, quant_pool);
+        }
+        return qw;
     };
 
     auto get_norm = [&](const std::string& k1, const std::string& k2 = "") -> Result<RMSNorm> {
@@ -457,7 +481,7 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
     };
 
     // 1. Token embeddings & LM head (zero-copy!)
-    auto emb = get_lin("token_embd.weight", "model.embed_tokens.weight");
+    auto emb = get_lin("token_embd.weight", "model.embed_tokens.weight", false);
     if (!emb) return std::unexpected(emb.error());
     model->embedding_ = TokenEmbedding(*emb);
     model->cfg_.vocab_size = emb->rows;
@@ -532,8 +556,11 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
 
     model->rope_ = RotaryEmbedding(eff_max_seq, cfg.rotary_dim(), cfg.rope_theta,
                                    cfg.has_mrope, cfg.mrope_section);
+    const bool defer_kv_numa = (quant_pool && quant_pool->numa_aware());
     model->kv_cache_ = KVCache(std::max<std::size_t>(1, cfg.num_hidden_layers),
-                               cfg.num_key_value_heads, eff_max_seq, cfg.head_dim);
+                               cfg.num_key_value_heads, eff_max_seq, cfg.head_dim,
+                               std::max<std::size_t>(1, max_batch_size), defer_kv_numa);
+    if (defer_kv_numa) model->kv_cache_.numa_first_touch(*quant_pool);
     return model;
 }
 
@@ -544,20 +571,48 @@ void Qwen2Model::ensure_hidden_scratch(std::size_t seq_len) {
     if (delta_buf_.size() < need) delta_buf_.resize(need);
 }
 
+void Qwen2Model::ensure_batch_capacity(std::size_t batch_size) {
+    kv_cache_.ensure_batch_size(batch_size);
+    if (num_dn_layers_ > 0 && dn_states_.size() < batch_size * num_dn_layers_) {
+        const std::size_t old_slots = dn_states_.size();
+        const std::size_t new_slots = batch_size * num_dn_layers_;
+        dn_states_.resize(new_slots);
+        const std::size_t cdim = 2 * cfg_.linear_num_key_heads * cfg_.linear_key_head_dim +
+                                 cfg_.linear_num_value_heads * cfg_.linear_value_head_dim;
+        for (std::size_t s = old_slots; s < new_slots; ++s) {
+            dn_states_[s].init(cdim, cfg_.linear_conv_kernel_dim,
+                               cfg_.linear_num_value_heads, cfg_.linear_key_head_dim, cfg_.linear_value_head_dim);
+        }
+    }
+}
+
 void Qwen2Model::run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
                             std::span<const std::array<std::size_t, 3>> pos3d) noexcept {
+    run_layers_batch(std::span<const std::size_t>(&seq_len, 1), planner, pool, pos3d);
+}
+
+void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
+                                  ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d) noexcept {
+    const std::size_t B = seq_lens.size();
+    std::size_t total_seq = 0;
+    for (std::size_t s : seq_lens) total_seq += s;
+
     if (layers_.empty()) {
-        kv_cache_.advance(seq_len);
+        for (std::size_t b = 0; b < B; ++b) kv_cache_.advance(seq_lens[b], b);
         return;
     }
 
     const std::size_t H = cfg_.hidden_size;
-    mdspan2d<bf16>       hidden(hidden_.data(), seq_len, H);
-    mdspan2d<const bf16> hidden_c(hidden_.data(), seq_len, H);
-    mdspan2d<bf16>       normed(norm_buf_.data(), seq_len, H);
-    mdspan2d<const bf16> normed_c(norm_buf_.data(), seq_len, H);
-    mdspan2d<bf16>       delta(delta_buf_.data(), seq_len, H);
-    mdspan2d<const bf16> delta_c(delta_buf_.data(), seq_len, H);
+    mdspan2d<bf16>       hidden(hidden_.data(), total_seq, H);
+    mdspan2d<const bf16> hidden_c(hidden_.data(), total_seq, H);
+    mdspan2d<bf16>       normed(norm_buf_.data(), total_seq, H);
+    mdspan2d<const bf16> normed_c(norm_buf_.data(), total_seq, H);
+    mdspan2d<bf16>       delta(delta_buf_.data(), total_seq, H);
+    mdspan2d<const bf16> delta_c(delta_buf_.data(), total_seq, H);
+
+    // Reuse scratch pointer array for DeltaNet batch states
+    static thread_local std::vector<DeltaNetState*> dn_ptrs;
+    if (num_dn_layers_ > 0 && dn_ptrs.size() < B) dn_ptrs.resize(B);
 
     // Layer 0 input norm (subsequent layers fuse their input_norm with the prior layer's MLP residual add!)
     layers_[0].input_norm.forward(hidden_c, normed, planner, pool);
@@ -567,10 +622,23 @@ void Qwen2Model::run_layers(std::size_t seq_len, const RuntimePlanner& planner, 
 
         // 1. Attention: Full GQA (fused QKV) OR Gated DeltaNet
         if (layer.attn_type == LayerAttnType::LinearAttention) {
-            layer.linear_attn.forward(normed_c, delta, dn_states_[layer.dn_layer_idx], planner, pool);
+            if (B == 1) {
+                layer.linear_attn.forward(normed_c, delta, dn_states_[layer.dn_layer_idx], planner, pool);
+            } else {
+                for (std::size_t b = 0; b < B; ++b) {
+                    dn_ptrs[b] = &dn_states_[b * num_dn_layers_ + layer.dn_layer_idx];
+                }
+                layer.linear_attn.forward_batch(normed_c, delta, std::span<DeltaNetState*>(dn_ptrs.data(), B),
+                                                seq_lens, planner, pool);
+            }
         } else {
-            layer.full_attn.forward(normed_c, delta, layer.kv_layer_idx, kv_cache_, rope_,
-                                    gqa_scratch_, planner, pool, pos3d);
+            if (B == 1) {
+                layer.full_attn.forward(normed_c, delta, layer.kv_layer_idx, kv_cache_, rope_,
+                                        gqa_scratch_, planner, pool, pos3d);
+            } else {
+                layer.full_attn.forward_batch(normed_c, delta, layer.kv_layer_idx, kv_cache_, rope_,
+                                              gqa_scratch_, planner, pool, seq_lens, pos3d);
+            }
         }
 
         // 2. Fused Residual Add + Post-Attn RMSNorm
@@ -591,7 +659,7 @@ void Qwen2Model::run_layers(std::size_t seq_len, const RuntimePlanner& planner, 
         }
     }
 
-    kv_cache_.advance(seq_len);
+    for (std::size_t b = 0; b < B; ++b) kv_cache_.advance(seq_lens[b], b);
 }
 
 Result<std::size_t> Qwen2Model::prefill(
@@ -621,6 +689,71 @@ Result<std::size_t> Qwen2Model::prefill(
     rng_.seed(sampling.seed);
     return lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
                            sampling, rng_, logits_scratch_, planner, pool);
+}
+
+Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
+    std::span<const std::span<const std::size_t>> sequences,
+    const SamplingParams& sampling,
+    const RuntimePlanner& planner,
+    ThreadPool& pool)
+{
+    const std::size_t B = sequences.size();
+    if (B == 0) return std::vector<std::size_t>{};
+    if (B == 1) {
+        auto r = prefill(sequences[0], sampling, planner, pool);
+        if (!r) return std::unexpected(r.error());
+        return std::vector<std::size_t>{*r};
+    }
+
+    ensure_batch_capacity(B);
+    std::vector<std::size_t> seq_lens(B);
+    std::size_t total_tok = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+        if (sequences[b].empty()) return fail(ErrorCode::InvalidArgument, "Empty sequence in prefill_batch");
+        if (kv_cache_.seq_len(b) + sequences[b].size() > kv_cache_.max_seq_len()) {
+            return fail(ErrorCode::InvalidDimension, "Batch prompt exceeds KV cache capacity");
+        }
+        seq_lens[b] = sequences[b].size();
+        total_tok += seq_lens[b];
+    }
+
+    const std::size_t H = cfg_.hidden_size;
+    ensure_hidden_scratch(total_tok);
+
+    std::size_t off = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+        embedding_.lookup(sequences[b], mdspan2d<bf16>(hidden_.data() + off * H, seq_lens[b], H));
+        off += seq_lens[b];
+    }
+
+    run_layers_batch(seq_lens, planner, pool);
+
+    // Gather last hidden token of each batch sequence into `delta_buf_[0..B, H]` -> `final_norm_` -> `norm_buf_[0..B, H]`
+    off = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+        std::size_t last_idx = off + seq_lens[b] - 1;
+        std::memcpy(delta_buf_.data() + b * H, hidden_.data() + last_idx * H, H * sizeof(bf16));
+        off += seq_lens[b];
+    }
+    final_norm_.forward(mdspan2d<const bf16>(delta_buf_.data(), B, H),
+                        mdspan2d<bf16>(norm_buf_.data(), B, H), planner, pool);
+
+    rng_.seed(sampling.seed);
+    std::vector<std::size_t> next_tokens(B);
+    if (sampling.temperature <= 1e-6f) {
+        lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
+        return next_tokens;
+    }
+
+    const std::size_t V = cfg_.vocab_size;
+    if (logits_scratch_.size() < B * V) logits_scratch_.resize(B * V);
+    lm_head_.forward_batch_logits(mdspan2d<const bf16>(norm_buf_.data(), B, H),
+                                  mdspan2d<float>(logits_scratch_.data(), B, V), planner, pool);
+    for (std::size_t b = 0; b < B; ++b) {
+        next_tokens[b] = lm_head_.sample_from_logits(
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_);
+    }
+    return next_tokens;
 }
 
 Result<std::size_t> Qwen2Model::prefill_multimodal(
@@ -711,6 +844,54 @@ Result<std::size_t> Qwen2Model::decode_next(
 
     return lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
                            sampling, rng_, logits_scratch_, planner, pool);
+}
+
+Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
+    std::span<const std::size_t> tokens,
+    const SamplingParams& sampling,
+    const RuntimePlanner& planner,
+    ThreadPool& pool)
+{
+    const std::size_t B = tokens.size();
+    if (B == 0) return std::vector<std::size_t>{};
+    if (B == 1) {
+        auto r = decode_next(tokens[0], sampling, planner, pool);
+        if (!r) return std::unexpected(r.error());
+        return std::vector<std::size_t>{*r};
+    }
+
+    ensure_batch_capacity(B);
+    for (std::size_t b = 0; b < B; ++b) {
+        if (kv_cache_.seq_len(b) + 1 > kv_cache_.max_seq_len()) {
+            return fail(ErrorCode::InvalidDimension, "KV cache full in decode_batch");
+        }
+    }
+
+    const std::size_t H = cfg_.hidden_size;
+    ensure_hidden_scratch(B);
+    embedding_.lookup(tokens, mdspan2d<bf16>(hidden_.data(), B, H));
+
+    std::vector<std::size_t> ones(B, 1);
+    run_layers_batch(ones, planner, pool);
+
+    final_norm_.forward(mdspan2d<const bf16>(hidden_.data(), B, H),
+                        mdspan2d<bf16>(norm_buf_.data(), B, H), planner, pool);
+
+    std::vector<std::size_t> next_tokens(B);
+    if (sampling.temperature <= 1e-6f) {
+        lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
+        return next_tokens;
+    }
+
+    const std::size_t V = cfg_.vocab_size;
+    if (logits_scratch_.size() < B * V) logits_scratch_.resize(B * V);
+    lm_head_.forward_batch_logits(mdspan2d<const bf16>(norm_buf_.data(), B, H),
+                                  mdspan2d<float>(logits_scratch_.data(), B, V), planner, pool);
+    for (std::size_t b = 0; b < B; ++b) {
+        next_tokens[b] = lm_head_.sample_from_logits(
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_);
+    }
+    return next_tokens;
 }
 
 Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
@@ -844,16 +1025,17 @@ void Qwen2Model::reset() noexcept {
 
 void register_qwen2_model() {
     auto factory = [](const ModelConfig& cfg, SafetensorsArchive&& archive, std::size_t max_seq,
-                      WeightFormat runtime_quant, ThreadPool* quant_pool)
+                      WeightFormat runtime_quant, bool pack_b, std::size_t max_batch, ThreadPool* quant_pool)
         -> Result<std::unique_ptr<IModel>> {
-        auto m = Qwen2Model::create(cfg, std::move(archive), max_seq, runtime_quant, quant_pool);
+        auto m = Qwen2Model::create(cfg, std::move(archive), max_seq, runtime_quant, quant_pool, pack_b, max_batch);
         if (!m) return std::unexpected(m.error());
         return std::unique_ptr<IModel>(std::move(*m));
     };
 
-    auto gguf_factory = [](const ModelConfig& cfg, GgufArchive&& archive, std::size_t max_seq)
+    auto gguf_factory = [](const ModelConfig& cfg, GgufArchive&& archive, std::size_t max_seq,
+                           bool pack_b, std::size_t max_batch, ThreadPool* quant_pool)
         -> Result<std::unique_ptr<IModel>> {
-        auto m = Qwen2Model::create_from_gguf(cfg, std::move(archive), max_seq);
+        auto m = Qwen2Model::create_from_gguf(cfg, std::move(archive), max_seq, pack_b, max_batch, quant_pool);
         if (!m) return std::unexpected(m.error());
         return std::unique_ptr<IModel>(std::move(*m));
     };
