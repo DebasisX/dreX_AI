@@ -383,8 +383,8 @@ int main() {
                     check(gemv_ok && gemv_err < 2e-2, "Live GPU Decode GEMV (M=1) matches CPU reference");
                 }
 
-                // (c) K-quant GPU parity (Q4_K, Q5_K, Q6_K) on OpenCL and Vulkan
-                if (b->kind() == BackendKind::OpenCL || b->kind() == BackendKind::Vulkan) {
+                // (c) K-quant GPU/DirectML parity (Q4_K, Q5_K, Q6_K) on OpenCL, Vulkan, and DirectML
+                if (b->kind() == BackendKind::OpenCL || b->kind() == BackendKind::Vulkan || b->kind() == BackendKind::DirectML) {
                     struct KQCase { WeightFormat fmt; std::size_t blk_bytes; const char* name; };
                     const KQCase kcases[] = {
                         {WeightFormat::GGUF_Q4_K, 144, "Q4_K"},
@@ -401,7 +401,7 @@ int main() {
                                 blk[j] = static_cast<std::uint8_t>((r * 37 + j * 13 + 7) & 0xFFu);
                             }
                             if (kc.fmt == WeightFormat::GGUF_Q6_K) {
-                                blk[208] = 0x66u; blk[209] = 0x2Eu; // d ~= 0.1 (fp16)
+                                blk[208] = 0x1Fu; blk[209] = 0x21u; // d ~= 0.01 (fp16; sc*q up to 4096)
                             } else {
                                 blk[0] = 0x66u; blk[1] = 0x2Eu; // d ~= 0.1
                                 blk[2] = 0x33u; blk[3] = 0x2Au; // dmin ~= 0.05
@@ -417,20 +417,24 @@ int main() {
                         kd.M = KM; kd.N_total = KN; kd.K = KK; kd.row_begin = 0; kd.row_count = KN;
                         auto ktkt = b->launch_linear_async(kd, nullptr);
                         bool kok = static_cast<bool>(ktkt) && static_cast<bool>(b->wait(*ktkt));
-                        double kerr = 999.0;
+                        double kerr = 999.0, krel = 999.0;
                         if (kok) {
-                            kerr = 0.0;
+                            kerr = 0.0; krel = 0.0;
                             for (std::size_t i = 0; i < KM * KN; ++i) {
-                                kerr = std::max(kerr, std::abs(static_cast<double>(kY_cpu[i].to_float()) - static_cast<double>(kY_gpu[i].to_float())));
+                                double ref_v = static_cast<double>(kY_cpu[i].to_float());
+                                double gpu_v = static_cast<double>(kY_gpu[i].to_float());
+                                double diff  = std::abs(ref_v - gpu_v);
+                                kerr = std::max(kerr, diff);
+                                krel = std::max(krel, diff / std::max(1.0, std::abs(ref_v)));
                             }
                         }
-                        std::cout << "    -> K-quant " << kc.name << " GPU parity: max_err=" << kerr << "\n";
+                        std::cout << "    -> K-quant " << kc.name << " GPU parity: max_err=" << kerr << ", rel_err=" << krel << "\n";
                         std::string msg = std::string("Live GPU ") + kc.name + " matches CPU reference";
-                        check(kok && kerr < 5e-2, msg.c_str());
+                        check(kok && krel < 2e-2, msg.c_str());
                     }
 
-                    // (d) Live GPU FlashAttention-2 parity (causal GQA, head_dim=128, seq_q=8, past=64)
-                    {
+                    // (d) Live GPU FlashAttention-2 parity (OpenCL & Vulkan)
+                    if (b->kind() == BackendKind::OpenCL || b->kind() == BackendKind::Vulkan) {
                         constexpr std::size_t SQ = 8, PAST = 64, MAXS = 96, NH = 8, NKV = 2, HD = 128;
                         aligned_vector<bf16> fQ(SQ * NH * HD), fK(NKV * MAXS * HD), fV(NKV * MAXS * HD);
                         aligned_vector<bf16> fO_cpu(SQ * NH * HD), fO_gpu(SQ * NH * HD);

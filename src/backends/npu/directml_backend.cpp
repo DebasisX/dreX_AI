@@ -16,8 +16,10 @@
 #  endif
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
+#  include <initguid.h>
 #  include <d3d12.h>
 #  include <dxgi1_6.h>
+#  include <dxcore.h>
 #  include <DirectML.h>
 #endif
 
@@ -27,10 +29,11 @@ namespace {
 
 #if defined(_WIN32)
 
-// Dynamic function pointers so drex_v3 has ZERO hard link-time DLL dependencies on d3d12/dxgi/DirectML
-using pfn_CreateDXGIFactory1 = HRESULT (WINAPI*)(REFIID, void**);
-using pfn_D3D12CreateDevice  = HRESULT (WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-using pfn_DMLCreateDevice    = HRESULT (WINAPI*)(ID3D12Device*, DML_CREATE_DEVICE_FLAGS, REFIID, void**);
+// Dynamic function pointers so drex_v3 has ZERO hard link-time DLL dependencies on d3d12/dxgi/dxcore/DirectML
+using pfn_CreateDXGIFactory1          = HRESULT (WINAPI*)(REFIID, void**);
+using pfn_DXCoreCreateAdapterFactory  = HRESULT (WINAPI*)(REFIID, void**);
+using pfn_D3D12CreateDevice           = HRESULT (WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+using pfn_DMLCreateDevice             = HRESULT (WINAPI*)(ID3D12Device*, DML_CREATE_DEVICE_FLAGS, REFIID, void**);
 
 static std::string wide_to_utf8(const wchar_t* ws) {
     if (!ws || !ws[0]) return "";
@@ -65,7 +68,9 @@ static inline std::uint16_t f32_to_fp16(float f) noexcept {
         return static_cast<std::uint16_t>(sign | ((mant + (1u << (shift - 1))) >> shift));
     }
     if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFu); // clamp to max finite FP16
-    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | ((mant + 0x00001000u) >> 13));
+    std::uint32_t rounded = (static_cast<std::uint32_t>(exp) << 10) + ((mant + 0x00001000u) >> 13);
+    if (rounded >= 0x7C00u) return static_cast<std::uint16_t>(sign | 0x7BFFu);
+    return static_cast<std::uint16_t>(sign | rounded);
 }
 
 // Dequantize a row slice [row_begin .. row_begin + row_count) of QuantLinearWeight into contiguous F32 [row_count, K]
@@ -126,6 +131,121 @@ static bool dequant_weight_slice_to_f32(const QuantLinearWeight& W,
                     int q1 = static_cast<int>(bv >> 4) - 8;
                     if (base + j < K)      dst[base + j]      = scale * static_cast<float>(q0);
                     if (base + j + 16 < K) dst[base + j + 16] = scale * static_cast<float>(q1);
+                }
+            }
+        }
+        return true;
+    }
+    if (W.format == WeightFormat::GGUF_Q4_K && (K % 256) == 0) {
+        const std::size_t nb = K / 256;
+        for (std::size_t r = 0; r < row_count; ++r) {
+            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 144;
+            float* dst = out_f32.data() + r * K;
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row_ptr + b * 144;
+                float d    = fp16_to_f32(static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8));
+                float dmin = fp16_to_f32(static_cast<std::uint16_t>(blk[2]) | (static_cast<std::uint16_t>(blk[3]) << 8));
+                const std::uint8_t* sc = blk + 4;
+                const std::uint8_t* qs = blk + 16;
+                float* bd = dst + b * 256;
+                std::size_t is = 0;
+                for (std::size_t j = 0; j < 256; j += 64) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    if (is < 4) {
+                        sc1 = sc[is] & 63u;      m1 = sc[is + 4] & 63u;
+                        sc2 = sc[is + 1] & 63u;  m2 = sc[is + 5] & 63u;
+                    } else {
+                        sc1 = static_cast<std::uint8_t>((sc[is + 4] & 0xFu) | ((sc[is - 4] >> 6) << 4));
+                        m1  = static_cast<std::uint8_t>((sc[is + 4] >> 4)   | ((sc[is]     >> 6) << 4));
+                        sc2 = static_cast<std::uint8_t>((sc[is + 5] & 0xFu) | ((sc[is - 3] >> 6) << 4));
+                        m2  = static_cast<std::uint8_t>((sc[is + 5] >> 4)   | ((sc[is + 1] >> 6) << 4));
+                    }
+                    float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
+                    float d2 = d * static_cast<float>(sc2), min2 = dmin * static_cast<float>(m2);
+                    const std::uint8_t* q = qs + (j >> 1);
+                    for (std::size_t l = 0; l < 32; ++l) {
+                        std::uint8_t bv = q[l];
+                        bd[j + l]      = d1 * static_cast<float>(bv & 0xFu) - min1;
+                        bd[j + l + 32] = d2 * static_cast<float>(bv >> 4)   - min2;
+                    }
+                    is += 2;
+                }
+            }
+        }
+        return true;
+    }
+    if (W.format == WeightFormat::GGUF_Q5_K && (K % 256) == 0) {
+        const std::size_t nb = K / 256;
+        for (std::size_t r = 0; r < row_count; ++r) {
+            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 176;
+            float* dst = out_f32.data() + r * K;
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row_ptr + b * 176;
+                float d    = fp16_to_f32(static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8));
+                float dmin = fp16_to_f32(static_cast<std::uint16_t>(blk[2]) | (static_cast<std::uint16_t>(blk[3]) << 8));
+                const std::uint8_t* sc = blk + 4;
+                const std::uint8_t* qh = blk + 16;
+                const std::uint8_t* qs = blk + 48;
+                float* bd = dst + b * 256;
+                std::size_t is = 0;
+                std::uint8_t u1 = 1u, u2 = 2u;
+                for (std::size_t j = 0; j < 256; j += 64) {
+                    std::uint8_t sc1, m1, sc2, m2;
+                    if (is < 4) {
+                        sc1 = sc[is] & 63u;      m1 = sc[is + 4] & 63u;
+                        sc2 = sc[is + 1] & 63u;  m2 = sc[is + 5] & 63u;
+                    } else {
+                        sc1 = static_cast<std::uint8_t>((sc[is + 4] & 0xFu) | ((sc[is - 4] >> 6) << 4));
+                        m1  = static_cast<std::uint8_t>((sc[is + 4] >> 4)   | ((sc[is]     >> 6) << 4));
+                        sc2 = static_cast<std::uint8_t>((sc[is + 5] & 0xFu) | ((sc[is - 3] >> 6) << 4));
+                        m2  = static_cast<std::uint8_t>((sc[is + 5] >> 4)   | ((sc[is + 1] >> 6) << 4));
+                    }
+                    float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
+                    float d2 = d * static_cast<float>(sc2), min2 = dmin * static_cast<float>(m2);
+                    const std::uint8_t* q = qs + (j >> 1);
+                    for (std::size_t l = 0; l < 32; ++l) {
+                        std::uint8_t bv = q[l];
+                        int q0 = static_cast<int>(bv & 0xFu) + ((qh[l] & u1) ? 16 : 0);
+                        int q1 = static_cast<int>(bv >> 4)   + ((qh[l] & u2) ? 16 : 0);
+                        bd[j + l]      = d1 * static_cast<float>(q0) - min1;
+                        bd[j + l + 32] = d2 * static_cast<float>(q1) - min2;
+                    }
+                    is += 2;
+                    u1 = static_cast<std::uint8_t>(u1 << 2);
+                    u2 = static_cast<std::uint8_t>(u2 << 2);
+                }
+            }
+        }
+        return true;
+    }
+    if (W.format == WeightFormat::GGUF_Q6_K && (K % 256) == 0) {
+        const std::size_t nb = K / 256;
+        for (std::size_t r = 0; r < row_count; ++r) {
+            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 210;
+            float* dst = out_f32.data() + r * K;
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::uint8_t* blk = row_ptr + b * 210;
+                const std::uint8_t* ql = blk;
+                const std::uint8_t* qh = blk + 128;
+                const auto* sc = reinterpret_cast<const std::int8_t*>(blk + 192);
+                float d = fp16_to_f32(static_cast<std::uint16_t>(blk[208]) | (static_cast<std::uint16_t>(blk[209]) << 8));
+                float* bd = dst + b * 256;
+                for (std::size_t n128 = 0; n128 < 2; ++n128) {
+                    const std::uint8_t* qlp = ql + n128 * 64;
+                    const std::uint8_t* qhp = qh + n128 * 32;
+                    const std::int8_t*  scp = sc + n128 * 8;
+                    float* b128 = bd + n128 * 128;
+                    for (std::size_t l = 0; l < 32; ++l) {
+                        std::size_t is = l / 16;
+                        int q1 = static_cast<int>((qlp[l]      & 0xFu) | (((qhp[l] >> 0) & 3u) << 4)) - 32;
+                        int q2 = static_cast<int>((qlp[l + 32] & 0xFu) | (((qhp[l] >> 2) & 3u) << 4)) - 32;
+                        int q3 = static_cast<int>((qlp[l]      >> 4)   | (((qhp[l] >> 4) & 3u) << 4)) - 32;
+                        int q4 = static_cast<int>((qlp[l + 32] >> 4)   | (((qhp[l] >> 6) & 3u) << 4)) - 32;
+                        b128[l]      = d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1);
+                        b128[l + 32] = d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2);
+                        b128[l + 64] = d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3);
+                        b128[l + 96] = d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4);
+                    }
                 }
             }
         }
@@ -203,59 +323,123 @@ public:
             return fail(ErrorCode::BackendUnavailable, "Required DirectML / D3D12 entrypoints missing");
         }
 
-        IDXGIFactory4* factory = nullptr;
-        if (FAILED(fn_dxgi(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
-            shutdown_locked();
-            return fail(ErrorCode::BackendUnavailable, "CreateDXGIFactory1 failed");
+        // Step 1: Probe DXCore.dll first to catch compute-only MCDM NPUs (Intel AI Boost,
+        // AMD XDNA / XDNA2, Qualcomm Snapdragon X Hexagon) that do not appear in DXGI!
+        IUnknown* chosen_unk   = nullptr;
+        bool is_dedicated_npu  = false;
+        std::string chosen_name;
+        std::size_t chosen_mem_mb = 0;
+
+        h_dxcore_ = LoadLibraryA("dxcore.dll");
+        if (h_dxcore_) {
+            auto fn_dxcore = reinterpret_cast<pfn_DXCoreCreateAdapterFactory>(
+                GetProcAddress(h_dxcore_, "DXCoreCreateAdapterFactory"));
+            IDXCoreAdapterFactory* dc_factory = nullptr;
+            if (fn_dxcore && SUCCEEDED(fn_dxcore(IID_PPV_ARGS(&dc_factory))) && dc_factory) {
+                const GUID attrs[] = {
+#if defined(DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML)
+                    DXCORE_ADAPTER_ATTRIBUTE_D3D12_GENERIC_ML,
+#endif
+                    DXCORE_ADAPTER_ATTRIBUTE_D3D12_CORE_COMPUTE,
+                };
+                for (const GUID& attr : attrs) {
+                    if (chosen_unk) break;
+                    IDXCoreAdapterList* list = nullptr;
+                    if (FAILED(dc_factory->CreateAdapterList(1, &attr, IID_PPV_ARGS(&list))) || !list) continue;
+                    const std::uint32_t count = list->GetAdapterCount();
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        IDXCoreAdapter* ad = nullptr;
+                        if (FAILED(list->GetAdapter(i, IID_PPV_ARGS(&ad))) || !ad) continue;
+                        bool is_hw = false;
+                        ad->GetProperty(DXCoreAdapterProperty::IsHardware, &is_hw);
+                        if (!is_hw) { ad->Release(); continue; }
+                        std::size_t desc_sz = 0;
+                        std::string aname;
+                        if (SUCCEEDED(ad->GetPropertySize(DXCoreAdapterProperty::DriverDescription, &desc_sz)) && desc_sz > 1) {
+                            aname.resize(desc_sz, '\0');
+                            if (SUCCEEDED(ad->GetProperty(DXCoreAdapterProperty::DriverDescription, desc_sz, aname.data()))) {
+                                while (!aname.empty() && aname.back() == '\0') aname.pop_back();
+                            }
+                        }
+                        const bool has_gfx = ad->IsAttributeSupported(DXCORE_ADAPTER_ATTRIBUTE_D3D12_GRAPHICS);
+                        if (!has_gfx || is_npu_adapter_name(aname)) {
+                            std::uint64_t dmem = 0, smem = 0;
+                            ad->GetProperty(DXCoreAdapterProperty::DedicatedAdapterMemory, &dmem);
+                            ad->GetProperty(DXCoreAdapterProperty::SharedSystemMemory, &smem);
+                            chosen_unk       = ad;
+                            is_dedicated_npu = true;
+                            chosen_name      = aname.empty() ? "Windows MCDM NPU" : aname;
+                            chosen_mem_mb    = static_cast<std::size_t>((dmem > 0 ? dmem : smem) / (1024ULL * 1024ULL));
+                            break;
+                        }
+                        ad->Release();
+                    }
+                    list->Release();
+                }
+                dc_factory->Release();
+            }
         }
 
-        // Enumerate hardware adapters: prefer dedicated MCDM NPU first, else best hardware GPU
-        IDXGIAdapter1* best_npu = nullptr;
-        DXGI_ADAPTER_DESC1 npu_desc{};
-        IDXGIAdapter1* best_gpu = nullptr;
-        DXGI_ADAPTER_DESC1 gpu_desc{};
-
-        for (UINT idx = 0; ; ++idx) {
-            IDXGIAdapter1* ad = nullptr;
-            if (factory->EnumAdapters1(idx, &ad) == DXGI_ERROR_NOT_FOUND) break;
-            if (!ad) continue;
-            DXGI_ADAPTER_DESC1 desc{};
-            ad->GetDesc1(&desc);
-            if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
-                ad->Release();
-                continue;
+        // Step 2: If no DXCore MCDM NPU found, fall back to DXGI (catches DXGI-visible NPUs & hardware GPUs)
+        if (!chosen_unk) {
+            IDXGIFactory4* factory = nullptr;
+            if (FAILED(fn_dxgi(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))) || !factory) {
+                shutdown_locked();
+                return fail(ErrorCode::BackendUnavailable, "CreateDXGIFactory1 failed");
             }
-            std::string aname = wide_to_utf8(desc.Description);
-            if (is_npu_adapter_name(aname) && !best_npu) {
-                best_npu = ad;
-                npu_desc = desc;
-            } else if (!best_gpu) {
-                best_gpu = ad;
-                gpu_desc = desc;
-            } else {
-                ad->Release();
-            }
-        }
-        factory->Release();
 
-        IDXGIAdapter1* chosen = best_npu ? best_npu : best_gpu;
-        DXGI_ADAPTER_DESC1 chosen_desc = best_npu ? npu_desc : gpu_desc;
-        const bool is_dedicated_npu = (best_npu != nullptr);
-        if (best_npu && best_gpu) best_gpu->Release();
-        if (!chosen) {
-            shutdown_locked();
-            return fail(ErrorCode::BackendUnavailable, "No hardware DXGI adapter found for DirectML");
+            IDXGIAdapter1* best_npu = nullptr;
+            DXGI_ADAPTER_DESC1 npu_desc{};
+            IDXGIAdapter1* best_gpu = nullptr;
+            DXGI_ADAPTER_DESC1 gpu_desc{};
+
+            for (UINT idx = 0; ; ++idx) {
+                IDXGIAdapter1* ad = nullptr;
+                if (factory->EnumAdapters1(idx, &ad) == DXGI_ERROR_NOT_FOUND) break;
+                if (!ad) continue;
+                DXGI_ADAPTER_DESC1 desc{};
+                ad->GetDesc1(&desc);
+                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+                    ad->Release();
+                    continue;
+                }
+                std::string aname = wide_to_utf8(desc.Description);
+                if (is_npu_adapter_name(aname) && !best_npu) {
+                    best_npu = ad;
+                    npu_desc = desc;
+                } else if (!best_gpu) {
+                    best_gpu = ad;
+                    gpu_desc = desc;
+                } else {
+                    ad->Release();
+                }
+            }
+            factory->Release();
+
+            IDXGIAdapter1* chosen = best_npu ? best_npu : best_gpu;
+            DXGI_ADAPTER_DESC1 chosen_desc = best_npu ? npu_desc : gpu_desc;
+            is_dedicated_npu = (best_npu != nullptr);
+            if (best_npu && best_gpu) best_gpu->Release();
+            if (!chosen) {
+                shutdown_locked();
+                return fail(ErrorCode::BackendUnavailable, "No hardware DXGI/DXCore adapter found for DirectML");
+            }
+            chosen_unk    = chosen;
+            chosen_name   = wide_to_utf8(chosen_desc.Description);
+            chosen_mem_mb = static_cast<std::size_t>((chosen_desc.DedicatedVideoMemory > 0
+                                                      ? chosen_desc.DedicatedVideoMemory
+                                                      : chosen_desc.SharedSystemMemory) / (1024ULL * 1024ULL));
         }
 
         // Create D3D12 device (use 1_0_CORE for MCDM NPU, 11_0 for GPU)
-        HRESULT hr = fn_d3d12(chosen,
+        HRESULT hr = fn_d3d12(chosen_unk,
                               is_dedicated_npu ? D3D_FEATURE_LEVEL_1_0_CORE : D3D_FEATURE_LEVEL_11_0,
                               __uuidof(ID3D12Device),
                               reinterpret_cast<void**>(&d3d_dev_));
         if (FAILED(hr) && is_dedicated_npu) {
-            hr = fn_d3d12(chosen, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&d3d_dev_));
+            hr = fn_d3d12(chosen_unk, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), reinterpret_cast<void**>(&d3d_dev_));
         }
-        chosen->Release();
+        chosen_unk->Release();
         if (FAILED(hr) || !d3d_dev_) {
             shutdown_locked();
             return fail(ErrorCode::BackendUnavailable, "D3D12CreateDevice failed");
@@ -328,15 +512,13 @@ public:
 
         caps_.device_class        = is_dedicated_npu ? DeviceClass::NPU : DeviceClass::GPU;
         caps_.backend             = BackendKind::DirectML;
-        caps_.name                = wide_to_utf8(chosen_desc.Description) + (is_dedicated_npu ? " [DirectML NPU]" : (use_fp16_ ? " [DirectML FP16]" : " [DirectML]"));
+        caps_.name                = chosen_name + (is_dedicated_npu ? " [DirectML NPU]" : (use_fp16_ ? " [DirectML FP16]" : " [DirectML]"));
         caps_.vendor              = "Microsoft DirectML";
-        caps_.driver_ver          = is_dedicated_npu ? "D3D12-MCDM-NPU" : (use_fp16_ ? "D3D12-DirectML-FP16" : "D3D12-DirectML");
+        caps_.driver_ver          = is_dedicated_npu ? "D3D12-DXCore-MCDM-NPU" : (use_fp16_ ? "D3D12-DirectML-FP16" : "D3D12-DirectML");
         caps_.is_uma              = is_uma;
         caps_.supports_zero_copy  = is_uma;
         caps_.memory_domain       = is_uma ? MemoryDomain::UnifiedZeroCopy : MemoryDomain::DeviceLocalVRAM;
-        caps_.global_mem_mb       = static_cast<std::size_t>((chosen_desc.DedicatedVideoMemory > 0
-                                                              ? chosen_desc.DedicatedVideoMemory
-                                                              : chosen_desc.SharedSystemMemory) / (1024ULL * 1024ULL));
+        caps_.global_mem_mb       = chosen_mem_mb;
         caps_.supports_fp16       = use_fp16_;
         caps_.supports_int8_dp4a  = true;
         caps_.supports_int4       = true;
@@ -974,6 +1156,7 @@ private:
 
 #if defined(_WIN32)
     using OpKey = std::tuple<std::size_t, std::size_t, std::size_t, bool>;
+    HMODULE                   h_dxcore_   = nullptr;
     HMODULE                   h_dxgi_     = nullptr;
     HMODULE                   h_d3d12_    = nullptr;
     HMODULE                   h_dml_      = nullptr;
