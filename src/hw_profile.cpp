@@ -411,10 +411,15 @@ HardwareProfile HardwareProfile::probe_live() {
             if (!name.starts_with("cpu") || name.size() <= 3 || !std::isdigit(static_cast<unsigned char>(name[3])))
                 continue;
             std::uint32_t cid = static_cast<std::uint32_t>(std::stoul(name.substr(3)));
+#if defined(__ANDROID__)
+            // Mobile ARM64 SoCs have no SMT, and Qualcomm sysfs core_id can repeat across clusters.
+            auto key = std::make_pair(0, static_cast<int>(cid));
+#else
             int pkg = 0, core = static_cast<int>(cid);
             { std::ifstream f(entry.path() / "topology/physical_package_id"); f >> pkg; }
             { std::ifstream f(entry.path() / "topology/core_id"); f >> core; }
             auto key = std::make_pair(pkg, core);
+#endif
             auto it = phys_to_cpu.find(key);
             if (it == phys_to_cpu.end() || cid < it->second) {
                 phys_to_cpu[key] = cid;
@@ -632,6 +637,9 @@ HardwareProfile HardwareProfile::probe_live() {
         p.numa_aware = (p.numa_nodes > 1);
     }
     p.compute_roofline_metrics();
+#if defined(__ANDROID__)
+    p.no_sleep = false;
+#endif
     p.apply_env_overrides();
     return p;
 }
@@ -734,6 +742,9 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
     }
 
     p.compute_roofline_metrics();
+#if defined(__ANDROID__)
+    p.no_sleep = false;
+#endif
     p.apply_env_overrides();
     return p;
 }

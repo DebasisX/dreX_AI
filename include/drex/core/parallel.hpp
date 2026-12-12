@@ -238,6 +238,7 @@ private:
     bool no_sleep_ = cfg::kNoSleep;
     bool numa_aware_ = cfg::kNumaAware;
     std::size_t numa_nodes_ = 1;
+    std::uint64_t pool_id_ = 0;
 
     // Lock-free generation barrier with always-active spin (no_sleep) or spin-then-park
     alignas(64) std::atomic<std::uint64_t> generation_{0};

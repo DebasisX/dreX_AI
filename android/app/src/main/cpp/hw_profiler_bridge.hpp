@@ -149,7 +149,7 @@ inline std::string run_device_profiler(
 
     emit(5, "Probing ARMv9/NEON CPU topology, caches & ISA...");
     drex::HardwareProfile hw = drex::HardwareProfile::probe_live();
-    hw.no_sleep = true;
+    hw.no_sleep = false;
     drex::ThreadPool pool(hw);
 
     // Representative Qwen2.5-0.5B dimensions (hidden=896)

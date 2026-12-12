@@ -1,0 +1,32 @@
+[
+{
+  "directory": "C:/Users/debas/Desktop/drex_AI/android/app/.cxx/RelWithDebInfo/6z4g1l1m/arm64-v8a",
+  "command": "C:\\android-ndk-r27c\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe --target=aarch64-none-linux-android29 --sysroot=C:/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/sysroot -DNDEBUG -Ddrex_jni_EXPORTS -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b -o CMakeFiles\\drex_jni.dir\\drex_jni.cpp.o -c C:\\Users\\debas\\Desktop\\drex_AI\\android\\app\\src\\main\\cpp\\drex_jni.cpp",
+  "file": "C:\\Users\\debas\\Desktop\\drex_AI\\android\\app\\src\\main\\cpp\\drex_jni.cpp"
+},
+{
+  "directory": "C:/Users/debas/Desktop/drex_AI/android/app/.cxx/RelWithDebInfo/6z4g1l1m/arm64-v8a",
+  "command": "C:\\android-ndk-r27c\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe --target=aarch64-none-linux-android29 --sysroot=C:/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/sysroot -DNDEBUG -Ddrex_jni_EXPORTS -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b -o CMakeFiles\\drex_jni.dir\\C_\\Users\\debas\\Desktop\\drex_AI\\src\\hw_profile.cpp.o -c C:\\Users\\debas\\Desktop\\drex_AI\\src\\hw_profile.cpp",
+  "file": "C:\\Users\\debas\\Desktop\\drex_AI\\src\\hw_profile.cpp"
+},
+{
+  "directory": "C:/Users/debas/Desktop/drex_AI/android/app/.cxx/RelWithDebInfo/6z4g1l1m/arm64-v8a",
+  "command": "C:\\android-ndk-r27c\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe --target=aarch64-none-linux-android29 --sysroot=C:/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/sysroot -DNDEBUG -Ddrex_jni_EXPORTS -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b -o CMakeFiles\\drex_jni.dir\\C_\\Users\\debas\\Desktop\\drex_AI\\src\\parallel.cpp.o -c C:\\Users\\debas\\Desktop\\drex_AI\\src\\parallel.cpp",
+  "file": "C:\\Users\\debas\\Desktop\\drex_AI\\src\\parallel.cpp"
+},
+{
+  "directory": "C:/Users/debas/Desktop/drex_AI/android/app/.cxx/RelWithDebInfo/6z4g1l1m/arm64-v8a",
+  "command": "C:\\android-ndk-r27c\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe --target=aarch64-none-linux-android29 --sysroot=C:/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/sysroot -DNDEBUG -Ddrex_jni_EXPORTS -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b -o CMakeFiles\\drex_jni.dir\\C_\\Users\\debas\\Desktop\\drex_AI\\src\\models\\qwen2.cpp.o -c C:\\Users\\debas\\Desktop\\drex_AI\\src\\models\\qwen2.cpp",
+  "file": "C:\\Users\\debas\\Desktop\\drex_AI\\src\\models\\qwen2.cpp"
+},
+{
+  "directory": "C:/Users/debas/Desktop/drex_AI/android/app/.cxx/RelWithDebInfo/6z4g1l1m/arm64-v8a",
+  "command": "C:\\android-ndk-r27c\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe --target=aarch64-none-linux-android29 --sysroot=C:/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/sysroot -DNDEBUG -Ddrex_jni_EXPORTS -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b -o CMakeFiles\\drex_jni.dir\\C_\\Users\\debas\\Desktop\\drex_AI\\src\\models\\qwen_image.cpp.o -c C:\\Users\\debas\\Desktop\\drex_AI\\src\\models\\qwen_image.cpp",
+  "file": "C:\\Users\\debas\\Desktop\\drex_AI\\src\\models\\qwen_image.cpp"
+},
+{
+  "directory": "C:/Users/debas/Desktop/drex_AI/android/app/.cxx/RelWithDebInfo/6z4g1l1m/arm64-v8a",
+  "command": "C:\\android-ndk-r27c\\toolchains\\llvm\\prebuilt\\windows-x86_64\\bin\\clang++.exe --target=aarch64-none-linux-android29 --sysroot=C:/android-ndk-r27c/toolchains/llvm/prebuilt/windows-x86_64/sysroot -DNDEBUG -Ddrex_jni_EXPORTS -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b -o CMakeFiles\\drex_jni.dir\\C_\\Users\\debas\\Desktop\\drex_AI\\src\\runtime.cpp.o -c C:\\Users\\debas\\Desktop\\drex_AI\\src\\runtime.cpp",
+  "file": "C:\\Users\\debas\\Desktop\\drex_AI\\src\\runtime.cpp"
+}
+]

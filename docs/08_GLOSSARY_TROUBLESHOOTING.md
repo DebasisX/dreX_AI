@@ -1,0 +1,109 @@
+# 8. Glossary, FAQ, debugging playbook, lessons learned
+
+## 8.1 Glossary
+
+| Term | Meaning |
+|------|---------|
+| **Activation** | Intermediate vector flowing between layers (not a weight) |
+| **ABI** | Binary interface; a flat C ABI is callable from any language |
+| **Argmax** | Index of the largest value |
+| **Autoregressive** | Generating one token at a time, feeding it back |
+| **Batch (B)** | Number of sequences processed simultaneously |
+| **BF16** | 16-bit float with f32's range |
+| **BPE** | Byte-Pair Encoding tokenization |
+| **Cache blocking / tiling** | Processing data in cache-sized chunks |
+| **ChatML** | `<|im_start|>role ... <|im_end|>` prompt format |
+| **Decode** | Producing one token with the KV cache |
+| **DeltaNet** | Linear-attention variant with constant-size state |
+| **DiT** | Diffusion Transformer (image model) |
+| **EOS** | End-of-sequence token |
+| **FMA** | Fused multiply-add instruction |
+| **GEMM / GEMV** | Matrix×matrix / matrix×vector multiply |
+| **GGUF** | llama.cpp single-file model format (metadata + tensors, often quantized) |
+| **GQA** | Grouped-query attention |
+| **ISA** | Instruction set architecture (AVX2, NEON, SVE2...) |
+| **ITL** | Inter-token latency (ms per generated token) |
+| **JNI** | Java Native Interface (Kotlin <-> C++) |
+| **KV cache** | Stored keys/values of past tokens |
+| **Logits** | Raw scores per vocabulary token |
+| **LM head** | Final projection to vocabulary |
+| **mmap** | Mapping a file into the address space |
+| **MoE** | Mixture of Experts (only top-k expert MLPs run per token) |
+| **NEON / SVE** | ARM SIMD families (fixed 128-bit / scalable) |
+| **NUMA** | Non-uniform memory access |
+| **P-core / E-core** | Performance / efficiency core |
+| **Prefill** | Processing the prompt in one pass |
+| **Quantization** | Storing numbers with fewer bits + scale |
+| **Roofline** | Model bounding performance by compute or bandwidth |
+| **RoPE** | Rotary position embedding |
+| **safetensors** | HuggingFace's safe tensor file format |
+| **Speculative decoding** | Draft many tokens, verify in one pass |
+| **TTFT** | Time to first token (≈ prefill latency) |
+| **VNNI** | Vector Neural Network Instructions (int8 dot products) |
+| **Zero-copy** | Using data in place, no memcpy |
+
+## 8.2 FAQ
+
+**Why is decode so much slower than prefill (per token)?** Decode reads the entire model for each token (memory-bound); prefill reuses each weight for many tokens (compute-bound).
+
+**Why is my phone slower than my laptop?** Lower memory bandwidth (typically 20–60 GB/s vs. laptop 40–100), thermal throttling, and fewer big cores.
+
+**Which quant should I pick?** `Q8_0` = best quality for small models; `Q4_K_M` = smallest with decent quality; `Q4_0` = fastest decode but lowest accuracy.
+
+**Does "Peak Mode" change outputs?** It changes performance layout (Pack-B/profile). Numerics should be equivalent up to float rounding.
+
+**Why does the app need the profiler?** Different SoCs have different best tile sizes/thread counts; measuring beats guessing.
+
+**Where are chats/models stored on Android?** App-private `filesDir` (`chats/`, `models/`, `kai`→`drex_hw_profile` JSON). Uninstall deletes them.
+
+**Why does the model stop mid-sentence sometimes?** It sampled `<|im_end|>` (EOS). Possible causes: (a) tiny model + aggressive quant, (b) malformed prompt/tokenization, (c) temperature sampling picking EOS, (d) context trimming removed the system/user context. Check by running the same prompt at `--temp 0` in `drex_cli` with Q8_0 and comparing token ids to HuggingFace.
+
+## 8.3 Debugging playbook
+
+### Build problems
+| Symptom | Cause / fix |
+|---|---|
+| `array has sizeless element type 'svfloat32_t'` | SVE vectors in arrays/structs; use named variables |
+| `[CXX1100] android.ndkVersion is X but ndkPath refers to Y` | Set `ndkVersion` to the NDK's real revision |
+| `no member named 'pack_b' in RuntimePlanner` | API drift; query `opts.pack_b`/`hw.pack_b` instead |
+| NDK build uses wrong CMake/Ninja | Ensure Ninja on PATH (`winget install Ninja-build.Ninja`) |
+| `SIGILL` on phone | Built for an ISA the CPU lacks (e.g. `sve2` on Snapdragon 8 Elite). Rebuild `neon_i8mm`/`neon_dotprod` |
+| JVM abort on emoji | Used `NewStringUTF` with 4-byte UTF-8; use UTF-16 conversion |
+
+### Wrong / bad output
+1. Compare token ids of your tokenizer vs HuggingFace `AutoTokenizer` for the same prompt (must match exactly).
+2. Run `--temp 0` and compare logits/top-1 with a reference (e.g. HF `transformers` on a short prompt) using `forward_logits`.
+3. Test with an **unquantized** (bf16) model to separate kernel bugs from quantization error.
+4. Disable packing (`DREX_PACK_B=0`) and force scalar ISA (`DREX_ISA=scalar`) to isolate a fast-path bug.
+5. Check `max_seq_len` and context trimming (answers degrade when the system prompt is trimmed off).
+
+### Performance problems
+1. `drex_get_compiled_config` / `nativeReadProfile` — is a profile applied? Is `pack_b` chosen?
+2. Compare decode tok/s to `bandwidth / model_bytes`; if far below, check threads (`optimal_gemv_threads`), E-core weights, prefetch.
+3. On phones: check thermals; run twice; test with fewer threads (`DREX_THREADS`).
+4. Profile with `perf` (Linux/Android `simpleperf`) — look for page-fault storms (cold mmap), barriers (many tiny parallel regions), or scalar fallbacks (unsupported format).
+
+### Android logs
+`adb logcat -s dreX_AI` shows native load/error lines. `adb shell run-as com.drex.ai ls files/models` to inspect storage (debug builds).
+
+## 8.4 Lessons learned in this project (read before changing things)
+1. **SVE vs NEON branch order**: SVE branches precede NEON; a build with SVE enabled silently never exercises NEON paths.
+2. **Phone SoCs ≠ ARMv9 SVE2**: Snapdragon 8 Elite (Oryon) supports NEON+dotprod+i8mm+bf16 but not SVE2. Always detect with `getauxval`; ship NEON.
+3. **Tokenizer fidelity matters**: an approximate pre-tokenizer (missing contraction splits, punctuation+newline grouping, optional-prefix-letter rule) changes token ids and subtly harms quality. Always diff against the reference.
+4. **GGUF string arrays** (`tokenizer.ggml.tokens/merges`) were originally skipped by the parser; they must be stored for on-device tokenization.
+5. **UTF-8 streaming**: tokens can split a multi-byte character; buffer until complete.
+6. **Tiny models are fragile**: 0.5B with Q4 can end early or ramble; use Q8_0 for demos and lower temperature (≈0.2–0.4).
+7. **Auto-scroll UX**: user drag must override auto-scroll; re-enable only at bottom or on send.
+8. **Gradle/NDK versions** must be pinned consistently (`ndkVersion`, CMake 3.22.1, AGP 8.7.2).
+
+## 8.5 Where to read the code first (suggested order)
+1. `core/types.hpp` → `core/status.hpp`
+2. `loader/gguf.hpp`, `loader/safetensors.hpp`
+3. `core/quant_weights.hpp` (QuantLinearWeight, convert_and_pack_weight)
+4. `core/microkernels.hpp` (one ISA branch only, e.g. NEON or AVX2)
+5. `core/gemm.hpp` → `core/planner.hpp` → `core/parallel.hpp`
+6. `components/gqa_attention.hpp`, `components/kv_cache.hpp`, `components/swiglu_ffn.hpp`
+7. `models/qwen2.hpp` + `src/models/qwen2.cpp` (`run_layers`)
+8. `src/runtime.cpp` (`generate`, `generate_speculative`)
+9. `tools/drex_probe.cpp`
+10. `android/.../drex_jni.cpp` and `DrexViewModel.kt`

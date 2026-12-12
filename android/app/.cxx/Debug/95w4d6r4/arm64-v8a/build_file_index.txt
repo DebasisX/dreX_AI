@@ -1,1 +1,0 @@
-C:\Users\debas\Desktop\kai_v3\android\app\src\main\cpp\CMakeLists.txt

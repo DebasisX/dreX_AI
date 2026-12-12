@@ -21,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,6 +65,16 @@ fun ChatScreen(
         val total = (session?.messages?.size ?: 0) + if (state.isGenerating) 1 else 0
         if (total > 0 && autoScrollEnabled && !listState.isScrollInProgress) {
             listState.scrollToItem(index = total - 1, scrollOffset = 100_000)
+        }
+    }
+
+    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(imeBottom) {
+        if (imeBottom > 0 && autoScrollEnabled) {
+            val total = (session?.messages?.size ?: 0) + if (state.isGenerating) 1 else 0
+            if (total > 0) {
+                listState.scrollToItem(index = total - 1, scrollOffset = 100_000)
+            }
         }
     }
 
@@ -137,7 +148,7 @@ fun ChatScreen(
             }
         }
     ) {
-        Column(modifier = Modifier.fillMaxSize().background(DrexColors.BgPrimary)) {
+        Column(modifier = Modifier.fillMaxSize().background(DrexColors.BgPrimary).imePadding()) {
             // Top bar
             Row(
                 modifier = Modifier

@@ -66,6 +66,11 @@ ThreadPool::ThreadPool(const HardwareProfile& hw)
     : no_sleep_(hw.no_sleep),
       numa_aware_(hw.numa_aware),
       numa_nodes_(std::max<std::size_t>(1, hw.numa_nodes)) {
+    static std::atomic<std::uint64_t> next_pool_id{1};
+    pool_id_ = next_pool_id.fetch_add(1, std::memory_order_relaxed);
+#if defined(__ANDROID__)
+    no_sleep_ = false;
+#endif
     workers_.reserve(hw.cores.size());
     for (const auto& c : hw.cores) {
         double w = c.speed_weight;
@@ -120,6 +125,12 @@ ThreadPool::~ThreadPool() {
 }
 
 void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx) {
+    thread_local std::uint64_t tls_pinned_pool_id = 0;
+    if (tls_pinned_pool_id != pool_id_ && !workers_.empty()) {
+        pin_current_thread(workers_[0].os_cpu_id, workers_[0].processor_group);
+        tls_pinned_pool_id = pool_id_;
+    }
+
     current_fn_  = fn;
     current_ctx_ = ctx;
     active_count_.store(active_threads, std::memory_order_relaxed);
@@ -150,7 +161,11 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
     pin_current_thread(workers_[worker_id].os_cpu_id, workers_[worker_id].processor_group);
 
     std::uint64_t seen_gen = 0;
+#if defined(__ANDROID__)
+    constexpr int kSpinIterations = 40000;
+#else
     constexpr int kSpinIterations = 12000;
+#endif
 
     while (true) {
         bool woke = false;

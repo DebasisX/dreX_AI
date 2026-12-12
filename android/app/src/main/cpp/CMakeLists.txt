@@ -25,6 +25,8 @@ target_include_directories(drex_jni PRIVATE
     "${DREX_ROOT}/include"
 )
 
+target_compile_definitions(drex_jni PRIVATE NDEBUG)
+
 target_compile_options(drex_jni PRIVATE
     -O3
     -ffast-math

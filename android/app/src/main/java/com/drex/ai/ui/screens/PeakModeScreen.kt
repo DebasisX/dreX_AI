@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.drex.ai.ui.DrexUiState
@@ -143,7 +144,7 @@ fun PeakModeScreen(
                 border = androidx.compose.foundation.BorderStroke(1.dp, DrexColors.BorderSubtle),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("Detected Device Silicon", style = MaterialTheme.typography.titleMedium)
                     TelemetryRow("Processor", dev.cpuModel)
                     TelemetryRow("Best ISA", dev.bestIsa)
@@ -172,7 +173,7 @@ fun PeakModeScreen(
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("drex_hw_profile.json", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         BadgePill(if (prof.exists) "TUNED" else "NOT PROFILED", if (prof.exists) DrexColors.EmeraldGood else DrexColors.AmberWarn)
@@ -202,8 +203,29 @@ fun PeakModeScreen(
 
 @Composable
 private fun TelemetryRow(label: String, value: String) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, fontSize = 13.sp, color = DrexColors.TextSecondary)
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.Medium, fontFamily = FontFamily.Monospace, color = DrexColors.TextPrimary)
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(
+                text = label,
+                fontSize = 13.sp,
+                color = DrexColors.TextSecondary,
+                modifier = Modifier.weight(0.42f)
+            )
+            Text(
+                text = value,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = FontFamily.Monospace,
+                color = DrexColors.TextPrimary,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(0.58f)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        HorizontalDivider(color = DrexColors.BorderSubtle.copy(alpha = 0.45f), thickness = 0.5.dp)
     }
 }

@@ -79,7 +79,7 @@ fun DreXApp(vm: DrexViewModel = viewModel()) {
             }
         }
     ) { padding ->
-        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Box(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             AnimatedContent(
                 targetState = currentTab,
                 transitionSpec = {
