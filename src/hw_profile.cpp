@@ -1,6 +1,6 @@
-#include "kai/core/hw_profile.hpp"
-#include "kai/core/compiled_config.hpp"
-#include "kai/loader/json_lite.hpp"
+#include "drex/core/hw_profile.hpp"
+#include "drex/core/compiled_config.hpp"
+#include "drex/loader/json_lite.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -30,7 +30,7 @@
 #  endif
 #endif
 
-namespace kai {
+namespace drex {
 
 namespace {
 
@@ -117,36 +117,36 @@ void probe_arm_isa(HardwareProfile& p) noexcept {
     p.has_neon = true;
 
 #if defined(__linux__)
-#  ifndef KAI_HWCAP_ASIMDDP
-#    define KAI_HWCAP_ASIMDDP (1ULL << 20)
+#  ifndef DREX_HWCAP_ASIMDDP
+#    define DREX_HWCAP_ASIMDDP (1ULL << 20)
 #  endif
-#  ifndef KAI_HWCAP_SVE
-#    define KAI_HWCAP_SVE (1ULL << 22)
+#  ifndef DREX_HWCAP_SVE
+#    define DREX_HWCAP_SVE (1ULL << 22)
 #  endif
-#  ifndef KAI_HWCAP2_SVE2
-#    define KAI_HWCAP2_SVE2 (1ULL << 1)
+#  ifndef DREX_HWCAP2_SVE2
+#    define DREX_HWCAP2_SVE2 (1ULL << 1)
 #  endif
-#  ifndef KAI_HWCAP2_SVEI8MM
-#    define KAI_HWCAP2_SVEI8MM (1ULL << 9)
+#  ifndef DREX_HWCAP2_SVEI8MM
+#    define DREX_HWCAP2_SVEI8MM (1ULL << 9)
 #  endif
-#  ifndef KAI_HWCAP2_SVEBF16
-#    define KAI_HWCAP2_SVEBF16 (1ULL << 12)
+#  ifndef DREX_HWCAP2_SVEBF16
+#    define DREX_HWCAP2_SVEBF16 (1ULL << 12)
 #  endif
-#  ifndef KAI_HWCAP2_I8MM
-#    define KAI_HWCAP2_I8MM (1ULL << 13)
+#  ifndef DREX_HWCAP2_I8MM
+#    define DREX_HWCAP2_I8MM (1ULL << 13)
 #  endif
-#  ifndef KAI_HWCAP2_BF16
-#    define KAI_HWCAP2_BF16 (1ULL << 14)
+#  ifndef DREX_HWCAP2_BF16
+#    define DREX_HWCAP2_BF16 (1ULL << 14)
 #  endif
     const unsigned long hwcap  = getauxval(AT_HWCAP);
     const unsigned long hwcap2 = getauxval(AT_HWCAP2);
-    if (hwcap  & KAI_HWCAP_ASIMDDP) p.has_neon_dotprod = true;
-    if (hwcap  & KAI_HWCAP_SVE)     p.has_sve          = true;
-    if (hwcap2 & KAI_HWCAP2_SVE2)   p.has_sve2         = true;
-    if (hwcap2 & KAI_HWCAP2_SVEI8MM) p.has_sve_i8mm    = true;
-    if (hwcap2 & KAI_HWCAP2_SVEBF16) p.has_sve_bf16    = true;
-    if (hwcap2 & KAI_HWCAP2_I8MM)   p.has_neon_i8mm    = true;
-    if (hwcap2 & KAI_HWCAP2_BF16)   p.has_neon_bf16    = true;
+    if (hwcap  & DREX_HWCAP_ASIMDDP) p.has_neon_dotprod = true;
+    if (hwcap  & DREX_HWCAP_SVE)     p.has_sve          = true;
+    if (hwcap2 & DREX_HWCAP2_SVE2)   p.has_sve2         = true;
+    if (hwcap2 & DREX_HWCAP2_SVEI8MM) p.has_sve_i8mm    = true;
+    if (hwcap2 & DREX_HWCAP2_SVEBF16) p.has_sve_bf16    = true;
+    if (hwcap2 & DREX_HWCAP2_I8MM)   p.has_neon_i8mm    = true;
+    if (hwcap2 & DREX_HWCAP2_BF16)   p.has_neon_bf16    = true;
 #endif
 
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -334,49 +334,49 @@ void HardwareProfile::apply_env_overrides() noexcept {
         return (s == "1" || s == "true" || s == "yes" || s == "on");
     };
 
-    if (auto v = get_u("KAI_MR"))            gemm_mr = std::clamp<std::size_t>(v, 1, 8);
-    if (auto v = get_u("KAI_NR"))            gemm_nr = std::clamp<std::size_t>(v, 1, 8);
-    if (auto v = get_u("KAI_GEMV_NR"))       gemv_nr = std::clamp<std::size_t>(v, 1, 16);
-    if (auto v = get_u("KAI_UNROLL"))        k_unroll = std::clamp<std::size_t>(v, 1, 4);
-    if (const char* v = std::getenv("KAI_PREFETCH_DIST"); v && v[0]) {
+    if (auto v = get_u("DREX_MR"))            gemm_mr = std::clamp<std::size_t>(v, 1, 8);
+    if (auto v = get_u("DREX_NR"))            gemm_nr = std::clamp<std::size_t>(v, 1, 8);
+    if (auto v = get_u("DREX_GEMV_NR"))       gemv_nr = std::clamp<std::size_t>(v, 1, 16);
+    if (auto v = get_u("DREX_UNROLL"))        k_unroll = std::clamp<std::size_t>(v, 1, 4);
+    if (const char* v = std::getenv("DREX_PREFETCH_DIST"); v && v[0]) {
         prefetch_distance_bytes = static_cast<std::size_t>(std::max(0, std::atoi(v)));
     }
-    if (auto v = get_u("KAI_MC"))            tile_mc = v;
-    if (auto v = get_u("KAI_NC"))            tile_nc = v;
-    if (auto v = get_u("KAI_KC"))            tile_kc = v;
-    if (auto v = get_u("KAI_THREADS")) {
+    if (auto v = get_u("DREX_MC"))            tile_mc = v;
+    if (auto v = get_u("DREX_NC"))            tile_nc = v;
+    if (auto v = get_u("DREX_KC"))            tile_kc = v;
+    if (auto v = get_u("DREX_THREADS")) {
         optimal_gemm_threads = v;
         optimal_gemv_threads = v;
     }
-    if (auto v = get_u("KAI_BATCH_SIZE"))    batch_size = v;
+    if (auto v = get_u("DREX_BATCH_SIZE"))    batch_size = v;
 
     bool has_pb = false;
-    bool pb = get_b("KAI_PACK_B", pack_b, &has_pb);
+    bool pb = get_b("DREX_PACK_B", pack_b, &has_pb);
     if (has_pb) pack_b = pb;
 
     bool has_pv = false;
-    bool pv = get_b("KAI_PACK_VNNI", pack_vnni, &has_pv);
+    bool pv = get_b("DREX_PACK_VNNI", pack_vnni, &has_pv);
     if (has_pv) pack_vnni = pv;
 
     bool has_ns = false;
-    bool ns = get_b("KAI_NO_SLEEP", no_sleep, &has_ns);
+    bool ns = get_b("DREX_NO_SLEEP", no_sleep, &has_ns);
     if (has_ns) no_sleep = ns;
 
     bool has_numa = false;
-    bool na = get_b("KAI_NUMA", numa_aware, &has_numa);
+    bool na = get_b("DREX_NUMA", numa_aware, &has_numa);
     if (has_numa) numa_aware = na;
 
-    if (const char* v = std::getenv("KAI_DTYPE"); v && v[0]) {
+    if (const char* v = std::getenv("DREX_DTYPE"); v && v[0]) {
         std::string s(v);
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         target_dtype = s;
     }
-    if (const char* v = std::getenv("KAI_ISA"); v && v[0]) {
+    if (const char* v = std::getenv("DREX_ISA"); v && v[0]) {
         std::string s(v);
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (s != "auto") best_isa = parse_isa_name(s);
     }
-    if (const char* v = std::getenv("KAI_PE_RATIO"); v && v[0]) {
+    if (const char* v = std::getenv("DREX_PE_RATIO"); v && v[0]) {
         double r = std::atof(v);
         if (r > 0.05 && r <= 2.0) {
             e_to_p_ratio = r;
@@ -863,17 +863,17 @@ Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header
     const std::size_t rbf_x100 = static_cast<std::size_t>(std::max(0.0, ridge_ai_bf16) * 100.0 + 0.5);
     const std::size_t rq8_x100 = static_cast<std::size_t>(std::max(0.0, ridge_ai_q8) * 100.0 + 0.5);
 
-    f << "// Auto-generated by kai_probe — DO NOT EDIT MANUALLY\n";
+    f << "// Auto-generated by drex_probe — DO NOT EDIT MANUALLY\n";
     f << "#pragma once\n\n";
-    f << "#ifndef KAI_COMPILED_PROFILE_PRESENT\n";
-    f << "#define KAI_COMPILED_PROFILE_PRESENT 1\n";
-    f << "#ifndef KAI_COMPILED_ROOFLINE_PRESENT\n";
-    f << "#define KAI_COMPILED_ROOFLINE_PRESENT 1\n";
+    f << "#ifndef DREX_COMPILED_PROFILE_PRESENT\n";
+    f << "#define DREX_COMPILED_PROFILE_PRESENT 1\n";
+    f << "#ifndef DREX_COMPILED_ROOFLINE_PRESENT\n";
+    f << "#define DREX_COMPILED_ROOFLINE_PRESENT 1\n";
     f << "#endif\n";
-    f << "#ifndef KAI_COMPILED_ARM_PRESENT\n";
-    f << "#define KAI_COMPILED_ARM_PRESENT 1\n";
+    f << "#ifndef DREX_COMPILED_ARM_PRESENT\n";
+    f << "#define DREX_COMPILED_ARM_PRESENT 1\n";
     f << "#endif\n\n";
-    f << "namespace kai::cfg {\n\n";
+    f << "namespace drex::cfg {\n\n";
     f << "enum class CompiledDtype : int {\n";
     f << "    Auto = 0,\n    BF16 = 1,\n    F32  = 2,\n    F16  = 3,\n    Q8_0 = 4,\n    Q4_0 = 5,\n    BF16_VNNI2 = 6,\n    Q8_VNNI4   = 7,\n";
     f << "};\n\n";
@@ -914,9 +914,9 @@ Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header
     f << "inline constexpr bool        kHasSve             = " << (has_sve ? "true" : "false") << ";\n";
     f << "inline constexpr bool        kHasSve2            = " << (has_sve2 ? "true" : "false") << ";\n";
     f << "inline constexpr std::size_t kSveVlBits          = " << sve_vl_bits << ";\n";
-    f << "\n} // namespace kai::cfg\n\n";
-    f << "#endif // KAI_COMPILED_PROFILE_PRESENT\n";
+    f << "\n} // namespace drex::cfg\n\n";
+    f << "#endif // DREX_COMPILED_PROFILE_PRESENT\n";
     return {};
 }
 
-} // namespace kai
+} // namespace drex

@@ -1,4 +1,4 @@
-"""Python shared-library integration tests across all 5 KAI v3 model families."""
+"""Python shared-library integration tests across all 5 DREX v3 model families."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from python.kai_v3 import KaiImagePipeline, KaiRuntime, compiled_config
+from python.drex_v3 import DrexImagePipeline, DrexRuntime, compiled_config
 from scripts.synth_models import generate_model
 
 
@@ -19,13 +19,13 @@ def main() -> int:
     print(f"[Python Test] Compiled Config: {cfg}")
     assert "compiled_profile" in cfg and "mr" in cfg and "pack_b" in cfg
 
-    tmp = Path(tempfile.mkdtemp(prefix="kai_v3_py_test_"))
+    tmp = Path(tempfile.mkdtemp(prefix="drex_v3_py_test_"))
     try:
         # 1. FP32 model on disk -> run in BF16 (with Pack-B), Q8_0, and Q4_0!
         fp32_dir = generate_model("qwen2-dense-fp32", tmp)
         prompts = [[1, 5, 9, 13], [2, 7, 15, 21, 3], [8, 12]]
         for dtype, pack_b in [("bf16", True), ("bf16_vnni2", True), ("q8_0", False), ("q8_vnni4", True), ("q4_0", False), ("f32", True)]:
-            with KaiRuntime(max_seq_len=64, max_batch_size=3, dtype=dtype, pack_b=pack_b) as rt:
+            with DrexRuntime(max_seq_len=64, max_batch_size=3, dtype=dtype, pack_b=pack_b) as rt:
                 rt.load_model(fp32_dir)
                 # Independent B=1 baselines
                 b1_outs = [rt.generate_batch([p], max_new_tokens=6, temperature=0.0)[0] for p in prompts]
@@ -39,7 +39,7 @@ def main() -> int:
         # 2. Qwen3-MoE, Qwen3.5 Hybrid DeltaNet, and Qwen2-VL text/batching via shared lib
         for family in ["qwen3-moe", "qwen3.5-hybrid", "qwen2-vl"]:
             mdir = generate_model(family, tmp)
-            with KaiRuntime(max_seq_len=64, max_batch_size=3, dtype="bf16", pack_b=True) as rt:
+            with DrexRuntime(max_seq_len=64, max_batch_size=3, dtype="bf16", pack_b=True) as rt:
                 rt.load_model(mdir)
                 b1 = [rt.generate_batch([p], max_new_tokens=5)[0] for p in prompts]
                 b3 = rt.generate_batch(prompts, max_new_tokens=5)
@@ -48,7 +48,7 @@ def main() -> int:
 
         # 3. Batched Qwen-Image-2.1 T2I (B=2) via shared library
         img_dir = generate_model("qwen-image-2.1", tmp)
-        pipe = KaiImagePipeline(
+        pipe = DrexImagePipeline(
             dit_path=img_dir / "transformer",
             vae_dir=img_dir / "vae",
             dtype="bf16",

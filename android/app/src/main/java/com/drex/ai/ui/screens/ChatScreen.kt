@@ -344,7 +344,7 @@ private fun EmptyChatHero(
         Text("dreX_AI On-Device Engine", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(6.dp))
         Text(
-            text = if (modelLoaded) "Running $modelName locally via KAI v3 ARM64"
+            text = if (modelLoaded) "Running $modelName locally via DREX v3 ARM64"
             else "Download Qwen 2.5 0.5B from HuggingFace to chat 100% offline",
             style = MaterialTheme.typography.bodyMedium,
             color = DrexColors.TextSecondary

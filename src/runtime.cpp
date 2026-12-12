@@ -1,6 +1,6 @@
-#include "kai/runtime/runtime.hpp"
-#include "kai/models/qwen_image.hpp"
-#include "kai/runtime/c_api.h"
+#include "drex/runtime/runtime.hpp"
+#include "drex/models/qwen_image.hpp"
+#include "drex/runtime/c_api.h"
 
 #include <algorithm>
 #include <chrono>
@@ -8,7 +8,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace kai {
+namespace drex {
 
 namespace {
 
@@ -49,7 +49,7 @@ std::vector<std::size_t> draft_ngram_lookup(const std::vector<std::size_t>& hist
 
 } // namespace
 
-KaiRuntime::KaiRuntime(const RuntimeOptions& opts) : opts_(opts) {
+DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
     register_qwen2_model();
 
     HardwareProfile hw;
@@ -74,7 +74,7 @@ KaiRuntime::KaiRuntime(const RuntimeOptions& opts) : opts_(opts) {
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
 }
 
-Result<std::unique_ptr<IModel>> KaiRuntime::load_model_impl(const std::filesystem::path& model_path) {
+Result<std::unique_ptr<IModel>> DrexRuntime::load_model_impl(const std::filesystem::path& model_path) {
     namespace fs = std::filesystem;
     if (fs::is_regular_file(model_path) && model_path.extension() == ".gguf") {
         auto garch = GgufArchive::open(model_path, opts_.prefetch_mmap);
@@ -117,7 +117,7 @@ Result<std::unique_ptr<IModel>> KaiRuntime::load_model_impl(const std::filesyste
     return load_model_cfg_impl(*cfg, model_path);
 }
 
-Result<std::unique_ptr<IModel>> KaiRuntime::load_model_cfg_impl(
+Result<std::unique_ptr<IModel>> DrexRuntime::load_model_cfg_impl(
     const ModelConfig& cfg, const std::filesystem::path& weights_path)
 {
     if (std::filesystem::is_regular_file(weights_path) && weights_path.extension() == ".gguf") {
@@ -134,48 +134,48 @@ Result<std::unique_ptr<IModel>> KaiRuntime::load_model_cfg_impl(
                                             opts_.pack_b, opts_.max_batch_size);
 }
 
-Status KaiRuntime::load_model(const std::filesystem::path& model_path) {
+Status DrexRuntime::load_model(const std::filesystem::path& model_path) {
     auto m = load_model_impl(model_path);
     if (!m) return std::unexpected(m.error());
     model_ = std::move(*m);
     return {};
 }
 
-Status KaiRuntime::load_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
+Status DrexRuntime::load_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
     auto m = load_model_cfg_impl(cfg, weights_path);
     if (!m) return std::unexpected(m.error());
     model_ = std::move(*m);
     return {};
 }
 
-Status KaiRuntime::load_draft_model(const std::filesystem::path& draft_model_path) {
+Status DrexRuntime::load_draft_model(const std::filesystem::path& draft_model_path) {
     auto dm = load_model_impl(draft_model_path);
     if (!dm) return std::unexpected(dm.error());
     draft_model_ = std::move(*dm);
     return {};
 }
 
-Status KaiRuntime::load_draft_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
+Status DrexRuntime::load_draft_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
     auto dm = load_model_cfg_impl(cfg, weights_path);
     if (!dm) return std::unexpected(dm.error());
     draft_model_ = std::move(*dm);
     return {};
 }
 
-Result<std::size_t> KaiRuntime::prefill(std::span<const std::size_t> tokens,
+Result<std::size_t> DrexRuntime::prefill(std::span<const std::size_t> tokens,
                                         const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->prefill(tokens, sampling, *planner_, *pool_);
 }
 
-Result<std::vector<std::size_t>> KaiRuntime::prefill_batch(
+Result<std::vector<std::size_t>> DrexRuntime::prefill_batch(
     std::span<const std::span<const std::size_t>> sequences,
     const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->prefill_batch(sequences, sampling, *planner_, *pool_);
 }
 
-Result<std::size_t> KaiRuntime::prefill_multimodal(std::span<const std::size_t> tokens,
+Result<std::size_t> DrexRuntime::prefill_multimodal(std::span<const std::size_t> tokens,
                                                    mdspan2d<const bf16> image_patches,
                                                    std::array<std::size_t, 3> grid_thw,
                                                    const SamplingParams& sampling) {
@@ -183,20 +183,20 @@ Result<std::size_t> KaiRuntime::prefill_multimodal(std::span<const std::size_t> 
     return model_->prefill_multimodal(tokens, image_patches, grid_thw, sampling, *planner_, *pool_);
 }
 
-Result<std::size_t> KaiRuntime::decode_next(std::size_t token_id,
+Result<std::size_t> DrexRuntime::decode_next(std::size_t token_id,
                                             const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->decode_next(token_id, sampling, *planner_, *pool_);
 }
 
-Result<std::vector<std::size_t>> KaiRuntime::decode_batch(
+Result<std::vector<std::size_t>> DrexRuntime::decode_batch(
     std::span<const std::size_t> tokens,
     const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->decode_batch(tokens, sampling, *planner_, *pool_);
 }
 
-Result<std::vector<std::vector<std::size_t>>> KaiRuntime::generate_batch(
+Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
     std::span<const std::span<const std::size_t>> prompt_sequences,
     std::size_t max_new_tokens,
     const SamplingParams& sampling,
@@ -263,7 +263,7 @@ Result<std::vector<std::vector<std::size_t>>> KaiRuntime::generate_batch(
     return outputs;
 }
 
-Result<std::vector<std::size_t>> KaiRuntime::generate(
+Result<std::vector<std::size_t>> DrexRuntime::generate(
     std::span<const std::size_t> prompt_tokens,
     std::size_t max_new_tokens,
     const SamplingParams& sampling,
@@ -313,7 +313,7 @@ Result<std::vector<std::size_t>> KaiRuntime::generate(
     return generated;
 }
 
-Result<std::vector<std::size_t>> KaiRuntime::generate_speculative(
+Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     std::span<const std::size_t> prompt_tokens,
     std::size_t max_new_tokens,
     const SamplingParams& sampling,
@@ -487,77 +487,77 @@ Result<std::vector<std::size_t>> KaiRuntime::generate_speculative(
     return generated;
 }
 
-Result<aligned_vector<float>> KaiRuntime::forward_logits(std::span<const std::size_t> tokens) {
+Result<aligned_vector<float>> DrexRuntime::forward_logits(std::span<const std::size_t> tokens) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->forward_logits(tokens, *planner_, *pool_);
 }
 
-void KaiRuntime::reset() noexcept {
+void DrexRuntime::reset() noexcept {
     if (model_) model_->reset();
     if (draft_model_) draft_model_->reset();
 }
 
-} // namespace kai
+} // namespace drex
 
 // ============================================================================
 // C ABI Implementation
 // ============================================================================
-struct kai_runtime_handle {
-    std::unique_ptr<kai::KaiRuntime> rt;
+struct drex_runtime_handle {
+    std::unique_ptr<drex::DrexRuntime> rt;
     std::string last_error;
-    kai::GenerationStats last_stats{};
+    drex::GenerationStats last_stats{};
 };
 
-struct kai_image_handle {
-    std::unique_ptr<kai::QwenImagePipeline> pipe;
+struct drex_image_handle {
+    std::unique_ptr<drex::QwenImagePipeline> pipe;
     std::string last_error;
 };
 
 extern "C" {
 
-KAI_API kai_runtime_t* kai_create(const char* hw_profile_json_path, size_t max_seq_len) {
-    return kai_create_ex(hw_profile_json_path, max_seq_len, 0, nullptr, -1);
+DREX_API drex_runtime_t* drex_create(const char* hw_profile_json_path, size_t max_seq_len) {
+    return drex_create_ex(hw_profile_json_path, max_seq_len, 0, nullptr, -1);
 }
 
-KAI_API kai_runtime_t* kai_create_ex(const char* hw_profile_json_path, size_t max_seq_len,
+DREX_API drex_runtime_t* drex_create_ex(const char* hw_profile_json_path, size_t max_seq_len,
                                      size_t max_batch_size, const char* target_dtype, int pack_b) {
-    auto* h = new kai_runtime_handle();
-    kai::RuntimeOptions opts;
+    auto* h = new drex_runtime_handle();
+    drex::RuntimeOptions opts;
     if (hw_profile_json_path && hw_profile_json_path[0] != '\0') {
         opts.hw_profile_path = hw_profile_json_path;
     }
     opts.max_seq_len = max_seq_len > 0 ? max_seq_len : 2048;
     if (max_batch_size > 0) opts.max_batch_size = max_batch_size;
     if (target_dtype && target_dtype[0] != '\0') {
-        opts.runtime_quant = kai::parse_weight_format(target_dtype);
+        opts.runtime_quant = drex::parse_weight_format(target_dtype);
     }
     if (pack_b >= 0) opts.pack_b = (pack_b != 0);
-    h->rt = std::make_unique<kai::KaiRuntime>(opts);
+    h->rt = std::make_unique<drex::DrexRuntime>(opts);
     return h;
 }
 
-KAI_API void kai_destroy(kai_runtime_t* h) {
+DREX_API void drex_destroy(drex_runtime_t* h) {
     delete h;
 }
 
-KAI_API int kai_load_model(kai_runtime_t* h, const char* model_dir) {
+DREX_API int drex_load_model(drex_runtime_t* h, const char* model_dir) {
     if (!h || !model_dir) return -1;
     auto st = h->rt->load_model(model_dir);
     if (!st) { h->last_error = st.error().message; return -1; }
     return 0;
 }
 
-KAI_API int kai_load_draft_model(kai_runtime_t* h, const char* draft_model_path) {
+DREX_API int drex_load_draft_model(drex_runtime_t* h, const char* draft_model_path) {
     if (!h || !draft_model_path) return -1;
     auto st = h->rt->load_draft_model(draft_model_path);
     if (!st) { h->last_error = st.error().message; return -1; }
     return 0;
 }
 
-KAI_API int64_t kai_prefill(kai_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
+DREX_API int64_t drex_prefill(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
     if (!h || !tokens || num_tokens == 0) return -1;
     std::vector<std::size_t> toks(tokens, tokens + num_tokens);
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = temperature;
     auto t0 = std::chrono::steady_clock::now();
     auto res = h->rt->prefill(toks, sp);
@@ -568,16 +568,16 @@ KAI_API int64_t kai_prefill(kai_runtime_t* h, const uint64_t* tokens, size_t num
     return static_cast<int64_t>(*res);
 }
 
-KAI_API int64_t kai_decode_next(kai_runtime_t* h, uint64_t token_id, float temperature) {
+DREX_API int64_t drex_decode_next(drex_runtime_t* h, uint64_t token_id, float temperature) {
     if (!h) return -1;
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = temperature;
     auto res = h->rt->decode_next(static_cast<std::size_t>(token_id), sp);
     if (!res) { h->last_error = res.error().message; return -1; }
     return static_cast<int64_t>(*res);
 }
 
-KAI_API int kai_prefill_batch(kai_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
+DREX_API int drex_prefill_batch(drex_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
                               size_t batch_size, float temperature, int64_t* out_next_tokens) {
     if (!h || !flat_tokens || !seq_lens || !out_next_tokens || batch_size == 0) return -1;
     std::vector<std::vector<std::size_t>> seqs(batch_size);
@@ -589,7 +589,7 @@ KAI_API int kai_prefill_batch(kai_runtime_t* h, const uint64_t* flat_tokens, con
         spans.push_back(seqs[b]);
         off += seq_lens[b];
     }
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = temperature;
     auto t0 = std::chrono::steady_clock::now();
     auto res = h->rt->prefill_batch(spans, sp);
@@ -601,12 +601,12 @@ KAI_API int kai_prefill_batch(kai_runtime_t* h, const uint64_t* flat_tokens, con
     return 0;
 }
 
-KAI_API int kai_decode_batch(kai_runtime_t* h, const uint64_t* tokens, size_t batch_size,
+DREX_API int drex_decode_batch(drex_runtime_t* h, const uint64_t* tokens, size_t batch_size,
                              float temperature, int64_t* out_next_tokens) {
     if (!h || !tokens || !out_next_tokens || batch_size == 0) return -1;
     std::vector<std::size_t> toks(batch_size);
     for (size_t b = 0; b < batch_size; ++b) toks[b] = static_cast<std::size_t>(tokens[b]);
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = temperature;
     auto res = h->rt->decode_batch(toks, sp);
     if (!res) { h->last_error = res.error().message; return -1; }
@@ -614,7 +614,7 @@ KAI_API int kai_decode_batch(kai_runtime_t* h, const uint64_t* tokens, size_t ba
     return 0;
 }
 
-KAI_API int kai_generate_batch(kai_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
+DREX_API int drex_generate_batch(drex_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
                                size_t batch_size, size_t max_new_tokens, float temperature,
                                uint64_t* out_tokens, size_t* out_lens) {
     if (!h || !flat_prompts || !prompt_lens || !out_tokens || !out_lens || batch_size == 0) return -1;
@@ -627,9 +627,9 @@ KAI_API int kai_generate_batch(kai_runtime_t* h, const uint64_t* flat_prompts, c
         spans.push_back(seqs[b]);
         off += prompt_lens[b];
     }
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = temperature;
-    kai::GenerationStats st{};
+    drex::GenerationStats st{};
     auto res = h->rt->generate_batch(spans, max_new_tokens, sp, &st);
     if (!res) { h->last_error = res.error().message; return -1; }
     h->last_stats = st;
@@ -643,19 +643,19 @@ KAI_API int kai_generate_batch(kai_runtime_t* h, const uint64_t* flat_prompts, c
     return 0;
 }
 
-KAI_API void kai_reset(kai_runtime_t* h) {
+DREX_API void drex_reset(drex_runtime_t* h) {
     if (h) {
         h->rt->reset();
-        h->last_stats = kai::GenerationStats{};
+        h->last_stats = drex::GenerationStats{};
     }
 }
 
-KAI_API int kai_is_eos(kai_runtime_t* h, uint64_t token_id) {
+DREX_API int drex_is_eos(drex_runtime_t* h, uint64_t token_id) {
     if (!h || !h->rt->model()) return 0;
     return h->rt->model()->is_eos(static_cast<std::size_t>(token_id)) ? 1 : 0;
 }
 
-KAI_API int kai_get_stats(kai_runtime_t* h, kai_stats_t* out_stats) {
+DREX_API int drex_get_stats(drex_runtime_t* h, drex_stats_t* out_stats) {
     if (!h || !out_stats) return -1;
     out_stats->prompt_tokens    = h->last_stats.prompt_tokens;
     out_stats->generated_tokens = h->last_stats.generated_tokens;
@@ -666,8 +666,8 @@ KAI_API int kai_get_stats(kai_runtime_t* h, kai_stats_t* out_stats) {
     return 0;
 }
 
-KAI_API int kai_get_compiled_config(char* out_buf, size_t buf_size) {
-    std::string j = kai::cfg::compiled_config_json();
+DREX_API int drex_get_compiled_config(char* out_buf, size_t buf_size) {
+    std::string j = drex::cfg::compiled_config_json();
     if (!out_buf || buf_size == 0) return static_cast<int>(j.size());
     std::size_t n = std::min(j.size(), buf_size - 1);
     std::memcpy(out_buf, j.data(), n);
@@ -675,20 +675,20 @@ KAI_API int kai_get_compiled_config(char* out_buf, size_t buf_size) {
     return static_cast<int>(n);
 }
 
-KAI_API const char* kai_last_error(kai_runtime_t* h) {
+DREX_API const char* drex_last_error(drex_runtime_t* h) {
     return h ? h->last_error.c_str() : "null handle";
 }
 
-KAI_API kai_image_t* kai_image_create(const char* hw_profile_json_path,
+DREX_API drex_image_t* drex_image_create(const char* hw_profile_json_path,
                                       const char* dit_path, const char* dit_config,
                                       const char* vae_dir, const char* text_encoder_dir,
                                       const char* target_dtype, int pack_b) {
-    auto* h = new kai_image_handle();
-    kai::RuntimeOptions opts;
+    auto* h = new drex_image_handle();
+    drex::RuntimeOptions opts;
     if (hw_profile_json_path && hw_profile_json_path[0] != '\0') opts.hw_profile_path = hw_profile_json_path;
-    if (target_dtype && target_dtype[0] != '\0') opts.runtime_quant = kai::parse_weight_format(target_dtype);
+    if (target_dtype && target_dtype[0] != '\0') opts.runtime_quant = drex::parse_weight_format(target_dtype);
     if (pack_b >= 0) opts.pack_b = (pack_b != 0);
-    h->pipe = std::make_unique<kai::QwenImagePipeline>(opts);
+    h->pipe = std::make_unique<drex::QwenImagePipeline>(opts);
 
     if (!dit_path || !vae_dir) {
         h->last_error = "dit_path and vae_dir are required";
@@ -702,17 +702,17 @@ KAI_API kai_image_t* kai_image_create(const char* hw_profile_json_path,
     }
 
     auto dcfg = (dit_config && dit_config[0] != '\0')
-        ? kai::QwenImageDiTConfig::from_json_file(dit_config)
-        : kai::QwenImageDiTConfig::from_json_file(std::filesystem::path(dit_path) / "config.json");
+        ? drex::QwenImageDiTConfig::from_json_file(dit_config)
+        : drex::QwenImageDiTConfig::from_json_file(std::filesystem::path(dit_path) / "config.json");
     if (!dcfg) { h->last_error = dcfg.error().message; return h; }
 
-    kai::VaeConfig vcfg{};
+    drex::VaeConfig vcfg{};
     std::filesystem::path vae_cfg_p = std::filesystem::path(vae_dir) / "config.json";
     if (std::filesystem::exists(vae_cfg_p)) {
         std::ifstream vf(vae_cfg_p);
         std::ostringstream vss;
         vss << vf.rdbuf();
-        if (auto vp = kai::json::parse(vss.str()); vp && vp->is_object()) {
+        if (auto vp = drex::json::parse(vss.str()); vp && vp->is_object()) {
             if (auto* v = vp->get("in_channels"))    vcfg.in_channels    = v->as_size(vcfg.in_channels);
             if (auto* v = vp->get("out_channels"))   vcfg.out_channels   = v->as_size(vcfg.out_channels);
             if (auto* v = vp->get("z_dim"))          vcfg.z_dim          = v->as_size(vcfg.z_dim);
@@ -730,13 +730,13 @@ KAI_API kai_image_t* kai_image_create(const char* hw_profile_json_path,
     return h;
 }
 
-KAI_API int kai_image_t2i_batch(kai_image_t* img, const float* text_embeds_f32,
+DREX_API int drex_image_t2i_batch(drex_image_t* img, const float* text_embeds_f32,
                                 size_t text_len, size_t text_dim,
                                 size_t width, size_t height, size_t steps,
                                 size_t batch_size, uint64_t seed, uint8_t* out_rgba_buf) {
     if (!img || !img->pipe || !text_embeds_f32 || !out_rgba_buf || batch_size == 0) return -1;
-    kai::ImageGenRequest req;
-    req.mode = kai::ImageMode::TextToImage;
+    drex::ImageGenRequest req;
+    req.mode = drex::ImageMode::TextToImage;
     req.width = width;
     req.height = height;
     req.num_inference_steps = steps;
@@ -744,7 +744,7 @@ KAI_API int kai_image_t2i_batch(kai_image_t* img, const float* text_embeds_f32,
     req.true_cfg_scale = 1.0f;
     req.seed = seed;
     req.prompt_embeds_override.resize(text_len * text_dim);
-    kai::simd::f32_to_bf16_row(text_embeds_f32, req.prompt_embeds_override.data(), text_len * text_dim);
+    drex::simd::f32_to_bf16_row(text_embeds_f32, req.prompt_embeds_override.data(), text_len * text_dim);
 
     auto res = img->pipe->generate_batch(req);
     if (!res) { img->last_error = res.error().message; return -1; }
@@ -767,11 +767,11 @@ KAI_API int kai_image_t2i_batch(kai_image_t* img, const float* text_embeds_f32,
     return 0;
 }
 
-KAI_API void kai_image_destroy(kai_image_t* img) {
+DREX_API void drex_image_destroy(drex_image_t* img) {
     delete img;
 }
 
-KAI_API const char* kai_image_last_error(kai_image_t* img) {
+DREX_API const char* drex_image_last_error(drex_image_t* img) {
     return img ? img->last_error.c_str() : "null handle";
 }
 

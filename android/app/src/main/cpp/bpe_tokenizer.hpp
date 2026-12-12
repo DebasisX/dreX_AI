@@ -1,7 +1,7 @@
 #pragma once
 
-#include "kai/loader/gguf.hpp"
-#include "kai/loader/json_lite.hpp"
+#include "drex/loader/gguf.hpp"
+#include "drex/loader/json_lite.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +33,7 @@ public:
         return id == eos_id_ || id == im_end_id_;
     }
 
-    bool load_from_gguf(const kai::GgufArchive& arch) {
+    bool load_from_gguf(const drex::GgufArchive& arch) {
         reset();
         if (!arch.has_str_array("tokenizer.ggml.tokens")) return false;
         const auto& tokens = arch.get_str_array("tokenizer.ggml.tokens");
@@ -74,7 +74,7 @@ public:
         if (!f) return false;
         std::ostringstream ss;
         ss << f.rdbuf();
-        auto parsed = kai::json::Parser(ss.str()).parse();
+        auto parsed = drex::json::Parser(ss.str()).parse();
         if (!parsed || !parsed->is_object()) return false;
 
         const auto* model = parsed->get("model");

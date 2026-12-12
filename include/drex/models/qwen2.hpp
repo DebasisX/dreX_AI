@@ -1,0 +1,170 @@
+#pragma once
+
+#include "drex/components/embedding.hpp"
+#include "drex/components/gated_deltanet.hpp"
+#include "drex/components/gqa_attention.hpp"
+#include "drex/components/kv_cache.hpp"
+#include "drex/components/lm_head.hpp"
+#include "drex/components/model_config.hpp"
+#include "drex/components/moe_ffn.hpp"
+#include "drex/components/rms_norm.hpp"
+#include "drex/components/rope.hpp"
+#include "drex/components/swiglu_ffn.hpp"
+#include "drex/components/vision_encoder.hpp"
+#include "drex/loader/gguf.hpp"
+#include "drex/models/model_base.hpp"
+
+#include <array>
+#include <optional>
+#include <random>
+#include <span>
+#include <vector>
+
+namespace drex {
+
+struct QwenLayer {
+    LayerAttnType attn_type = LayerAttnType::FullAttention;
+    std::size_t   kv_layer_idx = 0; // Index into KVCache (only for FullAttention layers -> saves 75% KV RAM on Qwen3.5+!)
+    std::size_t   dn_layer_idx = 0; // Index into DeltaNet states (only for LinearAttention layers)
+
+    RMSNorm input_norm;
+    GqaAttention  full_attn;
+    GatedDeltaNet linear_attn;
+
+    RMSNorm post_attn_norm;
+    bool is_moe = false;
+    SwigluFfn dense_ffn;
+    MoeFfn    moe_ffn;
+};
+
+// ============================================================================
+// Unified All-Qwen Transformer Model (Zero-Copy Safetensors & GGUF!)
+// Supports:
+//   - Qwen2 / Qwen2.5 (0.5B .. 72B, BF16 / F16 / FP8 / INT8 / GGUF Q4_0, Q4_K, Q6_K, Q8_0)
+//   - Qwen2-VL / Qwen2.5-VL (VisionEncoder + PatchMerger + 3D M-RoPE)
+//   - Qwen3 / Qwen3-MoE / Qwen3-VL (0.6B .. 235B, QK-Norm, Sparse MoE)
+//   - Qwen3.5 / Qwen3.5-MoE / Qwen3.6 / Qwen3.8 (0.6B .. 397B, Hybrid 3:1
+//     Gated DeltaNet + Gated Full Attention, zero-centered RMSNorm, MoE + Shared Expert, VL)
+// ============================================================================
+class Qwen2Model final : public IModel {
+public:
+    static Result<std::unique_ptr<Qwen2Model>> create(
+        const ModelConfig& cfg,
+        SafetensorsArchive&& archive,
+        std::size_t max_seq_len,
+        WeightFormat runtime_quant = WeightFormat::Empty,
+        ThreadPool* quant_pool = nullptr,
+        bool pack_b = cfg::kPackB,
+        std::size_t max_batch_size = cfg::kDefaultBatchSize);
+
+    static Result<std::unique_ptr<Qwen2Model>> create_from_gguf(
+        const ModelConfig& cfg,
+        GgufArchive&& archive,
+        std::size_t max_seq_len,
+        bool pack_b = cfg::kPackB,
+        std::size_t max_batch_size = cfg::kDefaultBatchSize,
+        ThreadPool* quant_pool = nullptr);
+
+    const ModelConfig& config() const noexcept override { return cfg_; }
+
+    Result<std::size_t> prefill(
+        std::span<const std::size_t> tokens,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    Result<std::vector<std::size_t>> prefill_batch(
+        std::span<const std::span<const std::size_t>> sequences,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    Result<std::size_t> prefill_multimodal(
+        std::span<const std::size_t> tokens,
+        mdspan2d<const bf16> image_patches,
+        std::array<std::size_t, 3> grid_thw,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    Result<std::size_t> decode_next(
+        std::size_t token_id,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    Result<std::vector<std::size_t>> decode_batch(
+        std::span<const std::size_t> tokens,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    Result<aligned_vector<float>> forward_logits(
+        std::span<const std::size_t> tokens,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    bool supports_speculative() const noexcept override { return dn_states_.empty(); }
+
+    void rewind(std::size_t new_seq_len) noexcept override { kv_cache_.rewind(new_seq_len); }
+
+    Result<std::vector<std::size_t>> forward_verify_batch(
+        std::span<const std::size_t> batch_tokens,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    Result<aligned_vector<bf16>> encode_hidden_states(
+        std::span<const std::size_t> tokens,
+        mdspan2d<const bf16> image_patches,
+        std::array<std::size_t, 3> grid_thw,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
+
+    void reset() noexcept override;
+    bool is_eos(std::size_t token_id) const noexcept override {
+        return cfg_.eos_token_ids.contains(token_id);
+    }
+    std::size_t kv_seq_len() const noexcept override { return kv_cache_.seq_len(); }
+    std::size_t batch_size() const noexcept override { return kv_cache_.batch_size(); }
+
+private:
+    Qwen2Model() = default;
+
+    void run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
+                    std::span<const std::array<std::size_t, 3>> pos3d = {}) noexcept;
+    void run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
+                          ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d = {}) noexcept;
+    void ensure_hidden_scratch(std::size_t seq_len);
+    void ensure_batch_capacity(std::size_t batch_size);
+
+    ModelConfig cfg_;
+    SafetensorsArchive archive_;      // Keeps safetensors mmap pages alive!
+    GgufArchive        gguf_archive_; // Keeps GGUF mmap pages alive!
+    std::vector<aligned_vector<bf16>>  aux_bf16_; // Tiny 1D converted GGUF F32/F16 norms
+    std::vector<aligned_vector<float>> aux_f32_;  // Tiny 1D converted GGUF BF16/F16 biases
+    std::vector<numa::NumaBuffer<std::uint8_t>> quant_arena_; // Optional NUMA-sharded converted/packed weights
+
+    TokenEmbedding  embedding_;
+    VisionEncoder   vision_;
+    std::vector<QwenLayer> layers_;
+    RMSNorm         final_norm_;
+    LmHead          lm_head_;
+    RotaryEmbedding rope_;
+    KVCache         kv_cache_;
+    std::size_t     num_dn_layers_ = 0;
+    std::vector<DeltaNetState> dn_states_; // [batch_idx * num_dn_layers_ + dn_layer_idx]
+
+    // Shared reusable activation scratch buffers
+    aligned_vector<bf16> hidden_;
+    aligned_vector<bf16> norm_buf_;
+    aligned_vector<bf16> delta_buf_;
+    GqaScratch gqa_scratch_;
+    FfnScratch ffn_scratch_;
+    aligned_vector<float> logits_scratch_;
+    std::mt19937_64 rng_{42};
+};
+
+using QwenModel = Qwen2Model;
+
+} // namespace drex

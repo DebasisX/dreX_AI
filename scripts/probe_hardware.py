@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-KAI v3 Hardware Probe & Autotuner Driver
+DREX v3 Hardware Probe & Autotuner Driver
 ========================================
 Probes the host machine for:
   - CPU vendor, model, ISA capabilities (AVX2, FMA, AVX-VNNI, AVX-512F/BF16/VNNI, AMX, NEON)
   - Physical vs logical cores, hybrid P-core / E-core topology, NUMA node mapping
   - L1d, L2, L3 cache sizes and cache line size
   - System RAM
-  - If the native `kai_probe` C++ binary is available, invokes it to empirically
+  - If the native `drex_probe` C++ binary is available, invokes it to empirically
     benchmark GEMM/GEMV microkernels (MR x NR), cache-blocking tiles (MC/NC/KC),
     prefetch distance, memory bandwidth, and P-core vs E-core throughput ratio!
 
-Outputs `kai_hw_profile.json` which `kai_v3` loads at runtime to dynamically
+Outputs `drex_hw_profile.json` which `drex_v3` loads at runtime to dynamically
 configure optimal execution for ANY model on this exact machine.
 """
 
@@ -305,32 +305,32 @@ def derive_analytical_config(info: dict) -> dict:
 
 
 def main():
-    ap = argparse.ArgumentParser(description="KAI v3 Hardware Probe & Autotuner")
-    ap.add_argument("-o", "--output", default="kai_hw_profile.json", help="Output profile JSON path")
-    ap.add_argument("--probe-bin", default="", help="Path to native kai_probe binary for microkernel autotuning")
+    ap = argparse.ArgumentParser(description="DREX v3 Hardware Probe & Autotuner")
+    ap.add_argument("-o", "--output", default="drex_hw_profile.json", help="Output profile JSON path")
+    ap.add_argument("--probe-bin", default="", help="Path to native drex_probe binary for microkernel autotuning")
     args = ap.parse_args()
 
     out_path = Path(args.output).resolve()
 
-    # If native kai_probe binary is available, run it directly for real microkernel + tile + P/E autotuning!
+    # If native drex_probe binary is available, run it directly for real microkernel + tile + P/E autotuning!
     candidates = []
     if args.probe_bin:
         candidates.append(Path(args.probe_bin))
     script_dir = Path(__file__).resolve().parent
     root_dir = script_dir.parent
     candidates += [
-        root_dir / "build" / "kai_probe",
-        root_dir / "build" / "kai_probe.exe",
-        root_dir / "build" / "Release" / "kai_probe.exe",
+        root_dir / "build" / "drex_probe",
+        root_dir / "build" / "drex_probe.exe",
+        root_dir / "build" / "Release" / "drex_probe.exe",
     ]
 
     for cand in candidates:
         if cand.is_file():
-            print(f"[kai_probe] Running native microkernel autotuner: {cand}")
+            print(f"[drex_probe] Running native microkernel autotuner: {cand}")
             subprocess.check_call([str(cand), "--output", str(out_path)])
             return
 
-    print("[kai_probe] Native kai_probe binary not found; running OS topology & analytical cache probe.")
+    print("[drex_probe] Native drex_probe binary not found; running OS topology & analytical cache probe.")
     sys_name = platform.system().lower()
     if sys_name == "linux":
         info = probe_linux()
@@ -341,7 +341,7 @@ def main():
 
     info = derive_analytical_config(info)
     out_path.write_text(json.dumps(info, indent=2) + "\n")
-    print(f"[kai_probe] Saved hardware profile to {out_path}")
+    print(f"[drex_probe] Saved hardware profile to {out_path}")
     print(f"  CPU: {info['cpu_model']} ({info['best_isa']})")
     print(f"  Cores: {info['physical_cores']} phys ({info['p_core_count']}P / {info['e_core_count']}E), NUMA: {info['numa_nodes']}")
     print(f"  Cache: L1d={info['l1d_bytes']//1024}KB, L2={info['l2_bytes']//1024}KB, L3={info['l3_bytes']//1024}KB")

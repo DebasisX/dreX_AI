@@ -1,6 +1,6 @@
 #include "bpe_tokenizer.hpp"
 #include "hw_profiler_bridge.hpp"
-#include "kai/runtime/runtime.hpp"
+#include "drex/runtime/runtime.hpp"
 
 #include <android/log.h>
 #include <jni.h>
@@ -28,7 +28,7 @@ namespace fs = std::filesystem;
 
 struct EngineState {
     std::mutex mu;
-    std::unique_ptr<kai::KaiRuntime> runtime;
+    std::unique_ptr<drex::DrexRuntime> runtime;
     drex::BpeTokenizer tokenizer;
     std::string loaded_model_path;
     bool peak_mode = false;
@@ -113,13 +113,13 @@ std::string from_jstring(JNIEnv* env, jstring js) {
     return s;
 }
 
-std::string build_device_info_json(const kai::HardwareProfile& hw) {
+std::string build_device_info_json(const drex::HardwareProfile& hw) {
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(2);
     ss << "{"
        << "\"cpuVendor\":\"" << json_escape(hw.cpu_vendor) << "\","
        << "\"cpuModel\":\"" << json_escape(hw.cpu_model) << "\","
-       << "\"bestIsa\":\"" << kai::isa_name(hw.best_isa) << "\","
+       << "\"bestIsa\":\"" << drex::isa_name(hw.best_isa) << "\","
        << "\"physicalCores\":" << hw.physical_cores << ","
        << "\"logicalCores\":" << hw.logical_cores << ","
        << "\"pCores\":" << hw.p_core_count << ","
@@ -145,7 +145,7 @@ std::string build_device_info_json(const kai::HardwareProfile& hw) {
        << "\"kUnroll\":" << hw.k_unroll << ","
        << "\"packB\":" << (hw.pack_b ? "true" : "false") << ","
        << "\"noSleep\":" << (hw.no_sleep ? "true" : "false") << ","
-       << "\"machineTier\":\"" << kai::machine_tier_name(hw.machine_tier) << "\""
+       << "\"machineTier\":\"" << drex::machine_tier_name(hw.machine_tier) << "\""
        << "}";
     return ss.str();
 }
@@ -156,7 +156,7 @@ extern "C" {
 
 JNIEXPORT jstring JNICALL
 Java_com_drex_ai_engine_DrexNativeEngine_nativeGetDeviceInfo(JNIEnv* env, jobject /*thiz*/) {
-    kai::HardwareProfile hw = kai::HardwareProfile::probe_live();
+    drex::HardwareProfile hw = drex::HardwareProfile::probe_live();
     hw.compute_roofline_metrics();
     return to_jstring(env, build_device_info_json(hw));
 }
@@ -217,7 +217,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     // Load tokenizer first from GGUF or tokenizer.json
     bool tok_ok = false;
     if (fs::is_regular_file(model_path) && model_path.extension() == ".gguf") {
-        auto garch = kai::GgufArchive::open(model_path, false);
+        auto garch = drex::GgufArchive::open(model_path, false);
         if (!garch) {
             return to_jstring(env, "{\"ok\":false,\"error\":\"" + json_escape(garch.error().message) + "\"}");
         }
@@ -231,7 +231,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
         return to_jstring(env, "{\"ok\":false,\"error\":\"Failed to load tokenizer from model file.\"}");
     }
 
-    kai::RuntimeOptions opts;
+    drex::RuntimeOptions opts;
     opts.max_seq_len   = max_seq;
     opts.prefetch_mmap = true;
     opts.max_batch_size = 1;
@@ -245,7 +245,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     }
 
     LOGI("Loading model: %s (peak=%d, max_seq=%zu)", model_path_str.c_str(), peak_mode ? 1 : 0, max_seq);
-    auto rt = std::make_unique<kai::KaiRuntime>(opts);
+    auto rt = std::make_unique<drex::DrexRuntime>(opts);
     auto st = rt->load_model(model_path);
     if (!st) {
         LOGE("Load failed: %s", st.error().message.c_str());
@@ -265,7 +265,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
        << "\"modelName\":\"" << json_escape(model_path.filename().string()) << "\","
        << "\"arch\":\"" << json_escape(cfg.model_type) << "\","
        << "\"vocabSize\":" << engine().tokenizer.vocab_size() << ","
-       << "\"isa\":\"" << kai::isa_name(hw.best_isa) << "\","
+       << "\"isa\":\"" << drex::isa_name(hw.best_isa) << "\","
        << "\"threads\":" << hw.optimal_gemm_threads << ","
        << "\"gemvThreads\":" << hw.optimal_gemv_threads << ","
        << "\"packB\":" << ((opts.pack_b || hw.pack_b) ? "true" : "false") << ","
@@ -322,7 +322,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
         return to_jstring(env, "{\"ok\":false,\"error\":\"Context limit reached.\"}");
     }
 
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = static_cast<float>(jTemperature);
 
     auto* rt = engine().runtime.get();
@@ -422,7 +422,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
         prompt_tokens.push_back(base_tokens[i % base_tokens.size()]);
     }
 
-    kai::SamplingParams sp;
+    drex::SamplingParams sp;
     sp.temperature = 0.0f; // deterministic greedy for reproducible benchmark
 
     auto* rt = engine().runtime.get();
@@ -499,7 +499,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
        << "\"decodeTokSec\":" << decode_tps << ","
        << "\"totalMs\":" << (ttft_ms + sum_itl) << ","
        << "\"peakMode\":" << (engine().peak_mode ? "true" : "false") << ","
-       << "\"isa\":\"" << kai::isa_name(hw.best_isa) << "\","
+       << "\"isa\":\"" << drex::isa_name(hw.best_isa) << "\","
        << "\"threads\":" << hw.optimal_gemm_threads
        << "}";
     return to_jstring(env, ss.str());

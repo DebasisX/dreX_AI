@@ -1,4 +1,4 @@
-"""Shared-library benchmark suite for all KAI v3 models (single & batched, multi-precision)."""
+"""Shared-library benchmark suite for all DREX v3 models (single & batched, multi-precision)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import List, Optional
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from python.kai_v3 import KaiImagePipeline, KaiRuntime, compiled_config
+from python.drex_v3 import DrexImagePipeline, DrexRuntime, compiled_config
 from scripts.synth_models import generate_model
 
 
@@ -24,7 +24,7 @@ def bench_llm(name: str, model_path: Path, profile: Optional[str], lib_path: Opt
         pb = dt.endswith("+packb")
         base_dt = dt.replace("+packb", "")
         try:
-            rt = KaiRuntime(
+            rt = DrexRuntime(
                 hw_profile_json=profile if profile and Path(profile).exists() else None,
                 max_seq_len=max(128, seq_len + gen_toks + 16),
                 max_batch_size=max(batches),
@@ -55,7 +55,7 @@ def bench_llm(name: str, model_path: Path, profile: Optional[str], lib_path: Opt
 
 def bench_image(name: str, img_dir: Path, profile: Optional[str], lib_path: Optional[str]) -> None:
     for dt, pb in [("bf16", False), ("bf16", True), ("bf16_vnni2", True)]:
-        pipe = KaiImagePipeline(
+        pipe = DrexImagePipeline(
             dit_path=img_dir / "transformer",
             vae_dir=img_dir / "vae",
             hw_profile_json=profile if profile and Path(profile).exists() else None,
@@ -78,17 +78,17 @@ def bench_image(name: str, img_dir: Path, profile: Optional[str], lib_path: Opti
 
 
 def main() -> int:
-    p = argparse.ArgumentParser(description="Benchmark KAI v3 models via shared library")
+    p = argparse.ArgumentParser(description="Benchmark DREX v3 models via shared library")
     p.add_argument("--model", default="all", help="Model alias/path or 'all'")
-    p.add_argument("--lib", default=None, help="Path to kai_v3.dll / libkai_v3.so")
-    p.add_argument("--profile", default="kai_hw_profile.json")
+    p.add_argument("--lib", default=None, help="Path to drex_v3.dll / libdrex_v3.so")
+    p.add_argument("--profile", default="drex_hw_profile.json")
     args = p.parse_args()
 
-    print("=== KAI v3 Shared-Library Benchmark Suite ===")
+    print("=== DREX v3 Shared-Library Benchmark Suite ===")
     print("Compiled Config:", compiled_config(args.lib))
     print("-" * 92)
 
-    tmp = Path(tempfile.mkdtemp(prefix="kai_v3_bench_"))
+    tmp = Path(tempfile.mkdtemp(prefix="drex_v3_bench_"))
     try:
         m = args.model.lower()
         real_qwen = ROOT / "Qwen2.5-0.5B-Instruct"

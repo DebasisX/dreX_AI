@@ -47,7 +47,7 @@ fun PeakModeScreen(
             Text("Peak Performance Mode", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                "KAI v3 Hardware Profiler analyzes your SoC caches, P/E core throughput, DRAM bandwidth & Pack-B kernels to squeeze peak inference speed.",
+                "DREX v3 Hardware Profiler analyzes your SoC caches, P/E core throughput, DRAM bandwidth & Pack-B kernels to squeeze peak inference speed.",
                 style = MaterialTheme.typography.bodyMedium
             )
         }
@@ -174,7 +174,7 @@ fun PeakModeScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("kai_hw_profile.json", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        Text("drex_hw_profile.json", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                         BadgePill(if (prof.exists) "TUNED" else "NOT PROFILED", if (prof.exists) DrexColors.EmeraldGood else DrexColors.AmberWarn)
                     }
 

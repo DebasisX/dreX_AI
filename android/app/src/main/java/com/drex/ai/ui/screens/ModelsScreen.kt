@@ -351,7 +351,7 @@ private fun RepoExpandableCard(
                                             )
                                         }
                                         Text(
-                                            "${formatBytes(file.sizeBytes)} • ${if (file.supportedByEngine) "KAI v3 Supported" else "Experimental quant"}",
+                                            "${formatBytes(file.sizeBytes)} • ${if (file.supportedByEngine) "DREX v3 Supported" else "Experimental quant"}",
                                             fontSize = 11.sp,
                                             color = DrexColors.TextMuted
                                         )

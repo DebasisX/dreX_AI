@@ -60,7 +60,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
 
     private val repo = ChatRepository(app.filesDir)
     private val hfClient = HuggingFaceClient(File(app.filesDir, "models"))
-    private val profileFile = File(app.filesDir, "kai_hw_profile.json")
+    private val profileFile = File(app.filesDir, "drex_hw_profile.json")
 
     private val _ui = MutableStateFlow(DrexUiState())
     val ui: StateFlow<DrexUiState> = _ui.asStateFlow()
@@ -435,7 +435,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 isProfiling = true,
                 profilerPercent = 0,
-                profilerStage = "Starting KAI v3 device profiler..."
+                profilerStage = "Starting DREX v3 device profiler..."
             )
         }
         viewModelScope.launch(Dispatchers.IO) {

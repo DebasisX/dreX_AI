@@ -1,4 +1,4 @@
-"""Pure-Python safetensors generator for all 5 KAI v3 model families (dense FP32/BF16, MoE, Hybrid DeltaNet, VL, Qwen-Image-2.1)."""
+"""Pure-Python safetensors generator for all 5 DREX v3 model families (dense FP32/BF16, MoE, Hybrid DeltaNet, VL, Qwen-Image-2.1)."""
 
 from __future__ import annotations
 

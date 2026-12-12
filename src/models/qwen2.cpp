@@ -1,11 +1,11 @@
-#include "kai/models/qwen2.hpp"
-#include "kai/core/kernels.hpp"
-#include "kai/core/quant_weights.hpp"
+#include "drex/models/qwen2.hpp"
+#include "drex/core/kernels.hpp"
+#include "drex/core/quant_weights.hpp"
 
 #include <algorithm>
 #include <string>
 
-namespace kai {
+namespace drex {
 
 namespace {
 
@@ -1054,4 +1054,4 @@ void register_qwen2_model() {
     }
 }
 
-} // namespace kai
+} // namespace drex

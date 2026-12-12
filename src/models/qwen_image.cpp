@@ -1,6 +1,6 @@
-#include "kai/models/qwen_image.hpp"
-#include "kai/core/kernels.hpp"
-#include "kai/loader/json_lite.hpp"
+#include "drex/models/qwen_image.hpp"
+#include "drex/core/kernels.hpp"
+#include "drex/loader/json_lite.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,7 +9,7 @@
 #include <fstream>
 #include <sstream>
 
-namespace kai {
+namespace drex {
 
 Result<QwenImageDiTConfig> QwenImageDiTConfig::from_json_file(const std::filesystem::path& path) {
     std::ifstream f(path);
@@ -1139,4 +1139,4 @@ Result<std::vector<ImageBuffer>> QwenImagePipeline::generate_batch(
     return out_imgs;
 }
 
-} // namespace kai
+} // namespace drex

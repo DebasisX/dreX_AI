@@ -2,7 +2,7 @@
 """
 Fast Zero-Dependency (NumPy) Safetensors -> GGUF v3 Quantizer (Q4_0 / Q8_0)
 Converts any HuggingFace Qwen2 / Qwen2.5 / Qwen3 safetensors directory into a
-single-file zero-copy .gguf checkpoint for KAI v3 (standalone or draft model!).
+single-file zero-copy .gguf checkpoint for DREX v3 (standalone or draft model!).
 """
 import argparse
 import glob

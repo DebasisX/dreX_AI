@@ -1,4 +1,4 @@
-#include "kai/core/parallel.hpp"
+#include "drex/core/parallel.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -15,14 +15,14 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#define KAI_CPU_PAUSE() _mm_pause()
+#define DREX_CPU_PAUSE() _mm_pause()
 #elif defined(__aarch64__)
-#define KAI_CPU_PAUSE() asm volatile("yield" ::: "memory")
+#define DREX_CPU_PAUSE() asm volatile("yield" ::: "memory")
 #else
-#define KAI_CPU_PAUSE() std::this_thread::yield()
+#define DREX_CPU_PAUSE() std::this_thread::yield()
 #endif
 
-namespace kai {
+namespace drex {
 
 void ThreadPool::pin_current_thread(std::uint32_t os_cpu_id, std::uint16_t processor_group) noexcept {
 #if defined(_WIN32)
@@ -140,7 +140,7 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
     // Wait for workers 1 .. active_threads-1 to finish
     const std::size_t need = active_threads - 1;
     while (completed_.load(std::memory_order_acquire) < need) {
-        KAI_CPU_PAUSE();
+        DREX_CPU_PAUSE();
     }
     current_fn_  = nullptr;
     current_ctx_ = nullptr;
@@ -161,17 +161,17 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
                     woke = true;
                     break;
                 }
-                KAI_CPU_PAUSE();
+                DREX_CPU_PAUSE();
             }
             if (stop_.load(std::memory_order_acquire)) return;
         } else {
-            // Hybrid spin-then-park fallback when KAI_NO_SLEEP=0
+            // Hybrid spin-then-park fallback when DREX_NO_SLEEP=0
             for (int s = 0; s < kSpinIterations; ++s) {
                 if (generation_.load(std::memory_order_acquire) != seen_gen) {
                     woke = true;
                     break;
                 }
-                KAI_CPU_PAUSE();
+                DREX_CPU_PAUSE();
             }
 
             if (!woke) {
@@ -196,4 +196,4 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
     }
 }
 
-} // namespace kai
+} // namespace drex
