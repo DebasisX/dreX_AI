@@ -21,6 +21,7 @@ enum class GgmlType : std::uint32_t {
     F16     = 1,
     Q4_0    = 2,
     Q4_1    = 3,
+    Q5_0    = 6,
     Q8_0    = 8,
     Q4_K    = 12,
     Q5_K    = 13,
@@ -36,6 +37,7 @@ inline std::size_t ggml_block_elements(GgmlType t) noexcept {
         case GgmlType::BF16: return 1;
         case GgmlType::Q4_0:
         case GgmlType::Q4_1:
+        case GgmlType::Q5_0:
         case GgmlType::Q8_0: return 32;
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
@@ -51,6 +53,7 @@ inline std::size_t ggml_block_bytes(GgmlType t) noexcept {
         case GgmlType::BF16: return 2;
         case GgmlType::Q4_0: return 18;  // fp16 scale (2B) + 16B nibbles (32 weights)
         case GgmlType::Q4_1: return 20;  // fp16 d (2B) + fp16 m (2B) + 16B nibbles
+        case GgmlType::Q5_0: return 22;  // fp16 d (2B) + 4B qh + 16B qs (32 weights)
         case GgmlType::Q8_0: return 34;  // fp16 scale (2B) + 32 int8 weights
         case GgmlType::Q4_K: return 144; // fp16 d (2B) + fp16 dmin (2B) + 12B scales + 128B qs
         case GgmlType::Q5_K: return 176;

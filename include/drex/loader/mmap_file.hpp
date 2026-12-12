@@ -12,6 +12,9 @@
 #include <string>
 
 #if defined(_WIN32)
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -101,10 +104,14 @@ public:
             f.close();
             return fail(ErrorCode::IoError, "MapViewOfFile failed: " + path.string());
         }
+#if defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602)
         if (prefetch) {
             WIN32_MEMORY_RANGE_ENTRY range{const_cast<std::uint8_t*>(f.data_), f.size_};
             PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
         }
+#else
+        (void)prefetch;
+#endif
 #else
         f.fd_ = ::open(path.c_str(), O_RDONLY);
         if (f.fd_ < 0) {

@@ -3,7 +3,8 @@ setlocal enabledelayedexpansion
 
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
-if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build-intel"
+if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build"
+set "DREX_LIB_DIR=%ROOT_DIR%\lib"
 if "%DREX_ISA%"=="" set "DREX_ISA=auto"
 
 set "ACTION=%~1"
@@ -55,11 +56,11 @@ if not exist "%GEN_HDR%" (
 if /I "%ACTION%"=="shared" (
     "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_v3_shared
     if errorlevel 1 exit /b !errorlevel!
-    echo [DREX v3 Build] Shared library ready: "%DREX_BUILD_DIR%\drex_v3.dll"
+    echo [DREX v3 Build] Shared library ready: "%DREX_LIB_DIR%\drex_v3.dll"
     exit /b 0
 )
 
 "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --clean-first
 if errorlevel 1 exit /b !errorlevel!
-echo [DREX v3 Build] Complete. Binaries and drex_v3.dll are in "%DREX_BUILD_DIR%"
+echo [DREX v3 Build] Complete. Binaries in "%DREX_BUILD_DIR%" and shared DLL at "%DREX_LIB_DIR%\drex_v3.dll"
 exit /b 0

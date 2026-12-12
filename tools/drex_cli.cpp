@@ -338,6 +338,10 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
     std::cout << "  Decode Speed   : " << decode_tps  << " tok/s\n";
     std::cout << "  ITL Avg / p50  : " << avg_itl << " ms / " << p50_itl << " ms\n";
     std::cout << "  ITL p95        : " << p95_itl << " ms   (min " << min_itl << " ms | max " << max_itl << " ms)\n";
+    if (const auto* hp = rt.hetero_planner(); hp && hp->total_ops() > 0) {
+        std::cout << "  GPU Offload    : " << hp->gpu_row_pct() << "% rows ("
+                  << hp->gpu_ops() << "/" << hp->total_ops() << " linear ops)\n";
+    }
     std::cout << "=======================================================================\n\n";
     rt.reset();
 }

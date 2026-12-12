@@ -67,6 +67,8 @@
 | `[CXX1100] android.ndkVersion is X but ndkPath refers to Y` | Set `ndkVersion` to the NDK's real revision |
 | `no member named 'pack_b' in RuntimePlanner` | API drift; query `opts.pack_b`/`hw.pack_b` instead |
 | NDK build uses wrong CMake/Ninja | Ensure Ninja on PATH (`winget install Ninja-build.Ninja`) |
+| `dxcore.h: No such file or directory` / `PrefetchVirtualMemory was not declared` on MinGW-w64 | MinGW-w64 lacks DirectML Windows SDK headers and needs `_WIN32_WINNT=0x0A00`. Run `.\machine_setup.bat` (auto-guarded in `CMakeLists.txt` & `directml_backend.cpp`; pass `--msvc` to install VS Build Tools + WinSDK for DirectML NPU/GPU) |
+| `SIGILL` / `0xC000001D` on Windows/Linux (`drex_probe` or tests crash immediately) | A tracked `drex_hw_profile.json` from another CPU (e.g., AVX-512) caused Auto-ISA to emit unsupported instructions. Run `.\machine_setup.bat` / `./machine_setup.sh` or `.\chat_win.bat --tune`; `CMakeLists.txt` now ignores `drex_hw_profile.json` until `generated/drex_compiled_config.hpp` exists locally |
 | `SIGILL` on phone | Built for an ISA the CPU lacks (e.g. `sve2` on Snapdragon 8 Elite). Rebuild `neon_i8mm`/`neon_dotprod` |
 | JVM abort on emoji | Used `NewStringUTF` with 4-byte UTF-8; use UTF-16 conversion |
 

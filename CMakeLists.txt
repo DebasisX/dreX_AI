@@ -24,7 +24,14 @@ set(DREX_ISA "auto" CACHE STRING "Target ISA override (auto, amx, avx512_bf16, a
 set(DREX_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${DREX_GENERATED_DIR}")
 
+set(DREX_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib" CACHE PATH "Single canonical output directory for drex_v3 shared library")
+file(MAKE_DIRECTORY "${DREX_LIB_DIR}")
+
 # Keep static lib, shared DLL/SO, and executables in a predictable output folder
+if(WIN32)
+    add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX)
+endif()
+
 if(MSVC)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
@@ -43,13 +50,17 @@ string(TOLOWER "${DREX_ISA}" _DREX_ISA_LC)
 # ARMv9 servers (sve2), laptops (avx2/avx2_vnni), and Xeons (avx512_bf16/amx) automatically
 # compile for the exact fastest ISA detected by `drex_probe` with ZERO manual flags.
 set(DREX_HW_PROFILE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/drex_hw_profile.json" CACHE FILEPATH "Optional hardware profile JSON for auto ISA selection")
-if(_DREX_ISA_LC STREQUAL "auto" AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${DREX_HW_PROFILE_FILE}")
+if(_DREX_ISA_LC STREQUAL "auto" AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${DREX_HW_PROFILE_FILE}" AND EXISTS "${DREX_GENERATED_DIR}/drex_compiled_config.hpp")
     file(READ "${DREX_HW_PROFILE_FILE}" _DREX_PROF_JSON)
     string(JSON _DREX_PROBED_ISA ERROR_VARIABLE _DREX_JSON_ERR GET "${_DREX_PROF_JSON}" "best_isa")
     if(NOT _DREX_JSON_ERR AND _DREX_PROBED_ISA AND NOT _DREX_PROBED_ISA STREQUAL "scalar")
         string(TOLOWER "${_DREX_PROBED_ISA}" _DREX_ISA_LC)
         message(STATUS "[DREX Auto-ISA] Selected '${_DREX_ISA_LC}' automatically from ${DREX_HW_PROFILE_FILE}")
     endif()
+endif()
+
+if(WIN32)
+    add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX)
 endif()
 
 if(MSVC)
@@ -73,7 +84,7 @@ if(MSVC)
             list(APPEND DREX_COMPILE_FLAGS /arch:AVX2)
         endif()
     endif()
-    add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
 else()
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
         list(APPEND DREX_COMPILE_FLAGS -O0 -g -Wall -Wextra)
@@ -187,12 +198,26 @@ target_link_libraries(drex_v3 PUBLIC ${DREX_LINK_LIBS})
 # ---------------------------------------------------------------------------
 if(DREX_BUILD_SHARED)
     add_library(drex_v3_shared SHARED ${DREX_CORE_SOURCES})
+    if(WIN32)
+        set(_DREX_SHARED_PREFIX "")
+    else()
+        set(_DREX_SHARED_PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}")
+    endif()
     set_target_properties(drex_v3_shared PROPERTIES
         OUTPUT_NAME "drex_v3"
-        PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}"
+        PREFIX "${_DREX_SHARED_PREFIX}"
         POSITION_INDEPENDENT_CODE ON
         CXX_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
+        RUNTIME_OUTPUT_DIRECTORY "${DREX_LIB_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${DREX_LIB_DIR}"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${DREX_LIB_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY "${DREX_LIB_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${DREX_LIB_DIR}"
+        LIBRARY_OUTPUT_DIRECTORY_DEBUG "${DREX_LIB_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${DREX_LIB_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${DREX_LIB_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${DREX_LIB_DIR}"
     )
     target_compile_definitions(drex_v3_shared PRIVATE DREX_BUILDING_DLL)
     target_include_directories(drex_v3_shared PUBLIC
@@ -202,6 +227,9 @@ if(DREX_BUILD_SHARED)
     )
     target_compile_options(drex_v3_shared PRIVATE ${DREX_COMPILE_FLAGS})
     target_link_libraries(drex_v3_shared PUBLIC ${DREX_LINK_LIBS})
+    if(MINGW)
+        target_link_options(drex_v3_shared PRIVATE -static-libgcc -static-libstdc++)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------

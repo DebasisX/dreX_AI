@@ -77,12 +77,24 @@ public:
         gpu_prof_ = AcceleratorProfile{};
         npu_prof_ = AcceleratorProfile{};
 
+        auto gpu_tier = [](const AcceleratorProfile& ap) noexcept -> int {
+            if (ap.caps.backend == BackendKind::CUDA) return 2;
+            if (!ap.caps.is_uma) return 1; // discrete GPU (Vulkan/OpenCL/DirectML)
+            return 0;                       // integrated GPU (UMA)
+        };
+        int best_gpu_tier = -1;
+        double best_gpu_score = -1.0;
+
         for (const auto& ap : hw_.accelerators) {
             if (!ap.caps.available) continue;
             if (ap.caps.device_class == DeviceClass::GPU) {
-                if (!has_gpu_ || ap.peak_fp16_gflops > gpu_prof_.peak_fp16_gflops) {
-                    gpu_prof_ = ap;
-                    has_gpu_  = true;
+                int tier = gpu_tier(ap);
+                double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 5.0;
+                if (!has_gpu_ || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
+                    gpu_prof_       = ap;
+                    has_gpu_        = true;
+                    best_gpu_tier   = tier;
+                    best_gpu_score  = score;
                 }
             } else if (ap.caps.device_class == DeviceClass::NPU) {
                 if (!has_npu_ || ap.peak_int8_gops > npu_prof_.peak_int8_gops) {
@@ -133,6 +145,39 @@ public:
 
     float thermal_headroom() const noexcept {
         return thermal_headroom_.load(std::memory_order_relaxed);
+    }
+
+    void reset_telemetry() noexcept {
+        total_ops_.store(0, std::memory_order_relaxed);
+        gpu_ops_.store(0, std::memory_order_relaxed);
+        npu_ops_.store(0, std::memory_order_relaxed);
+        total_rows_.store(0, std::memory_order_relaxed);
+        gpu_rows_.store(0, std::memory_order_relaxed);
+        npu_rows_.store(0, std::memory_order_relaxed);
+    }
+
+    void record_dispatch(const HeterogeneousOpPlan& p) const noexcept {
+        const std::uint64_t rows = static_cast<std::uint64_t>(p.cpu_rows + p.gpu_rows + p.npu_rows);
+        total_ops_.fetch_add(1, std::memory_order_relaxed);
+        total_rows_.fetch_add(rows, std::memory_order_relaxed);
+        if (p.uses_gpu()) {
+            gpu_ops_.fetch_add(1, std::memory_order_relaxed);
+            gpu_rows_.fetch_add(static_cast<std::uint64_t>(p.gpu_rows), std::memory_order_relaxed);
+        }
+        if (p.uses_npu()) {
+            npu_ops_.fetch_add(1, std::memory_order_relaxed);
+            npu_rows_.fetch_add(static_cast<std::uint64_t>(p.npu_rows), std::memory_order_relaxed);
+        }
+    }
+
+    std::uint64_t total_ops()  const noexcept { return total_ops_.load(std::memory_order_relaxed); }
+    std::uint64_t gpu_ops()    const noexcept { return gpu_ops_.load(std::memory_order_relaxed); }
+    std::uint64_t npu_ops()    const noexcept { return npu_ops_.load(std::memory_order_relaxed); }
+    std::uint64_t total_rows() const noexcept { return total_rows_.load(std::memory_order_relaxed); }
+    std::uint64_t gpu_rows()   const noexcept { return gpu_rows_.load(std::memory_order_relaxed); }
+    double gpu_row_pct() const noexcept {
+        std::uint64_t tr = total_rows_.load(std::memory_order_relaxed);
+        return tr > 0 ? (100.0 * static_cast<double>(gpu_rows_.load(std::memory_order_relaxed)) / static_cast<double>(tr)) : 0.0;
     }
 
     // Main O(1) Heterogeneous Roofline Solver for Linear [M, K] x [N, K]^T -> [M, N]
@@ -293,6 +338,7 @@ private:
         switch (fmt) {
             case WeightFormat::GGUF_Q4_0:
             case WeightFormat::GGUF_Q4_K:   return 0.5625;
+            case WeightFormat::GGUF_Q5_0:
             case WeightFormat::GGUF_Q5_K:   return 0.6875;
             case WeightFormat::GGUF_Q6_K:   return 0.8203;
             case WeightFormat::GGUF_Q8_0:
@@ -308,8 +354,8 @@ private:
     static bool is_int_quant(WeightFormat fmt) noexcept {
         return fmt == WeightFormat::GGUF_Q8_0 || fmt == WeightFormat::Q8_VNNI4 ||
                fmt == WeightFormat::INT8_SCALED || fmt == WeightFormat::GGUF_Q4_0 ||
-               fmt == WeightFormat::GGUF_Q4_K || fmt == WeightFormat::GGUF_Q5_K ||
-               fmt == WeightFormat::GGUF_Q6_K;
+               fmt == WeightFormat::GGUF_Q5_0 || fmt == WeightFormat::GGUF_Q4_K ||
+               fmt == WeightFormat::GGUF_Q5_K || fmt == WeightFormat::GGUF_Q6_K;
     }
 
     static bool is_q4_quant(WeightFormat fmt) noexcept {
@@ -435,6 +481,12 @@ private:
     AcceleratorProfile npu_prof_;
     std::array<std::atomic<double>, 3> runtime_scale_{};
     std::atomic<float> thermal_headroom_{0.0f};
+    mutable std::atomic<std::uint64_t> total_ops_{0};
+    mutable std::atomic<std::uint64_t> gpu_ops_{0};
+    mutable std::atomic<std::uint64_t> npu_ops_{0};
+    mutable std::atomic<std::uint64_t> total_rows_{0};
+    mutable std::atomic<std::uint64_t> gpu_rows_{0};
+    mutable std::atomic<std::uint64_t> npu_rows_{0};
 };
 
 } // namespace drex::hal

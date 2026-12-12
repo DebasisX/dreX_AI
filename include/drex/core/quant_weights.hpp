@@ -83,6 +83,7 @@ enum class WeightFormat : std::uint8_t {
     GGUF_Q8_0,   // Zero-copy GGUF Q8_0 (34B / 32 elems)
     Q8_VNNI4,    // VNNI-4 packed [ceil(N/NR), K/32, (NR*4 + NR*32)B] Q8 (vpdpbusd broadcast-A)
     GGUF_Q4_0,   // Zero-copy GGUF Q4_0 (18B / 32 elems)
+    GGUF_Q5_0,   // Zero-copy GGUF Q5_0 (22B / 32 elems)
     GGUF_Q4_K,   // Zero-copy GGUF Q4_K (144B / 256 elems)
     GGUF_Q5_K,   // Zero-copy GGUF Q5_K (176B / 256 elems)
     GGUF_Q6_K,   // Zero-copy GGUF Q6_K (210B / 256 elems)
@@ -160,6 +161,7 @@ struct QuantLinearWeight {
             case WeightFormat::GGUF_Q8_0:   return (cols / 32) * 34;
             case WeightFormat::Q8_VNNI4:    return (cols / 32) * 36;
             case WeightFormat::GGUF_Q4_0:   return (cols / 32) * 18;
+            case WeightFormat::GGUF_Q5_0:   return (cols / 32) * 22;
             case WeightFormat::GGUF_Q4_K:   return (cols / 256) * 144;
             case WeightFormat::GGUF_Q5_K:   return (cols / 256) * 176;
             case WeightFormat::GGUF_Q6_K:   return (cols / 256) * 210;
@@ -215,6 +217,7 @@ struct QuantLinearWeight {
             case GgmlType::F32:  q.format = WeightFormat::F32;  break;
             case GgmlType::Q8_0: q.format = WeightFormat::GGUF_Q8_0; break;
             case GgmlType::Q4_0: q.format = WeightFormat::GGUF_Q4_0; break;
+            case GgmlType::Q5_0: q.format = WeightFormat::GGUF_Q5_0; break;
             case GgmlType::Q4_K: q.format = WeightFormat::GGUF_Q4_K; break;
             case GgmlType::Q5_K: q.format = WeightFormat::GGUF_Q5_K; break;
             case GgmlType::Q6_K: q.format = WeightFormat::GGUF_Q6_K; break;
@@ -1209,6 +1212,28 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
             }
             return;
         }
+        case WeightFormat::GGUF_Q5_0: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 22;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 22) {
+                std::uint16_t d_h = 0;
+                std::uint32_t qh = 0;
+                std::memcpy(&d_h, bp, 2);
+                std::memcpy(&qh, bp + 2, 4);
+                const float d = fp16_to_f32(d_h);
+                const std::uint8_t* qs = bp + 6;
+                bf16* ob = out + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10u);
+                    const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10u);
+                    const int q0  = (static_cast<int>(qs[j] & 0x0Fu) | xh0) - 16;
+                    const int q1  = (static_cast<int>(qs[j] >> 4)    | xh1) - 16;
+                    ob[j]      = bf16::from_float(d * static_cast<float>(q0));
+                    ob[j + 16] = bf16::from_float(d * static_cast<float>(q1));
+                }
+            }
+            return;
+        }
         case WeightFormat::GGUF_Q5_K: {
             const std::size_t n_blocks = K / 256;
             const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 176;
@@ -1629,6 +1654,86 @@ inline float dot_f32_quant_row(const float* __restrict a,
                         total += ab[j + 32 + l] * (d2 * static_cast<float>(qs[l] >> 4)    - min2);
                     }
                 }
+            }
+            return total;
+#endif
+        }
+
+        case WeightFormat::GGUF_Q5_0: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 22;
+#if defined(__AVX512F__)
+            __m512 total_v = _mm512_setzero_ps();
+            const __m128i m0f      = _mm_set1_epi8(0x0F);
+            const __m128i sixteen  = _mm_set1_epi8(16);
+            const __m128i bit_mask = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+            const __m128i shuf_lo  = _mm_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1);
+            const __m128i shuf_hi  = _mm_setr_epi8(2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 22) {
+                std::uint16_t d_h = 0;
+                std::uint32_t qh = 0;
+                std::memcpy(&d_h, bp, 2);
+                std::memcpy(&qh, bp + 2, 4);
+                __m512 vd   = _mm512_set1_ps(fp16_to_f32(d_h));
+                __m128i vqh = _mm_cvtsi32_si128(static_cast<int>(qh));
+                __m128i h0  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(vqh, shuf_lo), bit_mask), bit_mask), sixteen);
+                __m128i h1  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(vqh, shuf_hi), bit_mask), bit_mask), sixteen);
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 6));
+                __m128i lo  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(raw, m0f), h0), sixteen);
+                __m128i hi  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), h1), sixteen);
+                const float* ab = a + b * 32;
+                __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo));
+                __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi));
+                __m512 bsum = _mm512_fmadd_ps(_mm512_loadu_ps(ab), w0, _mm512_mul_ps(_mm512_loadu_ps(ab + 16), w1));
+                total_v = _mm512_fmadd_ps(vd, bsum, total_v);
+            }
+            return simd::hsum_avx512(total_v);
+#elif defined(__AVX2__)
+            __m256 total_v = _mm256_setzero_ps();
+            const __m128i m0f      = _mm_set1_epi8(0x0F);
+            const __m128i sixteen  = _mm_set1_epi8(16);
+            const __m128i bit_mask = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
+            const __m128i shuf_lo  = _mm_setr_epi8(0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1);
+            const __m128i shuf_hi  = _mm_setr_epi8(2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 22) {
+                std::uint16_t d_h = 0;
+                std::uint32_t qh = 0;
+                std::memcpy(&d_h, bp, 2);
+                std::memcpy(&qh, bp + 2, 4);
+                __m256 vd   = _mm256_set1_ps(fp16_to_f32(d_h));
+                __m128i vqh = _mm_cvtsi32_si128(static_cast<int>(qh));
+                __m128i h0  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(vqh, shuf_lo), bit_mask), bit_mask), sixteen);
+                __m128i h1  = _mm_and_si128(_mm_cmpeq_epi8(_mm_and_si128(_mm_shuffle_epi8(vqh, shuf_hi), bit_mask), bit_mask), sixteen);
+                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 6));
+                __m128i lo  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(raw, m0f), h0), sixteen);
+                __m128i hi  = _mm_sub_epi8(_mm_or_si128(_mm_and_si128(_mm_srli_epi16(raw, 4), m0f), h1), sixteen);
+                const float* ab = a + b * 32;
+                __m256 bsum = _mm256_mul_ps(_mm256_loadu_ps(ab),      _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)));
+                bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 8),  _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), bsum);
+                bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 16), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), bsum);
+                bsum = _mm256_fmadd_ps(_mm256_loadu_ps(ab + 24), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), bsum);
+                total_v = _mm256_fmadd_ps(vd, bsum, total_v);
+            }
+            return simd::hsum_avx2(total_v);
+#else
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 22) {
+                std::uint16_t d_h = 0;
+                std::uint32_t qh = 0;
+                std::memcpy(&d_h, bp, 2);
+                std::memcpy(&qh, bp + 2, 4);
+                const float d = fp16_to_f32(d_h);
+                const std::uint8_t* qs = bp + 6;
+                const float* ab = a + b * 32;
+                float blk_sum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10u);
+                    const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10u);
+                    const int q0  = (static_cast<int>(qs[j] & 0x0Fu) | xh0) - 16;
+                    const int q1  = (static_cast<int>(qs[j] >> 4)    | xh1) - 16;
+                    blk_sum += ab[j] * static_cast<float>(q0) + ab[j + 16] * static_cast<float>(q1);
+                }
+                total += d * blk_sum;
             }
             return total;
 #endif

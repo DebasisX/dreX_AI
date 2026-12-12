@@ -102,6 +102,25 @@ __device__ __forceinline__ float fp16_to_f32(unsigned short h) {
     return __uint_as_float(sign | ((unsigned int)(exp + 112) << 23) | ((unsigned int)mant << 13));
 }
 
+__device__ __forceinline__ float warp_reduce_sum(float v) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ void unpack_q4k_sm(
+    const unsigned char* sc, int idx, unsigned char& s_out, unsigned char& m_out)
+{
+    if (idx < 4) {
+        s_out = sc[idx] & 63u;
+        m_out = sc[idx + 4] & 63u;
+    } else {
+        s_out = (unsigned char)((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+        m_out = (unsigned char)((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4));
+    }
+}
+
 __global__ void drex_nop(unsigned char* dummy) {
     if (blockIdx.x == 0 && threadIdx.x == 0 && dummy) dummy[0] = 1;
 }
@@ -111,24 +130,66 @@ __global__ void drex_bw_stream(const float4* __restrict__ src, float4* __restric
     if (i < n4) dst[i] = src[i];
 }
 
+// Warp-per-row BF16 GEMV/GEMM (4 warps/block = 128 threads, grid=((N_slice+3)/4, M))
 __global__ void drex_gemm_bf16(
     const unsigned short* __restrict__ X,
     const unsigned short* __restrict__ W,
     const float* __restrict__ bias,
     unsigned short* __restrict__ Y,
-    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int N_total, unsigned int row_begin, int has_bias)
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
 {
-    unsigned int n = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int m = blockIdx.y * blockDim.y + threadIdx.y;
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int n    = blockIdx.x * 4u + warp;
+    unsigned int m    = blockIdx.y;
     if (n >= N_slice || m >= M) return;
 
     const unsigned short* x_row = X + (unsigned long long)m * K;
     const unsigned short* w_row = W + (unsigned long long)n * K;
-    float acc = has_bias ? bias[row_begin + n] : 0.0f;
-    for (unsigned int k = 0; k < K; ++k) {
+    float acc = 0.0f;
+    for (unsigned int k = lane; k < K; k += 32u) {
         acc = fmaf(bf16_to_f32(x_row[k]), bf16_to_f32(w_row[k]), acc);
     }
-    Y[(unsigned long long)m * N_total + (row_begin + n)] = f32_to_bf16(acc);
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (has_bias) acc += bias[row_begin + n];
+        Y[(unsigned long long)m * N_slice + n] = f32_to_bf16(acc);
+    }
+}
+
+// 16x16 shared-memory tiled BF16 GEMM (used when M >= 8)
+__global__ void drex_gemm_bf16_tiled(
+    const unsigned short* __restrict__ X,
+    const unsigned short* __restrict__ W,
+    const float* __restrict__ bias,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
+{
+    __shared__ float Xs[16][17];
+    __shared__ float Ws[16][17];
+
+    unsigned int tx = threadIdx.x; // 0..15 (along N)
+    unsigned int ty = threadIdx.y; // 0..15 (along M)
+    unsigned int n  = blockIdx.x * 16u + tx;
+    unsigned int m  = blockIdx.y * 16u + ty;
+
+    float acc = 0.0f;
+    for (unsigned int k0 = 0u; k0 < K; k0 += 16u) {
+        unsigned int xk = k0 + tx;
+        unsigned int wk = k0 + ty;
+        Xs[ty][tx] = (m < M && xk < K) ? bf16_to_f32(X[(unsigned long long)m * K + xk]) : 0.0f;
+        Ws[ty][tx] = (n < N_slice && wk < K) ? bf16_to_f32(W[(unsigned long long)n * K + wk]) : 0.0f;
+        __syncthreads();
+        #pragma unroll
+        for (unsigned int kk = 0u; kk < 16u; ++kk) {
+            acc = fmaf(Xs[ty][kk], Ws[kk][tx], acc);
+        }
+        __syncthreads();
+    }
+    if (m < M && n < N_slice) {
+        if (has_bias) acc += bias[row_begin + n];
+        Y[(unsigned long long)m * N_slice + n] = f32_to_bf16(acc);
+    }
 }
 
 __global__ void drex_gemm_q8_0(
@@ -136,31 +197,70 @@ __global__ void drex_gemm_q8_0(
     const unsigned char* __restrict__ W_q8,
     const float* __restrict__ bias,
     unsigned short* __restrict__ Y,
-    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int N_total, unsigned int row_begin, int has_bias)
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
 {
-    unsigned int n = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int m = blockIdx.y * blockDim.y + threadIdx.y;
-    if (n >= N_slice || m >= M) return;
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int n    = blockIdx.x * 4u + warp;
+    unsigned int m0   = blockIdx.y * 4u;
+    if (n >= N_slice || m0 >= M) return;
 
+    const unsigned int m_cnt = (M - m0 < 4u) ? (M - m0) : 4u;
     const unsigned int nb = (K + 31u) / 32u;
-    const unsigned short* x_row = X + (unsigned long long)m * K;
-    const unsigned char*  w_row = W_q8 + (unsigned long long)n * nb * 34ull;
-    float acc = has_bias ? bias[row_begin + n] : 0.0f;
+    const unsigned char* w_row = W_q8 + (unsigned long long)n * nb * 34ull;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (unsigned int b = 0; b < nb; ++b) {
-        const unsigned char* blk = w_row + (unsigned long long)b * 34ull;
-        unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
-        float scale = fp16_to_f32(d_bits);
-        const signed char* qs = (const signed char*)(blk + 2);
-        unsigned int base = b * 32u;
-        float sub = 0.0f;
-        unsigned int lim = (K - base < 32u) ? (K - base) : 32u;
-        for (unsigned int j = 0; j < lim; ++j) {
-            sub = fmaf(bf16_to_f32(x_row[base + j]), (float)qs[j], sub);
+    if (m_cnt == 4u) {
+        const unsigned short* x0 = X + (unsigned long long)m0 * K;
+        const unsigned short* x1 = x0 + K;
+        const unsigned short* x2 = x1 + K;
+        const unsigned short* x3 = x2 + K;
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* blk = w_row + (unsigned long long)b * 34ull;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float scale = fp16_to_f32(d_bits);
+            const signed char* qs = (const signed char*)(blk + 2);
+            unsigned int base = b * 32u;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            unsigned int lim = (K - base < 32u) ? (K - base) : 32u;
+            for (unsigned int j = 0; j < lim; ++j) {
+                float w = (float)qs[j];
+                s0 = fmaf(bf16_to_f32(x0[base + j]), w, s0);
+                s1 = fmaf(bf16_to_f32(x1[base + j]), w, s1);
+                s2 = fmaf(bf16_to_f32(x2[base + j]), w, s2);
+                s3 = fmaf(bf16_to_f32(x3[base + j]), w, s3);
+            }
+            acc[0] = fmaf(scale, s0, acc[0]);
+            acc[1] = fmaf(scale, s1, acc[1]);
+            acc[2] = fmaf(scale, s2, acc[2]);
+            acc[3] = fmaf(scale, s3, acc[3]);
         }
-        acc = fmaf(scale, sub, acc);
+    } else {
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* blk = w_row + (unsigned long long)b * 34ull;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float scale = fp16_to_f32(d_bits);
+            const signed char* qs = (const signed char*)(blk + 2);
+            unsigned int base = b * 32u;
+            float sub[3] = {0.0f, 0.0f, 0.0f};
+            unsigned int lim = (K - base < 32u) ? (K - base) : 32u;
+            for (unsigned int j = 0; j < lim; ++j) {
+                float w = (float)qs[j];
+                for (unsigned int r = 0u; r < m_cnt; ++r) {
+                    sub[r] = fmaf(bf16_to_f32(X[(unsigned long long)(m0 + r) * K + base + j]), w, sub[r]);
+                }
+            }
+            for (unsigned int r = 0u; r < m_cnt; ++r) acc[r] = fmaf(scale, sub[r], acc[r]);
+        }
     }
-    Y[(unsigned long long)m * N_total + (row_begin + n)] = f32_to_bf16(acc);
+
+    for (unsigned int r = 0u; r < m_cnt; ++r) {
+        float sum = warp_reduce_sum(acc[r]);
+        if (lane == 0u) {
+            if (has_bias) sum += bias[row_begin + n];
+            Y[(unsigned long long)(m0 + r) * N_slice + n] = f32_to_bf16(sum);
+        }
+    }
 }
 
 __global__ void drex_gemm_q4_0(
@@ -168,34 +268,407 @@ __global__ void drex_gemm_q4_0(
     const unsigned char* __restrict__ W_q4,
     const float* __restrict__ bias,
     unsigned short* __restrict__ Y,
-    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int N_total, unsigned int row_begin, int has_bias)
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
 {
-    unsigned int n = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int m = blockIdx.y * blockDim.y + threadIdx.y;
-    if (n >= N_slice || m >= M) return;
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int n    = blockIdx.x * 4u + warp;
+    unsigned int m0   = blockIdx.y * 4u;
+    if (n >= N_slice || m0 >= M) return;
 
+    const unsigned int m_cnt = (M - m0 < 4u) ? (M - m0) : 4u;
     const unsigned int nb = (K + 31u) / 32u;
-    const unsigned short* x_row = X + (unsigned long long)m * K;
-    const unsigned char*  w_row = W_q4 + (unsigned long long)n * nb * 18ull;
-    float acc = has_bias ? bias[row_begin + n] : 0.0f;
+    const unsigned char* w_row = W_q4 + (unsigned long long)n * nb * 18ull;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (unsigned int b = 0; b < nb; ++b) {
-        const unsigned char* blk = w_row + (unsigned long long)b * 18ull;
-        unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
-        float scale = fp16_to_f32(d_bits);
-        const unsigned char* qs = blk + 2;
-        unsigned int base = b * 32u;
-        float sub = 0.0f;
-        for (unsigned int j = 0; j < 16u; ++j) {
-            unsigned char byte_v = qs[j];
-            int q0 = (int)(byte_v & 0x0Fu) - 8;
-            int q1 = (int)(byte_v >> 4) - 8;
-            if (base + j < K)       sub = fmaf(bf16_to_f32(x_row[base + j]), (float)q0, sub);
-            if (base + j + 16u < K) sub = fmaf(bf16_to_f32(x_row[base + j + 16u]), (float)q1, sub);
+    if (m_cnt == 4u) {
+        const unsigned short* x0 = X + (unsigned long long)m0 * K;
+        const unsigned short* x1 = x0 + K;
+        const unsigned short* x2 = x1 + K;
+        const unsigned short* x3 = x2 + K;
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* blk = w_row + (unsigned long long)b * 18ull;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float scale = fp16_to_f32(d_bits);
+            const unsigned char* qs = blk + 2;
+            unsigned int base = b * 32u;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (unsigned int j = 0; j < 16u; ++j) {
+                unsigned char byte_v = qs[j];
+                float q0 = (float)((int)(byte_v & 0x0Fu) - 8);
+                float q1 = (float)((int)(byte_v >> 4) - 8);
+                if (base + j < K) {
+                    s0 = fmaf(bf16_to_f32(x0[base + j]), q0, s0);
+                    s1 = fmaf(bf16_to_f32(x1[base + j]), q0, s1);
+                    s2 = fmaf(bf16_to_f32(x2[base + j]), q0, s2);
+                    s3 = fmaf(bf16_to_f32(x3[base + j]), q0, s3);
+                }
+                if (base + j + 16u < K) {
+                    s0 = fmaf(bf16_to_f32(x0[base + j + 16u]), q1, s0);
+                    s1 = fmaf(bf16_to_f32(x1[base + j + 16u]), q1, s1);
+                    s2 = fmaf(bf16_to_f32(x2[base + j + 16u]), q1, s2);
+                    s3 = fmaf(bf16_to_f32(x3[base + j + 16u]), q1, s3);
+                }
+            }
+            acc[0] = fmaf(scale, s0, acc[0]);
+            acc[1] = fmaf(scale, s1, acc[1]);
+            acc[2] = fmaf(scale, s2, acc[2]);
+            acc[3] = fmaf(scale, s3, acc[3]);
         }
-        acc = fmaf(scale, sub, acc);
+    } else {
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* blk = w_row + (unsigned long long)b * 18ull;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float scale = fp16_to_f32(d_bits);
+            const unsigned char* qs = blk + 2;
+            unsigned int base = b * 32u;
+            float sub[3] = {0.0f, 0.0f, 0.0f};
+            for (unsigned int j = 0; j < 16u; ++j) {
+                unsigned char byte_v = qs[j];
+                float q0 = (float)((int)(byte_v & 0x0Fu) - 8);
+                float q1 = (float)((int)(byte_v >> 4) - 8);
+                if (base + j < K) {
+                    for (unsigned int r = 0u; r < m_cnt; ++r) {
+                        sub[r] = fmaf(bf16_to_f32(X[(unsigned long long)(m0 + r) * K + base + j]), q0, sub[r]);
+                    }
+                }
+                if (base + j + 16u < K) {
+                    for (unsigned int r = 0u; r < m_cnt; ++r) {
+                        sub[r] = fmaf(bf16_to_f32(X[(unsigned long long)(m0 + r) * K + base + j + 16u]), q1, sub[r]);
+                    }
+                }
+            }
+            for (unsigned int r = 0u; r < m_cnt; ++r) acc[r] = fmaf(scale, sub[r], acc[r]);
+        }
     }
-    Y[(unsigned long long)m * N_total + (row_begin + n)] = f32_to_bf16(acc);
+
+    for (unsigned int r = 0u; r < m_cnt; ++r) {
+        float sum = warp_reduce_sum(acc[r]);
+        if (lane == 0u) {
+            if (has_bias) sum += bias[row_begin + n];
+            Y[(unsigned long long)(m0 + r) * N_slice + n] = f32_to_bf16(sum);
+        }
+    }
+}
+
+__global__ void drex_gemm_q5_0(
+    const unsigned short* __restrict__ X,
+    const unsigned char* __restrict__ W_q5,
+    const float* __restrict__ bias,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int n    = blockIdx.x * 4u + warp;
+    unsigned int m0   = blockIdx.y * 4u;
+    if (n >= N_slice || m0 >= M) return;
+
+    const unsigned int m_cnt = (M - m0 < 4u) ? (M - m0) : 4u;
+    const unsigned int nb = (K + 31u) / 32u;
+    const unsigned char* w_row = W_q5 + (unsigned long long)n * nb * 22ull;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (m_cnt == 4u) {
+        const unsigned short* x0 = X + (unsigned long long)m0 * K;
+        const unsigned short* x1 = x0 + K;
+        const unsigned short* x2 = x1 + K;
+        const unsigned short* x3 = x2 + K;
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* blk = w_row + (unsigned long long)b * 22ull;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float scale = fp16_to_f32(d_bits);
+            unsigned int qh = (unsigned int)blk[2]
+                            | ((unsigned int)blk[3] << 8)
+                            | ((unsigned int)blk[4] << 16)
+                            | ((unsigned int)blk[5] << 24);
+            const unsigned char* qs = blk + 6;
+            unsigned int base = b * 32u;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+            for (unsigned int j = 0; j < 16u; ++j) {
+                unsigned char bv = qs[j];
+                int xh0 = (int)(((qh >> j) << 4) & 0x10u);
+                int xh1 = (int)((qh >> (j + 12u)) & 0x10u);
+                float q0 = (float)(((int)(bv & 0x0Fu) | xh0) - 16);
+                float q1 = (float)(((int)(bv >> 4)    | xh1) - 16);
+                if (base + j < K) {
+                    s0 = fmaf(bf16_to_f32(x0[base + j]), q0, s0);
+                    s1 = fmaf(bf16_to_f32(x1[base + j]), q0, s1);
+                    s2 = fmaf(bf16_to_f32(x2[base + j]), q0, s2);
+                    s3 = fmaf(bf16_to_f32(x3[base + j]), q0, s3);
+                }
+                if (base + j + 16u < K) {
+                    s0 = fmaf(bf16_to_f32(x0[base + j + 16u]), q1, s0);
+                    s1 = fmaf(bf16_to_f32(x1[base + j + 16u]), q1, s1);
+                    s2 = fmaf(bf16_to_f32(x2[base + j + 16u]), q1, s2);
+                    s3 = fmaf(bf16_to_f32(x3[base + j + 16u]), q1, s3);
+                }
+            }
+            acc[0] = fmaf(scale, s0, acc[0]);
+            acc[1] = fmaf(scale, s1, acc[1]);
+            acc[2] = fmaf(scale, s2, acc[2]);
+            acc[3] = fmaf(scale, s3, acc[3]);
+        }
+    } else {
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* blk = w_row + (unsigned long long)b * 22ull;
+            unsigned short d_bits = (unsigned short)blk[0] | ((unsigned short)blk[1] << 8);
+            float scale = fp16_to_f32(d_bits);
+            unsigned int qh = (unsigned int)blk[2]
+                            | ((unsigned int)blk[3] << 8)
+                            | ((unsigned int)blk[4] << 16)
+                            | ((unsigned int)blk[5] << 24);
+            const unsigned char* qs = blk + 6;
+            unsigned int base = b * 32u;
+            float sub[3] = {0.0f, 0.0f, 0.0f};
+            for (unsigned int j = 0; j < 16u; ++j) {
+                unsigned char bv = qs[j];
+                int xh0 = (int)(((qh >> j) << 4) & 0x10u);
+                int xh1 = (int)((qh >> (j + 12u)) & 0x10u);
+                float q0 = (float)(((int)(bv & 0x0Fu) | xh0) - 16);
+                float q1 = (float)(((int)(bv >> 4)    | xh1) - 16);
+                if (base + j < K) {
+                    for (unsigned int r = 0u; r < m_cnt; ++r) {
+                        sub[r] = fmaf(bf16_to_f32(X[(unsigned long long)(m0 + r) * K + base + j]), q0, sub[r]);
+                    }
+                }
+                if (base + j + 16u < K) {
+                    for (unsigned int r = 0u; r < m_cnt; ++r) {
+                        sub[r] = fmaf(bf16_to_f32(X[(unsigned long long)(m0 + r) * K + base + j + 16u]), q1, sub[r]);
+                    }
+                }
+            }
+            for (unsigned int r = 0u; r < m_cnt; ++r) acc[r] = fmaf(scale, sub[r], acc[r]);
+        }
+    }
+
+    for (unsigned int r = 0u; r < m_cnt; ++r) {
+        float sum = warp_reduce_sum(acc[r]);
+        if (lane == 0u) {
+            if (has_bias) sum += bias[row_begin + n];
+            Y[(unsigned long long)(m0 + r) * N_slice + n] = f32_to_bf16(sum);
+        }
+    }
+}
+
+__global__ void drex_gemm_q4_k(
+    const unsigned short* __restrict__ X,
+    const unsigned char* __restrict__ W_q4k,
+    const float* __restrict__ bias,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int n    = blockIdx.x * 4u + warp;
+    unsigned int m0   = blockIdx.y * 4u;
+    if (n >= N_slice || m0 >= M) return;
+
+    const unsigned int m_cnt = (M - m0 < 4u) ? (M - m0) : 4u;
+    const unsigned int nb = K / 256u;
+    const unsigned char* w_row = W_q4k + (unsigned long long)n * nb * 144ull;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (m_cnt == 4u) {
+        const unsigned short* x0 = X + (unsigned long long)m0 * K;
+        const unsigned short* x1 = x0 + K;
+        const unsigned short* x2 = x1 + K;
+        const unsigned short* x3 = x2 + K;
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* bp = w_row + (unsigned long long)b * 144ull;
+            float d    = fp16_to_f32((unsigned short)bp[0] | ((unsigned short)bp[1] << 8));
+            float dmin = fp16_to_f32((unsigned short)bp[2] | ((unsigned short)bp[3] << 8));
+            const unsigned char* sc = bp + 4;
+            const unsigned char* qs = bp + 16;
+            const unsigned int boff = b * 256u;
+            int is = 0;
+            for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
+                unsigned char sc1, m1, sc2, m2;
+                unpack_q4k_sm(sc, is + 0, sc1, m1);
+                unpack_q4k_sm(sc, is + 1, sc2, m2);
+                float d1 = d * (float)sc1, min1 = dmin * (float)m1;
+                float d2 = d * (float)sc2, min2 = dmin * (float)m2;
+                float sq1_0 = 0.0f, sx1_0 = 0.0f, sq2_0 = 0.0f, sx2_0 = 0.0f;
+                float sq1_1 = 0.0f, sx1_1 = 0.0f, sq2_1 = 0.0f, sx2_1 = 0.0f;
+                float sq1_2 = 0.0f, sx1_2 = 0.0f, sq2_2 = 0.0f, sx2_2 = 0.0f;
+                float sq1_3 = 0.0f, sx1_3 = 0.0f, sq2_3 = 0.0f, sx2_3 = 0.0f;
+                for (int l = 0; l < 32; ++l) {
+                    float w1 = (float)(qs[l] & 0x0Fu);
+                    float w2 = (float)(qs[l] >> 4);
+                    unsigned int idx1 = boff + (unsigned int)(j + l);
+                    unsigned int idx2 = idx1 + 32u;
+                    float vx1_0 = bf16_to_f32(x0[idx1]), vx2_0 = bf16_to_f32(x0[idx2]);
+                    float vx1_1 = bf16_to_f32(x1[idx1]), vx2_1 = bf16_to_f32(x1[idx2]);
+                    float vx1_2 = bf16_to_f32(x2[idx1]), vx2_2 = bf16_to_f32(x2[idx2]);
+                    float vx1_3 = bf16_to_f32(x3[idx1]), vx2_3 = bf16_to_f32(x3[idx2]);
+                    sq1_0 = fmaf(vx1_0, w1, sq1_0); sx1_0 += vx1_0; sq2_0 = fmaf(vx2_0, w2, sq2_0); sx2_0 += vx2_0;
+                    sq1_1 = fmaf(vx1_1, w1, sq1_1); sx1_1 += vx1_1; sq2_1 = fmaf(vx2_1, w2, sq2_1); sx2_1 += vx2_1;
+                    sq1_2 = fmaf(vx1_2, w1, sq1_2); sx1_2 += vx1_2; sq2_2 = fmaf(vx2_2, w2, sq2_2); sx2_2 += vx2_2;
+                    sq1_3 = fmaf(vx1_3, w1, sq1_3); sx1_3 += vx1_3; sq2_3 = fmaf(vx2_3, w2, sq2_3); sx2_3 += vx2_3;
+                }
+                acc[0] += d1 * sq1_0 - min1 * sx1_0 + d2 * sq2_0 - min2 * sx2_0;
+                acc[1] += d1 * sq1_1 - min1 * sx1_1 + d2 * sq2_1 - min2 * sx2_1;
+                acc[2] += d1 * sq1_2 - min1 * sx1_2 + d2 * sq2_2 - min2 * sx2_2;
+                acc[3] += d1 * sq1_3 - min1 * sx1_3 + d2 * sq2_3 - min2 * sx2_3;
+            }
+        }
+    } else {
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* bp = w_row + (unsigned long long)b * 144ull;
+            float d    = fp16_to_f32((unsigned short)bp[0] | ((unsigned short)bp[1] << 8));
+            float dmin = fp16_to_f32((unsigned short)bp[2] | ((unsigned short)bp[3] << 8));
+            const unsigned char* sc = bp + 4;
+            const unsigned char* qs = bp + 16;
+            const unsigned int boff = b * 256u;
+            int is = 0;
+            for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
+                unsigned char sc1, m1, sc2, m2;
+                unpack_q4k_sm(sc, is + 0, sc1, m1);
+                unpack_q4k_sm(sc, is + 1, sc2, m2);
+                float d1 = d * (float)sc1, min1 = dmin * (float)m1;
+                float d2 = d * (float)sc2, min2 = dmin * (float)m2;
+                float s_q1[3] = {0.0f, 0.0f, 0.0f}, s_x1[3] = {0.0f, 0.0f, 0.0f};
+                float s_q2[3] = {0.0f, 0.0f, 0.0f}, s_x2[3] = {0.0f, 0.0f, 0.0f};
+                for (int l = 0; l < 32; ++l) {
+                    float w1 = (float)(qs[l] & 0x0Fu);
+                    float w2 = (float)(qs[l] >> 4);
+                    unsigned int idx1 = boff + (unsigned int)(j + l);
+                    unsigned int idx2 = idx1 + 32u;
+                    for (unsigned int r = 0u; r < m_cnt; ++r) {
+                        const unsigned short* xr = X + (unsigned long long)(m0 + r) * K;
+                        float x1v = bf16_to_f32(xr[idx1]);
+                        float x2v = bf16_to_f32(xr[idx2]);
+                        s_q1[r] = fmaf(x1v, w1, s_q1[r]);
+                        s_x1[r] += x1v;
+                        s_q2[r] = fmaf(x2v, w2, s_q2[r]);
+                        s_x2[r] += x2v;
+                    }
+                }
+                for (unsigned int r = 0u; r < m_cnt; ++r) {
+                    acc[r] += d1 * s_q1[r] - min1 * s_x1[r] + d2 * s_q2[r] - min2 * s_x2[r];
+                }
+            }
+        }
+    }
+
+    for (unsigned int r = 0u; r < m_cnt; ++r) {
+        float sum = warp_reduce_sum(acc[r]);
+        if (lane == 0u) {
+            if (has_bias) sum += bias[row_begin + n];
+            Y[(unsigned long long)(m0 + r) * N_slice + n] = f32_to_bf16(sum);
+        }
+    }
+}
+
+__global__ void drex_gemm_q6_k(
+    const unsigned short* __restrict__ X,
+    const unsigned char* __restrict__ W_q6k,
+    const float* __restrict__ bias,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int N_slice, unsigned int K, unsigned int row_begin, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31u;
+    unsigned int n    = blockIdx.x * 4u + warp;
+    unsigned int m0   = blockIdx.y * 4u;
+    if (n >= N_slice || m0 >= M) return;
+
+    const unsigned int m_cnt = (M - m0 < 4u) ? (M - m0) : 4u;
+    const unsigned int nb = K / 256u;
+    const unsigned char* w_row = W_q6k + (unsigned long long)n * nb * 210ull;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (m_cnt == 4u) {
+        const unsigned short* x0 = X + (unsigned long long)m0 * K;
+        const unsigned short* x1 = x0 + K;
+        const unsigned short* x2 = x1 + K;
+        const unsigned short* x3 = x2 + K;
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* bp = w_row + (unsigned long long)b * 210ull;
+            const unsigned char* ql = bp;
+            const unsigned char* qh = bp + 128;
+            const signed char*   sc = (const signed char*)(bp + 192);
+            float d = fp16_to_f32((unsigned short)bp[208] | ((unsigned short)bp[209] << 8));
+            const unsigned int boff = b * 256u;
+            float blk0 = 0.0f, blk1 = 0.0f, blk2 = 0.0f, blk3 = 0.0f;
+            for (int half = 0; half < 256; half += 128, ql += 64, qh += 32, sc += 8) {
+                unsigned int hbase = boff + (unsigned int)half;
+                for (int l = 0; l < 32; ++l) {
+                    int is = l / 16;
+                    int q1 = (int)((ql[l]      & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    int q2 = (int)((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    int q3 = (int)((ql[l]      >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    int q4 = (int)((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    float w1 = (float)(sc[is + 0] * q1);
+                    float w2 = (float)(sc[is + 2] * q2);
+                    float w3 = (float)(sc[is + 4] * q3);
+                    float w4 = (float)(sc[is + 6] * q4);
+                    unsigned int i0 = hbase + (unsigned int)l;
+                    blk0 = fmaf(bf16_to_f32(x0[i0]), w1, blk0);
+                    blk0 = fmaf(bf16_to_f32(x0[i0 + 32u]), w2, blk0);
+                    blk0 = fmaf(bf16_to_f32(x0[i0 + 64u]), w3, blk0);
+                    blk0 = fmaf(bf16_to_f32(x0[i0 + 96u]), w4, blk0);
+                    blk1 = fmaf(bf16_to_f32(x1[i0]), w1, blk1);
+                    blk1 = fmaf(bf16_to_f32(x1[i0 + 32u]), w2, blk1);
+                    blk1 = fmaf(bf16_to_f32(x1[i0 + 64u]), w3, blk1);
+                    blk1 = fmaf(bf16_to_f32(x1[i0 + 96u]), w4, blk1);
+                    blk2 = fmaf(bf16_to_f32(x2[i0]), w1, blk2);
+                    blk2 = fmaf(bf16_to_f32(x2[i0 + 32u]), w2, blk2);
+                    blk2 = fmaf(bf16_to_f32(x2[i0 + 64u]), w3, blk2);
+                    blk2 = fmaf(bf16_to_f32(x2[i0 + 96u]), w4, blk2);
+                    blk3 = fmaf(bf16_to_f32(x3[i0]), w1, blk3);
+                    blk3 = fmaf(bf16_to_f32(x3[i0 + 32u]), w2, blk3);
+                    blk3 = fmaf(bf16_to_f32(x3[i0 + 64u]), w3, blk3);
+                    blk3 = fmaf(bf16_to_f32(x3[i0 + 96u]), w4, blk3);
+                }
+            }
+            acc[0] = fmaf(d, blk0, acc[0]);
+            acc[1] = fmaf(d, blk1, acc[1]);
+            acc[2] = fmaf(d, blk2, acc[2]);
+            acc[3] = fmaf(d, blk3, acc[3]);
+        }
+    } else {
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* bp = w_row + (unsigned long long)b * 210ull;
+            const unsigned char* ql = bp;
+            const unsigned char* qh = bp + 128;
+            const signed char*   sc = (const signed char*)(bp + 192);
+            float d = fp16_to_f32((unsigned short)bp[208] | ((unsigned short)bp[209] << 8));
+            const unsigned int boff = b * 256u;
+            float blk_acc[3] = {0.0f, 0.0f, 0.0f};
+            for (int half = 0; half < 256; half += 128, ql += 64, qh += 32, sc += 8) {
+                unsigned int hbase = boff + (unsigned int)half;
+                for (int l = 0; l < 32; ++l) {
+                    int is = l / 16;
+                    int q1 = (int)((ql[l]      & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    int q2 = (int)((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    int q3 = (int)((ql[l]      >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    int q4 = (int)((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    float w1 = (float)(sc[is + 0] * q1);
+                    float w2 = (float)(sc[is + 2] * q2);
+                    float w3 = (float)(sc[is + 4] * q3);
+                    float w4 = (float)(sc[is + 6] * q4);
+                    unsigned int i0 = hbase + (unsigned int)l;
+                    for (unsigned int r = 0u; r < m_cnt; ++r) {
+                        const unsigned short* xr = X + (unsigned long long)(m0 + r) * K;
+                        blk_acc[r] = fmaf(bf16_to_f32(xr[i0]), w1, blk_acc[r]);
+                        blk_acc[r] = fmaf(bf16_to_f32(xr[i0 + 32u]), w2, blk_acc[r]);
+                        blk_acc[r] = fmaf(bf16_to_f32(xr[i0 + 64u]), w3, blk_acc[r]);
+                        blk_acc[r] = fmaf(bf16_to_f32(xr[i0 + 96u]), w4, blk_acc[r]);
+                    }
+                }
+            }
+            for (unsigned int r = 0u; r < m_cnt; ++r) acc[r] = fmaf(d, blk_acc[r], acc[r]);
+        }
+    }
+
+    for (unsigned int r = 0u; r < m_cnt; ++r) {
+        float sum = warp_reduce_sum(acc[r]);
+        if (lane == 0u) {
+            if (has_bias) sum += bias[row_begin + n];
+            Y[(unsigned long long)(m0 + r) * N_slice + n] = f32_to_bf16(sum);
+        }
+    }
 }
 
 __global__ void drex_flash_gqa_bf16(
@@ -366,16 +839,26 @@ public:
             return fail(ErrorCode::BackendUnavailable, "cuStreamCreate failed");
         }
 
-        // Compile embedded CUDA kernels to PTX via NVRTC
+        // Compile embedded CUDA kernels to PTX via NVRTC (with PTX ISA fallback for newer GPUs like Blackwell sm_120)
+        std::string native_arch = "compute_" + std::to_string(cc_maj) + std::to_string(cc_min);
+        const std::vector<std::string> arch_candidates = {native_arch, "compute_89", "compute_75"};
         nvrtcProgram prog = nullptr;
-        if (nvrtcCreateProgram_(&prog, kCudaKernelsSrc, "drex_cuda.cu", 0, nullptr, nullptr) != 0) {
-            shutdown_locked();
-            return fail(ErrorCode::InternalError, "nvrtcCreateProgram failed");
-        }
-        std::string arch_opt = "--gpu-architecture=compute_" + std::to_string(cc_maj) + std::to_string(cc_min);
-        const char* opts[] = {arch_opt.c_str(), "--use_fast_math"};
-        if (nvrtcCompileProgram_(prog, 2, opts) != 0) {
+        bool compiled = false;
+        for (const auto& arch_name : arch_candidates) {
+            if (nvrtcCreateProgram_(&prog, kCudaKernelsSrc, "drex_cuda.cu", 0, nullptr, nullptr) != 0) {
+                shutdown_locked();
+                return fail(ErrorCode::InternalError, "nvrtcCreateProgram failed");
+            }
+            std::string arch_opt = "--gpu-architecture=" + arch_name;
+            const char* opts[] = {arch_opt.c_str(), "--use_fast_math"};
+            if (nvrtcCompileProgram_(prog, 2, opts) == 0) {
+                compiled = true;
+                break;
+            }
             nvrtcDestroyProgram_(&prog);
+            prog = nullptr;
+        }
+        if (!compiled || !prog) {
             shutdown_locked();
             return fail(ErrorCode::InternalError, "nvrtcCompileProgram failed");
         }
@@ -392,10 +875,14 @@ public:
         cuModuleGetFunction_(&f_nop_, mod_, "drex_nop");
         cuModuleGetFunction_(&f_bw_, mod_, "drex_bw_stream");
         cuModuleGetFunction_(&f_bf16_, mod_, "drex_gemm_bf16");
+        cuModuleGetFunction_(&f_bf16_tiled_, mod_, "drex_gemm_bf16_tiled");
         cuModuleGetFunction_(&f_q8_, mod_, "drex_gemm_q8_0");
         cuModuleGetFunction_(&f_q4_, mod_, "drex_gemm_q4_0");
+        cuModuleGetFunction_(&f_q5_0_, mod_, "drex_gemm_q5_0");
+        cuModuleGetFunction_(&f_q4_k_, mod_, "drex_gemm_q4_k");
+        cuModuleGetFunction_(&f_q6_k_, mod_, "drex_gemm_q6_k");
         cuModuleGetFunction_(&f_flash_gqa_, mod_, "drex_flash_gqa_bf16");
-        if (!f_nop_ || !f_bw_ || !f_bf16_ || !f_q8_ || !f_q4_) {
+        if (!f_nop_ || !f_bw_ || !f_bf16_ || !f_bf16_tiled_ || !f_q8_ || !f_q4_ || !f_q5_0_ || !f_q4_k_ || !f_q6_k_) {
             shutdown_locked();
             return fail(ErrorCode::InternalError, "cuModuleGetFunction failed");
         }
@@ -424,18 +911,22 @@ public:
         cuMemcpyHtoDAsync_(dW, hW.data(), hW.size() * 2, stream_);
         cuStreamSynchronize_(stream_);
 
-        unsigned int uM = static_cast<unsigned int>(M), uN = static_cast<unsigned int>(N),
-                     uK = static_cast<unsigned int>(K), uNt = uN, uRb = 0;
+        unsigned int uM  = static_cast<unsigned int>(M), uN = static_cast<unsigned int>(N),
+                     uK  = static_cast<unsigned int>(K), uRb = 0;
         int hb = 0;
-        void* args[] = {&dX, &dW, &dB, &dY, &uM, &uN, &uK, &uNt, &uRb, &hb};
-        unsigned int gx = (uN + 15u) / 16u, gy = (uM + 15u) / 16u;
+        void* args[] = {&dX, &dW, &dB, &dY, &uM, &uN, &uK, &uRb, &hb};
+        CUfunction bench_fn = (M >= 8 && f_bf16_tiled_) ? f_bf16_tiled_ : f_bf16_;
+        unsigned int bx = (bench_fn == f_bf16_tiled_) ? 16u : 128u;
+        unsigned int by = (bench_fn == f_bf16_tiled_) ? 16u : 1u;
+        unsigned int gx = (bench_fn == f_bf16_tiled_) ? ((uN + 15u) / 16u) : ((uN + 3u) / 4u);
+        unsigned int gy = (bench_fn == f_bf16_tiled_) ? ((uM + 15u) / 16u) : uM;
 
-        cuLaunchKernel_(f_bf16_, gx, gy, 1, 16, 16, 1, 0, stream_, args, nullptr);
+        cuLaunchKernel_(bench_fn, gx, gy, 1, bx, by, 1, 0, stream_, args, nullptr);
         cuStreamSynchronize_(stream_);
 
         auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < std::max(1, iters); ++i) {
-            cuLaunchKernel_(f_bf16_, gx, gy, 1, 16, 16, 1, 0, stream_, args, nullptr);
+            cuLaunchKernel_(bench_fn, gx, gy, 1, bx, by, 1, 0, stream_, args, nullptr);
         }
         cuStreamSynchronize_(stream_);
         auto t1 = std::chrono::steady_clock::now();
@@ -573,16 +1064,37 @@ public:
     {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "CUDA not initialized");
         CUfunction fn = nullptr;
-        if (desc.weight->format == WeightFormat::BF16)           fn = f_bf16_;
-        else if (desc.weight->format == WeightFormat::GGUF_Q8_0) fn = f_q8_;
-        else if (desc.weight->format == WeightFormat::GGUF_Q4_0) fn = f_q4_;
-        else return fail(ErrorCode::UnsupportedDtype, "CUDA supports BF16 / Q8_0 / Q4_0");
+        if (desc.weight->format == WeightFormat::BF16) {
+            fn = (desc.M >= 8 && f_bf16_tiled_) ? f_bf16_tiled_ : f_bf16_;
+        } else if (desc.weight->format == WeightFormat::GGUF_Q8_0) {
+            fn = f_q8_;
+        } else if (desc.weight->format == WeightFormat::GGUF_Q4_0) {
+            fn = f_q4_;
+        } else if (desc.weight->format == WeightFormat::GGUF_Q5_0) {
+            fn = f_q5_0_;
+        } else if (desc.weight->format == WeightFormat::GGUF_Q4_K && (desc.K % 256) == 0) {
+            fn = f_q4_k_;
+        } else if (desc.weight->format == WeightFormat::GGUF_Q6_K && (desc.K % 256) == 0) {
+            fn = f_q6_k_;
+        } else {
+            return fail(ErrorCode::UnsupportedDtype, "CUDA supports BF16 / Q8_0 / Q4_0 / Q5_0 / Q4_K / Q6_K");
+        }
 
         std::lock_guard<std::mutex> lk(mu_);
         cuCtxSetCurrent_(ctx_);
+
+        const std::size_t x_bytes = desc.M * desc.K * sizeof(bf16);
+        const std::size_t b_bytes = desc.bias_f32 ? desc.N_total * sizeof(float) : 16u;
+        const std::size_t y_bytes = desc.M * desc.row_count * sizeof(bf16);
+        if (!ensure_scratch(x_bytes, b_bytes, y_bytes)) {
+            return fail(ErrorCode::OutOfDeviceMemory, "CUDA scratch allocation failed");
+        }
+
         auto st = std::make_unique<CudaTicketState>();
-        cuMemAlloc_(&st->dX, desc.M * desc.K * sizeof(bf16));
-        cuMemcpyHtoDAsync_(st->dX, desc.input_x, desc.M * desc.K * sizeof(bf16), stream_);
+        st->dX = scratch_x_;
+        st->dB = scratch_b_;
+        st->dY = scratch_y_;
+        cuMemcpyHtoDAsync_(st->dX, desc.input_x, x_bytes, stream_);
 
         if (cached_weight_shard && cached_weight_shard->native_handle) {
             st->dW     = static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(cached_weight_shard->native_handle));
@@ -590,33 +1102,34 @@ public:
         } else {
             std::size_t off = 0, len = 0;
             if (!slice_bytes(*desc.weight, desc.row_begin, desc.row_count, off, len)) {
-                cuMemFree_(st->dX);
                 return fail(ErrorCode::UnsupportedDtype, "CUDA weight slice failed");
             }
-            cuMemAlloc_(&st->dW, len);
+            if (cuMemAlloc_(&st->dW, len) != CUDA_SUCCESS) {
+                return fail(ErrorCode::OutOfDeviceMemory, "CUDA weight alloc failed");
+            }
             st->owns_w = true;
             cuMemcpyHtoDAsync_(st->dW, desc.weight->ptr + off, len, stream_);
         }
 
         int hb = desc.bias_f32 ? 1 : 0;
         if (hb) {
-            cuMemAlloc_(&st->dB, desc.N_total * sizeof(float));
-            cuMemcpyHtoDAsync_(st->dB, desc.bias_f32, desc.N_total * sizeof(float), stream_);
-        } else {
-            cuMemAlloc_(&st->dB, 16);
+            cuMemcpyHtoDAsync_(st->dB, desc.bias_f32, b_bytes, stream_);
         }
-        cuMemAlloc_(&st->dY, desc.M * desc.N_total * sizeof(bf16));
 
         unsigned int uM  = static_cast<unsigned int>(desc.M);
         unsigned int uNs = static_cast<unsigned int>(desc.row_count);
         unsigned int uK  = static_cast<unsigned int>(desc.K);
-        unsigned int uNt = static_cast<unsigned int>(desc.N_total);
         unsigned int uRb = static_cast<unsigned int>(desc.row_begin);
-        void* args[] = {&st->dX, &st->dW, &st->dB, &st->dY, &uM, &uNs, &uK, &uNt, &uRb, &hb};
+        void* args[] = {&st->dX, &st->dW, &st->dB, &st->dY, &uM, &uNs, &uK, &uRb, &hb};
 
-        unsigned int bx = 16, by = (desc.M == 1 ? 1u : 16u);
-        unsigned int gx = (uNs + bx - 1u) / bx;
-        unsigned int gy = (uM + by - 1u) / by;
+        unsigned int bx = 128u, by = 1u;
+        unsigned int gx = (uNs + 3u) / 4u;
+        unsigned int gy = (fn == f_bf16_) ? uM : (uM + 3u) / 4u;
+        if (fn == f_bf16_tiled_) {
+            bx = 16u; by = 16u;
+            gx = (uNs + 15u) / 16u;
+            gy = (uM + 15u) / 16u;
+        }
         if (cuLaunchKernel_(fn, gx, gy, 1, bx, by, 1, 0, stream_, args, nullptr) != CUDA_SUCCESS) {
             release_state(st.get());
             return fail(ErrorCode::DeviceLost, "cuLaunchKernel failed");
@@ -641,15 +1154,26 @@ public:
         ticket.handle  = nullptr;
         ticket.pending = false;
 
+        std::lock_guard<std::mutex> lk(mu_);
         cuCtxSetCurrent_(ctx_);
         CUresult r = cuStreamSynchronize_(stream_);
         if (r == CUDA_SUCCESS && st->dst_y) {
-            for (std::size_t m = 0; m < st->M; ++m) {
-                std::size_t off = (m * st->N_total + st->row_begin) * sizeof(bf16);
-                cuMemcpyDtoHAsync_(st->dst_y + m * st->N_total + st->row_begin,
-                                   st->dY + off, st->row_count * sizeof(bf16), stream_);
+            if (st->M == 1) {
+                cuMemcpyDtoHAsync_(st->dst_y + st->row_begin, st->dY, st->row_count * sizeof(bf16), stream_);
+                r = cuStreamSynchronize_(stream_);
+            } else {
+                const std::size_t elems = st->M * st->row_count;
+                if (host_y_stage_.size() < elems) host_y_stage_.resize(elems);
+                cuMemcpyDtoHAsync_(host_y_stage_.data(), st->dY, elems * sizeof(bf16), stream_);
+                r = cuStreamSynchronize_(stream_);
+                if (r == CUDA_SUCCESS) {
+                    for (std::size_t m = 0; m < st->M; ++m) {
+                        std::memcpy(st->dst_y + m * st->N_total + st->row_begin,
+                                    host_y_stage_.data() + m * st->row_count,
+                                    st->row_count * sizeof(bf16));
+                    }
+                }
             }
-            r = cuStreamSynchronize_(stream_);
         }
         release_state(st.get());
         if (r != CUDA_SUCCESS) return fail(ErrorCode::DeviceLost, "CUDA wait failed");
@@ -702,21 +1226,100 @@ private:
                             std::size_t& off, std::size_t& len) noexcept {
         if (!W.ptr) return false;
         const std::size_t K = W.cols;
-        if (W.format == WeightFormat::BF16) { off = rb * K * 2; len = rc * K * 2; return true; }
+        if (W.format == WeightFormat::BF16)      { off = rb * K * 2; len = rc * K * 2; return true; }
         if (W.format == WeightFormat::GGUF_Q8_0) { std::size_t nb = (K + 31) / 32; off = rb * nb * 34; len = rc * nb * 34; return true; }
         if (W.format == WeightFormat::GGUF_Q4_0) { std::size_t nb = (K + 31) / 32; off = rb * nb * 18; len = rc * nb * 18; return true; }
+        if (W.format == WeightFormat::GGUF_Q5_0) { std::size_t nb = (K + 31) / 32; off = rb * nb * 22; len = rc * nb * 22; return true; }
+        if (W.format == WeightFormat::GGUF_Q4_K && (K % 256) == 0) { std::size_t nb = K / 256; off = rb * nb * 144; len = rc * nb * 144; return true; }
+        if (W.format == WeightFormat::GGUF_Q6_K && (K % 256) == 0) { std::size_t nb = K / 256; off = rb * nb * 210; len = rc * nb * 210; return true; }
         return false;
+    }
+
+    bool ensure_scratch(std::size_t x_bytes, std::size_t b_bytes, std::size_t y_bytes) noexcept {
+        if (x_bytes > scratch_x_cap_) {
+            if (scratch_x_) { cuMemFree_(scratch_x_); scratch_x_ = 0; scratch_x_cap_ = 0; }
+            std::size_t alloc = std::max<std::size_t>(x_bytes, 64u * 1024u);
+            if (cuMemAlloc_(&scratch_x_, alloc) != CUDA_SUCCESS) return false;
+            scratch_x_cap_ = alloc;
+        }
+        if (b_bytes > scratch_b_cap_) {
+            if (scratch_b_) { cuMemFree_(scratch_b_); scratch_b_ = 0; scratch_b_cap_ = 0; }
+            std::size_t alloc = std::max<std::size_t>(b_bytes, 64u * 1024u);
+            if (cuMemAlloc_(&scratch_b_, alloc) != CUDA_SUCCESS) return false;
+            scratch_b_cap_ = alloc;
+        }
+        if (y_bytes > scratch_y_cap_) {
+            if (scratch_y_) { cuMemFree_(scratch_y_); scratch_y_ = 0; scratch_y_cap_ = 0; }
+            std::size_t alloc = std::max<std::size_t>(y_bytes, 256u * 1024u);
+            if (cuMemAlloc_(&scratch_y_, alloc) != CUDA_SUCCESS) return false;
+            scratch_y_cap_ = alloc;
+        }
+        return true;
     }
 
     bool load_libs() noexcept {
 #if defined(_WIN32)
         h_cu_ = static_cast<void*>(LoadLibraryA("nvcuda.dll"));
-        const char* nvrtcs[] = {"nvrtc64_120_0.dll", "nvrtc64_112_0.dll", "nvrtc64_130_0.dll"};
-        for (const char* n : nvrtcs) { h_nvrtc_ = static_cast<void*>(LoadLibraryA(n)); if (h_nvrtc_) break; }
+        const char* nvrtcs[] = {"nvrtc64_120_0.dll", "nvrtc64_130_0.dll", "nvrtc64_112_0.dll"};
+        for (const char* n : nvrtcs) {
+            h_nvrtc_ = static_cast<void*>(LoadLibraryA(n));
+            if (h_nvrtc_) break;
+        }
+        if (!h_nvrtc_) {
+            std::vector<std::string> search_dirs;
+            char mod_path[MAX_PATH] = {};
+            HMODULE hm = nullptr;
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(&create_cuda_backend), &hm) &&
+                GetModuleFileNameA(hm, mod_path, MAX_PATH) > 0) {
+                std::string mp(mod_path);
+                auto slash = mp.find_last_of("\\/");
+                if (slash != std::string::npos) {
+                    std::string mdir = mp.substr(0, slash);
+                    search_dirs.push_back(mdir);
+                    search_dirs.push_back(mdir + "\\..\\lib");
+                }
+            }
+            search_dirs.push_back("lib");
+            if (const char* cp = std::getenv("CUDA_PATH")) {
+                search_dirs.push_back(std::string(cp) + "\\bin");
+            }
+            for (const auto& dir : search_dirs) {
+                char abs_dir[MAX_PATH] = {};
+                const char* dir_ptr = (GetFullPathNameA(dir.c_str(), MAX_PATH, abs_dir, nullptr) > 0)
+                    ? abs_dir
+                    : dir.c_str();
+                for (const char* n : nvrtcs) {
+                    std::string full = std::string(dir_ptr) + "\\" + n;
+                    h_nvrtc_ = static_cast<void*>(LoadLibraryExA(
+                        full.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
+                    if (h_nvrtc_) {
+                        // Pre-load nvrtc-builtins64_*.dll from the same directory so nvrtcCompileProgram
+                        // finds it via LoadLibrary without requiring lib/ on PATH.
+                        WIN32_FIND_DATAA fd{};
+                        std::string pattern = std::string(dir_ptr) + "\\nvrtc-builtins64_*.dll";
+                        HANDLE hFind = FindFirstFileA(pattern.c_str(), &fd);
+                        if (hFind != INVALID_HANDLE_VALUE) {
+                            do {
+                                std::string bpath = std::string(dir_ptr) + "\\" + fd.cFileName;
+                                (void)LoadLibraryExA(bpath.c_str(), nullptr,
+                                    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+                            } while (FindNextFileA(hFind, &fd));
+                            FindClose(hFind);
+                        }
+                        break;
+                    }
+                }
+                if (h_nvrtc_) break;
+            }
+        }
 #else
         h_cu_    = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-        h_nvrtc_ = dlopen("libnvrtc.so", RTLD_NOW | RTLD_LOCAL);
-        if (!h_nvrtc_) h_nvrtc_ = dlopen("libnvrtc.so.12", RTLD_NOW | RTLD_LOCAL);
+        const char* nvrtcs[] = {"libnvrtc.so.12", "libnvrtc.so", "./lib/libnvrtc.so.12", "./lib/libnvrtc.so"};
+        for (const char* n : nvrtcs) {
+            h_nvrtc_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
+            if (h_nvrtc_) break;
+        }
 #endif
         if (!h_cu_ || !h_nvrtc_) return false;
 
@@ -763,13 +1366,16 @@ private:
 
     void release_state(CudaTicketState* st) noexcept {
         if (!st) return;
-        if (st->dX) { cuMemFree_(st->dX); st->dX = 0; }
         if (st->dW && st->owns_w) { cuMemFree_(st->dW); st->dW = 0; }
-        if (st->dB) { cuMemFree_(st->dB); st->dB = 0; }
-        if (st->dY) { cuMemFree_(st->dY); st->dY = 0; }
+        st->dX = 0;
+        st->dB = 0;
+        st->dY = 0;
     }
 
     void shutdown_locked() noexcept {
+        if (scratch_x_) { cuMemFree_(scratch_x_); scratch_x_ = 0; scratch_x_cap_ = 0; }
+        if (scratch_b_) { cuMemFree_(scratch_b_); scratch_b_ = 0; scratch_b_cap_ = 0; }
+        if (scratch_y_) { cuMemFree_(scratch_y_); scratch_y_ = 0; scratch_y_cap_ = 0; }
         if (mod_)    { cuModuleUnload_(mod_); mod_ = nullptr; }
         if (stream_) { cuStreamDestroy_(stream_); stream_ = nullptr; }
         if (ctx_)    { cuCtxDestroy_(ctx_); ctx_ = nullptr; }
@@ -786,7 +1392,12 @@ private:
     CUcontext  ctx_    = nullptr;
     CUstream   stream_ = nullptr;
     CUmodule   mod_    = nullptr;
-    CUfunction f_nop_  = nullptr, f_bw_ = nullptr, f_bf16_ = nullptr, f_q8_ = nullptr, f_q4_ = nullptr, f_flash_gqa_ = nullptr;
+    CUfunction f_nop_  = nullptr, f_bw_ = nullptr, f_bf16_ = nullptr, f_bf16_tiled_ = nullptr;
+    CUfunction f_q8_   = nullptr, f_q4_ = nullptr, f_q5_0_ = nullptr, f_q4_k_ = nullptr, f_q6_k_ = nullptr;
+    CUfunction f_flash_gqa_ = nullptr;
+    CUdeviceptr scratch_x_ = 0, scratch_b_ = 0, scratch_y_ = 0;
+    std::size_t scratch_x_cap_ = 0, scratch_b_cap_ = 0, scratch_y_cap_ = 0;
+    std::vector<bf16> host_y_stage_;
 
     pfn_cuInit               cuInit_ = nullptr;
     pfn_cuDeviceGetCount     cuDeviceGetCount_ = nullptr;

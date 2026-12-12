@@ -43,6 +43,9 @@ struct GenerationStats {
     std::size_t verify_steps     = 0;
     double prefill_ms            = 0.0;
     double decode_ms             = 0.0;
+    std::uint64_t gpu_ops        = 0;
+    std::uint64_t total_ops      = 0;
+    double gpu_row_pct           = 0.0;
 
     double prefill_tok_per_sec() const noexcept {
         return prefill_ms > 0.0 ? (static_cast<double>(prompt_tokens) * 1000.0 / prefill_ms) : 0.0;
@@ -127,6 +130,10 @@ public:
     const IModel*          model() const noexcept      { return model_.get(); }
     const IModel*          draft_model() const noexcept { return draft_model_.get(); }
     hal::HeterogeneousPlanner* hetero_planner() noexcept { return hetero_planner_.get(); }
+    const hal::HeterogeneousPlanner* hetero_planner() const noexcept { return hetero_planner_.get(); }
+    void reset_telemetry() noexcept {
+        if (hetero_planner_) hetero_planner_->reset_telemetry();
+    }
     void set_thermal_headroom(float headroom) noexcept {
         if (hetero_planner_) hetero_planner_->set_thermal_headroom(headroom);
     }

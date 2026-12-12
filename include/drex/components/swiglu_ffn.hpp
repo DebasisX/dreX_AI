@@ -6,6 +6,7 @@
 #include "drex/core/quant_weights.hpp"
 #include "drex/core/types.hpp"
 
+#include <cmath>
 #include <cstddef>
 
 namespace drex {
@@ -42,8 +43,24 @@ public:
 
         mdspan2d<bf16> mid(scratch.mid.data(), M, inter);
 
-        // Phase 1: Single-barrier Fused Gate + Up + SwiGLU (BF16 & Quantized GGUF/Safetensors!)
-        ops::fused_gate_up_swiglu_quant_bf16(mid, x, w_.w_gate, w_.w_up, planner, pool);
+        // Phase 1: Gate + Up + SwiGLU (routed through MultiDeviceDispatcher when GPU/NPU is active)
+        if (planner.hetero_fn() != nullptr) {
+            static thread_local aligned_vector<bf16> up_buf;
+            if (up_buf.size() < M * inter) up_buf.resize(M * inter);
+            mdspan2d<bf16> up_view(up_buf.data(), M, inter);
+            ops::linear_quant_bf16_out(mid, x, w_.w_gate, nullptr, planner, pool);
+            ops::linear_quant_bf16_out(up_view, x, w_.w_up, nullptr, planner, pool);
+            bf16* g_ptr = mid.data_handle();
+            const bf16* u_ptr = up_buf.data();
+            const std::size_t total = M * inter;
+            for (std::size_t i = 0; i < total; ++i) {
+                const float g = g_ptr[i].to_float();
+                const float silu = g / (1.0f + std::exp(-g));
+                g_ptr[i] = bf16::from_float(silu * u_ptr[i].to_float());
+            }
+        } else {
+            ops::fused_gate_up_swiglu_quant_bf16(mid, x, w_.w_gate, w_.w_up, planner, pool);
+        }
 
         // Phase 2: Down projection
         ops::linear_quant_bf16_out(

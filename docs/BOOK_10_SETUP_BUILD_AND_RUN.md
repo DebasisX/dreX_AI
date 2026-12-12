@@ -13,11 +13,36 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 | Platform | Required Tools | Optional Accelerator Runtimes (Auto-Detected) |
 |---|---|---|
-| **Windows 10/11** | MSVC 2022+ (or Intel oneAPI `icx`), CMake `>= 3.25`, Windows 10/11 SDK | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` (built-in / NPU driver) |
+| **Windows 10/11** | MSVC 2022+ / Intel oneAPI `icx` (full DirectML NPU/GPU) **or** MinGW-w64 GCC 13+ + Ninja (CPU + OpenCL + Vulkan + CUDA; DirectML stub), CMake `>= 3.25` | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` (built-in / NPU driver) |
 | **macOS Apple Silicon** | Xcode Command Line Tools (`clang++`), CMake `>= 3.25` | Metal & Foundation frameworks (built into macOS) |
 | **Linux x86_64 / ARM64** | GCC 13+ or Clang 17+, CMake `>= 3.25`, Ninja/Make | `libnuma-dev` (multi-socket), Mesa/vendor OpenCL & Vulkan ICDs, NVIDIA CUDA Driver + NVRTC |
 | **Raspberry Pi 4 / 5** | Raspberry Pi OS 64-bit (`aarch64`), `g++`/`clang++`, `cmake`, `mesa-vulkan-drivers` | `sudo apt install hailo-all` (enables native Hailo-8/8L/10H `InferModel::run_async`) |
 | **Android APK** | JDK 17, Android SDK 35 (`minSdk 29`), Android NDK `r27c`, Gradle `8.10.2` | `com.qualcomm.qti:qnn-runtime:2.53.0` (auto-fetched from Maven Central); optional Qualcomm QAIRT SDK (`-DDREX_QNN_SDK_ROOT=...`) |
+
+---
+
+## 1.5 First-Time Machine Setup (`machine_setup.bat` / `machine_setup.sh`)
+
+Run the machine setup script once on any fresh machine before building or running `chat_win.bat` / `chat_linux.sh`. It checks required compilers and CMake `>= 3.25`, inspects GPU/NPU headers and runtime libraries, auto-detects NVIDIA GPUs (`nvcuda.dll` / `libcuda.so.1`) and installs/stages NVRTC (`nvidia-cuda-nvrtc-cu12`) into `lib/` so `CudaBackend` activates automatically, offers to install missing dependencies via the OS package manager (`winget`, `apt`, `dnf`, `pacman`, `brew`), builds `drex_probe` + `drex_cli` + `drex_v3_shared`, and generates your initial `drex_hw_profile.json`.
+
+**Windows (`machine_setup.bat`):**
+```powershell
+.\machine_setup.bat             # Check/install tools, build CLI+probe, and run drex_probe
+.\machine_setup.bat --check     # Read-only toolchain & GPU/NPU DLL check (no changes)
+.\machine_setup.bat --auto      # Auto-install missing tools via winget without prompting
+.\machine_setup.bat --msvc      # Also install VS 2022 Build Tools + WinSDK (unlocks DirectML NPU/GPU)
+.\machine_setup.bat --no-build  # Check/install prerequisites only
+```
+
+**Linux / macOS / Raspberry Pi (`machine_setup.sh`):**
+```bash
+chmod +x machine_setup.sh
+./machine_setup.sh              # Check/install tools, build CLI+probe, and run drex_probe
+./machine_setup.sh --check      # Read-only toolchain & accelerator library check
+./machine_setup.sh --auto       # Auto-install missing packages without prompting
+./machine_setup.sh --with-hailo # Also install hailo-all (HailoRT NPU SDK) on Raspberry Pi OS
+./machine_setup.sh --no-build   # Check/install prerequisites only
+```
 
 ---
 
@@ -67,7 +92,7 @@ bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Aut
 cmake -S . -B build-v4 -DCMAKE_BUILD_TYPE=Release
 cmake --build build-v4 --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero
 ```
-> **Note:** On MSVC, `CMakeLists.txt` places Release `.exe` and `.dll` outputs directly in `build-v4\` (e.g., `build-v4\test_drex_v4_hetero.exe`, `build-v4\drex_v3.dll`).
+> **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_v3.dll` on Windows, `lib/libdrex_v3.so` on Linux, `lib/libdrex_v3.dylib` on macOS). On MSVC, executables are placed directly in the build directory (e.g., `build\test_drex_v4_hetero.exe`).
 
 ### 2.3 Profile, Test & Run
 ```powershell

@@ -115,8 +115,10 @@ public:
 class BackendRegistry {
 public:
     static BackendRegistry& instance() {
-        static BackendRegistry reg;
-        return reg;
+        // Immortal singleton: avoids calling GPU/NPU driver teardown or FreeLibrary
+        // inside Windows DLL_PROCESS_DETACH after ExitProcess terminates driver threads.
+        static BackendRegistry* reg = new BackendRegistry();
+        return *reg;
     }
 
     void register_backend(std::unique_ptr<IComputeBackend> backend) {

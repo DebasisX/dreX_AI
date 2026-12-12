@@ -29,13 +29,18 @@ public:
     const DeviceBuffer* get_or_upload(IComputeBackend* backend,
                                       const QuantLinearWeight& W,
                                       std::size_t row_begin,
-                                      std::size_t row_count) {
+                                      std::size_t row_count,
+                                      bool* out_was_cached = nullptr) {
+        if (out_was_cached) *out_was_cached = false;
         if (!backend || !W.ptr || row_count == 0) return nullptr;
         Key k{W.ptr, row_begin, row_count, static_cast<std::uint8_t>(backend->kind())};
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = entries_.find(k);
-            if (it != entries_.end()) return &it->second.buf;
+            if (it != entries_.end()) {
+                if (out_was_cached) *out_was_cached = true;
+                return &it->second.buf;
+            }
         }
         auto res = backend->upload_weight_shard(W, row_begin, row_count);
         if (!res) return nullptr;
@@ -174,6 +179,7 @@ public:
         HeterogeneousOpPlan plan = hetero_planner->plan_linear(
             M, N, K, W.format, gpu != nullptr, npu != nullptr);
         if (out_plan) *out_plan = plan;
+        hetero_planner->record_dispatch(plan);
 
         // Fast path: small ops or CPU-winning ops pay ZERO accelerator dispatch overhead!
         if (!plan.uses_gpu() && !plan.uses_npu()) {
@@ -186,7 +192,8 @@ public:
         // 1. Launch NPU slice asynchronously
         AsyncTicket npu_ticket{};
         bool npu_launched = false;
-        auto t_npu0 = clock::now();
+        bool npu_was_cached = false;
+        decltype(clock::now()) t_npu0{};
         if (plan.uses_npu() && npu) {
             LinearOpDesc d;
             d.input_x   = in_x.data_handle();
@@ -199,8 +206,9 @@ public:
             d.row_begin = plan.npu_begin;
             d.row_count = plan.npu_rows;
             const DeviceBuffer* cached = shard_cache
-                ? shard_cache->get_or_upload(npu, W, plan.npu_begin, plan.npu_rows)
+                ? shard_cache->get_or_upload(npu, W, plan.npu_begin, plan.npu_rows, &npu_was_cached)
                 : nullptr;
+            t_npu0 = clock::now();
             auto res = npu->launch_linear_async(d, cached);
             if (res) {
                 npu_ticket   = *res;
@@ -211,7 +219,8 @@ public:
         // 2. Launch GPU slice asynchronously
         AsyncTicket gpu_ticket{};
         bool gpu_launched = false;
-        auto t_gpu0 = clock::now();
+        bool gpu_was_cached = false;
+        decltype(clock::now()) t_gpu0{};
         if (plan.uses_gpu() && gpu) {
             LinearOpDesc d;
             d.input_x   = in_x.data_handle();
@@ -224,8 +233,9 @@ public:
             d.row_begin = plan.gpu_begin;
             d.row_count = plan.gpu_rows;
             const DeviceBuffer* cached = shard_cache
-                ? shard_cache->get_or_upload(gpu, W, plan.gpu_begin, plan.gpu_rows)
+                ? shard_cache->get_or_upload(gpu, W, plan.gpu_begin, plan.gpu_rows, &gpu_was_cached)
                 : nullptr;
+            t_gpu0 = clock::now();
             auto res = gpu->launch_linear_async(d, cached);
             if (res) {
                 gpu_ticket   = *res;
@@ -249,9 +259,11 @@ public:
                 auto st = gpu->wait(gpu_ticket);
                 if (st) {
                     ok = true;
-                    auto t_gpu1 = clock::now();
-                    double gpu_us = std::chrono::duration<double, std::micro>(t_gpu1 - t_gpu0).count();
-                    hetero_planner->record_timing(DeviceClass::GPU, gpu_us, plan.predicted_us);
+                    if (gpu_was_cached) {
+                        auto t_gpu1 = clock::now();
+                        double gpu_us = std::chrono::duration<double, std::micro>(t_gpu1 - t_gpu0).count();
+                        hetero_planner->record_timing(DeviceClass::GPU, gpu_us, plan.predicted_us);
+                    }
                 }
             }
             if (!ok) {
@@ -266,9 +278,11 @@ public:
                 auto st = npu->wait(npu_ticket);
                 if (st) {
                     ok = true;
-                    auto t_npu1 = clock::now();
-                    double npu_us = std::chrono::duration<double, std::micro>(t_npu1 - t_npu0).count();
-                    hetero_planner->record_timing(DeviceClass::NPU, npu_us, plan.predicted_us);
+                    if (npu_was_cached) {
+                        auto t_npu1 = clock::now();
+                        double npu_us = std::chrono::duration<double, std::micro>(t_npu1 - t_npu0).count();
+                        hetero_planner->record_timing(DeviceClass::NPU, npu_us, plan.predicted_us);
+                    }
                 }
             }
             if (!ok) {

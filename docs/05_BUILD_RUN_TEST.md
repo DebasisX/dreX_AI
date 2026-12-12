@@ -4,7 +4,7 @@
 
 | Target | Needs |
 |--------|-------|
-| Windows desktop | CMake ≥ 3.25, Intel oneAPI `icx-cl` (default for `build.bat`) or MSVC/Clang, Python 3 (tokenizer helper), `transformers` (optional but needed for text prompts in CLI) |
+| Windows desktop | CMake ≥ 3.25, MSVC 2022+ / Intel oneAPI `icx-cl` (full DirectML NPU/GPU) **or** MinGW-w64 GCC ≥ 13 + Ninja (CPU + OpenCL + Vulkan + CUDA; DirectML uses safe stub fallback), optional Python 3 (tokenizer helper) |
 | Linux/macOS | CMake, GCC ≥ 13 or Clang ≥ 17 (C++23), optional libnuma |
 | Android native tools | Android NDK r27c (`C:\android-ndk-r27c`), Ninja, `adb` |
 | Android app | JDK 17, Android SDK (platform 35, build-tools 35.0.0), Gradle 8.10.2, NDK `27.2.12479018` |
@@ -14,11 +14,15 @@ CMake notes: C++23 (C++26 with Intel LLVM); options `DREX_BUILD_SHARED`, `DREX_B
 ## 5.2 Scripts
 
 ```powershell
+.\machine_setup.bat             # First-time setup: checks/installs tools, builds CLI+probe, profiles HW
+.\machine_setup.bat --check     # Read-only toolchain & accelerator DLL diagnostic
+.\chat_win.bat                  # One-click interactive chat /bench /peak /tune
 .\build.bat shared | all        # all = probe -> generate header -> build everything
 .\run.bat <alias|path> [cli args]
 .\bench.bat all | <model-alias>
 .\build-android.bat all         # needs ANDROID_NDK_HOME (+ optional DREX_ISA, ANDROID_ABI, ANDROID_PLATFORM)
 ```
+On Linux / macOS / Raspberry Pi, run `./machine_setup.sh` (or `./machine_setup.sh --with-hailo` on Raspberry Pi AI HAT+) before `./chat_linux.sh` or `./build.sh`.
 `build-android.bat` details: ABI `arm64-v8a`, API `android-29`, default ISA `neon_dotprod`, build dir `build-android-<ISA>`, uses Ninja if found else NDK's `make.exe`.
 
 ### Which ISA for a phone?
@@ -72,7 +76,7 @@ Benchmarking rules: warm up once; fix `--temp 0`; use identical prompts; run 3+ 
 
 ## 5.7 Shared library and Python
 
-`drex_v3.dll`/`libdrex_v3.so` export the C ABI in `runtime/c_api.h` (see doc 02 §2.9). Python wrapper `python/drex_v3.py`:
+`lib/drex_v3.dll` (Windows) / `lib/libdrex_v3.so` (Linux) / `lib/libdrex_v3.dylib` (macOS) is the single canonical shared library output location and exports the C ABI in `runtime/c_api.h` (see doc 02 §2.9). Python wrapper `python/drex_v3.py`:
 
 ```python
 from python.drex_v3 import DrexRuntime, compiled_config

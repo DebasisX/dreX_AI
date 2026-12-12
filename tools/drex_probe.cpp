@@ -181,7 +181,7 @@ int main(int argc, char** argv) {
     std::cout << "Caches    : L1d=" << (hw.l1d_bytes / 1024) << "KB, L2="
               << (hw.l2_bytes / 1024) << "KB, L3=" << (hw.l3_bytes / 1024) << "KB\n";
 
-    ThreadPool pool(hw);
+    auto pool_ptr = std::make_unique<ThreadPool>(hw);
 
     // Representative Qwen2.5-1.5B shapes
     constexpr std::size_t M = 64, N = 1536, K = 1536;
@@ -198,7 +198,7 @@ int main(int argc, char** argv) {
         HardwareProfile trial = hw;
         trial.gemm_mr = mr;
         trial.gemm_nr = nr;
-        double gf = bench_gemm_config(trial, pool, M, N, K, A, W, C, gemm_iters);
+        double gf = bench_gemm_config(trial, *pool_ptr, M, N, K, A, W, C, gemm_iters);
         std::cout << "  GEMM microkernel " << mr << "x" << nr << " -> " << gf << " GFLOP/s\n";
         if (gf > best_gflops) {
             best_gflops = gf;
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
             HardwareProfile trial = hw;
             trial.tile_kc = kc;
             trial.tile_mc = mc;
-            double gf = bench_gemm_config(trial, pool, M, N, K, A, W, C, gemm_iters);
+            double gf = bench_gemm_config(trial, *pool_ptr, M, N, K, A, W, C, gemm_iters);
             if (gf > best_gflops) {
                 best_gflops = gf;
                 hw.tile_kc = kc;
@@ -243,6 +243,7 @@ int main(int argc, char** argv) {
 
     // 4. Hybrid P/E core individual throughput probing -> exact e_to_p_ratio!
     if (hw.e_core_count > 0 && !quick) {
+        pool_ptr.reset(); // Stop spin-threads before isolated P/E core measurement
         auto bench_single_core = [&](const CoreInfo& ci) -> double {
             HardwareProfile sp = hw;
             sp.cores = {ci};
@@ -273,26 +274,39 @@ int main(int argc, char** argv) {
     } else {
         hw.p_core_gflops = best_gflops / static_cast<double>(std::max<std::size_t>(1, hw.physical_cores));
     }
+    if (!pool_ptr) {
+        pool_ptr = std::make_unique<ThreadPool>(hw);
+    }
 
     // 5. Cold-DRAM GEMV (decode) NR unroll, prefetch distance, Pack-B & thread count sweep
-    const std::size_t min_dram_bytes = quick
-        ? (64ull * 1024 * 1024)
-        : std::max<std::size_t>(128ull * 1024 * 1024, hw.l3_bytes * 8);
+    const std::size_t min_dram_bytes = 64ull * 1024 * 1024;
     const std::size_t n_gemv = ((min_dram_bytes / (K * sizeof(bf16))) + 63) & ~std::size_t(63);
     aligned_vector<bf16> A1(K, bf16::from_float(0.01f));
     aligned_vector<bf16> W_big(n_gemv * K, bf16::from_float(0.02f));
     aligned_vector<bf16> C1(n_gemv);
 
     double best_bw = 0.0;
-    const int gemv_iters = quick ? 2 : 5;
+    const int gemv_iters = 2;
+    const std::size_t min_nt = std::min(
+        hw.physical_cores,
+        std::max<std::size_t>(4, hw.p_core_count > 0 ? hw.p_core_count : hw.physical_cores));
+    std::vector<std::size_t> nt_candidates;
+    for (std::size_t nt = hw.physical_cores; nt >= min_nt; --nt) {
+        if (nt == hw.physical_cores || nt == hw.p_core_count || nt == min_nt || (nt % 2 == 0)) {
+            nt_candidates.push_back(nt);
+        }
+        if (nt == 0) break;
+    }
+    if (nt_candidates.empty()) nt_candidates.push_back(hw.physical_cores);
     for (std::size_t nr : {std::size_t{4}, std::size_t{8}}) {
-        for (std::size_t nt = 1; nt <= hw.physical_cores; ++nt) {
-            if (nt > 2 && nt < hw.physical_cores && (nt % 2 != 0)) continue;
+        for (std::size_t nt : nt_candidates) {
             HardwareProfile trial = hw;
             trial.gemv_nr = nr;
             trial.optimal_gemv_threads = nt;
-            double bw = bench_gemv_config(trial, pool, n_gemv, K, A1, W_big, C1, gemv_iters);
-            if (bw > best_bw) {
+            double bw = bench_gemv_config(trial, *pool_ptr, n_gemv, K, A1, W_big, C1, gemv_iters);
+            const bool same_nr_fewer_threads = (hw.gemv_nr == nr && nt < hw.optimal_gemv_threads);
+            const double threshold = same_nr_fewer_threads ? best_bw * 1.03 : best_bw;
+            if (bw > threshold) {
                 best_bw = bw;
                 hw.gemv_nr = nr;
                 hw.optimal_gemv_threads = nt;
@@ -307,7 +321,7 @@ int main(int argc, char** argv) {
     for (std::size_t pf : pf_cands) {
         HardwareProfile trial = hw;
         trial.prefetch_distance_bytes = pf;
-        double bw = bench_gemv_config(trial, pool, n_gemv, K, A1, W_big, C1, gemv_iters);
+        double bw = bench_gemv_config(trial, *pool_ptr, n_gemv, K, A1, W_big, C1, gemv_iters);
         if (bw > best_bw) {
             best_bw = bw;
             hw.prefetch_distance_bytes = pf;
@@ -318,8 +332,8 @@ int main(int argc, char** argv) {
     {
         std::vector<aligned_vector<std::uint8_t>> arena;
         QuantLinearWeight w_unpacked(mdspan2d<const bf16>(W_big.data(), n_gemv, K));
-        QuantLinearWeight w_packed = convert_and_pack_weight(w_unpacked, WeightFormat::BF16, true, arena, &pool, hw.gemv_nr);
-        double packed_bw = bench_packed_gemv(hw, pool, n_gemv, K, A1, w_packed, C1, gemv_iters);
+        QuantLinearWeight w_packed = convert_and_pack_weight(w_unpacked, WeightFormat::BF16, true, arena, pool_ptr.get(), hw.gemv_nr);
+        double packed_bw = bench_packed_gemv(hw, *pool_ptr, n_gemv, K, A1, w_packed, C1, gemv_iters);
         hw.pack_b = (packed_bw > best_bw * 1.03);
         std::cout << "  GEMV bandwidth     : unpacked=" << best_bw << " GB/s, pack_b=" << packed_bw
                   << " GB/s -> pack_b=" << (hw.pack_b ? "true" : "false") << "\n";
@@ -330,7 +344,7 @@ int main(int argc, char** argv) {
     if (hw.numa_nodes > 1) {
         HardwareProfile local_trial = hw;
         local_trial.optimal_gemv_threads = std::max<std::size_t>(1, hw.physical_cores / hw.numa_nodes);
-        hw.local_mem_bw_gbps = bench_gemv_config(local_trial, pool, n_gemv, K, A1, W_big, C1, gemv_iters);
+        hw.local_mem_bw_gbps = bench_gemv_config(local_trial, *pool_ptr, n_gemv, K, A1, W_big, C1, gemv_iters);
     } else {
         hw.local_mem_bw_gbps = best_bw;
     }
@@ -345,15 +359,15 @@ int main(int argc, char** argv) {
         aligned_vector<bf16> VC(VM * VN);
         std::vector<aligned_vector<std::uint8_t>> arena;
         QuantLinearWeight w_raw(mdspan2d<const bf16>(VW.data(), VN, VK));
-        QuantLinearWeight w_vnni2 = convert_and_pack_weight(w_raw, WeightFormat::BF16_VNNI2, true, arena, &pool);
-        QuantLinearWeight w_q8    = convert_and_pack_weight(w_raw, WeightFormat::GGUF_Q8_0,  false, arena, &pool);
-        QuantLinearWeight w_vnni4 = convert_and_pack_weight(w_q8,  WeightFormat::Q8_VNNI4,   true, arena, &pool);
+        QuantLinearWeight w_vnni2 = convert_and_pack_weight(w_raw, WeightFormat::BF16_VNNI2, true, arena, pool_ptr.get());
+        QuantLinearWeight w_q8    = convert_and_pack_weight(w_raw, WeightFormat::GGUF_Q8_0,  false, arena, pool_ptr.get());
+        QuantLinearWeight w_vnni4 = convert_and_pack_weight(w_q8,  WeightFormat::Q8_VNNI4,   true, arena, pool_ptr.get());
 
         const int viters = quick ? 2 : 4;
-        gf_bf16  = bench_quant_gemm(hw, pool, VM, VN, VK, VA, w_raw,   VC, viters);
-        gf_v2    = bench_quant_gemm(hw, pool, VM, VN, VK, VA, w_vnni2, VC, viters);
-        gf_q8rm  = bench_quant_gemm(hw, pool, VM, VN, VK, VA, w_q8,    VC, viters);
-        gf_v4    = bench_quant_gemm(hw, pool, VM, VN, VK, VA, w_vnni4, VC, viters);
+        gf_bf16  = bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_raw,   VC, viters);
+        gf_v2    = bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_vnni2, VC, viters);
+        gf_q8rm  = bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_q8,    VC, viters);
+        gf_v4    = bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_vnni4, VC, viters);
         hw.pack_vnni = (gf_v2 > gf_bf16 * 1.02) || (gf_v4 > gf_q8rm * 1.02);
         std::cout << "  VNNI-2 BF16 GEMM   : unpacked=" << gf_bf16 << " GFLOP/s, vnni2=" << gf_v2 << " GFLOP/s\n";
         std::cout << "  VNNI-4 Q8 GEMM     : row_major=" << gf_q8rm << " GFLOP/s, vnni4=" << gf_v4
@@ -365,6 +379,7 @@ int main(int argc, char** argv) {
     hw.compute_roofline_metrics();
 
     // 7. DREX v4.0 Heterogeneous GPU & NPU Discovery + Live Q8_0/Q4_0 Profiling + Stage 4 Contention Matrix!
+    pool_ptr.reset(); // Release CPU spin threads before isolated GPU probing
     {
         std::cout << "\n[7/7] Probing Heterogeneous GPU / NPU Accelerators & Contention Matrix...\n";
         auto& reg = hal::BackendRegistry::instance();
@@ -411,6 +426,7 @@ int main(int argc, char** argv) {
         };
 
         hal::IComputeBackend* best_gpu = nullptr;
+        int best_gpu_tier = -1;
         double best_gpu_score = 0.0;
         const int q_reps = quick ? 2 : 3;
 
@@ -430,9 +446,11 @@ int main(int argc, char** argv) {
                     ap->ridge_ai_q8 = ap->peak_int8_gops / bws;
                     ap->ridge_ai_q4 = ap->peak_int4_gops / bws;
 
+                    int tier = (b->kind() == hal::BackendKind::CUDA) ? 2 : (!ap->caps.is_uma ? 1 : 0);
                     double score = ap->peak_fp32_gflops + ap->mem_bw_gbps * 5.0;
-                    if (!best_gpu || score > best_gpu_score) {
+                    if (!best_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                         best_gpu       = b;
+                        best_gpu_tier  = tier;
                         best_gpu_score = score;
                     }
                 }
@@ -450,6 +468,7 @@ int main(int argc, char** argv) {
 
         // Stage 4: Measure real concurrent CPU + GPU contention (shared TDP & shared DRAM bus!)
         if (best_gpu) {
+            ThreadPool contention_pool(hw);
             constexpr std::size_t CM = 64, CN = 1024, CK = 1024;
             aligned_vector<bf16> cA(CM * CK, bf16::from_float(0.01f));
             aligned_vector<bf16> cW(CN * CK, bf16::from_float(0.02f));
@@ -460,7 +479,7 @@ int main(int argc, char** argv) {
                 auto r = best_gpu->bench_compute_gflops(CM, CN, CK, quick ? 3 : 6);
                 if (r) gpu_conc_gf = *r;
             });
-            cpu_conc_gf = bench_gemm_config(hw, pool, CM, CN, CK, cA, cW, cC, quick ? 3 : 6);
+            cpu_conc_gf = bench_gemm_config(hw, contention_pool, CM, CN, CK, cA, cW, cC, quick ? 3 : 6);
             gpu_comp_thr.join();
 
             double cpu_conc_bw = 0.0, gpu_conc_bw = 0.0;
@@ -468,7 +487,7 @@ int main(int argc, char** argv) {
                 auto r = best_gpu->bench_bandwidth_gbps(4096, 1536, quick ? 2 : 4);
                 if (r) gpu_conc_bw = *r;
             });
-            cpu_conc_bw = bench_gemv_config(hw, pool, n_gemv, K, A1, W_big, C1, quick ? 2 : 4);
+            cpu_conc_bw = bench_gemv_config(hw, contention_pool, n_gemv, K, A1, W_big, C1, quick ? 2 : 4);
             gpu_bw_thr.join();
 
             hal::ContentionEntry ce;

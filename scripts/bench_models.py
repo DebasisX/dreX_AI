@@ -46,10 +46,11 @@ def bench_llm(name: str, model_path: Path, profile: Optional[str], lib_path: Opt
                 rt.generate_batch(prompts, max_new_tokens=gen_toks, temperature=0.0)
                 wall_s = time.perf_counter() - t0
                 st = rt.stats()
+                gpu_str = f" | GPU: {st.gpu_row_pct:5.1f}% ({st.gpu_ops}/{st.total_ops} ops)" if st.total_ops > 0 else ""
                 print(
                     f"  {name:<20} | {dt:<12} | B={B:<2} | "
                     f"Prefill: {st.prefill_tok_s:8.1f} tok/s | "
-                    f"Decode: {st.decode_tok_s:7.2f} tok/s | Wall: {wall_s*1000:6.1f} ms"
+                    f"Decode: {st.decode_tok_s:7.2f} tok/s | Wall: {wall_s*1000:6.1f} ms{gpu_str}"
                 )
 
 
@@ -122,7 +123,7 @@ def main() -> int:
             custom_p = Path(args.model)
             if not custom_p.exists():
                 raise FileNotFoundError(f"Model not found: {args.model}")
-            bench_llm(custom_p.name, custom_p, args.profile, args.lib, ["auto", "bf16", "q8_0", "q4_0"], [1, 4])
+            bench_llm(custom_p.name, custom_p, args.profile, args.lib, ["auto", "bf16", "q8_0", "q8_vnni4", "q4_0"], [1, 4])
 
         print("-" * 92)
         return 0

@@ -15,7 +15,11 @@ set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 cd /d "%ROOT_DIR%"
 
-set "BUILD_DIR=%ROOT_DIR%\build-v4"
+if "%DREX_BUILD_DIR%"=="" (
+    set "BUILD_DIR=%ROOT_DIR%\build"
+) else (
+    set "BUILD_DIR=%DREX_BUILD_DIR%"
+)
 set "PROFILE=%ROOT_DIR%\drex_hw_profile.json"
 set "MODE=chat"
 set "FORCE_BUILD=0"
@@ -53,10 +57,10 @@ if not exist "%PROBE_EXE%" set "FORCE_BUILD=1"
 
 if "%FORCE_BUILD%"=="1" (
     echo [dreX_AI] Configuring and building DREX v4.0 CLI ^& Profiler ^(Release^)...
-    if not exist "%BUILD_DIR%\drex_cli.vcxproj" (
+    if not exist "%BUILD_DIR%\CMakeCache.txt" (
         cmake -S "%ROOT_DIR%" -B "%BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_TOOLS=ON
         if errorlevel 1 (
-            echo [dreX_AI] ERROR: CMake configure failed. Ensure MSVC Build Tools ^& CMake are installed.
+            echo [dreX_AI] ERROR: CMake configure failed. Run .\machine_setup.bat to check/install required build tools.
             exit /b 1
         )
     )
@@ -69,6 +73,7 @@ if "%FORCE_BUILD%"=="1" (
 
 REM 2. Auto-profile hardware (CPU + OpenCL / Vulkan / DirectML / CUDA) if profile missing or --tune requested
 if not exist "%PROFILE%" set "FORCE_TUNE=1"
+if not exist "%BUILD_DIR%\generated\drex_compiled_config.hpp" set "FORCE_TUNE=1"
 if "%FORCE_TUNE%"=="1" (
     echo [dreX_AI] Profiling CPU + GPU + NPU hardware ^(drex_probe^)...
     if not exist "%BUILD_DIR%\generated" mkdir "%BUILD_DIR%\generated"

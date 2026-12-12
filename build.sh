@@ -45,11 +45,15 @@ if [ ! -f "$GEN_HDR" ]; then
         -DDREX_BUILD_SHARED=ON -DDREX_ISA="$DREX_ISA" "${CMAKE_COMPILER_ARGS[@]}"
 fi
 
+DREX_LIB_DIR="$ROOT_DIR/lib"
+SHARED_EXT="so"
+[ "$(uname -s)" = "Darwin" ] && SHARED_EXT="dylib"
+
 if [ "$ACTION" = "shared" ]; then
     cmake --build "$DREX_BUILD_DIR" -j"$JOBS" --target drex_v3_shared
-    echo "[DREX v3 Build] Shared library ready: $DREX_BUILD_DIR/libdrex_v3.so"
+    echo "[DREX v3 Build] Shared library ready: $DREX_LIB_DIR/libdrex_v3.$SHARED_EXT"
     exit 0
 fi
 
 cmake --build "$DREX_BUILD_DIR" -j"$JOBS"
-echo "[DREX v3 Build] Complete! Binaries & libdrex_v3.so are in $DREX_BUILD_DIR"
+echo "[DREX v3 Build] Complete! Binaries in $DREX_BUILD_DIR and shared library in $DREX_LIB_DIR/libdrex_v3.$SHARED_EXT"

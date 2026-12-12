@@ -10,7 +10,16 @@
 #include <tuple>
 #include <vector>
 
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS && defined(__has_include)
+#  if __has_include(<d3d12.h>) && __has_include(<dxgi1_6.h>) && __has_include(<dxcore.h>) && __has_include(<DirectML.h>)
+#    define DREX_HAS_DIRECTML_HEADERS 1
+#  endif
+#endif
+#ifndef DREX_HAS_DIRECTML_HEADERS
+#  define DREX_HAS_DIRECTML_HEADERS 0
+#endif
+
+#if DREX_HAS_DIRECTML_HEADERS
 #  ifndef NOMINMAX
 #    define NOMINMAX
 #  endif
@@ -27,7 +36,7 @@ namespace drex::hal {
 
 namespace {
 
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
 
 // Dynamic function pointers so drex_v3 has ZERO hard link-time DLL dependencies on d3d12/dxgi/dxcore/DirectML
 using pfn_CreateDXGIFactory1          = HRESULT (WINAPI*)(REFIID, void**);
@@ -306,7 +315,7 @@ public:
     Status initialize() override {
         std::lock_guard<std::mutex> lk(mu_);
         if (available_) return {};
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         h_dxgi_  = LoadLibraryA("dxgi.dll");
         h_d3d12_ = LoadLibraryA("d3d12.dll");
         h_dml_   = LoadLibraryA("DirectML.dll");
@@ -527,7 +536,7 @@ public:
         available_                = true;
         return {};
 #else
-        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows");
+        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows SDK headers (dxcore.h, DirectML.h)");
 #endif
     }
 
@@ -537,7 +546,7 @@ public:
     }
 
     Result<double> bench_compute_gflops(std::size_t M, std::size_t N, std::size_t K, int iters) override {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (!available_) return fail(ErrorCode::BackendUnavailable, "DirectML not initialized");
         std::lock_guard<std::mutex> lk(mu_);
         auto* op = get_or_compile_gemm_locked(M, N, K, false);
@@ -571,12 +580,12 @@ public:
         return sec > 0.0 ? (2.0 * static_cast<double>(M) * N * K / sec) / 1e9 : 0.0;
 #else
         (void)M; (void)N; (void)K; (void)iters;
-        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows");
+        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows SDK headers (dxcore.h, DirectML.h)");
 #endif
     }
 
     Result<double> bench_bandwidth_gbps(std::size_t N, std::size_t K, int iters) override {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (!available_) return fail(ErrorCode::BackendUnavailable, "DirectML not initialized");
         std::lock_guard<std::mutex> lk(mu_);
         const UINT64 bytes = std::max<UINT64>(16ULL * 1024 * 1024, static_cast<UINT64>(N) * K * 2);
@@ -604,12 +613,12 @@ public:
         return sec > 0.0 ? (2.0 * static_cast<double>(bytes) / sec) / 1e9 : 0.0;
 #else
         (void)N; (void)K; (void)iters;
-        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows");
+        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows SDK headers (dxcore.h, DirectML.h)");
 #endif
     }
 
     Result<AcceleratorProfile> profile_device() override {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (!available_) return fail(ErrorCode::BackendUnavailable, "DirectML not initialized");
         AcceleratorProfile prof;
         prof.caps = caps_;
@@ -656,7 +665,7 @@ public:
         prof.ridge_ai_q4      = prof.peak_int4_gops / bws;
         return prof;
 #else
-        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows");
+        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows SDK headers (dxcore.h, DirectML.h)");
 #endif
     }
 
@@ -665,7 +674,7 @@ public:
         std::size_t row_begin,
         std::size_t row_count) override
     {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (!available_) return fail(ErrorCode::BackendUnavailable, "DirectML not initialized");
         std::vector<float> f32_w;
         if (!dequant_weight_slice_to_f32(full_weight, row_begin, row_count, f32_w)) {
@@ -694,12 +703,12 @@ public:
         return db;
 #else
         (void)full_weight; (void)row_begin; (void)row_count;
-        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows");
+        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows SDK headers (dxcore.h, DirectML.h)");
 #endif
     }
 
     void free_buffer(DeviceBuffer& buf) noexcept override {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (buf.native_handle) {
             static_cast<ID3D12Resource*>(buf.native_handle)->Release();
             buf.native_handle = nullptr;
@@ -712,7 +721,7 @@ public:
         const LinearOpDesc& desc,
         const DeviceBuffer* cached_weight_shard) override
     {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (!available_) return fail(ErrorCode::BackendUnavailable, "DirectML not initialized");
         if (!desc.weight || !desc.input_x || !desc.output_y || desc.row_count == 0) {
             return fail(ErrorCode::InvalidArgument, "Invalid LinearOpDesc");
@@ -852,12 +861,12 @@ public:
         return t;
 #else
         (void)desc; (void)cached_weight_shard;
-        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows");
+        return fail(ErrorCode::BackendUnavailable, "DirectML requires Windows SDK headers (dxcore.h, DirectML.h)");
 #endif
     }
 
     Status wait(AsyncTicket& ticket) override {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         if (!ticket.pending || !ticket.handle) return {};
         std::unique_ptr<DmlTicketState> st(static_cast<DmlTicketState*>(ticket.handle));
         ticket.handle  = nullptr;
@@ -907,7 +916,7 @@ public:
     }
 
 private:
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
     ID3D12Resource* create_buf(UINT64 bytes, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state) {
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = heap;
@@ -1127,7 +1136,7 @@ private:
 #endif
 
     void shutdown_locked() noexcept {
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
         for (auto& [k, op] : op_cache_) {
             if (op.compiled)   op.compiled->Release();
             if (op.persistent) op.persistent->Release();
@@ -1154,7 +1163,7 @@ private:
     AcceleratorCaps caps_;
     bool available_ = false;
 
-#if defined(_WIN32)
+#if DREX_HAS_DIRECTML_HEADERS
     using OpKey = std::tuple<std::size_t, std::size_t, std::size_t, bool>;
     HMODULE                   h_dxcore_   = nullptr;
     HMODULE                   h_dxgi_     = nullptr;

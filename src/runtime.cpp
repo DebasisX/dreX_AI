@@ -78,15 +78,18 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
         auto& reg = hal::BackendRegistry::instance();
         reg.discover_all();
 
-        // Select the empirically fastest GPU backend from the profile (switching only if unavailable)
-        double best_gpu_score = 0.0;
+        // Select the empirically fastest GPU backend from the profile (CUDA > discrete > iGPU)
+        int best_gpu_tier = -1;
+        double best_gpu_score = -1.0;
         hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
         bool found_gpu = false;
         for (const auto& ap : hw.accelerators) {
             if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
             if (!reg.get(ap.caps.backend)) continue;
+            int tier = (ap.caps.backend == hal::BackendKind::CUDA) ? 2 : (!ap.caps.is_uma ? 1 : 0);
             double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
-            if (!found_gpu || score > best_gpu_score) {
+            if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
+                best_gpu_tier  = tier;
                 best_gpu_score = score;
                 best_gpu_kind  = ap.caps.backend;
                 found_gpu      = true;
@@ -277,6 +280,7 @@ Status DrexRuntime::load_draft_model(const ModelConfig& cfg, const std::filesyst
 Result<std::size_t> DrexRuntime::prefill(std::span<const std::size_t> tokens,
                                         const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
     return model_->prefill(tokens, sampling, *planner_, *pool_);
 }
 
@@ -284,6 +288,7 @@ Result<std::vector<std::size_t>> DrexRuntime::prefill_batch(
     std::span<const std::span<const std::size_t>> sequences,
     const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
     return model_->prefill_batch(sequences, sampling, *planner_, *pool_);
 }
 
@@ -324,6 +329,7 @@ Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
     }
 
     model_->reset();
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
     using clock = std::chrono::steady_clock;
     auto t0 = clock::now();
     auto first = model_->prefill_batch(prompt_sequences, sampling, *planner_, *pool_);
@@ -371,6 +377,11 @@ Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
         out_stats->generated_tokens = gen_tok_sum;
         out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        if (hetero_planner_) {
+            out_stats->gpu_ops     = hetero_planner_->gpu_ops();
+            out_stats->total_ops   = hetero_planner_->total_ops();
+            out_stats->gpu_row_pct = hetero_planner_->gpu_row_pct();
+        }
     }
     return outputs;
 }
@@ -389,6 +400,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
 
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     model_->reset();
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
 
     using clock = std::chrono::steady_clock;
     auto t0 = clock::now();
@@ -421,6 +433,11 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
         out_stats->generated_tokens = generated.size();
         out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        if (hetero_planner_) {
+            out_stats->gpu_ops     = hetero_planner_->gpu_ops();
+            out_stats->total_ops   = hetero_planner_->total_ops();
+            out_stats->gpu_row_pct = hetero_planner_->gpu_row_pct();
+        }
     }
     return generated;
 }
@@ -440,6 +457,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
 
     const bool use_draft_model = (draft_model_ != nullptr && draft_model_->supports_speculative());
     model_->reset();
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
     if (use_draft_model) draft_model_->reset();
 
     SamplingParams greedy_sp;
@@ -595,6 +613,11 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
         out_stats->verify_steps     = verify_steps;
         out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        if (hetero_planner_) {
+            out_stats->gpu_ops     = hetero_planner_->gpu_ops();
+            out_stats->total_ops   = hetero_planner_->total_ops();
+            out_stats->gpu_row_pct = hetero_planner_->gpu_row_pct();
+        }
     }
     return generated;
 }
@@ -607,6 +630,7 @@ Result<aligned_vector<float>> DrexRuntime::forward_logits(std::span<const std::s
 void DrexRuntime::reset() noexcept {
     if (model_) model_->reset();
     if (draft_model_) draft_model_->reset();
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
 }
 
 } // namespace drex
@@ -775,6 +799,15 @@ DREX_API int drex_get_stats(drex_runtime_t* h, drex_stats_t* out_stats) {
     out_stats->decode_ms        = h->last_stats.decode_ms;
     out_stats->prefill_tok_s    = h->last_stats.prefill_tok_per_sec();
     out_stats->decode_tok_s     = h->last_stats.decode_tok_per_sec();
+    if (h->rt && h->rt->hetero_planner() && h->last_stats.total_ops == 0) {
+        out_stats->gpu_ops     = h->rt->hetero_planner()->gpu_ops();
+        out_stats->total_ops   = h->rt->hetero_planner()->total_ops();
+        out_stats->gpu_row_pct = h->rt->hetero_planner()->gpu_row_pct();
+    } else {
+        out_stats->gpu_ops     = h->last_stats.gpu_ops;
+        out_stats->total_ops   = h->last_stats.total_ops;
+        out_stats->gpu_row_pct = h->last_stats.gpu_row_pct;
+    }
     return 0;
 }
 

@@ -80,10 +80,16 @@ public:
         mdspan2d<bf16> V(scratch.v_buf.data(), seq_q, kv_dim);
         mdspan2d<bf16> A(scratch.attn_out.data(), seq_q, q_dim);
 
-        // 1. Single-barrier Fused Q + K + V projection (BF16 & Quantized GGUF/Safetensors!)
-        ops::fused_qkv_quant_bf16_out(Q_raw, K, V, x,
-                                      w_.wq, w_.bq, w_.wk, w_.bk, w_.wv, w_.bv,
-                                      planner, pool);
+        // 1. Q + K + V projection (routed via MultiDeviceDispatcher when GPU/NPU is active)
+        if (planner.hetero_fn() != nullptr) {
+            ops::linear_quant_bf16_out(Q_raw, x, w_.wq, w_.bq, planner, pool);
+            ops::linear_quant_bf16_out(K,     x, w_.wk, w_.bk, planner, pool);
+            ops::linear_quant_bf16_out(V,     x, w_.wv, w_.bv, planner, pool);
+        } else {
+            ops::fused_qkv_quant_bf16_out(Q_raw, K, V, x,
+                                          w_.wq, w_.bq, w_.wk, w_.bk, w_.wv, w_.bv,
+                                          planner, pool);
+        }
 
         static thread_local aligned_vector<bf16> gate_buf;
         if (gated) {
@@ -197,10 +203,16 @@ public:
         mdspan2d<bf16> V(scratch.v_buf.data(), total_tok, kv_dim);
         mdspan2d<bf16> A(scratch.attn_out.data(), total_tok, q_dim);
 
-        // 1. Batched single-barrier Fused QKV projection (weight streaming amortized across all B sequences!)
-        ops::fused_qkv_quant_bf16_out(Q_raw, K, V, x,
-                                      w_.wq, w_.bq, w_.wk, w_.bk, w_.wv, w_.bv,
-                                      planner, pool);
+        // 1. Batched QKV projection (routed via MultiDeviceDispatcher when GPU/NPU is active)
+        if (planner.hetero_fn() != nullptr) {
+            ops::linear_quant_bf16_out(Q_raw, x, w_.wq, w_.bq, planner, pool);
+            ops::linear_quant_bf16_out(K,     x, w_.wk, w_.bk, planner, pool);
+            ops::linear_quant_bf16_out(V,     x, w_.wv, w_.bv, planner, pool);
+        } else {
+            ops::fused_qkv_quant_bf16_out(Q_raw, K, V, x,
+                                          w_.wq, w_.bq, w_.wk, w_.bk, w_.wv, w_.bv,
+                                          planner, pool);
+        }
 
         static thread_local aligned_vector<bf16> gate_buf;
         if (gated) {

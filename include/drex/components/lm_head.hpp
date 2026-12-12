@@ -34,6 +34,20 @@ public:
     std::size_t forward_argmax(std::span<const bf16> last_hidden,
                                const RuntimePlanner& planner,
                                ThreadPool& pool) const noexcept {
+        if (planner.hetero_fn() != nullptr && weight_.rows > 0) {
+            static thread_local aligned_vector<bf16> logits_bf16;
+            if (logits_bf16.size() < weight_.rows) logits_bf16.resize(weight_.rows);
+            mdspan2d<const bf16> A(last_hidden.data(), 1, last_hidden.size());
+            mdspan2d<bf16> C(logits_bf16.data(), 1, weight_.rows);
+            ops::linear_quant_bf16_out(C, A, weight_, nullptr, planner, pool);
+            std::size_t best_id = 0;
+            float best_val = logits_bf16[0].to_float();
+            for (std::size_t i = 1; i < weight_.rows; ++i) {
+                float v = logits_bf16[i].to_float();
+                if (v > best_val) { best_val = v; best_id = i; }
+            }
+            return best_id;
+        }
         return ops::linear_argmax_quant(last_hidden, weight_, planner, pool);
     }
 
@@ -42,6 +56,25 @@ public:
                               std::span<std::size_t> out_ids,
                               const RuntimePlanner& planner,
                               ThreadPool& pool) const noexcept {
+        if (planner.hetero_fn() != nullptr && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
+            const std::size_t M = hidden_rows.extent(0);
+            const std::size_t V = weight_.rows;
+            static thread_local aligned_vector<bf16> logits_bf16;
+            if (logits_bf16.size() < M * V) logits_bf16.resize(M * V);
+            mdspan2d<bf16> C(logits_bf16.data(), M, V);
+            ops::linear_quant_bf16_out(C, hidden_rows, weight_, nullptr, planner, pool);
+            for (std::size_t m = 0; m < M; ++m) {
+                const bf16* row = logits_bf16.data() + m * V;
+                std::size_t best_id = 0;
+                float best_val = row[0].to_float();
+                for (std::size_t i = 1; i < V; ++i) {
+                    float v = row[i].to_float();
+                    if (v > best_val) { best_val = v; best_id = i; }
+                }
+                out_ids[m] = best_id;
+            }
+            return;
+        }
         ops::linear_batch_argmax_quant(hidden_rows, out_ids, weight_, planner, pool);
     }
 
@@ -51,7 +84,15 @@ public:
                         const RuntimePlanner& planner,
                         ThreadPool& pool) const noexcept {
         mdspan2d<const bf16> A(last_hidden.data(), 1, last_hidden.size());
-        mdspan2d<float>      C(logits_out.data(), 1, weight_.rows);
+        if (planner.hetero_fn() != nullptr && weight_.rows > 0) {
+            static thread_local aligned_vector<bf16> logits_bf16;
+            if (logits_bf16.size() < weight_.rows) logits_bf16.resize(weight_.rows);
+            mdspan2d<bf16> C(logits_bf16.data(), 1, weight_.rows);
+            ops::linear_quant_bf16_out(C, A, weight_, nullptr, planner, pool);
+            for (std::size_t i = 0; i < weight_.rows; ++i) logits_out[i] = logits_bf16[i].to_float();
+            return;
+        }
+        mdspan2d<float> C(logits_out.data(), 1, weight_.rows);
         ops::linear_quant_f32_out(C, A, weight_, nullptr, planner, pool);
     }
 
@@ -59,6 +100,17 @@ public:
                               mdspan2d<float> logits_out,
                               const RuntimePlanner& planner,
                               ThreadPool& pool) const noexcept {
+        if (planner.hetero_fn() != nullptr && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
+            const std::size_t M = hidden_rows.extent(0);
+            const std::size_t V = weight_.rows;
+            static thread_local aligned_vector<bf16> logits_bf16;
+            if (logits_bf16.size() < M * V) logits_bf16.resize(M * V);
+            mdspan2d<bf16> C(logits_bf16.data(), M, V);
+            ops::linear_quant_bf16_out(C, hidden_rows, weight_, nullptr, planner, pool);
+            float* dst = logits_out.data_handle();
+            for (std::size_t i = 0; i < M * V; ++i) dst[i] = logits_bf16[i].to_float();
+            return;
+        }
         ops::linear_quant_f32_out(logits_out, hidden_rows, weight_, nullptr, planner, pool);
     }
 

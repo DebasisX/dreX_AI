@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
-if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build-intel"
+if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build"
 
 if "%~1"=="" (
     echo Usage: run.bat ^<model-name-or-path^> [extra drex_cli args...]

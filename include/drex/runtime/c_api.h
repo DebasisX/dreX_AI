@@ -31,6 +31,9 @@ typedef struct drex_stats {
     double   decode_ms;
     double   prefill_tok_s;
     double   decode_tok_s;
+    uint64_t gpu_ops;
+    uint64_t total_ops;
+    double   gpu_row_pct;
 } drex_stats_t;
 
 /* Create / Destroy LLM & VLM Runtime */

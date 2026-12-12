@@ -43,6 +43,8 @@ DREX v3 is a C++23/C++26 CPU inference engine built for **LLMs, Multimodal VLMs,
 ```text
 drex_v3/
 ├── CMakeLists.txt                   # Builds drex_v3_static, drex_v3.dll/.so, drex_probe, drex_cli, test_drex_v3
+├── machine_setup.bat / .sh          # First-time machine setup (tool checks, installs, build & probe)
+├── chat_win.bat / chat_linux.sh     # One-click interactive chat, /bench, /peak, and /tune launchers
 ├── build.bat / build.sh             # Cross-platform build + Intel DLL staging + hardware probe
 ├── build-android.bat / build-android.sh # Android NDK arm64-v8a cross-build (NEON / DotProd / I8MM / SVE / SVE2)
 ├── run.bat   / run.sh               # 4-phase runner: probe -> env init -> compile -> execute model
@@ -225,15 +227,28 @@ Defined in [`include/drex/core/quant_weights.hpp`](include/drex/core/quant_weigh
 
 ### 7.2 Cross-Platform Workflow Examples
 
+**First-Time Machine Setup (Windows / Linux / macOS / Raspberry Pi):**
+```powershell
+# Windows (checks/installs CMake, Ninja, MinGW-w64/MSVC, builds CLI+probe, profiles HW)
+.\machine_setup.bat             # Add --check for diagnostics, --msvc for DirectML NPU/GPU SDK
+.\chat_win.bat                  # Launch interactive chat /bench /peak /tune
+```
+```bash
+# Linux / macOS / Raspberry Pi
+chmod +x machine_setup.sh
+./machine_setup.sh              # Add --check for diagnostics, --with-hailo on RPi AI HAT+
+./chat_linux.sh                 # Launch interactive chat /bench /peak /tune
+```
+
 **Build static library, shared library (`.dll` / `.so`), CLI, probe & tests:**
 ```powershell
-# Windows (Intel oneAPI icx-cl, auto-stages svml_dispmd.dll & libmmd.dll into build-intel/)
-.\build.bat shared          # Build only build-intel\drex_v3.dll
+# Windows (Intel oneAPI icx-cl, MSVC 2022+, or MinGW-w64 GCC 13+; auto-stages Intel DLLs into build/)
+.\build.bat shared          # Build only lib\drex_v3.dll (canonical shared DLL location)
 .\build.bat all             # Probe hardware -> generate config header -> build everything
 ```
 ```bash
 # Linux / macOS
-./build.sh shared           # Build only build/libdrex_v3.so (or .dylib)
+./build.sh shared           # Build only lib/libdrex_v3.so (or .dylib)
 ./build.sh all              # Probe hardware -> generate config header -> build everything
 
 # Android ARM64 (NDK cross-compile: neon, neon_dotprod, neon_i8mm, sve, sve2)

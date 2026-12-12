@@ -12,10 +12,15 @@ from typing import Iterable, List, Optional, Sequence
 
 
 def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
+    is_win = platform.system() == "Windows"
     if lib_path:
         p = Path(lib_path)
         if p.exists():
             return p
+        if is_win and p.name == "drex_v3.dll":
+            alt = p.with_name("libdrex_v3.dll")
+            if alt.exists():
+                return alt
         raise FileNotFoundError(f"DREX shared library not found at: {p}")
 
     env_p = os.environ.get("DREX_SHARED_LIB")
@@ -23,17 +28,21 @@ def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
         return Path(env_p)
 
     repo_root = Path(__file__).resolve().parent.parent
-    is_win = platform.system() == "Windows"
-    names = ["drex_v3.dll"] if is_win else ["libdrex_v3.so", "libdrex_v3.dylib"]
+    names = ["drex_v3.dll", "libdrex_v3.dll"] if is_win else ["libdrex_v3.so", "libdrex_v3.dylib"]
 
     search_dirs = [
-        repo_root / "build-intel",
+        repo_root / "lib",
+        Path.cwd() / "lib",
         repo_root / "build",
+        repo_root / "build-intel",
+        repo_root / "build-v4",
         repo_root / "build-linux",
-        repo_root / "build-intel" / "Release",
         repo_root / "build" / "Release",
-        Path.cwd() / "build-intel",
+        repo_root / "build-intel" / "Release",
+        repo_root / "build-v4" / "Release",
         Path.cwd() / "build",
+        Path.cwd() / "build-intel",
+        Path.cwd() / "build-v4",
     ]
     for d in search_dirs:
         for nm in names:
@@ -54,6 +63,9 @@ class DrexStats(ctypes.Structure):
         ("decode_ms", ctypes.c_double),
         ("prefill_tok_s", ctypes.c_double),
         ("decode_tok_s", ctypes.c_double),
+        ("gpu_ops", ctypes.c_uint64),
+        ("total_ops", ctypes.c_uint64),
+        ("gpu_row_pct", ctypes.c_double),
     ]
 
 
@@ -65,6 +77,9 @@ class StatsSummary:
     decode_ms: float
     prefill_tok_s: float
     decode_tok_s: float
+    gpu_ops: int = 0
+    total_ops: int = 0
+    gpu_row_pct: float = 0.0
 
 
 class _DrexCLib:
@@ -72,11 +87,26 @@ class _DrexCLib:
 
     def __init__(self, lib_path: Optional[str | os.PathLike[str]] = None) -> None:
         self.path = _find_shared_lib(lib_path)
+        self._dll_dirs = []
         if platform.system() == "Windows":
-            os.add_dll_directory(str(self.path.parent.resolve()))
-            intel_bin = Path(r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin")
-            if intel_bin.exists():
-                os.add_dll_directory(str(intel_bin))
+            candidate_dirs = [
+                self.path.parent.resolve(),
+                Path(r"C:\Program Files (x86)\Intel\oneAPI\compiler\latest\bin"),
+                Path(r"C:\mingw64\bin"),
+                Path(r"C:\msys64\ucrt64\bin"),
+            ]
+            for entry in os.environ.get("PATH", "").split(os.pathsep):
+                if not entry:
+                    continue
+                dp = Path(entry)
+                if (dp / "libwinpthread-1.dll").exists() or (dp / "libstdc++-6.dll").exists():
+                    candidate_dirs.append(dp)
+            seen = set()
+            for d in candidate_dirs:
+                key = str(d).lower()
+                if key not in seen and d.is_dir():
+                    seen.add(key)
+                    self._dll_dirs.append(os.add_dll_directory(str(d)))
         lib = ctypes.CDLL(str(self.path))
         self.lib = lib
 
@@ -295,6 +325,9 @@ class DrexRuntime:
             decode_ms=float(st.decode_ms),
             prefill_tok_s=float(st.prefill_tok_s),
             decode_tok_s=float(st.decode_tok_s),
+            gpu_ops=int(st.gpu_ops),
+            total_ops=int(st.total_ops),
+            gpu_row_pct=float(st.gpu_row_pct),
         )
 
 
