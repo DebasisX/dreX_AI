@@ -21,7 +21,40 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 ---
 
-## 2. Windows 10/11 (Laptops, Copilot+ PCs & Desktops)
+## 2. One-Click Interactive Chat, Benchmark & Peak Mode Launchers (Windows & Linux)
+
+The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspberry Pi is via the unified one-click launchers — which auto-build `drex_probe` + `drex_cli` (with Auto-ISA), auto-profile your CPU + GPU + NPU into `drex_hw_profile.json`, and launch a **zero-Python native C++ streaming TUI** (`include/drex/loader/bpe_tokenizer.hpp`) with full mobile-app parity:
+
+**Windows (`chat_win.bat`):**
+```powershell
+.\chat_win.bat                           # Interactive Chat + /bench + /peak + /tune + /models
+.\chat_win.bat --bench                   # One-shot pre-warmed TTFT + ITL benchmark
+.\chat_win.bat --tune                    # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild first
+.\chat_win.bat --model path\model.gguf   # Start with a specific GGUF model
+```
+
+**Linux / Raspberry Pi / macOS (`chat_linux.bat` / `chat_linux.sh`):**
+```bash
+bash chat_linux.bat                      # or: chmod +x chat_linux.sh && ./chat_linux.sh
+bash chat_linux.bat --bench              # One-shot pre-warmed TTFT + ITL benchmark
+bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild
+```
+
+### Interactive Slash Commands (Inside `--mode chat`)
+| Command | What It Does |
+|---|---|
+| `/bench [N]` | Pre-warms GPU/NPU/CPU shards *before* timing, then measures `TTFT`, `Prefill tok/s`, `Decode tok/s`, and `ITL avg / p50 / p95 / min / max` |
+| `/peak` | Shows CPU silicon, active ISA, P/E cores, cache tiles, Pack-B/VNNI, and every profiled GPU/NPU accelerator |
+| `/tune` | Runs `drex_probe` live to refresh `drex_hw_profile.json` and reloads Peak Mode |
+| `/models` / `/load <idx\|path>` | Lists all local `.gguf` models and hot-switches without restarting |
+| `/hetero on\|off` | Live toggle between Heterogeneous CPU+GPU+NPU and CPU-only execution |
+| `/spec on\|off` | Toggle N-gram Speculative Decoding |
+| `/temp <val>` / `/max <N>` | Adjust sampling temperature and max tokens per reply |
+| `/clear` / `/help` / `/exit` | Clear conversation & KV cache, print help, or exit |
+
+---
+
+## 3. Manual Build & Run — Windows 10/11 (Laptops, Copilot+ PCs & Desktops)
 
 ### 2.1 One-Command Auto-Profiled Build
 ```powershell

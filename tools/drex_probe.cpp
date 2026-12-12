@@ -7,11 +7,13 @@
 #include "drex/core/planner.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/core/types.hpp"
+#include "drex/hal/backend.hpp"
 
 #include <chrono>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace drex;
@@ -362,6 +364,134 @@ int main(int argc, char** argv) {
     hw.vnni_peak_gflops = std::max({hw.peak_gflops, gf_q8rm, gf_v4});
     hw.compute_roofline_metrics();
 
+    // 7. DREX v4.0 Heterogeneous GPU & NPU Discovery + Live Q8_0/Q4_0 Profiling + Stage 4 Contention Matrix!
+    {
+        std::cout << "\n[7/7] Probing Heterogeneous GPU / NPU Accelerators & Contention Matrix...\n";
+        auto& reg = hal::BackendRegistry::instance();
+        reg.discover_all();
+        auto avail = reg.available_backends();
+        hw.accelerators.clear();
+        hw.contention_matrix.clear();
+
+        // Helper: measure real cached-shard GPU GOPS for a quantized format (Q8_0 or Q4_0)
+        auto bench_gpu_quant_gops = [](hal::IComputeBackend* b, WeightFormat fmt,
+                                       std::size_t QM, std::size_t QN, std::size_t QK, int reps) -> double {
+            const std::size_t nb = (QK + 31) / 32;
+            const std::size_t blk_b = (fmt == WeightFormat::GGUF_Q8_0) ? 34 : 18;
+            std::vector<std::uint8_t> raw(QN * nb * blk_b, 0);
+            for (std::size_t r = 0; r < QN; ++r) {
+                for (std::size_t bi = 0; bi < nb; ++bi) {
+                    std::uint8_t* blk = raw.data() + (r * nb + bi) * blk_b;
+                    blk[0] = 0x66u; blk[1] = 0x2Eu; // fp16 scale ~= 0.1
+                }
+            }
+            aligned_vector<bf16> qX(QM * QK, bf16::from_float(0.01f));
+            aligned_vector<bf16> qY(QM * QN);
+            QuantLinearWeight qW(fmt, raw.data(), QN, QK);
+            auto shard = b->upload_weight_shard(qW, 0, QN);
+            if (!shard) return 0.0;
+
+            hal::LinearOpDesc d;
+            d.input_x = qX.data(); d.output_y = qY.data(); d.weight = &qW;
+            d.M = QM; d.N_total = QN; d.K = QK; d.row_begin = 0; d.row_count = QN;
+
+            // Warmup
+            auto wt = b->launch_linear_async(d, &(*shard));
+            if (!wt || !b->wait(*wt)) { b->free_buffer(*shard); return 0.0; }
+
+            auto t0 = std::chrono::steady_clock::now();
+            for (int it = 0; it < std::max(1, reps); ++it) {
+                auto t = b->launch_linear_async(d, &(*shard));
+                if (!t || !b->wait(*t)) { b->free_buffer(*shard); return 0.0; }
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            b->free_buffer(*shard);
+            double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, reps));
+            return sec > 0.0 ? (2.0 * static_cast<double>(QM) * static_cast<double>(QN) * static_cast<double>(QK) / sec) / 1e9 : 0.0;
+        };
+
+        hal::IComputeBackend* best_gpu = nullptr;
+        double best_gpu_score = 0.0;
+        const int q_reps = quick ? 2 : 3;
+
+        for (auto* b : avail) {
+            std::cout << "  Probing [" << hal::device_class_name(b->device_class())
+                      << " / " << hal::backend_kind_name(b->kind()) << "] "
+                      << b->caps().name << "..." << std::flush;
+            auto ap = b->profile_device();
+            if (ap) {
+                if (b->device_class() == hal::DeviceClass::GPU) {
+                    // Measure true empirical Q8_0 and Q4_0 GPU throughput (no guesswork!)
+                    double q8_gops = bench_gpu_quant_gops(b, WeightFormat::GGUF_Q8_0, 64, 1024, 1024, q_reps);
+                    double q4_gops = bench_gpu_quant_gops(b, WeightFormat::GGUF_Q4_0, 64, 1024, 1024, q_reps);
+                    if (q8_gops > 0.0) ap->peak_int8_gops = q8_gops;
+                    if (q4_gops > 0.0) ap->peak_int4_gops = q4_gops;
+                    const double bws = std::max(1.0, ap->mem_bw_gbps);
+                    ap->ridge_ai_q8 = ap->peak_int8_gops / bws;
+                    ap->ridge_ai_q4 = ap->peak_int4_gops / bws;
+
+                    double score = ap->peak_fp32_gflops + ap->mem_bw_gbps * 5.0;
+                    if (!best_gpu || score > best_gpu_score) {
+                        best_gpu       = b;
+                        best_gpu_score = score;
+                    }
+                }
+                std::cout << " BF16=" << ap->peak_fp32_gflops << " GF/s"
+                          << ", Q8=" << ap->peak_int8_gops << " GOPS"
+                          << ", Q4=" << ap->peak_int4_gops << " GOPS"
+                          << ", BW=" << ap->mem_bw_gbps << " GB/s"
+                          << ", launch=" << ap->launch_latency_us << " us"
+                          << (ap->use_image2d ? " [image2d]" : "") << "\n";
+                hw.accelerators.push_back(std::move(*ap));
+            } else {
+                std::cout << " skipped (" << ap.error().message << ")\n";
+            }
+        }
+
+        // Stage 4: Measure real concurrent CPU + GPU contention (shared TDP & shared DRAM bus!)
+        if (best_gpu) {
+            constexpr std::size_t CM = 64, CN = 1024, CK = 1024;
+            aligned_vector<bf16> cA(CM * CK, bf16::from_float(0.01f));
+            aligned_vector<bf16> cW(CN * CK, bf16::from_float(0.02f));
+            aligned_vector<bf16> cC(CM * CN);
+
+            double cpu_conc_gf = 0.0, gpu_conc_gf = 0.0;
+            std::thread gpu_comp_thr([&]() {
+                auto r = best_gpu->bench_compute_gflops(CM, CN, CK, quick ? 3 : 6);
+                if (r) gpu_conc_gf = *r;
+            });
+            cpu_conc_gf = bench_gemm_config(hw, pool, CM, CN, CK, cA, cW, cC, quick ? 3 : 6);
+            gpu_comp_thr.join();
+
+            double cpu_conc_bw = 0.0, gpu_conc_bw = 0.0;
+            std::thread gpu_bw_thr([&]() {
+                auto r = best_gpu->bench_bandwidth_gbps(4096, 1536, quick ? 2 : 4);
+                if (r) gpu_conc_bw = *r;
+            });
+            cpu_conc_bw = bench_gemv_config(hw, pool, n_gemv, K, A1, W_big, C1, quick ? 2 : 4);
+            gpu_bw_thr.join();
+
+            hal::ContentionEntry ce;
+            ce.subset_mask       = hal::kMaskCPU | hal::kMaskGPU;
+            ce.cpu_eff_gflops    = cpu_conc_gf;
+            ce.gpu_eff_gflops    = gpu_conc_gf;
+            ce.aggregate_gflops  = cpu_conc_gf + gpu_conc_gf;
+            ce.cpu_eff_bw_gbps   = cpu_conc_bw;
+            ce.gpu_eff_bw_gbps   = gpu_conc_bw;
+            ce.aggregate_bw_gbps = cpu_conc_bw + gpu_conc_bw;
+            hw.contention_matrix.push_back(ce);
+
+            std::cout << "  Stage 4 Contention [CPU+GPU]:"
+                      << " CPU=" << cpu_conc_gf << " GF/s (" << cpu_conc_bw << " GB/s)"
+                      << " + GPU=" << gpu_conc_gf << " GF/s (" << gpu_conc_bw << " GB/s)"
+                      << " -> Agg=" << ce.aggregate_gflops << " GF/s | " << ce.aggregate_bw_gbps << " GB/s\n";
+        }
+
+        if (hw.accelerators.empty()) {
+            std::cout << "  No active GPU/NPU accelerators found; using CPU Peak Mode.\n";
+        }
+    }
+
     // Apply user env overrides LAST so compiled header & JSON honor user configuration!
     hw.apply_env_overrides();
 
@@ -396,6 +526,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "Generated compile-time config header: " << header_path << "\n";
+        std::filesystem::path accel_hdr = std::filesystem::path(header_path).parent_path() / "drex_compiled_accel_config.hpp";
+        if (auto ahst = hw.emit_compiled_accel_header(accel_hdr)) {
+            std::cout << "Generated heterogeneous accel header: " << accel_hdr.string() << "\n";
+        }
     }
     return 0;
 }

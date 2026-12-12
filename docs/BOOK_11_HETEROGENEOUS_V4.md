@@ -55,7 +55,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 |---|---|---|---|---|---|
 | `OpenCL` | GPU | Adreno 830, Intel Iris Xe/Arc, AMD, NVIDIA | `image2d_t` BF16, 16×16 tiled BF16, 64-thread Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` + binary disk cache | `cl_event` + `clWaitForEvents` | **Live Verified (`max_err=0`)** |
 | `Vulkan` | GPU | Android (Adreno/Mali/Xclipse), Raspberry Pi 4/5 (`v3dv`), Windows/Linux | 9 AOT SPIR-V shaders: 16×16 `shared` tiled BF16, 64-thread tree-reduced Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` | `VkQueueSubmit` + `VkFence` | **Live Verified (`max_err=0`)** |
-| `DirectML` | NPU / GPU | Windows Copilot+ NPUs (Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` on compute queue | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`max_err=0.00195`)** |
+| `DirectML` | NPU / GPU | Windows Copilot+ NPUs (`DXCore.dll` MCDM: Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` (`BF16`, `F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`) | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`Q4_K/Q5_K/Q6_K` < 1.8% FP16 rel_err)** |
 | `Metal` | GPU | Apple Silicon M1/M2/M3/M4 (UMA Zero-Copy) | MSL `BF16`, `Q8_0`, `Q4_0` on `MTLResourceStorageModeShared` | `MTLCommandBuffer` | **Implemented (macOS)** |
 | `CUDA` | GPU | NVIDIA GeForce / RTX / Hopper / Jetson | Dynamic Driver API + NVRTC PTX `BF16`, `Q8_0`, `Q4_0` | `CUstream` async | **Implemented** |
 | `QnnHtp` | NPU | Qualcomm Snapdragon 8 Elite (Hexagon HTP v79, 8 MB VTCM) & 8 Gen 2/3 | Official `qnn-runtime:2.53.0` bundled in APK + complete `QnnGraph` MatMul under `DREX_HAS_QNN_SDK` | `QnnGraph_execute` + safe fallback | **Bundled + Graph Wired** |
@@ -73,8 +73,10 @@ Verified directly on Windows host (Intel Core + Iris Xe Graphics) and synthetic 
 2. **Raspberry Pi 5 + VideoCore VII + Hailo-8L AI HAT+ (`64 × 2048 × 1024`, Q8_0):**
    - Split: **Hailo-8L NPU = 1168 rows**, **VideoCore VII GPU = 336 rows**, **Cortex-A76 CPU = 544 rows** (**3.72× estimated speedup**).
    - Tiny decode (`1 × 256 × 256`): **guarded off Hailo PCIe NPU** (avoids 180 µs PCIe launch penalty).
-3. **Live Host GPU Parity (Intel Iris Xe Graphics):**
-   - **OpenCL:** `184.4 GF/s`, `22.95 GB/s`, `is_image2d = true` — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**.
-   - **Vulkan Compute:** `132.4 GF/s`, `18.03 GB/s`, 16×16 shared-tiled — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**.
-   - **DirectML FP16:** `is_fp16 = true` — `M=16` GEMM & `M=1` GEMV: **`max_err = 0.00195`**.
+3. **Live Host GPU Parity & End-to-End CLI Benchmark (Intel Core i7-1165G7 + Iris Xe Graphics):**
+   - **OpenCL:** `170.3–184.4 GF/s`, `23.1 GB/s`, `is_image2d = true` — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**, **GPU FlashAttention-2**: **`max_err = 4.77e-7`**.
+   - **Vulkan Compute:** `128.8–132.4 GF/s`, `18.6 GB/s`, 16×16 shared-tiled — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**, **GPU FlashAttention-2**: **`max_err = 4.77e-7`**.
+   - **DirectML FP16:** `is_fp16 = true` — `M=16` & `M=1`: `max_err = 0.00195`, `Q4_K`/`Q5_K`/`Q6_K`: `rel_err = 0.0078–0.0176`.
+   - **Profile-Guided FlashAttention-2 Dispatch (`src/runtime.cpp`):** Compares profiled `T_gpu_us` (launch + sync + transfer + compute/BW roofline) vs `T_cpu_us`; offloads to GPU **only when `T_gpu_us < 0.90 * T_cpu_us`** (zero magic constants!).
+   - **Live `chat_win.bat --bench` (`qwen2.5-0.5b-q4_0.gguf`, zero-Python native BPE):** `0.03 s` load, **`190.30 tok/s`** prefill (`TTFT 236.5 ms`), **`85.25 tok/s`** decode (`ITL avg 11.73 ms`, `p95 12.92 ms`).
 4. **Fault-Tolerance Verification:** Simulated `DeviceLost` on both GPU and NPU transparently recovered on CPU with exact parity (`max_err < 1e-3`).

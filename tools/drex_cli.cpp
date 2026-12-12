@@ -1,15 +1,29 @@
 #include "drex/components/image_io.hpp"
+#include "drex/hal/backend.hpp"
+#include "drex/loader/bpe_tokenizer.hpp"
+#include "drex/loader/gguf.hpp"
 #include "drex/models/qwen_image.hpp"
 #include "drex/runtime/runtime.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -113,13 +127,15 @@ void decode_with_python(
 
 void print_usage() {
     std::cerr <<
-        "DREX v3 Unified CLI — Ultra-Fast CPU Inference (LLM / VLM / Qwen-Image-2.1)\n"
-        "==========================================================================\n"
+        "DREX v4.0 Unified CLI — Heterogeneous CPU + GPU + NPU Inference\n"
+        "===============================================================\n"
         "Modes:\n"
+        "  --mode chat  : Interactive Chat + Benchmark + Peak Mode TUI (zero Python!)\n"
+        "  --mode bench : One-shot TTFT / ITL / Prefill / Decode Benchmark (pre-warmed)\n"
+        "  --mode llm   : One-shot Text / VLM Generation (Qwen 2 / 2.5 / 3 / 3.5 / 3.6 / 3.8)\n"
         "  --mode t2i   : Text-to-Image        (Qwen-Image-2.1)\n"
         "  --mode i2i   : Image-to-Image       (Qwen-Image-2.1, uses --image & --strength)\n"
-        "  --mode edit  : Image+Text-to-Image  (Qwen-Image-2.1 Omni Edit, 1..N --image refs)\n"
-        "  --mode llm   : Text / VLM Generation (Qwen 2 / 2.5 / 2-VL / 3 / 3.5 / 3.6 / 3.8)\n\n"
+        "  --mode edit  : Image+Text-to-Image  (Qwen-Image-2.1 Omni Edit, 1..N --image refs)\n\n"
         "Common Options:\n"
         "  --model, -m <dir>        Model / pipeline directory\n"
         "  --profile <json>         Hardware profile path (default: drex_hw_profile.json)\n"
@@ -152,7 +168,212 @@ void print_usage() {
         "  --tokens <id1,id2,...>   Raw token IDs (bypasses Python tokenizer)\n"
         "  --max-tokens <N>         Max new tokens to generate (default: 64)\n"
         "  --max-seq <N>            KV cache capacity (default: 2048)\n"
-        "  --temp <T>               Sampling temperature (0.0 = greedy argmax)\n";
+        "  --temp <T>               Sampling temperature (0.0 = greedy argmax)\n"
+        "  --no-hetero              Disable GPU/NPU heterogeneous offload (CPU-only)\n";
+}
+
+// ============================================================================
+// Mobile-App-Parity Interactive Chat, Benchmark & Peak Mode Helpers (Win/Linux)
+// ============================================================================
+std::vector<fs::path> discover_local_models(const fs::path& root) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    auto scan_dir = [&](const fs::path& dir, int depth) {
+        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+        for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+             it != fs::recursive_directory_iterator(); it.increment(ec)) {
+            if (ec) { ec.clear(); continue; }
+            if (it.depth() > depth) { it.disable_recursion_pending(); continue; }
+            std::string name = it->path().filename().string();
+            if (it->is_directory(ec) && (name == ".git" || name == "build" || name == "build-v4" || name == "android" || name == "env")) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (it->is_regular_file(ec) && it->path().extension() == ".gguf") {
+                out.push_back(it->path());
+            }
+        }
+    };
+    scan_dir(root, 3);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool load_native_tokenizer(drex::BpeTokenizer& tok, const std::string& model_path, const std::string& tok_hint) {
+    std::error_code ec;
+    fs::path mp(model_path);
+    // 1. Try GGUF embedded tokenizer first (self-contained single-file models!)
+    if (fs::is_regular_file(mp, ec) && mp.extension() == ".gguf") {
+        auto arch = drex::GgufArchive::open(mp);
+        if (arch && tok.load_from_gguf(*arch)) return true;
+    }
+    // 2. Try tokenizer.json in hint dir or model parent dir
+    std::vector<fs::path> cands;
+    if (!tok_hint.empty()) cands.push_back(fs::path(tok_hint) / "tokenizer.json");
+    if (fs::is_directory(mp, ec)) cands.push_back(mp / "tokenizer.json");
+    else if (!mp.parent_path().empty()) cands.push_back(mp.parent_path() / "tokenizer.json");
+    for (const auto& c : cands) {
+        if (fs::exists(c, ec) && tok.load_from_tokenizer_json(c)) return true;
+    }
+    return false;
+}
+
+void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOptions& opts, const std::string& model_path) {
+    const auto& hw = rt.hw_profile();
+    std::cout << "\n==================== DREX v4.0 PEAK MODE & SILICON ====================\n";
+    std::cout << std::left << std::setw(24) << "  CPU Silicon:"        << hw.cpu_model << "\n";
+    std::cout << std::left << std::setw(24) << "  Active ISA:"         << drex::isa_name(hw.best_isa) << "\n";
+    std::cout << std::left << std::setw(24) << "  Physical Cores:"     << hw.physical_cores
+              << " (" << hw.p_core_count << "P / " << hw.e_core_count << "E)\n";
+    std::cout << std::left << std::setw(24) << "  CPU Peak / BW:"      << std::fixed << std::setprecision(1)
+              << hw.peak_gflops << " GF/s | " << hw.mem_bw_gbps << " GB/s\n";
+    std::cout << std::left << std::setw(24) << "  Cache Tiles:"        << hw.tile_mc << "x" << hw.tile_nc << "x" << hw.tile_kc
+              << " (MRxNR=" << hw.gemm_mr << "x" << hw.gemm_nr << ", GEMV NR=" << hw.gemv_nr << ")\n";
+    std::cout << std::left << std::setw(24) << "  Pack-B / VNNI:"      << (opts.pack_b ? "ON" : "Per-Shard")
+              << " / " << (hw.pack_vnni ? "ON" : "OFF") << "\n";
+    std::cout << std::left << std::setw(24) << "  Heterogeneous v4:"   << (opts.enable_hetero ? "ENABLED (CPU+GPU+NPU)" : "OFF (CPU-Only)") << "\n";
+    std::cout << std::left << std::setw(24) << "  Loaded Model:"       << (model_path.empty() ? "(none)" : fs::path(model_path).filename().string()) << "\n";
+
+    if (!hw.accelerators.empty()) {
+        std::cout << "  --- Profiled Accelerators (" << hw.accelerators.size() << ") ---\n";
+        for (const auto& ap : hw.accelerators) {
+            if (!ap.caps.available) continue;
+            std::cout << "    [" << drex::hal::device_class_name(ap.caps.device_class)
+                      << " / " << drex::hal::backend_kind_name(ap.caps.backend) << "] "
+                      << ap.caps.name << "\n"
+                      << "      Peak: " << std::setprecision(1) << ap.peak_fp32_gflops << " GF/s"
+                      << " | BW: " << ap.mem_bw_gbps << " GB/s"
+                      << " | Launch: " << ap.launch_latency_us << " us"
+                      << (ap.caps.is_uma ? " | UMA Zero-Copy" : " | PCIe Discrete")
+                      << (ap.use_image2d ? " | image2d" : "") << "\n";
+        }
+    } else {
+        auto& reg = drex::hal::BackendRegistry::instance();
+        reg.discover_all();
+        auto avail = reg.available_backends();
+        std::cout << "  --- Live Discovered Accelerators (" << avail.size() << ", run /tune to profile) ---\n";
+        for (auto* b : avail) {
+            std::cout << "    [" << drex::hal::device_class_name(b->device_class())
+                      << " / " << drex::hal::backend_kind_name(b->kind()) << "] "
+                      << b->caps().name << "\n";
+        }
+        if (avail.empty()) std::cout << "    (None detected — running pure CPU Peak Mode)\n";
+    }
+    std::cout << "=======================================================================\n\n";
+}
+
+void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
+                         std::size_t gen_tokens, float temp, std::uint64_t seed) {
+    std::vector<std::size_t> prompt;
+    if (tok.is_loaded()) {
+        std::string p = "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n"
+                        "<|im_start|>user\nExplain the Roofline performance model and how CPU, GPU, and NPU work together to accelerate large language model inference.<|im_end|>\n"
+                        "<|im_start|>assistant\n";
+        prompt = tok.encode(p);
+    }
+    if (prompt.empty()) {
+        prompt = parse_tokens_csv("151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,9707,151645,198,151644,77091,198");
+    }
+
+    drex::SamplingParams sp;
+    sp.temperature = temp;
+    sp.seed        = seed;
+
+    // Pre-warm GPU/NPU/CPU weight shards BEFORE timing (benchmark integrity rule!)
+    std::cout << "[BENCH] Pre-warming weight shards & GPU/NPU caches (excluded from timing)...\n" << std::flush;
+    rt.reset();
+    if (auto w = rt.prefill(prompt, sp)) {
+        (void)rt.decode_next(*w, sp);
+    }
+    rt.reset();
+
+    std::cout << "[BENCH] Running benchmark: " << prompt.size() << " prompt tokens -> "
+              << gen_tokens << " generated tokens...\n" << std::flush;
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto first = rt.prefill(prompt, sp);
+    auto t_first = std::chrono::steady_clock::now();
+    if (!first) {
+        std::cerr << "[BENCH] Prefill failed: " << first.error().message << "\n";
+        return;
+    }
+
+    const double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
+    std::vector<double> itls;
+    itls.reserve(gen_tokens);
+    std::size_t cur = *first;
+    std::size_t generated = 1;
+    auto t_prev = t_first;
+
+    while (generated < gen_tokens) {
+        auto nxt = rt.decode_next(cur, sp);
+        auto t_now = std::chrono::steady_clock::now();
+        if (!nxt) break;
+        itls.push_back(std::chrono::duration<double, std::milli>(t_now - t_prev).count());
+        t_prev = t_now;
+        cur = *nxt;
+        ++generated;
+    }
+    const double decode_total_ms = std::chrono::duration<double, std::milli>(t_prev - t_first).count();
+    const double prefill_tps = (ttft_ms > 0.0) ? (static_cast<double>(prompt.size()) * 1000.0 / ttft_ms) : 0.0;
+    const double decode_tps  = (decode_total_ms > 0.0 && generated > 1)
+                             ? (static_cast<double>(generated - 1) * 1000.0 / decode_total_ms) : 0.0;
+
+    double avg_itl = 0.0, p50_itl = 0.0, p95_itl = 0.0, min_itl = 0.0, max_itl = 0.0;
+    if (!itls.empty()) {
+        for (double v : itls) avg_itl += v;
+        avg_itl /= static_cast<double>(itls.size());
+        std::sort(itls.begin(), itls.end());
+        min_itl = itls.front();
+        max_itl = itls.back();
+        p50_itl = itls[itls.size() / 2];
+        p95_itl = itls[std::min(itls.size() - 1, (itls.size() * 95) / 100)];
+    }
+
+    std::cout << "\n==================== DREX v4.0 BENCHMARK RESULTS ======================\n";
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "  Prompt Tokens  : " << prompt.size() << "   |   Generated Tokens : " << generated << "\n";
+    std::cout << "  TTFT           : " << ttft_ms << " ms\n";
+    std::cout << "  Prefill Speed  : " << prefill_tps << " tok/s\n";
+    std::cout << "  Decode Speed   : " << decode_tps  << " tok/s\n";
+    std::cout << "  ITL Avg / p50  : " << avg_itl << " ms / " << p50_itl << " ms\n";
+    std::cout << "  ITL p95        : " << p95_itl << " ms   (min " << min_itl << " ms | max " << max_itl << " ms)\n";
+    std::cout << "=======================================================================\n\n";
+    rt.reset();
+}
+
+void print_chat_help() {
+    std::cout <<
+        "\n--- DREX v4.0 Interactive Commands (Mobile App Parity) ---\n"
+        "  /bench [N]       Run pre-warmed TTFT + ITL benchmark (default N=64 tokens)\n"
+        "  /peak            Show Peak Mode silicon, GPU/NPU accelerators & profile\n"
+        "  /tune            Run drex_probe Auto-Tune and reload Peak Mode profile\n"
+        "  /models          List all local GGUF models in this workspace\n"
+        "  /load <#|path>   Switch to another model by index (from /models) or path\n"
+        "  /hetero on|off   Toggle Heterogeneous CPU+GPU+NPU execution\n"
+        "  /spec on|off     Toggle N-gram Speculative Decoding\n"
+        "  /temp <val>      Set sampling temperature (0.0 = greedy, 0.7 = creative)\n"
+        "  /max <N>         Set max tokens per reply\n"
+        "  /clear           Reset conversation history & KV cache\n"
+        "  /help            Show this command menu\n"
+        "  /exit            Quit DREX Chat\n"
+        "----------------------------------------------------------\n\n";
+}
+
+bool run_auto_tune_probe(const char* argv0, const std::string& profile_path) {
+    fs::path exe_dir = fs::absolute(fs::path(argv0)).parent_path();
+#if defined(_WIN32)
+    fs::path probe_exe = exe_dir / "drex_probe.exe";
+#else
+    fs::path probe_exe = exe_dir / "drex_probe";
+#endif
+    if (!fs::exists(probe_exe)) {
+        std::cerr << "[TUNE] Could not find drex_probe at: " << probe_exe.string() << "\n";
+        return false;
+    }
+    std::string cmd = "\"" + probe_exe.string() + "\" --output \"" + profile_path + "\"";
+    std::cout << "[TUNE] Running hardware profiler: " << cmd << "\n" << std::flush;
+    return std::system(cmd.c_str()) == 0;
 }
 
 } // namespace
@@ -189,8 +410,14 @@ int main(int argc, char** argv) {
     int pack_b_cli         = -1; // -1 = inherit from compiled config / env
     float temperature      = 0.0f;
     bool speculative       = false;
+    bool enable_hetero_cli = true;
     std::size_t draft_k    = 4;
     std::string quant_str;
+
+#if defined(_WIN32)
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+#endif
 
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -261,12 +488,22 @@ int main(int argc, char** argv) {
             max_seq = std::stoull(argv[++i]);
         } else if (std::strcmp(a, "--temp") == 0 && i + 1 < argc) {
             temperature = std::stof(argv[++i]);
+        } else if (std::strcmp(a, "--no-hetero") == 0) {
+            enable_hetero_cli = false;
         }
     }
 
-    if (model_dir.empty() && dit_path.empty()) {
+    if (model_dir.empty() && dit_path.empty() && mode != "chat" && mode != "bench") {
         print_usage();
         return 1;
+    }
+
+    // Auto-pick first local GGUF model if launching --mode chat / --mode bench without --model
+    if (model_dir.empty() && (mode == "chat" || mode == "bench")) {
+        auto found = discover_local_models(fs::current_path());
+        if (!found.empty()) {
+            model_dir = found.front().string();
+        }
     }
 
     // Auto-detect image generation vs LLM mode if --mode auto
@@ -283,6 +520,7 @@ int main(int argc, char** argv) {
     opts.hw_profile_path = profile_path;
     opts.max_seq_len     = max_seq;
     opts.max_batch_size  = batch_size;
+    opts.enable_hetero   = enable_hetero_cli;
     if (pack_b_cli >= 0) opts.pack_b = (pack_b_cli != 0);
     if (!quant_str.empty()) {
         std::string ql = quant_str;
@@ -416,6 +654,197 @@ int main(int argc, char** argv) {
                   << "  Prefix KV   : " << stats.prefix_kv_ms << " ms (cached once across all " << stats.steps_executed << " steps!)\n"
                   << "  DiT Denoise : " << stats.denoise_ms << " ms (" << stats.steps_executed << " steps)\n"
                   << "  VAE Decode  : " << stats.vae_decode_ms << " ms\n";
+        return 0;
+    }
+
+    // ========================================================================
+    // INTERACTIVE CHAT & BENCHMARK MODE (--mode chat / --mode bench)
+    // ========================================================================
+    if (mode == "chat" || mode == "bench") {
+        auto local_models = discover_local_models(fs::current_path());
+        if (model_dir.empty()) {
+            std::cerr << "[DREX v4.0] No local .gguf model found. Pass --model <path/to/model.gguf>\n";
+            return 1;
+        }
+
+        auto rt = std::make_unique<drex::DrexRuntime>(opts);
+        drex::BpeTokenizer tok;
+
+        auto load_active_model = [&](const std::string& path) -> bool {
+            std::cout << "[DREX v4.0] Loading model: " << path << " ..." << std::flush;
+            auto t0 = std::chrono::steady_clock::now();
+            auto st = rt->load_model(path);
+            auto t1 = std::chrono::steady_clock::now();
+            if (!st) {
+                std::cerr << "\n[DREX v4.0] Load failed: " << st.error().message << "\n";
+                return false;
+            }
+            double load_s = std::chrono::duration<double>(t1 - t0).count();
+            std::cout << " done (" << std::fixed << std::setprecision(2) << load_s << " s)\n";
+            if (load_native_tokenizer(tok, path, tokenizer_path)) {
+                std::cout << "[DREX v4.0] Native C++ BPE tokenizer loaded (" << tok.vocab_size() << " tokens, zero Python!)\n";
+            } else {
+                std::cout << "[DREX v4.0] Warning: native tokenizer not found; will fall back to raw/Python mode.\n";
+            }
+            model_dir = path;
+            return true;
+        };
+
+        if (!load_active_model(model_dir)) return 1;
+        if (!draft_model_path.empty()) (void)rt->load_draft_model(draft_model_path);
+
+        print_peak_telemetry(*rt, opts, model_dir);
+
+        if (mode == "bench") {
+            run_benchmark_suite(*rt, tok, max_new, temperature, seed);
+            return 0;
+        }
+
+        print_chat_help();
+        std::vector<std::pair<std::string, std::string>> history; // (user, assistant)
+        std::string line;
+
+        while (true) {
+            std::cout << "You > " << std::flush;
+            if (!std::getline(std::cin, line)) break;
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            if (line.empty()) continue;
+
+            if (line == "/exit" || line == "/quit") break;
+            if (line == "/help") { print_chat_help(); continue; }
+            if (line == "/peak") { print_peak_telemetry(*rt, opts, model_dir); continue; }
+            if (line == "/clear") { history.clear(); rt->reset(); std::cout << "[Chat history & KV cache cleared]\n"; continue; }
+            if (line == "/models") {
+                local_models = discover_local_models(fs::current_path());
+                std::cout << "\n--- Local Models (" << local_models.size() << ") ---\n";
+                for (std::size_t idx = 0; idx < local_models.size(); ++idx) {
+                    std::error_code ec;
+                    double mb = static_cast<double>(fs::file_size(local_models[idx], ec)) / (1024.0 * 1024.0);
+                    std::cout << "  [" << idx << "] " << local_models[idx].string()
+                              << " (" << std::fixed << std::setprecision(1) << mb << " MB)\n";
+                }
+                std::cout << "Use `/load <index>` or `/load <path>` to switch.\n\n";
+                continue;
+            }
+            if (line.rfind("/load ", 0) == 0) {
+                std::string arg = line.substr(6);
+                while (!arg.empty() && arg.front() == ' ') arg.erase(arg.begin());
+                std::string target = arg;
+                bool is_num = !arg.empty() && std::all_of(arg.begin(), arg.end(), [](unsigned char c){ return std::isdigit(c) != 0; });
+                if (is_num) {
+                    std::size_t idx = std::stoull(arg);
+                    if (idx < local_models.size()) target = local_models[idx].string();
+                }
+                history.clear();
+                load_active_model(target);
+                continue;
+            }
+            if (line == "/bench" || line.rfind("/bench ", 0) == 0) {
+                std::size_t n_tok = max_new;
+                if (line.size() > 7) {
+                    try { n_tok = std::max<std::size_t>(8, std::stoull(line.substr(7))); } catch (...) {}
+                }
+                run_benchmark_suite(*rt, tok, n_tok, temperature, seed);
+                continue;
+            }
+            if (line == "/tune") {
+                if (run_auto_tune_probe(argv[0], profile_path)) {
+                    rt = std::make_unique<drex::DrexRuntime>(opts);
+                    history.clear();
+                    load_active_model(model_dir);
+                    print_peak_telemetry(*rt, opts, model_dir);
+                }
+                continue;
+            }
+            if (line == "/hetero on" || line == "/hetero off") {
+                opts.enable_hetero = (line == "/hetero on");
+                rt = std::make_unique<drex::DrexRuntime>(opts);
+                history.clear();
+                load_active_model(model_dir);
+                print_peak_telemetry(*rt, opts, model_dir);
+                continue;
+            }
+            if (line == "/spec on" || line == "/spec off") {
+                speculative = (line == "/spec on");
+                std::cout << "[Speculative Decoding: " << (speculative ? "ON" : "OFF") << "]\n";
+                continue;
+            }
+            if (line.rfind("/temp ", 0) == 0) {
+                try { temperature = std::stof(line.substr(6)); } catch (...) {}
+                std::cout << "[Temperature = " << temperature << "]\n";
+                continue;
+            }
+            if (line.rfind("/max ", 0) == 0) {
+                try { max_new = std::max<std::size_t>(1, std::stoull(line.substr(5))); } catch (...) {}
+                std::cout << "[Max tokens = " << max_new << "]\n";
+                continue;
+            }
+
+            // Build ChatML multi-turn prompt
+            std::ostringstream chat;
+            chat << "<|im_start|>system\nYou are dreX_AI, a fast local AI assistant.<|im_end|>\n";
+            for (const auto& [u, a] : history) {
+                chat << "<|im_start|>user\n" << u << "<|im_end|>\n"
+                     << "<|im_start|>assistant\n" << a << "<|im_end|>\n";
+            }
+            chat << "<|im_start|>user\n" << line << "<|im_end|>\n<|im_start|>assistant\n";
+
+            std::vector<std::size_t> prompt_ids;
+            if (tok.is_loaded()) {
+                prompt_ids = tok.encode(chat.str());
+            } else {
+                auto py_ids = tokenize_with_python(python_exe, helper_script, tokenizer_path, line, true, 0);
+                if (!py_ids) { std::cerr << "[Error] " << py_ids.error().message << "\n"; continue; }
+                prompt_ids = std::move(*py_ids);
+            }
+
+            drex::SamplingParams sp;
+            sp.temperature = temperature;
+            sp.seed        = seed++;
+
+            std::cout << "\ndreX_AI > " << std::flush;
+            drex::BpeTokenizer::StreamDecoder sdec;
+            std::string assistant_reply;
+            drex::GenerationStats stats;
+
+            auto on_tok = [&](std::size_t id) {
+                if (tok.is_loaded()) {
+                    if (tok.is_stop_token(id)) return;
+                    std::string piece = sdec.push(tok, id);
+                    if (!piece.empty()) {
+                        std::cout << piece << std::flush;
+                        assistant_reply += piece;
+                    }
+                } else {
+                    std::cout << id << " " << std::flush;
+                }
+            };
+
+            auto gen = speculative
+                ? rt->generate_speculative(prompt_ids, max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
+                : rt->generate(prompt_ids, max_new, sp, on_tok, &stats);
+
+            std::string tail = sdec.flush();
+            if (!tail.empty()) {
+                std::cout << tail << std::flush;
+                assistant_reply += tail;
+            }
+            std::cout << "\n";
+
+            if (!gen) {
+                std::cerr << "[Error] " << gen.error().message << "\n";
+                continue;
+            }
+            if (!assistant_reply.empty()) {
+                history.emplace_back(line, assistant_reply);
+                if (history.size() > 8) history.erase(history.begin());
+            }
+
+            std::cout << std::fixed << std::setprecision(1)
+                      << "  [TTFT: " << stats.prefill_ms << " ms (" << stats.prefill_tok_per_sec() << " tok/s)"
+                      << " | Decode: " << stats.decode_tok_per_sec() << " tok/s"
+                      << " (" << stats.generated_tokens << " tok in " << stats.decode_ms << " ms)]\n\n";
+        }
         return 0;
     }
 

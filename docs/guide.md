@@ -1,6 +1,6 @@
 # dreX_AI (DREX v4.0) — The Complete Master Book
 
-> **All 12 Books combined into one authoritative reference:** Theory, End-to-End Execution, C++23 Implementation, 4-Stage Hardware Profiling & Auto-ISA, CPU/GPU/NPU Kernels (including CPU+GPU FlashAttention-2), Platform Optimizations, Parallelization, Loaders & APIs, Extension Standards, Multi-Platform Setup & Run Guides, Heterogeneous v4.0 Architecture, and Per-Device Weight Packing & Memory Layouts.
+> **All 12 Books combined into one authoritative reference:** Theory, End-to-End Execution, C++23 Implementation, 4-Stage Hardware Profiling & Auto-ISA, CPU/GPU/NPU Kernels (including CPU+GPU FlashAttention-2), Platform Optimizations, Parallelization, Loaders & APIs, Extension Standards, Multi-Platform Setup & One-Click Chat/Bench Launchers, Heterogeneous v4.0 Architecture, and Per-Device Weight Packing & Memory Layouts.
 
 ## Table of Contents
 
@@ -233,8 +233,9 @@ A core philosophy of **dreX_AI** is **Measure Once, Specialize Statically, Adapt
   - Detects NEON, FP16, `ASIMDDP` (DotProd), `I8MM`, `BF16`, `SVE`, `SVE2`.
   - Reads per-CPU `cpuinfo_max_freq` to classify **Prime / Big / Little** clusters (e.g., Snapdragon 8 Elite 2× 4.32 GHz Prime Oryon + 6× 3.53 GHz Performance Oryon).
   - **Qualcomm Android `core_id` Collision Fix:** On many Snapdragon kernels, `/sys/devices/system/cpu/cpu*/topology/core_id` reports `0` for multiple distinct physical cores across clusters. DREX deduplicates physical cores by `(physical_package_id, core_id)` AND falls back to counting unique logical CPUs when `core_id` collides — preventing Prime cores from being mistakenly dropped!
-- **Accelerator Discovery (`BackendRegistry::discover_all()`):**
-  - Probes all compiled backends safely via dynamic `dlopen`/`LoadLibrary`: **CUDA**, **Metal**, **OpenCL**, **Vulkan Compute**, **Qualcomm QNN HTP**, **Windows DirectML**, and **Hailo-8/8L/10H**.
+- **Accelerator Discovery & Profiling (`tools/drex_probe.cpp` Step 7 + `BackendRegistry::discover_all()`):**
+  - Probes all compiled backends safely via dynamic `dlopen`/`LoadLibrary`: **CUDA**, **Metal**, **OpenCL**, **Vulkan Compute**, **Qualcomm QNN HTP**, **Windows DirectML (`DXCore.dll` compute-only MCDM NPU + DXGI)**, and **Hailo-8/8L/10H**.
+  - Runs live `profile_device()` micro-benchmarks for every discovered GPU and NPU, records their measured `AcceleratorProfile` entries into `drex_hw_profile.json`, and emits `drex_compiled_accel_config.hpp`.
   - Missing drivers never throw or crash; they simply leave `is_available() == false`.
 
 ### Stage 2 — Isolated Compute, Bandwidth & Latency Micro-Benchmarks
@@ -673,7 +674,40 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 ---
 
-## 2. Windows 10/11 (Laptops, Copilot+ PCs & Desktops)
+## 2. One-Click Interactive Chat, Benchmark & Peak Mode Launchers (Windows & Linux)
+
+The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspberry Pi is via the unified one-click launchers — which auto-build `drex_probe` + `drex_cli` (with Auto-ISA), auto-profile your CPU + GPU + NPU into `drex_hw_profile.json`, and launch a **zero-Python native C++ streaming TUI** (`include/drex/loader/bpe_tokenizer.hpp`) with full mobile-app parity:
+
+**Windows (`chat_win.bat`):**
+```powershell
+.\chat_win.bat                           # Interactive Chat + /bench + /peak + /tune + /models
+.\chat_win.bat --bench                   # One-shot pre-warmed TTFT + ITL benchmark
+.\chat_win.bat --tune                    # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild first
+.\chat_win.bat --model path\model.gguf   # Start with a specific GGUF model
+```
+
+**Linux / Raspberry Pi / macOS (`chat_linux.bat` / `chat_linux.sh`):**
+```bash
+bash chat_linux.bat                      # or: chmod +x chat_linux.sh && ./chat_linux.sh
+bash chat_linux.bat --bench              # One-shot pre-warmed TTFT + ITL benchmark
+bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild
+```
+
+### Interactive Slash Commands (Inside `--mode chat`)
+| Command | What It Does |
+|---|---|
+| `/bench [N]` | Pre-warms GPU/NPU/CPU shards *before* timing, then measures `TTFT`, `Prefill tok/s`, `Decode tok/s`, and `ITL avg / p50 / p95 / min / max` |
+| `/peak` | Shows CPU silicon, active ISA, P/E cores, cache tiles, Pack-B/VNNI, and every profiled GPU/NPU accelerator |
+| `/tune` | Runs `drex_probe` live to refresh `drex_hw_profile.json` and reloads Peak Mode |
+| `/models` / `/load <idx\|path>` | Lists all local `.gguf` models and hot-switches without restarting |
+| `/hetero on\|off` | Live toggle between Heterogeneous CPU+GPU+NPU and CPU-only execution |
+| `/spec on\|off` | Toggle N-gram Speculative Decoding |
+| `/temp <val>` / `/max <N>` | Adjust sampling temperature and max tokens per reply |
+| `/clear` / `/help` / `/exit` | Clear conversation & KV cache, print help, or exit |
+
+---
+
+## 3. Manual Build & Run — Windows 10/11 (Laptops, Copilot+ PCs & Desktops)
 
 ### 2.1 One-Command Auto-Profiled Build
 ```powershell
@@ -896,7 +930,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 |---|---|---|---|---|---|
 | `OpenCL` | GPU | Adreno 830, Intel Iris Xe/Arc, AMD, NVIDIA | `image2d_t` BF16, 16×16 tiled BF16, 64-thread Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` + binary disk cache | `cl_event` + `clWaitForEvents` | **Live Verified (`max_err=0`)** |
 | `Vulkan` | GPU | Android (Adreno/Mali/Xclipse), Raspberry Pi 4/5 (`v3dv`), Windows/Linux | 9 AOT SPIR-V shaders: 16×16 `shared` tiled BF16, 64-thread tree-reduced Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` | `VkQueueSubmit` + `VkFence` | **Live Verified (`max_err=0`)** |
-| `DirectML` | NPU / GPU | Windows Copilot+ NPUs (Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` on compute queue | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`max_err=0.00195`)** |
+| `DirectML` | NPU / GPU | Windows Copilot+ NPUs (`DXCore.dll` MCDM: Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` (`BF16`, `F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`) | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`Q4_K/Q5_K/Q6_K` < 1.8% FP16 rel_err)** |
 | `Metal` | GPU | Apple Silicon M1/M2/M3/M4 (UMA Zero-Copy) | MSL `BF16`, `Q8_0`, `Q4_0` on `MTLResourceStorageModeShared` | `MTLCommandBuffer` | **Implemented (macOS)** |
 | `CUDA` | GPU | NVIDIA GeForce / RTX / Hopper / Jetson | Dynamic Driver API + NVRTC PTX `BF16`, `Q8_0`, `Q4_0` | `CUstream` async | **Implemented** |
 | `QnnHtp` | NPU | Qualcomm Snapdragon 8 Elite (Hexagon HTP v79, 8 MB VTCM) & 8 Gen 2/3 | Official `qnn-runtime:2.53.0` bundled in APK + complete `QnnGraph` MatMul under `DREX_HAS_QNN_SDK` | `QnnGraph_execute` + safe fallback | **Bundled + Graph Wired** |
@@ -914,10 +948,12 @@ Verified directly on Windows host (Intel Core + Iris Xe Graphics) and synthetic 
 2. **Raspberry Pi 5 + VideoCore VII + Hailo-8L AI HAT+ (`64 × 2048 × 1024`, Q8_0):**
    - Split: **Hailo-8L NPU = 1168 rows**, **VideoCore VII GPU = 336 rows**, **Cortex-A76 CPU = 544 rows** (**3.72× estimated speedup**).
    - Tiny decode (`1 × 256 × 256`): **guarded off Hailo PCIe NPU** (avoids 180 µs PCIe launch penalty).
-3. **Live Host GPU Parity (Intel Iris Xe Graphics):**
-   - **OpenCL:** `184.4 GF/s`, `22.95 GB/s`, `is_image2d = true` — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**.
-   - **Vulkan Compute:** `132.4 GF/s`, `18.03 GB/s`, 16×16 shared-tiled — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**.
-   - **DirectML FP16:** `is_fp16 = true` — `M=16` GEMM & `M=1` GEMV: **`max_err = 0.00195`**.
+3. **Live Host GPU Parity & End-to-End CLI Benchmark (Intel Core i7-1165G7 + Iris Xe Graphics):**
+   - **OpenCL:** `170.3–184.4 GF/s`, `23.1 GB/s`, `is_image2d = true` — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**, **GPU FlashAttention-2**: **`max_err = 4.77e-7`**.
+   - **Vulkan Compute:** `128.8–132.4 GF/s`, `18.6 GB/s`, 16×16 shared-tiled — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**, **GPU FlashAttention-2**: **`max_err = 4.77e-7`**.
+   - **DirectML FP16:** `is_fp16 = true` — `M=16` & `M=1`: `max_err = 0.00195`, `Q4_K`/`Q5_K`/`Q6_K`: `rel_err = 0.0078–0.0176`.
+   - **Profile-Guided FlashAttention-2 Dispatch (`src/runtime.cpp`):** Compares profiled `T_gpu_us` (launch + sync + transfer + compute/BW roofline) vs `T_cpu_us`; offloads to GPU **only when `T_gpu_us < 0.90 * T_cpu_us`** (zero magic constants!).
+   - **Live `chat_win.bat --bench` (`qwen2.5-0.5b-q4_0.gguf`, zero-Python native BPE):** `0.03 s` load, **`190.30 tok/s`** prefill (`TTFT 236.5 ms`), **`85.25 tok/s`** decode (`ITL avg 11.73 ms`, `p95 12.92 ms`).
 4. **Fault-Tolerance Verification:** Simulated `DeviceLost` on both GPU and NPU transparently recovered on CPU with exact parity (`max_err < 1e-3`).
 
 ---
