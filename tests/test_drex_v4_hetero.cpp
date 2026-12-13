@@ -242,10 +242,30 @@ int main() {
         ce.aggregate_bw_gbps = 72.0;
         s25.contention_matrix.push_back(ce);
 
-        check(static_cast<bool>(s25.save_json(tmp_json)), "HardwareProfile v4 save_json succeeded");
+        HardwareProfile::DtypeRooflineEntry dr;
+        dr.dtype = "q4_k";
+        dr.bytes_per_elem = 0.5625;
+        dr.cpu_prefill_gflops = 120.0;
+        dr.cpu_roofline_gflops = 180.0;
+        dr.cpu_prefill_eff_pct = 66.7;
+        dr.gpu_prefill_gflops = 900.0;
+        s25.dtype_rooflines.push_back(dr);
+
+        HardwareProfile::SubsetRooflineEntry sr;
+        sr.subset_mask = kMaskCPU | kMaskGPU;
+        sr.label = "cpu+gpu";
+        sr.peak_gflops = 3020.0;
+        sr.mem_bw_gbps = 72.0;
+        sr.recommended_mode = "GPU-Resident";
+        s25.subset_rooflines.push_back(sr);
+
+        check(static_cast<bool>(s25.save_json(tmp_json)), "HardwareProfile v5 save_json succeeded");
         auto loaded = HardwareProfile::load_json(tmp_json);
-        check(static_cast<bool>(loaded) && loaded->accelerators.size() == 2 && loaded->contention_matrix.size() == 1,
-              "HardwareProfile v4 load_json round-tripped 2 accelerators + contention matrix");
+        check(static_cast<bool>(loaded) && loaded->accelerators.size() == 2 &&
+              loaded->contention_matrix.size() == 1 &&
+              loaded->dtype_rooflines.size() == 1 &&
+              loaded->subset_rooflines.size() == 1,
+              "HardwareProfile v5 load_json round-tripped accelerators + contention + dtype & subset rooflines");
         check(static_cast<bool>(s25.emit_compiled_accel_header(tmp_hdr)),
               "emit_compiled_accel_header generated drex_compiled_accel_config.hpp");
         std::filesystem::remove(tmp_json);
@@ -310,6 +330,156 @@ int main() {
                   << ", GPU=" << pi_prefill.gpu_rows
                   << ", CPU=" << pi_prefill.cpu_rows
                   << " (est speedup " << pi_prefill.speedup_est << "x)\n";
+    }
+
+    // 5c. Capacity-Tiered Placement Planner (GPU -> NPU -> CPU Cascade)
+    {
+        ModelMemoryFootprint fp;
+        fp.hidden_size       = 896;
+        fp.intermediate_size = 4864;
+        fp.vocab_size        = 151936;
+        fp.max_seq_len       = 2048;
+        fp.kv_bytes_per_layer = 2 * 2048 * 64 * 2;
+        fp.activation_workspace_bytes = 64ull * 1024 * 1024;
+        fp.layer_weight_bytes.assign(24, 10ull * 1024 * 1024); // ~240 MB blocks
+        fp.lm_head_bytes = 144ull * 1024 * 1024;
+
+        HardwareProfile rtx_prof = HardwareProfile::probe_live();
+        rtx_prof.mem_bw_gbps = 45.6;
+        rtx_prof.peak_gflops = 604.0;
+        rtx_prof.accelerators.clear();
+        AcceleratorProfile rtx;
+        rtx.caps.device_class = DeviceClass::GPU;
+        rtx.caps.backend      = BackendKind::CUDA;
+        rtx.caps.available    = true;
+        rtx.caps.global_mem_mb = 8150;
+        rtx.mem_bw_gbps       = 264.0;
+        rtx.peak_fp16_gflops  = 15000.0;
+        rtx_prof.accelerators.push_back(rtx);
+
+        HeterogeneousPlanner rtx_hp(rtx_prof);
+        auto p_full = rtx_hp.plan_model_placement(fp, 7500ull * 1024 * 1024);
+        check(p_full.mode == PlacementMode::GpuResidentFull && p_full.gpu_layers == 24 && p_full.lm_head_on_gpu,
+              "Capacity-tiered planner puts all 24 layers + LM head on 8GB RTX GPU (GpuResidentFull)");
+
+        // Larger model (40 layers * 256MB = 10GB) overflows 4GB GPU -> NPU (3GB) -> CPU
+        HardwareProfile tiered_prof = rtx_prof;
+        tiered_prof.accelerators[0].caps.global_mem_mb = 4096;
+        AcceleratorProfile npu;
+        npu.caps.device_class  = DeviceClass::NPU;
+        npu.caps.backend       = BackendKind::QnnHtp;
+        npu.caps.available     = true;
+        npu.caps.global_mem_mb = 3072;
+        npu.mem_bw_gbps        = 68.0;
+        npu.peak_int8_gops     = 45000.0;
+        tiered_prof.accelerators.push_back(npu);
+
+        ModelMemoryFootprint big_fp;
+        big_fp.hidden_size = 4096;
+        big_fp.layer_weight_bytes.assign(40, 256ull * 1024 * 1024);
+        big_fp.lm_head_bytes = 512ull * 1024 * 1024;
+        big_fp.activation_workspace_bytes = 64ull * 1024 * 1024;
+
+        HeterogeneousPlanner thp(tiered_prof);
+        auto p_tiered = thp.plan_model_placement(big_fp, 2800ull * 1024 * 1024, 2100ull * 1024 * 1024);
+        check(p_tiered.mode == PlacementMode::TieredGpuNpuCpu &&
+              p_tiered.gpu_layers > 0 && p_tiered.npu_layers > 0 && p_tiered.cpu_layers > 0 &&
+              (p_tiered.gpu_layers + p_tiered.npu_layers + p_tiered.cpu_layers == 40),
+              "Capacity-tiered planner cascades overflow GPU -> NPU -> CPU with exact layer sum");
+
+        // Composable HW mask filtering on both placement & linear op planner
+        thp.set_allowed_mask(kMaskCPU);
+        auto p_cpu_only = thp.plan_model_placement(big_fp, 2800ull * 1024 * 1024, 2100ull * 1024 * 1024);
+        auto op_cpu_only = thp.plan_linear(64, 4096, 1024, WeightFormat::GGUF_Q8_0);
+        check(p_cpu_only.mode == PlacementMode::CpuOnly && p_cpu_only.cpu_layers == 40 &&
+              !op_cpu_only.uses_gpu() && !op_cpu_only.uses_npu() && op_cpu_only.uses_cpu(),
+              "set_allowed_mask(kMaskCPU) forces CPU-only placement and op plan");
+
+        thp.set_allowed_mask(kMaskCPU | kMaskGPU);
+        auto p_cpu_gpu = thp.plan_model_placement(big_fp, 2800ull * 1024 * 1024, 2100ull * 1024 * 1024);
+        check(p_cpu_gpu.gpu_layers > 0 && p_cpu_gpu.npu_layers == 0 && p_cpu_gpu.cpu_layers > 0,
+              "set_allowed_mask(kMaskCPU|kMaskGPU) uses GPU -> CPU and skips NPU");
+
+        thp.set_allowed_mask(kMaskGPU);
+        auto op_gpu_only = thp.plan_linear(64, 4096, 1024, WeightFormat::BF16);
+        check(op_gpu_only.uses_gpu() && !op_gpu_only.uses_cpu() && !op_gpu_only.uses_npu(),
+              "set_allowed_mask(kMaskGPU) routes linear op 100% to GPU");
+
+        check(parse_hw_mask("cpu+npu") == (kMaskCPU | kMaskNPU) && hw_mask_name(kMaskAll) == "all",
+              "parse_hw_mask / hw_mask_name string round-trip succeeded");
+    }
+
+    // 5d. CPU AVX2-VNNI4 Q5_0 / Q4_K / Q6_K vs Scalar Reference Parity
+    {
+        struct VnniCase { WeightFormat fmt; std::size_t blk_bytes; const char* name; };
+        const VnniCase vcases[] = {
+            {WeightFormat::GGUF_Q5_0, 22,  "Q5_0"},
+            {WeightFormat::GGUF_Q4_K, 144, "Q4_K"},
+            {WeightFormat::GGUF_Q6_K, 210, "Q6_K"},
+        };
+        constexpr std::size_t VM = 4, VN = 32, VK = 256;
+        aligned_vector<bf16> vX(VM * VK);
+        for (std::size_t i = 0; i < VM * VK; ++i) {
+            vX[i] = bf16::from_float(0.8f * std::sin(static_cast<float>(i) * 0.17f));
+        }
+        RuntimePlanner cp(s25);
+        ThreadPool vp(s25);
+        for (const auto& vc : vcases) {
+            const std::size_t blocks_per_row = (vc.fmt == WeightFormat::GGUF_Q5_0) ? (VK / 32) : (VK / 256);
+            std::vector<std::uint8_t> raw(VN * blocks_per_row * vc.blk_bytes, 0);
+            for (std::size_t r = 0; r < VN; ++r) {
+                for (std::size_t b = 0; b < blocks_per_row; ++b) {
+                    std::uint8_t* blk = raw.data() + (r * blocks_per_row + b) * vc.blk_bytes;
+                    for (std::size_t j = 0; j < vc.blk_bytes; ++j) {
+                        blk[j] = static_cast<std::uint8_t>((r * 31 + b * 17 + j * 13 + 5) & 0xFFu);
+                    }
+                    if (vc.fmt == WeightFormat::GGUF_Q6_K) {
+                        blk[208] = 0x1Fu; blk[209] = 0x19u; // d ~= 0.0025
+                    } else if (vc.fmt == WeightFormat::GGUF_Q4_K) {
+                        blk[0] = 0x1Fu; blk[1] = 0x1Du; // d ~= 0.005
+                        blk[2] = 0x1Fu; blk[3] = 0x19u; // dmin ~= 0.0025
+                    } else {
+                        blk[0] = 0x1Fu; blk[1] = 0x21u; // d ~= 0.01
+                    }
+                }
+            }
+            QuantLinearWeight vqw(vc.fmt, raw.data(), VN, VK);
+            aligned_vector<bf16> out_vnni(VM * VN);
+            drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(out_vnni.data(), VM, VN),
+                                             mdspan2d<const bf16>(vX.data(), VM, VK),
+                                             vqw, nullptr, cp, vp);
+            double max_rel = 0.0;
+            aligned_vector<bf16> row_deq(VK);
+            std::vector<double> w_norm(VN, 1.0);
+            for (std::size_t n = 0; n < VN; ++n) {
+                drex::ops::dequantize_row_to_bf16(vqw, n, row_deq.data());
+                double sq = 0.0;
+                for (std::size_t k = 0; k < VK; ++k) {
+                    const double w = static_cast<double>(row_deq[k].to_float());
+                    sq += w * w;
+                }
+                w_norm[n] = std::sqrt(sq);
+            }
+            for (std::size_t m = 0; m < VM; ++m) {
+                std::vector<float> af32(VK);
+                double x_sq = 0.0;
+                for (std::size_t k = 0; k < VK; ++k) {
+                    af32[k] = vX[m * VK + k].to_float();
+                    x_sq += static_cast<double>(af32[k]) * static_cast<double>(af32[k]);
+                }
+                const double x_norm = std::sqrt(x_sq);
+                for (std::size_t n = 0; n < VN; ++n) {
+                    float ref = drex::ops::dot_f32_quant_row(af32.data(), vqw, n);
+                    float got = out_vnni[m * VN + n].to_float();
+                    const double rms_scale = (x_norm * w_norm[n]) / std::sqrt(static_cast<double>(VK));
+                    const double denom = std::max({1.0, std::abs(static_cast<double>(ref)), rms_scale});
+                    max_rel = std::max(max_rel, std::abs(static_cast<double>(ref - got)) / denom);
+                }
+            }
+            std::cout << "  -> CPU AVX2-VNNI " << vc.name << " parity: max_rel=" << max_rel << "\n";
+            std::string msg = std::string("CPU AVX2-VNNI ") + vc.name + " matches exact FP32 reference";
+            check(max_rel < 2e-2, msg.c_str());
+        }
     }
 
     // 6. Live Host Backend Discovery (zero-crash smoke test on this machine)
@@ -408,10 +578,15 @@ int main() {
                             }
                         }
                         QuantLinearWeight kqw(kc.fmt, raw.data(), KN, KK);
-                        aligned_vector<bf16> kY_cpu(KM * KN), kY_gpu(KM * KN);
-                        drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(kY_cpu.data(), KM, KN),
-                                                         mdspan2d<const bf16>(lX.data(), KM, KK),
-                                                         kqw, nullptr, cp, lp);
+                        aligned_vector<float> kY_ref(KM * KN);
+                        for (std::size_t m = 0; m < KM; ++m) {
+                            std::vector<float> af32(KK);
+                            for (std::size_t k = 0; k < KK; ++k) af32[k] = lX[m * KK + k].to_float();
+                            for (std::size_t r = 0; r < KN; ++r) {
+                                kY_ref[m * KN + r] = drex::ops::dot_f32_quant_row(af32.data(), kqw, r);
+                            }
+                        }
+                        aligned_vector<bf16> kY_gpu(KM * KN);
                         LinearOpDesc kd;
                         kd.input_x = lX.data(); kd.output_y = kY_gpu.data(); kd.weight = &kqw;
                         kd.M = KM; kd.N_total = KN; kd.K = KK; kd.row_begin = 0; kd.row_count = KN;
@@ -421,7 +596,7 @@ int main() {
                         if (kok) {
                             kerr = 0.0; krel = 0.0;
                             for (std::size_t i = 0; i < KM * KN; ++i) {
-                                double ref_v = static_cast<double>(kY_cpu[i].to_float());
+                                double ref_v = static_cast<double>(kY_ref[i]);
                                 double gpu_v = static_cast<double>(kY_gpu[i].to_float());
                                 double diff  = std::abs(ref_v - gpu_v);
                                 kerr = std::max(kerr, diff);
@@ -463,6 +638,111 @@ int main() {
                         }
                         std::cout << "    -> GPU FlashAttention-2 (seq_q=8, past=64, H=8/2, D=128): max_err=" << fa_err << "\n";
                         check(fa_ok && fa_err < 1e-2, "Live GPU FlashAttention-2 matches CPU FlashAttention-2");
+                    }
+                }
+
+                // (e) Live CUDA dp4a (M=1), ldmatrix+cp.async (M=45) & cuBLAS (M=128) Parity
+                if (b->kind() == BackendKind::CUDA) {
+                    struct CudaQCase { WeightFormat fmt; std::size_t blk_bytes; std::size_t blk_elems; const char* name; };
+                    const CudaQCase ccases[] = {
+                        {WeightFormat::BF16,      2,   1,   "BF16"},
+                        {WeightFormat::GGUF_Q8_0, 34,  32,  "Q8_0"},
+                        {WeightFormat::GGUF_Q4_0, 18,  32,  "Q4_0"},
+                        {WeightFormat::GGUF_Q5_0, 22,  32,  "Q5_0"},
+                        {WeightFormat::GGUF_Q4_K, 144, 256, "Q4_K"},
+                        {WeightFormat::GGUF_Q6_K, 210, 256, "Q6_K"},
+                    };
+                    constexpr std::size_t CN = 129, CK = 256;
+                    for (const auto& cc : ccases) {
+                        const std::size_t nb = CK / cc.blk_elems;
+                        std::vector<std::uint8_t> raw(CN * nb * cc.blk_bytes, 0);
+                        aligned_vector<bf16> bf16_w;
+                        if (cc.fmt == WeightFormat::BF16) {
+                            bf16_w.resize(CN * CK);
+                            for (std::size_t i = 0; i < CN * CK; ++i) {
+                                bf16_w[i] = bf16::from_float(0.5f * std::cos(static_cast<float>(i) * 0.07f));
+                            }
+                        } else {
+                            for (std::size_t r = 0; r < CN; ++r) {
+                                for (std::size_t blk_i = 0; blk_i < nb; ++blk_i) {
+                                    std::uint8_t* blk = raw.data() + (r * nb + blk_i) * cc.blk_bytes;
+                                    for (std::size_t j = 0; j < cc.blk_bytes; ++j) {
+                                        blk[j] = static_cast<std::uint8_t>((r * 37 + blk_i * 19 + j * 13 + 7) & 0xFFu);
+                                    }
+                                    if (cc.fmt == WeightFormat::GGUF_Q6_K) {
+                                        blk[208] = 0x1Fu; blk[209] = 0x19u; // d ~= 0.0025
+                                    } else if (cc.fmt == WeightFormat::GGUF_Q4_K) {
+                                        blk[0] = 0x1Fu; blk[1] = 0x1Du; // d ~= 0.005
+                                        blk[2] = 0x1Fu; blk[3] = 0x19u; // dmin ~= 0.0025
+                                    } else {
+                                        blk[0] = 0x1Fu; blk[1] = 0x21u; // d ~= 0.01
+                                    }
+                                }
+                            }
+                        }
+                        QuantLinearWeight cqw = (cc.fmt == WeightFormat::BF16)
+                            ? QuantLinearWeight(mdspan2d<const bf16>(bf16_w.data(), CN, CK))
+                            : QuantLinearWeight(cc.fmt, raw.data(), CN, CK);
+                        aligned_vector<bf16> row_deq(CK);
+                        std::vector<double> w_norm(CN, 1.0);
+                        for (std::size_t r = 0; r < CN; ++r) {
+                            drex::ops::dequantize_row_to_bf16(cqw, r, row_deq.data());
+                            double sq = 0.0;
+                            for (std::size_t k = 0; k < CK; ++k) {
+                                const double w = static_cast<double>(row_deq[k].to_float());
+                                sq += w * w;
+                            }
+                            w_norm[r] = std::sqrt(sq);
+                        }
+
+                        const std::vector<std::size_t> ms = (cc.fmt == WeightFormat::BF16)
+                            ? std::vector<std::size_t>{45, 128}
+                            : std::vector<std::size_t>{1, 45, 128};
+                        for (std::size_t CM : ms) {
+                            aligned_vector<bf16> cX(CM * CK), cY_gpu(CM * CN);
+                            aligned_vector<float> cY_ref(CM * CN);
+                            std::vector<double> x_norm(CM, 1.0);
+                            for (std::size_t i = 0; i < CM * CK; ++i) {
+                                cX[i] = bf16::from_float(0.8f * std::sin(static_cast<float>(i) * 0.11f));
+                            }
+                            for (std::size_t m = 0; m < CM; ++m) {
+                                std::vector<float> af32(CK);
+                                double x_sq = 0.0;
+                                for (std::size_t k = 0; k < CK; ++k) {
+                                    af32[k] = cX[m * CK + k].to_float();
+                                    x_sq += static_cast<double>(af32[k]) * static_cast<double>(af32[k]);
+                                }
+                                x_norm[m] = std::sqrt(x_sq);
+                                for (std::size_t r = 0; r < CN; ++r) {
+                                    cY_ref[m * CN + r] = drex::ops::dot_f32_quant_row(af32.data(), cqw, r);
+                                }
+                            }
+                            LinearOpDesc cd;
+                            cd.input_x = cX.data(); cd.output_y = cY_gpu.data(); cd.weight = &cqw;
+                            cd.M = CM; cd.N_total = CN; cd.K = CK; cd.row_begin = 0; cd.row_count = CN;
+                            auto ctkt = b->launch_linear_async(cd, nullptr);
+                            bool cok = static_cast<bool>(ctkt) && static_cast<bool>(b->wait(*ctkt));
+                            double max_rel = 999.0;
+                            if (cok) {
+                                max_rel = 0.0;
+                                for (std::size_t m = 0; m < CM; ++m) {
+                                    for (std::size_t r = 0; r < CN; ++r) {
+                                        const std::size_t idx = m * CN + r;
+                                        double rv = static_cast<double>(cY_ref[idx]);
+                                        double gv = static_cast<double>(cY_gpu[idx].to_float());
+                                        double rms_scale = (x_norm[m] * w_norm[r]) / std::sqrt(static_cast<double>(CK));
+                                        double denom = std::max({1.0, std::abs(rv), rms_scale});
+                                        max_rel = std::max(max_rel, std::abs(rv - gv) / denom);
+                                    }
+                                }
+                            }
+                            const char* tag = (CM == 1) ? " dp4a" : (CM >= 64 ? " cublas_tc" : " tc64_ldm");
+                            const double tol = (cc.fmt == WeightFormat::BF16 && CM >= 64) ? 3.5e-2 : 2e-2;
+                            std::cout << "    -> CUDA " << cc.name << " (M=" << CM << tag
+                                      << "): max_rel=" << max_rel << "\n";
+                            std::string msg = std::string("Live CUDA ") + cc.name + " M=" + std::to_string(CM) + " matches CPU reference";
+                            check(cok && max_rel < tol, msg.c_str());
+                        }
                     }
                 }
             }

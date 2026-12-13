@@ -298,8 +298,14 @@ private:
         const std::vector<ImageBuffer>& ref_images);
 
     RuntimeOptions opts_;
-    std::unique_ptr<RuntimePlanner> planner_;
-    std::unique_ptr<ThreadPool>     pool_;
+    std::unique_ptr<RuntimePlanner>            planner_;
+    std::unique_ptr<ThreadPool>                pool_;
+    std::unique_ptr<hal::HeterogeneousPlanner> hetero_planner_;
+    std::unique_ptr<hal::WeightShardCache>     shard_cache_;
+    struct HeteroHookCtx {
+        hal::HeterogeneousPlanner* planner = nullptr;
+        hal::WeightShardCache*     cache   = nullptr;
+    } hetero_ctx_{};
 
     std::unique_ptr<IModel>       text_encoder_; // Qwen3-VL / Qwen2.5-VL (optional if embeds provided)
     std::unique_ptr<QwenImageDiT> dit_;

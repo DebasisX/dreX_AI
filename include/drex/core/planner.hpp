@@ -221,12 +221,16 @@ public:
     void*          flash_gqa_ctx() const noexcept { return flash_gqa_ctx_; }
     FlashGqaHookFn flash_gqa_fn()  const noexcept { return flash_gqa_fn_; }
 
+    void  set_hetero_planner_ptr(void* p) noexcept { hetero_planner_ptr_ = p; }
+    void* hetero_planner_ptr() const noexcept { return hetero_planner_ptr_; }
+
 private:
     HardwareProfile hw_;
     void* hetero_ctx_ = nullptr;
     void (*hetero_fn_)(void*, void*, void*, const void*, const float*, const RuntimePlanner&, void*) = nullptr;
     void*          flash_gqa_ctx_ = nullptr;
     FlashGqaHookFn flash_gqa_fn_  = nullptr;
+    void*          hetero_planner_ptr_ = nullptr;
 };
 
 } // namespace drex

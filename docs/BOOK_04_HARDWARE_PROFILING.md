@@ -61,7 +61,7 @@ flowchart LR
     B --> C["3. Writes drex_hw_profile.json (best_isa) + drex_compiled_config.hpp"]
     C --> D["4. build.sh / build.bat re-configures CMake"]
     D --> E["5. CMake reads best_isa from JSON -> sets exact -march / /arch flags"]
-    E --> F["6. Full optimized build of libdrex_v3, drex_cli & tests"]
+    E --> F["6. Full optimized build of libdrex_lib, drex_cli & tests"]
 ```
 
 In `CMakeLists.txt`:
@@ -89,6 +89,6 @@ What `best_isa` automatically selects on every machine with **zero manual flags*
 
 ## 3. Generated Compile-Time Artifacts
 
-1. **`drex_hw_profile.json` (v4 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`), and `contention_matrix[]`.
-2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`).
-3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Static heterogeneous `constexpr` constants (`kHasGpuBackend`, `kHasNpuBackend`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).
+1. **`drex_hw_profile.json` (v4 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`, including `supports_tensor_cores` and `supports_graph_exec`), and `contention_matrix[]`.
+2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`) plus fallback heterogeneous defaults exposed via `compiled_config_json()`.
+3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Ranks live GPUs by **tier first (`CUDA > discrete !is_uma > UMA`)** before selecting the primary accelerator, and emits static heterogeneous v4.1 `constexpr` constants (`DREX_COMPILED_ACCEL_V41_PRESENT`, `kHasGpuBackend`, `kHasNpuBackend`, `kIsUmaZeroCopy`, `kPreferredGpuBackendName`, `kGpuVramMb`, `kGpuResidentPreferred`, `kGpuHasTensorCores`, `kGpuHasGraphExec`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).

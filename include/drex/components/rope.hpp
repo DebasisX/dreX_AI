@@ -73,6 +73,11 @@ public:
         }
     }
 
+    std::size_t  rotary_dim() const noexcept { return rotary_dim_; }
+    std::size_t  max_seq_len() const noexcept { return max_seq_len_; }
+    const float* cos_ptr() const noexcept { return cos_table_.data(); }
+    const float* sin_ptr() const noexcept { return sin_table_.data(); }
+
 private:
     std::size_t max_seq_len_ = 0;
     std::size_t rotary_dim_  = 0;

@@ -59,9 +59,12 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 | `BF16` | 1 | 2 | 16.00 | IEEE bfloat16 (`uint16_t` upper 16 bits of `float32`) |
 | `GGUF_Q8_0` | 32 | 34 | 8.50 | `fp16 d` (2B) + `int8 qs[32]` (32B) |
 | `GGUF_Q4_0` | 32 | 18 | 4.50 | `fp16 d` (2B) + `uint8 qs[16]` (32 4-bit nibbles, offset `-8`) |
+| `GGUF_Q5_0` | 32 | 22 | 5.50 | `fp16 d` (2B) + `uint32 qh` (4B, 5th bit) + `uint8 qs[16]` (offset `-16`) |
 | `GGUF_Q4_K` | 256 | 144 | 4.50 | `fp16 d, dmin` (4B) + 6-bit packed `scales[12]` + `uint8 qs[128]` (8 sub-blocks of 32) |
 | `GGUF_Q5_K` | 256 | 176 | 5.50 | `fp16 d, dmin` (4B) + `scales[12]` + `uint8 qh[32]` (5th bit) + `uint8 qs[128]` |
 | `GGUF_Q6_K` | 256 | 210 | 6.56 | `uint8 ql[128]` + `uint8 qh[64]` + `int8 scales[16]` + `fp16 d` (2B at offset 208) |
+
+> **CPU AVX2-VNNI4 Fast Paths (`quant_weights.hpp`):** In addition to `Q4_0`, `Q8_0`, and packed `Q8_VNNI4`, DREX v4.1 includes `dpbusd256_u8s8` 4-row + 1-row kernels (`dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q6_k_act_q8`, plus `dot1_*` tails) so `GGUF_Q5_0`, `GGUF_Q4_K`, and `GGUF_Q6_K` quantizations stream directly through AVX-VNNI integer dot units (`max_rel = 0.0067–0.0106`).
 
 ---
 
@@ -105,9 +108,13 @@ Compiled on macOS/iOS with `-framework Metal -framework Foundation`:
 - Compiles MSL kernels (`drex_gemm_bf16`, `drex_gemm_q8_0`, `drex_gemm_q4_0`, `drex_nop`, `drex_bw_stream`) and dispatches asynchronously via `MTLCommandBuffer` (`[cmd commit]` in `launch_linear_async`, `[cmd waitUntilCompleted]` in `wait`).
 
 ### 3.4 NVIDIA CUDA Backend (`src/backends/cuda/cuda_backend.cpp`)
-Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_*.dll` / `libnvrtc.so`):
-- Compiles embedded CUDA C++ kernels to PTX at runtime for the detected SM architecture (`compute_75`..`compute_90`) without requiring CUDA headers at build time.
-- Uses dedicated `CUstream` async execution (`cuMemcpyHtoDAsync`, `cuLaunchKernel`, `cuMemcpyDtoHAsync`, `cuStreamSynchronize`).
+Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_120_0.dll` / `libnvrtc.so`, zero compile-time CUDA SDK headers required):
+- **PTX Compilation (`compute_89` / SM 80+ / Blackwell SM 120):** Embedded CUDA C++ kernels compile at runtime to PTX for all supported compute capabilities, driving a dedicated `CUstream` asynchronously (`cuMemcpyHtoDAsync`, `cuLaunchKernel`, `cuMemcpyDtoHAsync`, `cuStreamSynchronize`).
+- **Tensor Core Prefill GEMMs (`M >= 8`, `__CUDA_ARCH__ >= 800`):** `drex_tc_gemm_bf16`, `drex_tc_gemm_q8_0`, `drex_tc_gemm_q4_0`, `drex_tc_gemm_q5_0`, `drex_tc_gemm_q4_k`, and `drex_tc_gemm_q6_k` execute `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` directly on Ampere/Ada/Blackwell Tensor Cores (`32×36`-padded shared-memory tiles with on-the-fly dequantization in shared memory). Achieves **`2,247.26 GF/s`** live on RTX 5050 Laptop GPU (`2,173.66 tok/s` prefill on `Qwen2.5-0.5B Q4_K_M`).
+- **Coalesced `dp4a` Decode GEMVs (`M <= 4`):** `drex_quantize_x_q8_1` quantizes input activations into `Q8_1` (`40B/32` with precomputed sum compensation), then dispatches warp-cooperative `dp4a.s32.s32` kernels (`drex_gemv_q8_0_dp4a`, `drex_gemv_q4_0_dp4a`, `drex_gemv_q5_0_dp4a`, `drex_gemv_q4_k_dp4a`, `drex_gemv_q6_k_dp4a`) — live verified against CPU reference (`max_rel = 0.00181–0.00699`).
+- **Zero-Host-Sync GPU-Resident Transformer + CUDA Graphs (`CudaResidentTransformer`):** For models fitting in VRAM, all transformer weights and BF16 KV caches stay resident on device and execute end-to-end without returning to host between layers:
+  - Resident CUDA kernels: `drex_rmsnorm_bf16`, `drex_fused_res_rmsnorm_bf16`, `drex_residual_add_bf16`, `drex_rope_kv_scatter_bf16`, `drex_flash_gqa_resident_bf16`, `drex_swiglu_inplace_bf16`, `drex_gather_last_rows_bf16`, `drex_argmax_stage1_bf16`, `drex_argmax_stage2`, `drex_bf16_to_f32`.
+  - **CUDA Graph `M=1` Decode:** Dynamically loads `cuStreamBeginCapture_v2`, `cuStreamEndCapture`, `cuGraphInstantiate_v2`, and `cuGraphLaunch` from `nvcuda.dll`, capturing the entire 24-layer decode step once and replaying it in a single driver launch (**`3.60 ms` p50 / `3.33 ms` min ITL**).
 
 ---
 

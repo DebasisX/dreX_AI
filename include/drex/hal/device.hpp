@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <sstream>
 #include <string>
 
 namespace drex::hal {
@@ -86,6 +89,43 @@ inline const char* memory_domain_name(MemoryDomain m) noexcept {
 inline constexpr std::uint8_t kMaskCPU = 1u << 0;
 inline constexpr std::uint8_t kMaskGPU = 1u << 1;
 inline constexpr std::uint8_t kMaskNPU = 1u << 2;
+inline constexpr std::uint8_t kMaskAll = kMaskCPU | kMaskGPU | kMaskNPU;
+
+inline std::string hw_mask_name(std::uint8_t mask) {
+    mask &= kMaskAll;
+    if (mask == 0) mask = kMaskCPU;
+    if (mask == kMaskAll) return "all";
+    std::string out;
+    auto add = [&](const char* s) {
+        if (!out.empty()) out += '+';
+        out += s;
+    };
+    if (mask & kMaskCPU) add("cpu");
+    if (mask & kMaskGPU) add("gpu");
+    if (mask & kMaskNPU) add("npu");
+    return out;
+}
+
+inline std::uint8_t parse_hw_mask(const std::string& spec) {
+    if (spec.empty()) return kMaskAll;
+    std::string low = spec;
+    for (char& c : low) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c == ',' || c == '|' || c == ' ') c = '+';
+    }
+    if (low == "all" || low == "auto") return kMaskAll;
+    std::uint8_t mask = 0;
+    std::stringstream ss(low);
+    std::string tok;
+    while (std::getline(ss, tok, '+')) {
+        if (tok.empty()) continue;
+        if (tok == "all" || tok == "auto") return kMaskAll;
+        if (tok == "cpu") mask |= kMaskCPU;
+        else if (tok == "gpu" || tok == "cuda" || tok == "vulkan" || tok == "opencl" || tok == "metal") mask |= kMaskGPU;
+        else if (tok == "npu" || tok == "qnn" || tok == "hailo" || tok == "directml") mask |= kMaskNPU;
+    }
+    return mask != 0 ? mask : kMaskCPU;
+}
 
 struct AcceleratorCaps {
     DeviceClass  device_class  = DeviceClass::CPU;

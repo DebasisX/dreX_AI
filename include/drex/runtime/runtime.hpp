@@ -28,6 +28,7 @@ struct RuntimeOptions {
     std::size_t max_batch_size = cfg::kDefaultBatchSize; // Batched inference slot capacity
     bool pack_b                = cfg::kPackB; // Optional NR-interleaved Pack-B weights
     bool enable_hetero         = true;        // Enable dynamic CPU + GPU + NPU co-execution when profiled
+    std::uint8_t hw_mask       = hal::kMaskAll; // Composable device mask (kMaskCPU | kMaskGPU | kMaskNPU)
 };
 
 struct SpeculativeParams {
@@ -43,9 +44,12 @@ struct GenerationStats {
     std::size_t verify_steps     = 0;
     double prefill_ms            = 0.0;
     double decode_ms             = 0.0;
+    double itl_p50_ms            = 0.0;
+    double itl_p95_ms            = 0.0;
     std::uint64_t gpu_ops        = 0;
     std::uint64_t total_ops      = 0;
     double gpu_row_pct           = 0.0;
+    std::uint8_t active_hw_mask  = hal::kMaskAll;
 
     double prefill_tok_per_sec() const noexcept {
         return prefill_ms > 0.0 ? (static_cast<double>(prompt_tokens) * 1000.0 / prefill_ms) : 0.0;
@@ -137,8 +141,13 @@ public:
     void set_thermal_headroom(float headroom) noexcept {
         if (hetero_planner_) hetero_planner_->set_thermal_headroom(headroom);
     }
+    void set_hw_mask(std::uint8_t mask) noexcept;
+    std::uint8_t hw_mask() const noexcept { return opts_.hw_mask; }
+    std::string placement_summary() const;
+    std::size_t vocab_size() const noexcept { return model_ ? model_->vocab_size() : 0; }
 
 private:
+    void configure_hetero_hooks();
     Result<std::unique_ptr<IModel>> load_model_impl(const std::filesystem::path& model_path);
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
 

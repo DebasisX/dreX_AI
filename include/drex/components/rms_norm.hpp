@@ -62,6 +62,9 @@ public:
     }
 
     bool valid() const noexcept { return weight_.data_handle() != nullptr; }
+    const bf16* weight_ptr() const noexcept { return weight_.data_handle(); }
+    float eps() const noexcept { return eps_; }
+    bool zero_centered() const noexcept { return zero_centered_; }
 
 private:
     mdspan1d<const bf16> weight_;

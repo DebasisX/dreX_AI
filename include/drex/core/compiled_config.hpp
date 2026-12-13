@@ -104,11 +104,11 @@ inline constexpr std::size_t kSveVlBits  = 0;
 #define DREX_COMPILED_ACCEL_PRESENT 0
 namespace drex::cfg {
 
-inline constexpr bool         kHasCompiledAccel       = false;
-inline constexpr bool         kHasGpuBackend          = false;
-inline constexpr bool         kHasNpuBackend          = false;
-inline constexpr bool         kIsUmaZeroCopy          = false;
-inline constexpr std::size_t  kGpuTileM               = 32;
+inline constexpr bool         kHasCompiledAccel        = false;
+inline constexpr bool         kHasGpuBackend           = false;
+inline constexpr bool         kHasNpuBackend           = false;
+inline constexpr bool         kIsUmaZeroCopy           = false;
+inline constexpr std::size_t  kGpuTileM                = 32;
 inline constexpr std::size_t  kGpuTileN               = 64;
 inline constexpr std::size_t  kGpuTileK               = 32;
 inline constexpr std::size_t  kGpuWgX                 = 16;
@@ -119,6 +119,19 @@ inline constexpr std::size_t  kNpuChunkM              = 128;
 inline constexpr std::size_t  kNpuVtcmKb              = 0;
 inline constexpr std::uint8_t kDecodeOptimalMask      = 1; // kMaskCPU
 inline constexpr std::uint8_t kPrefillOptimalMask     = 1; // kMaskCPU
+
+} // namespace drex::cfg
+#endif
+
+#ifndef DREX_COMPILED_ACCEL_V41_PRESENT
+#define DREX_COMPILED_ACCEL_V41_PRESENT 0
+namespace drex::cfg {
+
+inline constexpr const char*  kPreferredGpuBackendName = "cpu";
+inline constexpr std::size_t  kGpuVramMb               = 0;
+inline constexpr bool         kGpuResidentPreferred    = false;
+inline constexpr bool         kGpuHasTensorCores       = false;
+inline constexpr bool         kGpuHasGraphExec         = false;
 
 } // namespace drex::cfg
 #endif
@@ -173,7 +186,12 @@ inline std::string compiled_config_json() {
     j += "\"ridge_ai_q8\":" + dec2(kRidgeAiQ8X100) + ",";
     j += "\"ridge_batch_bf16\":" + std::to_string(kRidgeBatchBf16) + ",";
     j += "\"ridge_batch_q8\":" + std::to_string(kRidgeBatchQ8) + ",";
-    j += "\"machine_tier\":\"" + std::string(kMachineTierName) + "\"";
+    j += "\"machine_tier\":\"" + std::string(kMachineTierName) + "\",";
+    j += "\"gpu_resident_preferred\":" + std::string(kGpuResidentPreferred ? "true" : "false") + ",";
+    j += "\"preferred_gpu_backend\":\"" + std::string(kPreferredGpuBackendName) + "\",";
+    j += "\"gpu_vram_mb\":" + std::to_string(kGpuVramMb) + ",";
+    j += "\"decode_optimal_mask\":" + std::to_string(kDecodeOptimalMask) + ",";
+    j += "\"prefill_optimal_mask\":" + std::to_string(kPrefillOptimalMask);
     j += "}";
     return j;
 }

@@ -4,23 +4,31 @@
 
 ```
 drex_AI/
-├── CMakeLists.txt             Builds: drex_v3_static, drex_v3 (.dll/.so shared), drex_probe, drex_cli, test_drex_v3
-├── build.bat / build.sh       Desktop build (+ Intel DLL staging + probe)
+├── CMakeLists.txt             Builds: drex_v3_static, lib/drex_lib (.dll/.so shared), drex_probe, drex_cli, test_drex_v3, test_drex_v4_hetero
+├── machine_setup.bat / .sh    First-time machine setup (compilers, NVRTC+cuBLAS staging, build & initial probe)
+├── profile.bat / .sh          Exhaustive per-dtype & HW-subset roofline probe + compiled header codegen
+├── build_lib.bat / .sh        Compile optimized lib/drex_lib (.dll/.so) & drex_cli (Auto-ISA)
+├── bench.bat / .sh            Benchmark models via drex_lib (--dtype, --batch, --hw-cpu/--hw-gpu/--hw-npu/--hw-all)
+├── chat_win.bat / chat_linux.sh  One-click interactive chat, /bench, /peak, /tune, /hw launchers
+├── build.bat / build.sh       Convenience wrapper (probe | shared | all incl. tests)
 ├── build-android.bat/.sh      NDK cross-build for arm64-v8a native tools
-├── run.bat / run.sh           4-phase runner: probe -> env -> compile -> run model
-├── bench.bat / bench.sh       Benchmark all models through the shared library
-├── drex_hw_profile.json       Autotuned profile for THIS machine (generated)
+├── drex_hw_profile.json       Autotuned CPU + GPU/NPU + per-dtype roofline profile (schema v5)
+├── lib/                       Canonical shared-library output (drex_lib.dll + NVRTC DLLs / libdrex_lib.so)
 ├── include/drex/
-│   ├── core/        Math engine: types, SIMD, microkernels, GEMM, pack-B, quantization, planner, thread pool, NUMA, hw profile
-│   ├── loader/      File formats: mmap, safetensors, GGUF, tiny JSON parser
+│   ├── core/        Math engine: types, SIMD, microkernels, GEMM, pack-B, quantization (AVX2-VNNI4 K-quants), planner, thread pool, NUMA, hw profile
+│   ├── hal/         Heterogeneous HAL: device, buffer, backend, resident_engine (IResidentTransformer), hetero_planner, dispatcher
+│   ├── loader/      File formats: mmap, safetensors, GGUF, native BPE tokenizer, tiny JSON parser
 │   ├── components/  Neural-net building blocks: embedding, RMSNorm, RoPE, attention, KV cache, MLP/MoE, DeltaNet, ViT, VAE...
-│   ├── models/      Full models wired from components: Qwen2Model (LLM/VLM/MoE/hybrid), QwenImage (diffusion)
+│   ├── models/      Full models wired from components: Qwen2Model (LLM/VLM/MoE/hybrid + GPU-resident paths), QwenImage (diffusion)
 │   └── runtime/     User-facing API: DrexRuntime (C++) and c_api.h (flat C ABI)
-├── src/             .cpp implementations of the heavy classes
-├── tools/           drex_probe (autotuner), drex_cli (command line)
-├── tests/           test_drex_v3.cpp (C++), test_python_shared.py (via shared lib)
+├── src/
+│   ├── backends/    cuda (Tensor Core + dp4a + CUDA Graph resident pass), opencl, vulkan, metal, npu (directml, qnn_htp, hailo), backend_registry.cpp
+│   ├── models/      Qwen2Model and QwenImage implementations
+│   └── ...          hw_profile.cpp, parallel.cpp, runtime.cpp
+├── tools/           drex_probe (autotuner), drex_cli (command line + --mode bench)
+├── tests/           test_drex_v3.cpp (C++ core), test_drex_v4_hetero.cpp (HAL & parity), test_python_shared.py (via shared lib)
 ├── scripts/         Python helpers: tokenizer bridge, synthetic model generator, benchmark runner, GGUF quantizer
-├── python/          drex_v3.py ctypes wrapper
+├── python/          drex.py ctypes SDK (plus backward-compat drex_v3.py shim)
 ├── android/         dreX_AI Android app (Kotlin + Jetpack Compose + JNI)
 └── docs/            This manual
 ```
@@ -39,9 +47,11 @@ drex_AI/
 │ Components: Embedding, RMSNorm, RoPE, GqaAttention, KVCache,      │
 │   SwigluFfn, MoeFfn, GatedDeltaNet, LmHead, VisionEncoder, ...    │
 ├───────────────────────────────────────────────────────────────────┤
-│ Core ops: QuantLinearWeight + ops::linear_* (gemm.hpp,            │
-│   quant_weights.hpp), kernels.hpp (norm/rope/softmax/flash-GQA),  │
-│   microkernels.hpp, pack_b.hpp, amx_kernels.hpp, simd_ops.hpp     │
+│ Core & HAL: QuantLinearWeight + ops::linear_*, kernels.hpp,       │
+│   HeterogeneousPlanner, IComputeBackend, IResidentTransformer     │
+├───────────────────────────────────────────────────────────────────┤
+│ Backends: CUDA (Tensor Core / dp4a / CUDA Graph), OpenCL, Vulkan, │
+│   Metal, DirectML, QNN HTP, HailoRT                               │
 ├───────────────────────────────────────────────────────────────────┤
 │ Infrastructure: RuntimePlanner, ThreadPool, HardwareProfile,      │
 │   compiled_config, numa_mem, types (bf16, aligned_vector, mdspan) │

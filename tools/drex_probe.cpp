@@ -9,9 +9,12 @@
 #include "drex/core/types.hpp"
 #include "drex/hal/backend.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -425,7 +428,11 @@ int main(int argc, char** argv) {
             return sec > 0.0 ? (2.0 * static_cast<double>(QM) * static_cast<double>(QN) * static_cast<double>(QK) / sec) / 1e9 : 0.0;
         };
 
+        std::vector<hal::IComputeBackend*> probed_backends;
         hal::IComputeBackend* best_gpu = nullptr;
+        hal::AcceleratorProfile best_gpu_prof{};
+        hal::IComputeBackend* best_npu = nullptr;
+        hal::AcceleratorProfile best_npu_prof{};
         int best_gpu_tier = -1;
         double best_gpu_score = 0.0;
         const int q_reps = quick ? 2 : 3;
@@ -452,6 +459,12 @@ int main(int argc, char** argv) {
                         best_gpu       = b;
                         best_gpu_tier  = tier;
                         best_gpu_score = score;
+                        best_gpu_prof  = *ap;
+                    }
+                } else if (b->device_class() == hal::DeviceClass::NPU) {
+                    if (!best_npu || ap->peak_int8_gops > best_npu_prof.peak_int8_gops) {
+                        best_npu      = b;
+                        best_npu_prof = *ap;
                     }
                 }
                 std::cout << " BF16=" << ap->peak_fp32_gflops << " GF/s"
@@ -461,6 +474,7 @@ int main(int argc, char** argv) {
                           << ", launch=" << ap->launch_latency_us << " us"
                           << (ap->use_image2d ? " [image2d]" : "") << "\n";
                 hw.accelerators.push_back(std::move(*ap));
+                probed_backends.push_back(b);
             } else {
                 std::cout << " skipped (" << ap.error().message << ")\n";
             }
@@ -509,6 +523,335 @@ int main(int argc, char** argv) {
         if (hw.accelerators.empty()) {
             std::cout << "  No active GPU/NPU accelerators found; using CPU Peak Mode.\n";
         }
+
+        // 8. Exhaustive Per-Dtype Roofline & Achieved Efficiency Sweep + HW Subset Guide
+        std::cout << "\n[8/8] Sweeping All Supported Dtypes vs. Hardware Roofline...\n";
+        hw.dtype_rooflines.clear();
+        hw.subset_rooflines.clear();
+
+        struct DtypeProbeSpec {
+            const char* name;
+            WeightFormat fmt;
+            double bpe;
+            bool is_int;
+            bool is_q4;
+        };
+        const DtypeProbeSpec specs[] = {
+            {"f32",        WeightFormat::F32,        4.0000, false, false},
+            {"bf16",       WeightFormat::BF16,       2.0000, false, false},
+            {"bf16_vnni2", WeightFormat::BF16_VNNI2, 2.0000, false, false},
+            {"q8_0",       WeightFormat::GGUF_Q8_0,  1.0625, true,  false},
+            {"q8_vnni4",   WeightFormat::Q8_VNNI4,   1.1250, true,  false},
+            {"q5_0",       WeightFormat::GGUF_Q5_0,  0.6875, true,  false},
+            {"q4_0",       WeightFormat::GGUF_Q4_0,  0.5625, true,  true},
+            {"q4_k",       WeightFormat::GGUF_Q4_K,  0.5625, true,  true},
+            {"q5_k",       WeightFormat::GGUF_Q5_K,  0.6875, true,  false},
+            {"q6_k",       WeightFormat::GGUF_Q6_K,  0.8203, true,  false},
+        };
+
+        constexpr std::size_t DM = 64, DN = 1024, DK = 1024;
+        const std::size_t target_cold_bytes = std::max<std::size_t>(
+            32ull * 1024 * 1024,
+            std::min<std::size_t>(96ull * 1024 * 1024, 2 * std::max<std::size_t>(4ull * 1024 * 1024, hw.l3_bytes)));
+
+        aligned_vector<bf16> dA_pre(DM * DK, bf16::from_float(0.01f));
+        aligned_vector<bf16> dA_dec(DK, bf16::from_float(0.01f));
+        aligned_vector<bf16> dC_pre(DM * DN);
+
+        std::vector<aligned_vector<std::uint8_t>> d_arena;
+        auto make_bench_weight = [&](const DtypeProbeSpec& sp, std::size_t rows, std::size_t cols, ThreadPool* tp) -> QuantLinearWeight {
+            if (sp.fmt == WeightFormat::F32) {
+                aligned_vector<std::uint8_t> raw(rows * cols * sizeof(float));
+                float* fp = reinterpret_cast<float*>(raw.data());
+                std::fill(fp, fp + rows * cols, 0.02f);
+                const std::uint8_t* ptr = raw.data();
+                d_arena.push_back(std::move(raw));
+                return QuantLinearWeight(WeightFormat::F32, ptr, rows, cols);
+            }
+            if (sp.fmt == WeightFormat::BF16 || sp.fmt == WeightFormat::BF16_VNNI2) {
+                aligned_vector<std::uint8_t> raw(rows * cols * sizeof(bf16));
+                bf16* bp = reinterpret_cast<bf16*>(raw.data());
+                std::fill(bp, bp + rows * cols, bf16::from_float(0.02f));
+                const std::uint8_t* ptr = raw.data();
+                d_arena.push_back(std::move(raw));
+                QuantLinearWeight base(WeightFormat::BF16, ptr, rows, cols);
+                if (sp.fmt == WeightFormat::BF16) return base;
+                return convert_and_pack_weight(base, WeightFormat::BF16_VNNI2, true, d_arena, tp);
+            }
+            if (sp.fmt == WeightFormat::GGUF_Q8_0 || sp.fmt == WeightFormat::Q8_VNNI4) {
+                const std::size_t nb = cols / 32;
+                aligned_vector<std::uint8_t> raw(rows * nb * 34, 0);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    for (std::size_t bi = 0; bi < nb; ++bi) {
+                        std::uint8_t* bp = raw.data() + (r * nb + bi) * 34;
+                        bp[0] = 0x66u; bp[1] = 0x2Eu;
+                    }
+                }
+                const std::uint8_t* ptr = raw.data();
+                d_arena.push_back(std::move(raw));
+                QuantLinearWeight base(WeightFormat::GGUF_Q8_0, ptr, rows, cols);
+                if (sp.fmt == WeightFormat::GGUF_Q8_0) return base;
+                return convert_and_pack_weight(base, WeightFormat::Q8_VNNI4, true, d_arena, tp);
+            }
+            // Q4_0, Q5_0, Q4_K, Q5_K, Q6_K raw superblock synthesis (zero dequant/BF16 overhead)
+            std::size_t blk_elems = 32, blk_bytes = 18;
+            if (sp.fmt == WeightFormat::GGUF_Q5_0)      { blk_elems = 32;  blk_bytes = 22; }
+            else if (sp.fmt == WeightFormat::GGUF_Q4_K) { blk_elems = 256; blk_bytes = 144; }
+            else if (sp.fmt == WeightFormat::GGUF_Q5_K) { blk_elems = 256; blk_bytes = 176; }
+            else if (sp.fmt == WeightFormat::GGUF_Q6_K) { blk_elems = 256; blk_bytes = 210; }
+            const std::size_t nb = cols / blk_elems;
+            aligned_vector<std::uint8_t> raw(rows * nb * blk_bytes, 0);
+            for (std::size_t r = 0; r < rows; ++r) {
+                for (std::size_t bi = 0; bi < nb; ++bi) {
+                    std::uint8_t* bp = raw.data() + (r * nb + bi) * blk_bytes;
+                    if (sp.fmt == WeightFormat::GGUF_Q6_K) {
+                        bp[208] = 0x66u; bp[209] = 0x2Eu;
+                    } else {
+                        bp[0] = 0x66u; bp[1] = 0x2Eu;
+                        if (sp.fmt == WeightFormat::GGUF_Q4_K || sp.fmt == WeightFormat::GGUF_Q5_K) {
+                            bp[4] = 0x11u;
+                        }
+                    }
+                }
+            }
+            const std::uint8_t* ptr = raw.data();
+            d_arena.push_back(std::move(raw));
+            return QuantLinearWeight(sp.fmt, ptr, rows, cols);
+        };
+
+        auto cpu_pool = std::make_unique<ThreadPool>(hw);
+        RuntimePlanner cpu_planner(hw);
+        const int d_reps = quick ? 2 : 3;
+
+        for (const auto& sp : specs) {
+            d_arena.clear();
+            HardwareProfile::DtypeRooflineEntry entry;
+            entry.dtype          = sp.name;
+            entry.bytes_per_elem = sp.bpe;
+
+            QuantLinearWeight w_pre = make_bench_weight(sp, DN, DK, cpu_pool.get());
+            // Warmup & time CPU prefill
+            {
+                mdspan2d<const bf16> a_v(dA_pre.data(), DM, DK);
+                mdspan2d<bf16>       c_v(dC_pre.data(), DM, DN);
+                ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
+                auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < d_reps; ++r) {
+                    ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(d_reps);
+                entry.cpu_prefill_gflops = sec > 0.0 ? (2.0 * DM * DN * DK / sec) / 1e9 : 0.0;
+            }
+
+            // Size cold-DRAM decode weight tensor > 2x L3 cache so bandwidth reflects true DRAM, not L3!
+            std::size_t n_dec_rows = static_cast<std::size_t>(
+                static_cast<double>(target_cold_bytes) / (static_cast<double>(DK) * sp.bpe));
+            n_dec_rows = std::clamp<std::size_t>(((n_dec_rows + 255) / 256) * 256, 4096, 131072);
+            aligned_vector<bf16> dC_dec(n_dec_rows);
+            QuantLinearWeight w_dec = make_bench_weight(sp, n_dec_rows, DK, cpu_pool.get());
+            {
+                mdspan2d<const bf16> a_v(dA_dec.data(), 1, DK);
+                mdspan2d<bf16>       c_v(dC_dec.data(), 1, n_dec_rows);
+                ops::linear_quant_bf16_out(c_v, a_v, w_dec, nullptr, cpu_planner, *cpu_pool);
+                auto t0 = std::chrono::steady_clock::now();
+                for (int r = 0; r < d_reps; ++r) {
+                    ops::linear_quant_bf16_out(c_v, a_v, w_dec, nullptr, cpu_planner, *cpu_pool);
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(d_reps);
+                double bytes = static_cast<double>(n_dec_rows) * static_cast<double>(DK) * sp.bpe;
+                entry.cpu_decode_gbps = sec > 0.0 ? (bytes / sec) / 1e9 : 0.0;
+            }
+
+            const double ai_cpu = (2.0 * DM * DN * DK) /
+                (static_cast<double>(DM * DK * 2) + static_cast<double>(DN * DK) * sp.bpe + static_cast<double>(DM * DN * 2));
+            const double cpu_ceil = sp.is_int ? std::max(hw.peak_gflops, hw.vnni_peak_gflops) : hw.peak_gflops;
+            entry.cpu_roofline_gflops = std::min(cpu_ceil, ai_cpu * std::max(1.0, hw.mem_bw_gbps));
+            entry.cpu_prefill_eff_pct = entry.cpu_roofline_gflops > 0.0
+                ? std::min(125.0, 100.0 * entry.cpu_prefill_gflops / entry.cpu_roofline_gflops) : 0.0;
+            entry.cpu_decode_eff_pct = hw.mem_bw_gbps > 0.0
+                ? std::min(125.0, 100.0 * entry.cpu_decode_gbps / hw.mem_bw_gbps) : 0.0;
+
+            hw.dtype_rooflines.push_back(entry);
+        }
+        cpu_pool.reset(); // Release CPU spin threads before GPU per-dtype sweep
+
+        if (best_gpu) {
+            constexpr std::size_t GM_PRE = 256, GN_PRE = 2048, GK_PRE = 2048;
+            constexpr std::size_t GN_DEC = 8192;
+            aligned_vector<bf16> gA_pre(GM_PRE * GK_PRE, bf16::from_float(0.01f));
+            aligned_vector<bf16> gC_pre(GM_PRE * GN_PRE);
+            aligned_vector<bf16> gA_dec(DK, bf16::from_float(0.01f));
+            aligned_vector<bf16> gC_dec(GN_DEC);
+
+            for (std::size_t idx = 0; idx < sizeof(specs) / sizeof(specs[0]); ++idx) {
+                const auto& sp = specs[idx];
+                auto& entry = hw.dtype_rooflines[idx];
+                if (sp.fmt == WeightFormat::F32 || sp.fmt == WeightFormat::BF16_VNNI2 ||
+                    sp.fmt == WeightFormat::Q8_VNNI4 || sp.fmt == WeightFormat::GGUF_Q5_K) {
+                    continue;
+                }
+                if (sp.fmt == WeightFormat::BF16) {
+                    // Use pure on-device GPU resident benchmarks for BF16 Tensor Core & VRAM ceilings
+                    if (auto r = best_gpu->bench_compute_gflops(GM_PRE, GN_PRE, GK_PRE, d_reps)) {
+                        entry.gpu_prefill_gflops = *r;
+                    }
+                    if (auto r = best_gpu->bench_bandwidth_gbps(GN_DEC, DK, d_reps)) {
+                        entry.gpu_decode_gbps = *r;
+                    }
+                } else {
+                    d_arena.clear();
+                    QuantLinearWeight w_pre = make_bench_weight(sp, GN_PRE, GK_PRE, nullptr);
+                    if (auto shard = best_gpu->upload_weight_shard(w_pre, 0, GN_PRE)) {
+                        hal::LinearOpDesc gd;
+                        gd.input_x = gA_pre.data(); gd.output_y = gC_pre.data(); gd.weight = &w_pre;
+                        gd.M = GM_PRE; gd.N_total = GN_PRE; gd.K = GK_PRE; gd.row_begin = 0; gd.row_count = GN_PRE;
+                        if (auto wt = best_gpu->launch_linear_async(gd, &(*shard)); wt && best_gpu->wait(*wt)) {
+                            auto t0 = std::chrono::steady_clock::now();
+                            bool ok = true;
+                            for (int r = 0; r < d_reps; ++r) {
+                                auto tk = best_gpu->launch_linear_async(gd, &(*shard));
+                                if (!tk || !best_gpu->wait(*tk)) { ok = false; break; }
+                            }
+                            auto t1 = std::chrono::steady_clock::now();
+                            double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(d_reps);
+                            if (ok && sec > 0.0) {
+                                entry.gpu_prefill_gflops = (2.0 * GM_PRE * GN_PRE * GK_PRE / sec) / 1e9;
+                            }
+                        }
+                        best_gpu->free_buffer(*shard);
+                    }
+
+                    d_arena.clear();
+                    QuantLinearWeight w_dec = make_bench_weight(sp, GN_DEC, DK, nullptr);
+                    if (auto shard = best_gpu->upload_weight_shard(w_dec, 0, GN_DEC)) {
+                        hal::LinearOpDesc gd;
+                        gd.input_x = gA_dec.data(); gd.output_y = gC_dec.data(); gd.weight = &w_dec;
+                        gd.M = 1; gd.N_total = GN_DEC; gd.K = DK; gd.row_begin = 0; gd.row_count = GN_DEC;
+                        if (auto wt = best_gpu->launch_linear_async(gd, &(*shard)); wt && best_gpu->wait(*wt)) {
+                            auto t0 = std::chrono::steady_clock::now();
+                            bool ok = true;
+                            for (int r = 0; r < d_reps; ++r) {
+                                auto tk = best_gpu->launch_linear_async(gd, &(*shard));
+                                if (!tk || !best_gpu->wait(*tk)) { ok = false; break; }
+                            }
+                            auto t1 = std::chrono::steady_clock::now();
+                            double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(d_reps);
+                            if (ok && sec > 0.0) {
+                                double bytes = static_cast<double>(GN_DEC) * static_cast<double>(DK) * sp.bpe;
+                                entry.gpu_decode_gbps = (bytes / sec) / 1e9;
+                            }
+                        }
+                        best_gpu->free_buffer(*shard);
+                    }
+                }
+
+                const double ai_gpu = (2.0 * GM_PRE * GN_PRE * GK_PRE) /
+                    (static_cast<double>(GM_PRE * GK_PRE * 2) + static_cast<double>(GN_PRE * GK_PRE) * sp.bpe + static_cast<double>(GM_PRE * GN_PRE * 2));
+                const double gpu_bf16_peak = std::max({best_gpu_prof.peak_fp32_gflops, best_gpu_prof.peak_fp16_gflops, best_gpu_prof.peak_bf16_gflops});
+                const double gpu_ceil = sp.is_q4
+                    ? (best_gpu_prof.peak_int4_gops > 0.0 ? std::max(best_gpu_prof.peak_int4_gops, entry.gpu_prefill_gflops) : gpu_bf16_peak)
+                    : (sp.is_int
+                        ? (best_gpu_prof.peak_int8_gops > 0.0 ? std::max(best_gpu_prof.peak_int8_gops, entry.gpu_prefill_gflops) : gpu_bf16_peak)
+                        : gpu_bf16_peak);
+                entry.gpu_roofline_gflops = std::min(gpu_ceil, ai_gpu * std::max(1.0, best_gpu_prof.mem_bw_gbps));
+                entry.gpu_prefill_eff_pct = entry.gpu_roofline_gflops > 0.0
+                    ? std::min(125.0, 100.0 * entry.gpu_prefill_gflops / entry.gpu_roofline_gflops) : 0.0;
+                entry.gpu_decode_eff_pct = best_gpu_prof.mem_bw_gbps > 0.0
+                    ? std::min(125.0, 100.0 * entry.gpu_decode_gbps / best_gpu_prof.mem_bw_gbps) : 0.0;
+            }
+        }
+
+        // Build hardware subset ceiling summary (`--hw-*` flags)
+        {
+            const double cpu_gf = std::max(hw.peak_gflops, hw.vnni_peak_gflops);
+            const double cpu_bw = hw.mem_bw_gbps;
+            const double gpu_gf = best_gpu ? std::max({best_gpu_prof.peak_fp32_gflops, best_gpu_prof.peak_fp16_gflops, best_gpu_prof.peak_bf16_gflops}) : 0.0;
+            const double gpu_bw = best_gpu ? best_gpu_prof.mem_bw_gbps : 0.0;
+            const double npu_gf = best_npu ? std::max(best_npu_prof.peak_int8_gops, best_npu_prof.peak_fp16_gflops) : 0.0;
+            const double npu_bw = best_npu ? best_npu_prof.mem_bw_gbps : 0.0;
+
+            for (std::uint8_t m = 1; m <= 7; ++m) {
+                if ((m & hal::kMaskGPU) && !best_gpu) continue;
+                if ((m & hal::kMaskNPU) && !best_npu) continue;
+                HardwareProfile::SubsetRooflineEntry se;
+                se.subset_mask = m;
+                se.label = hal::hw_mask_name(m);
+                const hal::ContentionEntry* ce = nullptr;
+                for (const auto& c : hw.contention_matrix) {
+                    if (c.subset_mask == m) { ce = &c; break; }
+                }
+                if (ce && ce->aggregate_gflops > 0.0) {
+                    se.peak_gflops = ce->aggregate_gflops;
+                    se.mem_bw_gbps = ce->aggregate_bw_gbps;
+                } else {
+                    if (m & hal::kMaskCPU) { se.peak_gflops += cpu_gf; se.mem_bw_gbps += cpu_bw; }
+                    if (m & hal::kMaskGPU) { se.peak_gflops += gpu_gf; se.mem_bw_gbps += gpu_bw; }
+                    if (m & hal::kMaskNPU) { se.peak_gflops += npu_gf; se.mem_bw_gbps += npu_bw; }
+                }
+                if (m == hal::kMaskCPU) {
+                    se.recommended_mode = "CPU Peak (" + std::string(isa_name(hw.best_isa)) + ")";
+                } else if (m == hal::kMaskGPU) {
+                    se.recommended_mode = "GPU-Resident CUDA Graph / Kernels";
+                } else if (m == hal::kMaskNPU) {
+                    se.recommended_mode = "NPU Offload (CPU fallback if overflow)";
+                } else if ((m & hal::kMaskGPU) && (m & hal::kMaskNPU) && (m & hal::kMaskCPU)) {
+                    se.recommended_mode = "Tiered GPU -> NPU -> CPU Auto";
+                } else if ((m & hal::kMaskGPU) && (m & hal::kMaskCPU)) {
+                    se.recommended_mode = "GPU-Resident (models <= VRAM) / CPU+GPU Spill";
+                } else {
+                    se.recommended_mode = "Tiered Multi-Device";
+                }
+                hw.subset_rooflines.push_back(std::move(se));
+            }
+        }
+
+        // Print crisp Per-Dtype Roofline & Achieved Efficiency Table
+        std::cout << "\n==================== PER-DTYPE ROOFLINE & EFFICIENCY ====================\n";
+        std::cout << std::left
+                  << std::setw(12) << "Dtype"
+                  << std::setw(7)  << "B/wt"
+                  << std::setw(24) << "CPU Prefill (Roof | %)"
+                  << std::setw(17) << "CPU Dec BW (%)"
+                  << std::setw(24) << "GPU Prefill (Roof | %)"
+                  << std::setw(17) << "GPU Dec BW (%)" << "\n";
+        std::cout << std::string(101, '-') << "\n";
+        for (const auto& de : hw.dtype_rooflines) {
+            auto fmt_pair = [](double act, double roof, double pct, const char* unit) {
+                std::ostringstream os;
+                if (act <= 0.0) return std::string("-- (CPU/N/A)");
+                os << std::fixed << std::setprecision(1) << act;
+                if (roof > 0.0) {
+                    os << " / " << std::setprecision(0) << roof << " (" << std::setprecision(0) << pct << "%)";
+                } else {
+                    os << " " << unit;
+                }
+                return os.str();
+            };
+            auto fmt_bw = [](double bw, double pct) {
+                if (bw <= 0.0) return std::string("--");
+                std::ostringstream os;
+                os << std::fixed << std::setprecision(1) << bw << " GB/s (" << std::setprecision(0) << pct << "%)";
+                return os.str();
+            };
+            std::cout << std::left
+                      << std::setw(12) << de.dtype
+                      << std::setw(7)  << std::fixed << std::setprecision(2) << de.bytes_per_elem
+                      << std::setw(24) << fmt_pair(de.cpu_prefill_gflops, de.cpu_roofline_gflops, de.cpu_prefill_eff_pct, "GF/s")
+                      << std::setw(17) << fmt_bw(de.cpu_decode_gbps, de.cpu_decode_eff_pct)
+                      << std::setw(24) << fmt_pair(de.gpu_prefill_gflops, de.gpu_roofline_gflops, de.gpu_prefill_eff_pct, "GF/s")
+                      << std::setw(17) << fmt_bw(de.gpu_decode_gbps, de.gpu_decode_eff_pct) << "\n";
+        }
+
+        std::cout << "\n==================== HARDWARE SUBSET ROOFLINES (`--hw-*`) ====================\n";
+        for (const auto& se : hw.subset_rooflines) {
+            std::cout << "  --hw " << std::left << std::setw(9) << se.label
+                      << " | Peak Compute: " << std::setw(8) << std::fixed << std::setprecision(1) << se.peak_gflops << " GF/s"
+                      << " | Peak BW: " << std::setw(6) << se.mem_bw_gbps << " GB/s"
+                      << " | " << se.recommended_mode << "\n";
+        }
+        std::cout << std::endl;
     }
 
     // Apply user env overrides LAST so compiled header & JSON honor user configuration!

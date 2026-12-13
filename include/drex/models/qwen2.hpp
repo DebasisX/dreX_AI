@@ -11,6 +11,8 @@
 #include "drex/components/rope.hpp"
 #include "drex/components/swiglu_ffn.hpp"
 #include "drex/components/vision_encoder.hpp"
+#include "drex/hal/hetero_planner.hpp"
+#include "drex/hal/resident_engine.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/models/model_base.hpp"
 
@@ -63,7 +65,8 @@ public:
         std::size_t max_seq_len,
         bool pack_b = cfg::kPackB,
         std::size_t max_batch_size = cfg::kDefaultBatchSize,
-        ThreadPool* quant_pool = nullptr);
+        ThreadPool* quant_pool = nullptr,
+        WeightFormat runtime_quant = WeightFormat::Empty);
 
     const ModelConfig& config() const noexcept override { return cfg_; }
 
@@ -106,7 +109,10 @@ public:
 
     bool supports_speculative() const noexcept override { return dn_states_.empty(); }
 
-    void rewind(std::size_t new_seq_len) noexcept override { kv_cache_.rewind(new_seq_len); }
+    void rewind(std::size_t new_seq_len) noexcept override {
+        kv_cache_.rewind(new_seq_len);
+        if (resident_) resident_->rewind(new_seq_len);
+    }
 
     Result<std::vector<std::size_t>> forward_verify_batch(
         std::span<const std::size_t> batch_tokens,
@@ -122,21 +128,29 @@ public:
         ThreadPool& pool) override;
 
     void reset() noexcept override;
+    void invalidate_placement() noexcept override {
+        resident_.reset();
+        resident_attempted_ = false;
+        placement_ = hal::ModelPlacementPlan{};
+    }
     bool is_eos(std::size_t token_id) const noexcept override {
         return cfg_.eos_token_ids.contains(token_id);
     }
     std::size_t kv_seq_len() const noexcept override { return kv_cache_.seq_len(); }
     std::size_t batch_size() const noexcept override { return kv_cache_.batch_size(); }
+    std::string placement_summary(const RuntimePlanner* planner = nullptr) const override;
 
 private:
     Qwen2Model() = default;
 
+    bool ensure_resident_ready(const RuntimePlanner& planner) noexcept;
     void run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
                     std::span<const std::array<std::size_t, 3>> pos3d = {}) noexcept;
     void run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
                           ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d = {}) noexcept;
     void ensure_hidden_scratch(std::size_t seq_len);
     void ensure_batch_capacity(std::size_t batch_size);
+    void record_recent_token(std::size_t slot, std::size_t tok);
 
     ModelConfig cfg_;
     SafetensorsArchive archive_;      // Keeps safetensors mmap pages alive!
@@ -163,6 +177,11 @@ private:
     FfnScratch ffn_scratch_;
     aligned_vector<float> logits_scratch_;
     std::mt19937_64 rng_{42};
+    std::vector<std::vector<std::size_t>> recent_tokens_;
+
+    std::unique_ptr<hal::IResidentTransformer> resident_;
+    hal::ModelPlacementPlan                    placement_;
+    bool                                       resident_attempted_ = false;
 };
 
 using QwenModel = Qwen2Model;

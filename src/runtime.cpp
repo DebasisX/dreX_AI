@@ -69,122 +69,157 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
     }
     if (!opts.pack_b && hw.pack_b) opts_.pack_b = true;
     if (opts_.max_batch_size <= 1 && hw.batch_size > 1) opts_.max_batch_size = hw.batch_size;
+    if (!opts_.enable_hetero) opts_.hw_mask = hal::kMaskCPU;
+    opts_.hw_mask &= hal::kMaskAll;
+    if (opts_.hw_mask == 0) opts_.hw_mask = hal::kMaskCPU;
 
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
 
-    // DREX v4.0: Wire Heterogeneous CPU+GPU+NPU planner & persistent weight shard cache!
-    if (opts_.enable_hetero && !hw.accelerators.empty()) {
-        auto& reg = hal::BackendRegistry::instance();
-        reg.discover_all();
+    configure_hetero_hooks();
+}
 
-        // Select the empirically fastest GPU backend from the profile (CUDA > discrete > iGPU)
-        int best_gpu_tier = -1;
-        double best_gpu_score = -1.0;
-        hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
-        bool found_gpu = false;
-        for (const auto& ap : hw.accelerators) {
-            if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
-            if (!reg.get(ap.caps.backend)) continue;
-            int tier = (ap.caps.backend == hal::BackendKind::CUDA) ? 2 : (!ap.caps.is_uma ? 1 : 0);
-            double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
-            if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
-                best_gpu_tier  = tier;
-                best_gpu_score = score;
-                best_gpu_kind  = ap.caps.backend;
-                found_gpu      = true;
-            }
-        }
-        if (found_gpu) {
-            reg.set_preferred_backend(hal::DeviceClass::GPU, best_gpu_kind);
-        }
+void DrexRuntime::configure_hetero_hooks() {
+    const auto& hw = planner_->hw();
+    planner_->set_hetero_hook(nullptr, nullptr);
+    planner_->set_flash_gqa_hook(nullptr, nullptr);
+    planner_->set_hetero_planner_ptr(nullptr);
 
-        hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
-        shard_cache_    = std::make_unique<hal::WeightShardCache>();
-        if (hetero_planner_->has_gpu() || hetero_planner_->has_npu()) {
-            // Keep model-level base weights raw so GPU/DirectML/NPU shards read zero-copy,
-            // while WeightShardCache packs ONLY the CPU disjoint slice into Pack-B / VNNI!
-            opts_.pack_b = false;
-            hetero_ctx_.planner = hetero_planner_.get();
-            hetero_ctx_.cache   = shard_cache_.get();
-            planner_->set_hetero_hook(
-                &hetero_ctx_,
-                [](void* vctx, void* vc, void* va, const void* vw, const float* bias,
-                   const RuntimePlanner& pl, void* vpool) {
-                    auto* ctx = static_cast<HeteroHookCtx*>(vctx);
-                    auto* C   = static_cast<mdspan2d<bf16>*>(vc);
-                    auto* A   = static_cast<mdspan2d<const bf16>*>(va);
-                    auto* W   = static_cast<const QuantLinearWeight*>(vw);
-                    auto* p   = static_cast<ThreadPool*>(vpool);
-                    hal::MultiDeviceDispatcher::execute_linear_bf16_out(
-                        *C, *A, *W, bias, pl, *p, ctx->planner, nullptr, nullptr, nullptr, ctx->cache);
-                });
+    if ((opts_.hw_mask & (hal::kMaskGPU | hal::kMaskNPU)) == 0 || hw.accelerators.empty()) {
+        if (hetero_planner_) hetero_planner_->set_allowed_mask(hal::kMaskCPU);
+        return;
+    }
 
-            // Wire 100% profile-guided Transfer-Aware Roofline GPU FlashAttention-2 offload
-            if (hetero_planner_->has_gpu()) {
-                planner_->set_flash_gqa_hook(
-                    &hetero_ctx_,
-                    [](void* vctx, void* vout, const void* vq, const void* vk, const void* vv,
-                       std::size_t seq_q, std::size_t past_len, std::size_t max_seq,
-                       std::size_t num_heads, std::size_t num_kv_heads, std::size_t head_dim) -> bool {
-                        if (head_dim > 256 || seq_q == 0 || num_heads == 0 || num_kv_heads == 0) return false;
-                        auto* ctx = static_cast<HeteroHookCtx*>(vctx);
-                        if (!ctx || !ctx->planner) return false;
+    auto& reg = hal::BackendRegistry::instance();
+    reg.discover_all();
 
-                        const auto& hw = ctx->planner->hw();
-                        const hal::AcceleratorProfile* gpu_prof = nullptr;
-                        auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
-                        if (!gpu || !gpu->is_available()) return false;
-                        for (const auto& ap : hw.accelerators) {
-                            if (ap.caps.available && ap.caps.backend == gpu->kind()) {
-                                gpu_prof = &ap;
-                                break;
-                            }
-                        }
-                        if (!gpu_prof) return false;
-
-                        // Profile-guided Roofline model: compare predicted T_cpu_us vs T_gpu_us
-                        const double avg_kv   = static_cast<double>(past_len) + 0.5 * static_cast<double>(seq_q);
-                        const double flops    = 4.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads)
-                                              * avg_kv * static_cast<double>(head_dim);
-                        const double q_bytes  = 2.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads) * static_cast<double>(head_dim);
-                        const double kv_bytes = 4.0 * static_cast<double>(num_kv_heads) * static_cast<double>(past_len + seq_q) * static_cast<double>(head_dim);
-                        const double tot_bytes = q_bytes * 2.0 + kv_bytes;
-
-                        const double cpu_gf = std::max(1.0, hw.peak_gflops);
-                        const double cpu_bw = std::max(1.0, hw.mem_bw_gbps);
-                        const double t_cpu_us = std::max(flops / (cpu_gf * 1e3), tot_bytes / (cpu_bw * 1e3));
-
-                        const double gpu_gf = std::max(1.0, gpu_prof->peak_fp32_gflops * gpu_prof->thermal_derate);
-                        const double gpu_bw = std::max(1.0, gpu_prof->mem_bw_gbps * gpu_prof->thermal_derate);
-                        double xfer_us = gpu_prof->cache_flush_us;
-                        if (!gpu_prof->caps.supports_zero_copy) {
-                            const double h2d = std::max(1.0, gpu_prof->h2d_bw_gbps);
-                            const double d2h = std::max(1.0, gpu_prof->d2h_bw_gbps);
-                            xfer_us = (q_bytes + kv_bytes) / (h2d * 1e3) + q_bytes / (d2h * 1e3);
-                        }
-                        const double t_gpu_us = gpu_prof->launch_latency_us + gpu_prof->sync_latency_us + xfer_us
-                                              + std::max(flops / (gpu_gf * 1e3), tot_bytes / (gpu_bw * 1e3));
-
-                        // Only offload when GPU is predicted >= 10% faster on this exact profiled silicon!
-                        if (t_gpu_us >= t_cpu_us * 0.90) return false;
-
-                        hal::FlashGqaDesc fd;
-                        fd.Out          = static_cast<bf16*>(vout);
-                        fd.Q            = static_cast<const bf16*>(vq);
-                        fd.K_cache      = static_cast<const bf16*>(vk);
-                        fd.V_cache      = static_cast<const bf16*>(vv);
-                        fd.seq_q        = seq_q;
-                        fd.past_len     = past_len;
-                        fd.max_seq      = max_seq;
-                        fd.num_heads    = num_heads;
-                        fd.num_kv_heads = num_kv_heads;
-                        fd.head_dim     = head_dim;
-                        return static_cast<bool>(gpu->execute_flash_gqa(fd));
-                    });
-            }
+    // Select the empirically fastest GPU backend from the profile (CUDA > discrete > iGPU)
+    int best_gpu_tier = -1;
+    double best_gpu_score = -1.0;
+    hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
+    bool found_gpu = false;
+    for (const auto& ap : hw.accelerators) {
+        if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
+        if (!reg.get(ap.caps.backend)) continue;
+        int tier = (ap.caps.backend == hal::BackendKind::CUDA) ? 2 : (!ap.caps.is_uma ? 1 : 0);
+        double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
+        if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
+            best_gpu_tier  = tier;
+            best_gpu_score = score;
+            best_gpu_kind  = ap.caps.backend;
+            found_gpu      = true;
         }
     }
+    if (found_gpu) {
+        reg.set_preferred_backend(hal::DeviceClass::GPU, best_gpu_kind);
+    }
+
+    if (!hetero_planner_) hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
+    if (!shard_cache_)    shard_cache_    = std::make_unique<hal::WeightShardCache>();
+    hetero_planner_->set_allowed_mask(opts_.hw_mask);
+
+    if (hetero_planner_->gpu_allowed() || hetero_planner_->npu_allowed()) {
+        // Keep model-level base weights raw so GPU/DirectML/NPU shards read zero-copy,
+        // while WeightShardCache packs ONLY the CPU disjoint slice into Pack-B / VNNI!
+        if (opts_.runtime_quant != WeightFormat::BF16_VNNI2 &&
+            opts_.runtime_quant != WeightFormat::Q8_VNNI4) {
+            opts_.pack_b = false;
+        }
+        hetero_ctx_.planner = hetero_planner_.get();
+        hetero_ctx_.cache   = shard_cache_.get();
+        planner_->set_hetero_planner_ptr(hetero_planner_.get());
+        planner_->set_hetero_hook(
+            &hetero_ctx_,
+            [](void* vctx, void* vc, void* va, const void* vw, const float* bias,
+               const RuntimePlanner& pl, void* vpool) {
+                auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                auto* C   = static_cast<mdspan2d<bf16>*>(vc);
+                auto* A   = static_cast<mdspan2d<const bf16>*>(va);
+                auto* W   = static_cast<const QuantLinearWeight*>(vw);
+                auto* p   = static_cast<ThreadPool*>(vpool);
+                hal::MultiDeviceDispatcher::execute_linear_bf16_out(
+                    *C, *A, *W, bias, pl, *p, ctx->planner, nullptr, nullptr, nullptr, ctx->cache);
+            });
+
+        // Wire 100% profile-guided Transfer-Aware Roofline GPU FlashAttention-2 offload
+        if (hetero_planner_->gpu_allowed()) {
+            planner_->set_flash_gqa_hook(
+                &hetero_ctx_,
+                [](void* vctx, void* vout, const void* vq, const void* vk, const void* vv,
+                   std::size_t seq_q, std::size_t past_len, std::size_t max_seq,
+                   std::size_t num_heads, std::size_t num_kv_heads, std::size_t head_dim) -> bool {
+                    if (head_dim > 256 || seq_q == 0 || num_heads == 0 || num_kv_heads == 0) return false;
+                    auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                    if (!ctx || !ctx->planner || !ctx->planner->gpu_allowed()) return false;
+
+                    const auto& hw_ref = ctx->planner->hw();
+                    const hal::AcceleratorProfile* gpu_prof = nullptr;
+                    auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
+                    if (!gpu || !gpu->is_available()) return false;
+                    for (const auto& ap : hw_ref.accelerators) {
+                        if (ap.caps.available && ap.caps.backend == gpu->kind()) {
+                            gpu_prof = &ap;
+                            break;
+                        }
+                    }
+                    if (!gpu_prof) return false;
+
+                    // Profile-guided Roofline model: compare predicted T_cpu_us vs T_gpu_us
+                    const double avg_kv   = static_cast<double>(past_len) + 0.5 * static_cast<double>(seq_q);
+                    const double flops    = 4.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads)
+                                          * avg_kv * static_cast<double>(head_dim);
+                    const double q_bytes  = 2.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads) * static_cast<double>(head_dim);
+                    const double kv_bytes = 4.0 * static_cast<double>(num_kv_heads) * static_cast<double>(past_len + seq_q) * static_cast<double>(head_dim);
+                    const double tot_bytes = q_bytes * 2.0 + kv_bytes;
+
+                    const double cpu_gf = std::max(1.0, hw_ref.peak_gflops);
+                    const double cpu_bw = std::max(1.0, hw_ref.mem_bw_gbps);
+                    const double t_cpu_us = std::max(flops / (cpu_gf * 1e3), tot_bytes / (cpu_bw * 1e3));
+
+                    const double gpu_gf = std::max(1.0, gpu_prof->peak_fp32_gflops * gpu_prof->thermal_derate);
+                    const double gpu_bw = std::max(1.0, gpu_prof->mem_bw_gbps * gpu_prof->thermal_derate);
+                    double xfer_us = gpu_prof->cache_flush_us;
+                    if (!gpu_prof->caps.supports_zero_copy) {
+                        const double h2d = std::max(1.0, gpu_prof->h2d_bw_gbps);
+                        const double d2h = std::max(1.0, gpu_prof->d2h_bw_gbps);
+                        xfer_us = (q_bytes + kv_bytes) / (h2d * 1e3) + q_bytes / (d2h * 1e3);
+                    }
+                    const double t_gpu_us = gpu_prof->launch_latency_us + gpu_prof->sync_latency_us + xfer_us
+                                          + std::max(flops / (gpu_gf * 1e3), tot_bytes / (gpu_bw * 1e3));
+
+                    // Only offload when GPU is predicted >= 10% faster (or CPU disabled!)
+                    if (ctx->planner->cpu_allowed() && t_gpu_us >= t_cpu_us * 0.90) return false;
+
+                    hal::FlashGqaDesc fd;
+                    fd.Out          = static_cast<bf16*>(vout);
+                    fd.Q            = static_cast<const bf16*>(vq);
+                    fd.K_cache      = static_cast<const bf16*>(vk);
+                    fd.V_cache      = static_cast<const bf16*>(vv);
+                    fd.seq_q        = seq_q;
+                    fd.past_len     = past_len;
+                    fd.max_seq      = max_seq;
+                    fd.num_heads    = num_heads;
+                    fd.num_kv_heads = num_kv_heads;
+                    fd.head_dim     = head_dim;
+                    return static_cast<bool>(gpu->execute_flash_gqa(fd));
+                });
+        }
+    }
+}
+
+void DrexRuntime::set_hw_mask(std::uint8_t mask) noexcept {
+    mask &= hal::kMaskAll;
+    if (mask == 0) mask = hal::kMaskCPU;
+    opts_.hw_mask = mask;
+    opts_.enable_hetero = (mask != hal::kMaskCPU);
+    configure_hetero_hooks();
+    if (model_) model_->invalidate_placement();
+    if (draft_model_) draft_model_->invalidate_placement();
+}
+
+std::string DrexRuntime::placement_summary() const {
+    if (model_) return model_->placement_summary(planner_.get());
+    return "HW=" + hal::hw_mask_name(opts_.hw_mask);
 }
 
 Result<std::unique_ptr<IModel>> DrexRuntime::load_model_impl(const std::filesystem::path& model_path) {
@@ -195,7 +230,7 @@ Result<std::unique_ptr<IModel>> DrexRuntime::load_model_impl(const std::filesyst
         auto cfg = ModelConfig::from_gguf(*garch);
         if (!cfg) return std::unexpected(cfg.error());
         return ModelRegistry::instance().create_from_gguf(
-            *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
+            *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get(), opts_.runtime_quant);
     }
 
     if (fs::is_directory(model_path)) {
@@ -215,12 +250,12 @@ Result<std::unique_ptr<IModel>> DrexRuntime::load_model_impl(const std::filesyst
                 auto cfg = ModelConfig::from_json_file(model_path / "config.json");
                 if (!cfg) return std::unexpected(cfg.error());
                 return ModelRegistry::instance().create_from_gguf(
-                    *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
+                    *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get(), opts_.runtime_quant);
             }
             auto cfg = ModelConfig::from_gguf(*garch);
             if (!cfg) return std::unexpected(cfg.error());
             return ModelRegistry::instance().create_from_gguf(
-                *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
+                *cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get(), opts_.runtime_quant);
         }
     }
 
@@ -237,7 +272,7 @@ Result<std::unique_ptr<IModel>> DrexRuntime::load_model_cfg_impl(
         auto garch = GgufArchive::open(weights_path, opts_.prefetch_mmap);
         if (!garch) return std::unexpected(garch.error());
         return ModelRegistry::instance().create_from_gguf(
-            cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get());
+            cfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, opts_.max_batch_size, pool_.get(), opts_.runtime_quant);
     }
 
     auto archive = SafetensorsArchive::open(weights_path, opts_.prefetch_mmap);
@@ -375,8 +410,9 @@ Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
         *out_stats = GenerationStats{};
         out_stats->prompt_tokens    = prompt_tok_sum;
         out_stats->generated_tokens = gen_tok_sum;
-        out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->prefill_ms       = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out_stats->decode_ms        = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->active_hw_mask   = opts_.hw_mask;
         if (hetero_planner_) {
             out_stats->gpu_ops     = hetero_planner_->gpu_ops();
             out_stats->total_ops   = hetero_planner_->total_ops();
@@ -417,10 +453,15 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
         if (on_token) on_token(tok);
     }
 
+    std::vector<double> itls;
+    itls.reserve(max_new_tokens);
     auto d0 = clock::now();
     while (generated.size() < max_new_tokens && !model_->is_eos(tok)) {
+        auto s0 = clock::now();
         auto nxt = model_->decode_next(tok, sampling, *planner_, *pool_);
+        auto s1 = clock::now();
         if (!nxt) return std::unexpected(nxt.error());
+        itls.push_back(std::chrono::duration<double, std::milli>(s1 - s0).count());
         tok = *nxt;
         generated.push_back(tok);
         if (on_token) on_token(tok);
@@ -431,8 +472,14 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
         *out_stats = GenerationStats{};
         out_stats->prompt_tokens    = prompt_tokens.size();
         out_stats->generated_tokens = generated.size();
-        out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->prefill_ms       = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out_stats->decode_ms        = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->active_hw_mask   = opts_.hw_mask;
+        if (!itls.empty()) {
+            std::sort(itls.begin(), itls.end());
+            out_stats->itl_p50_ms = itls[itls.size() / 2];
+            out_stats->itl_p95_ms = itls[std::min(itls.size() - 1, (itls.size() * 95) / 100)];
+        }
         if (hetero_planner_) {
             out_stats->gpu_ops     = hetero_planner_->gpu_ops();
             out_stats->total_ops   = hetero_planner_->total_ops();
@@ -611,8 +658,9 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
         out_stats->draft_proposed   = total_proposed;
         out_stats->draft_accepted   = total_accepted;
         out_stats->verify_steps     = verify_steps;
-        out_stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        out_stats->decode_ms  = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->prefill_ms       = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out_stats->decode_ms        = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->active_hw_mask   = opts_.hw_mask;
         if (hetero_planner_) {
             out_stats->gpu_ops     = hetero_planner_->gpu_ops();
             out_stats->total_ops   = hetero_planner_->total_ops();
@@ -651,12 +699,42 @@ struct drex_image_handle {
 
 extern "C" {
 
+static drex::SamplingParams to_cpp_sampling(const drex_sampling_params_t* s) noexcept {
+    drex::SamplingParams sp;
+    if (!s) return sp;
+    sp.temperature    = s->temperature;
+    sp.top_k          = s->top_k;
+    sp.top_p          = s->top_p;
+    sp.min_p          = s->min_p;
+    sp.repeat_penalty = s->repeat_penalty > 0.0f ? s->repeat_penalty : 1.0f;
+    sp.repeat_last_n  = s->repeat_last_n;
+    sp.seed           = s->seed;
+    return sp;
+}
+
+DREX_API drex_sampling_params_t drex_sampling_default(void) {
+    drex_sampling_params_t s;
+    s.temperature    = 0.0f;
+    s.top_k          = 40u;
+    s.top_p          = 0.9f;
+    s.min_p          = 0.0f;
+    s.repeat_penalty = 1.0f;
+    s.repeat_last_n  = 64u;
+    s.seed           = 42ull;
+    return s;
+}
+
 DREX_API drex_runtime_t* drex_create(const char* hw_profile_json_path, size_t max_seq_len) {
-    return drex_create_ex(hw_profile_json_path, max_seq_len, 0, nullptr, -1);
+    return drex_create_v2(hw_profile_json_path, max_seq_len, 0, nullptr, -1, DREX_HW_ALL);
 }
 
 DREX_API drex_runtime_t* drex_create_ex(const char* hw_profile_json_path, size_t max_seq_len,
                                      size_t max_batch_size, const char* target_dtype, int pack_b) {
+    return drex_create_v2(hw_profile_json_path, max_seq_len, max_batch_size, target_dtype, pack_b, DREX_HW_ALL);
+}
+
+DREX_API drex_runtime_t* drex_create_v2(const char* hw_profile_json_path, size_t max_seq_len,
+                                     size_t max_batch_size, const char* target_dtype, int pack_b, uint8_t hw_mask) {
     auto* h = new drex_runtime_handle();
     drex::RuntimeOptions opts;
     if (hw_profile_json_path && hw_profile_json_path[0] != '\0') {
@@ -668,8 +746,36 @@ DREX_API drex_runtime_t* drex_create_ex(const char* hw_profile_json_path, size_t
         opts.runtime_quant = drex::parse_weight_format(target_dtype);
     }
     if (pack_b >= 0) opts.pack_b = (pack_b != 0);
+    opts.hw_mask = (hw_mask & DREX_HW_ALL) ? static_cast<std::uint8_t>(hw_mask & DREX_HW_ALL) : DREX_HW_CPU;
+    opts.enable_hetero = (opts.hw_mask != DREX_HW_CPU);
     h->rt = std::make_unique<drex::DrexRuntime>(opts);
     return h;
+}
+
+DREX_API int drex_set_hw_mask(drex_runtime_t* h, uint8_t hw_mask) {
+    if (!h || !h->rt) return -1;
+    h->rt->set_hw_mask(hw_mask);
+    return 0;
+}
+
+DREX_API uint8_t drex_get_hw_mask(drex_runtime_t* h) {
+    if (!h || !h->rt) return DREX_HW_CPU;
+    return h->rt->hw_mask();
+}
+
+DREX_API int drex_get_placement_summary(drex_runtime_t* h, char* out_buf, size_t buf_size) {
+    if (!h || !h->rt) return -1;
+    std::string s = h->rt->placement_summary();
+    if (!out_buf || buf_size == 0) return static_cast<int>(s.size());
+    std::size_t n = std::min(s.size(), buf_size - 1);
+    std::memcpy(out_buf, s.data(), n);
+    out_buf[n] = '\0';
+    return static_cast<int>(n);
+}
+
+DREX_API size_t drex_vocab_size(drex_runtime_t* h) {
+    if (!h || !h->rt) return 0;
+    return h->rt->vocab_size();
 }
 
 DREX_API void drex_destroy(drex_runtime_t* h) {
@@ -690,31 +796,109 @@ DREX_API int drex_load_draft_model(drex_runtime_t* h, const char* draft_model_pa
     return 0;
 }
 
-DREX_API int64_t drex_prefill(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
+DREX_API int64_t drex_prefill_ex(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens,
+                                const drex_sampling_params_t* sampling) {
     if (!h || !tokens || num_tokens == 0) return -1;
     std::vector<std::size_t> toks(tokens, tokens + num_tokens);
-    drex::SamplingParams sp;
-    sp.temperature = temperature;
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
     auto t0 = std::chrono::steady_clock::now();
     auto res = h->rt->prefill(toks, sp);
     auto t1 = std::chrono::steady_clock::now();
     if (!res) { h->last_error = res.error().message; return -1; }
     h->last_stats.prompt_tokens = num_tokens;
     h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    h->last_stats.active_hw_mask = h->rt->hw_mask();
     return static_cast<int64_t>(*res);
 }
 
-DREX_API int64_t drex_decode_next(drex_runtime_t* h, uint64_t token_id, float temperature) {
+DREX_API int64_t drex_decode_next_ex(drex_runtime_t* h, uint64_t token_id,
+                                    const drex_sampling_params_t* sampling) {
     if (!h) return -1;
-    drex::SamplingParams sp;
-    sp.temperature = temperature;
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
     auto res = h->rt->decode_next(static_cast<std::size_t>(token_id), sp);
     if (!res) { h->last_error = res.error().message; return -1; }
     return static_cast<int64_t>(*res);
 }
 
-DREX_API int drex_prefill_batch(drex_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
-                              size_t batch_size, float temperature, int64_t* out_next_tokens) {
+DREX_API int drex_generate_stream(drex_runtime_t* h, const uint64_t* prompt_tokens, size_t prompt_len,
+                                     size_t max_new_tokens, const drex_sampling_params_t* sampling,
+                                     drex_token_callback_t on_token, void* user_data,
+                                     uint64_t* out_tokens, size_t* out_len) {
+    if (!h || !prompt_tokens || prompt_len == 0) return -1;
+    std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
+    drex::GenerationStats st{};
+    std::function<void(std::size_t)> cb;
+    if (on_token) {
+        cb = [on_token, user_data](std::size_t tok) {
+            on_token(static_cast<uint64_t>(tok), user_data);
+        };
+    }
+    auto res = h->rt->generate(prompt, max_new_tokens, sp, cb, &st);
+    if (!res) { h->last_error = res.error().message; return -1; }
+    h->last_stats = st;
+    if (out_len) *out_len = res->size();
+    if (out_tokens) {
+        for (size_t i = 0; i < res->size(); ++i) out_tokens[i] = static_cast<uint64_t>((*res)[i]);
+    }
+    return 0;
+}
+
+DREX_API int drex_generate_speculative(drex_runtime_t* h, const uint64_t* prompt_tokens, size_t prompt_len,
+                                          size_t max_new_tokens, size_t draft_k,
+                                          const drex_sampling_params_t* sampling,
+                                          drex_token_callback_t on_token, void* user_data,
+                                          uint64_t* out_tokens, size_t* out_len) {
+    if (!h || !prompt_tokens || prompt_len == 0) return -1;
+    std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
+    drex::SpeculativeParams spec{true, draft_k > 0 ? draft_k : 4};
+    drex::GenerationStats st{};
+    std::function<void(std::size_t)> cb;
+    if (on_token) {
+        cb = [on_token, user_data](std::size_t tok) {
+            on_token(static_cast<uint64_t>(tok), user_data);
+        };
+    }
+    auto res = h->rt->generate_speculative(prompt, max_new_tokens, sp, spec, cb, &st);
+    if (!res) { h->last_error = res.error().message; return -1; }
+    h->last_stats = st;
+    if (out_len) *out_len = res->size();
+    if (out_tokens) {
+        for (size_t i = 0; i < res->size(); ++i) out_tokens[i] = static_cast<uint64_t>((*res)[i]);
+    }
+    return 0;
+}
+
+DREX_API int drex_forward_logits(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens,
+                                    float* out_logits, size_t logits_cap) {
+    if (!h || !tokens || num_tokens == 0 || !out_logits) return -1;
+    std::vector<std::size_t> toks(tokens, tokens + num_tokens);
+    auto res = h->rt->forward_logits(toks);
+    if (!res) { h->last_error = res.error().message; return -1; }
+    if (logits_cap < res->size()) {
+        h->last_error = "out_logits buffer smaller than vocab size";
+        return -1;
+    }
+    std::memcpy(out_logits, res->data(), res->size() * sizeof(float));
+    return static_cast<int>(res->size());
+}
+
+DREX_API int64_t drex_prefill(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
+    drex_sampling_params_t sp = drex_sampling_default();
+    sp.temperature = temperature;
+    return drex_prefill_ex(h, tokens, num_tokens, &sp);
+}
+
+DREX_API int64_t drex_decode_next(drex_runtime_t* h, uint64_t token_id, float temperature) {
+    drex_sampling_params_t sp = drex_sampling_default();
+    sp.temperature = temperature;
+    return drex_decode_next_ex(h, token_id, &sp);
+}
+
+DREX_API int drex_prefill_batch_ex(drex_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
+                                    size_t batch_size, const drex_sampling_params_t* sampling,
+                                    int64_t* out_next_tokens) {
     if (!h || !flat_tokens || !seq_lens || !out_next_tokens || batch_size == 0) return -1;
     std::vector<std::vector<std::size_t>> seqs(batch_size);
     std::vector<std::span<const std::size_t>> spans;
@@ -725,8 +909,7 @@ DREX_API int drex_prefill_batch(drex_runtime_t* h, const uint64_t* flat_tokens, 
         spans.push_back(seqs[b]);
         off += seq_lens[b];
     }
-    drex::SamplingParams sp;
-    sp.temperature = temperature;
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
     auto t0 = std::chrono::steady_clock::now();
     auto res = h->rt->prefill_batch(spans, sp);
     auto t1 = std::chrono::steady_clock::now();
@@ -734,25 +917,26 @@ DREX_API int drex_prefill_batch(drex_runtime_t* h, const uint64_t* flat_tokens, 
     for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
     h->last_stats.prompt_tokens = off;
     h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    h->last_stats.active_hw_mask = h->rt->hw_mask();
     return 0;
 }
 
-DREX_API int drex_decode_batch(drex_runtime_t* h, const uint64_t* tokens, size_t batch_size,
-                             float temperature, int64_t* out_next_tokens) {
+DREX_API int drex_decode_batch_ex(drex_runtime_t* h, const uint64_t* tokens, size_t batch_size,
+                                   const drex_sampling_params_t* sampling, int64_t* out_next_tokens) {
     if (!h || !tokens || !out_next_tokens || batch_size == 0) return -1;
     std::vector<std::size_t> toks(batch_size);
     for (size_t b = 0; b < batch_size; ++b) toks[b] = static_cast<std::size_t>(tokens[b]);
-    drex::SamplingParams sp;
-    sp.temperature = temperature;
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
     auto res = h->rt->decode_batch(toks, sp);
     if (!res) { h->last_error = res.error().message; return -1; }
     for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
     return 0;
 }
 
-DREX_API int drex_generate_batch(drex_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
-                               size_t batch_size, size_t max_new_tokens, float temperature,
-                               uint64_t* out_tokens, size_t* out_lens) {
+DREX_API int drex_generate_batch_ex(drex_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
+                                     size_t batch_size, size_t max_new_tokens,
+                                     const drex_sampling_params_t* sampling,
+                                     uint64_t* out_tokens, size_t* out_lens) {
     if (!h || !flat_prompts || !prompt_lens || !out_tokens || !out_lens || batch_size == 0) return -1;
     std::vector<std::vector<std::size_t>> seqs(batch_size);
     std::vector<std::span<const std::size_t>> spans;
@@ -763,8 +947,7 @@ DREX_API int drex_generate_batch(drex_runtime_t* h, const uint64_t* flat_prompts
         spans.push_back(seqs[b]);
         off += prompt_lens[b];
     }
-    drex::SamplingParams sp;
-    sp.temperature = temperature;
+    drex::SamplingParams sp = to_cpp_sampling(sampling);
     drex::GenerationStats st{};
     auto res = h->rt->generate_batch(spans, max_new_tokens, sp, &st);
     if (!res) { h->last_error = res.error().message; return -1; }
@@ -777,6 +960,28 @@ DREX_API int drex_generate_batch(drex_runtime_t* h, const uint64_t* flat_prompts
         }
     }
     return 0;
+}
+
+DREX_API int drex_prefill_batch(drex_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
+                              size_t batch_size, float temperature, int64_t* out_next_tokens) {
+    drex_sampling_params_t sp = drex_sampling_default();
+    sp.temperature = temperature;
+    return drex_prefill_batch_ex(h, flat_tokens, seq_lens, batch_size, &sp, out_next_tokens);
+}
+
+DREX_API int drex_decode_batch(drex_runtime_t* h, const uint64_t* tokens, size_t batch_size,
+                             float temperature, int64_t* out_next_tokens) {
+    drex_sampling_params_t sp = drex_sampling_default();
+    sp.temperature = temperature;
+    return drex_decode_batch_ex(h, tokens, batch_size, &sp, out_next_tokens);
+}
+
+DREX_API int drex_generate_batch(drex_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
+                               size_t batch_size, size_t max_new_tokens, float temperature,
+                               uint64_t* out_tokens, size_t* out_lens) {
+    drex_sampling_params_t sp = drex_sampling_default();
+    sp.temperature = temperature;
+    return drex_generate_batch_ex(h, flat_prompts, prompt_lens, batch_size, max_new_tokens, &sp, out_tokens, out_lens);
 }
 
 DREX_API void drex_reset(drex_runtime_t* h) {
@@ -799,6 +1004,9 @@ DREX_API int drex_get_stats(drex_runtime_t* h, drex_stats_t* out_stats) {
     out_stats->decode_ms        = h->last_stats.decode_ms;
     out_stats->prefill_tok_s    = h->last_stats.prefill_tok_per_sec();
     out_stats->decode_tok_s     = h->last_stats.decode_tok_per_sec();
+    out_stats->itl_p50_ms       = h->last_stats.itl_p50_ms;
+    out_stats->itl_p95_ms       = h->last_stats.itl_p95_ms;
+    out_stats->active_hw_mask   = h->rt ? h->rt->hw_mask() : DREX_HW_CPU;
     if (h->rt && h->rt->hetero_planner() && h->last_stats.total_ops == 0) {
         out_stats->gpu_ops     = h->rt->hetero_planner()->gpu_ops();
         out_stats->total_ops   = h->rt->hetero_planner()->total_ops();
@@ -828,11 +1036,20 @@ DREX_API drex_image_t* drex_image_create(const char* hw_profile_json_path,
                                       const char* dit_path, const char* dit_config,
                                       const char* vae_dir, const char* text_encoder_dir,
                                       const char* target_dtype, int pack_b) {
+    return drex_image_create_ex(hw_profile_json_path, dit_path, dit_config, vae_dir, text_encoder_dir, target_dtype, pack_b, DREX_HW_ALL);
+}
+
+DREX_API drex_image_t* drex_image_create_ex(const char* hw_profile_json_path,
+                                         const char* dit_path, const char* dit_config,
+                                         const char* vae_dir, const char* text_encoder_dir,
+                                         const char* target_dtype, int pack_b, uint8_t hw_mask) {
     auto* h = new drex_image_handle();
     drex::RuntimeOptions opts;
     if (hw_profile_json_path && hw_profile_json_path[0] != '\0') opts.hw_profile_path = hw_profile_json_path;
     if (target_dtype && target_dtype[0] != '\0') opts.runtime_quant = drex::parse_weight_format(target_dtype);
     if (pack_b >= 0) opts.pack_b = (pack_b != 0);
+    opts.hw_mask = (hw_mask & DREX_HW_ALL) ? static_cast<std::uint8_t>(hw_mask & DREX_HW_ALL) : DREX_HW_CPU;
+    opts.enable_hetero = (opts.hw_mask != DREX_HW_CPU);
     h->pipe = std::make_unique<drex::QwenImagePipeline>(opts);
 
     if (!dit_path || !vae_dir) {

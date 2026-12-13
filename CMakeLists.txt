@@ -14,7 +14,7 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-option(DREX_BUILD_SHARED "Build drex_v3 shared library (.dll on Windows, .so on Linux)" ON)
+option(DREX_BUILD_SHARED "Build drex_lib shared library (.dll on Windows, .so on Linux, .dylib on macOS)" ON)
 option(DREX_BUILD_TESTS  "Build unit and integration tests" ON)
 option(DREX_BUILD_TOOLS  "Build drex_probe and drex_cli tools" ON)
 option(DREX_NATIVE_ARCH  "Compile with -march=native / /QxHost for maximum local performance" ON)
@@ -24,7 +24,7 @@ set(DREX_ISA "auto" CACHE STRING "Target ISA override (auto, amx, avx512_bf16, a
 set(DREX_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${DREX_GENERATED_DIR}")
 
-set(DREX_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib" CACHE PATH "Single canonical output directory for drex_v3 shared library")
+set(DREX_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib" CACHE PATH "Single canonical output directory for drex_lib shared library")
 file(MAKE_DIRECTORY "${DREX_LIB_DIR}")
 
 # Keep static lib, shared DLL/SO, and executables in a predictable output folder
@@ -194,17 +194,17 @@ target_compile_options(drex_v3 PUBLIC ${DREX_COMPILE_FLAGS})
 target_link_libraries(drex_v3 PUBLIC ${DREX_LINK_LIBS})
 
 # ---------------------------------------------------------------------------
-# Shared Library: drex_v3.dll (Windows) / libdrex_v3.so (Linux)
+# Shared Library: drex_lib.dll (Windows) / libdrex_lib.so (Linux) / libdrex_lib.dylib (macOS)
 # ---------------------------------------------------------------------------
 if(DREX_BUILD_SHARED)
-    add_library(drex_v3_shared SHARED ${DREX_CORE_SOURCES})
+    add_library(drex_lib SHARED ${DREX_CORE_SOURCES})
     if(WIN32)
         set(_DREX_SHARED_PREFIX "")
     else()
         set(_DREX_SHARED_PREFIX "${CMAKE_SHARED_LIBRARY_PREFIX}")
     endif()
-    set_target_properties(drex_v3_shared PROPERTIES
-        OUTPUT_NAME "drex_v3"
+    set_target_properties(drex_lib PROPERTIES
+        OUTPUT_NAME "drex_lib"
         PREFIX "${_DREX_SHARED_PREFIX}"
         POSITION_INDEPENDENT_CODE ON
         CXX_VISIBILITY_PRESET hidden
@@ -219,16 +219,16 @@ if(DREX_BUILD_SHARED)
         ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${DREX_LIB_DIR}"
         ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${DREX_LIB_DIR}"
     )
-    target_compile_definitions(drex_v3_shared PRIVATE DREX_BUILDING_DLL)
-    target_include_directories(drex_v3_shared PUBLIC
+    target_compile_definitions(drex_lib PRIVATE DREX_BUILDING_DLL)
+    target_include_directories(drex_lib PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${DREX_GENERATED_DIR}>
         $<INSTALL_INTERFACE:include>
     )
-    target_compile_options(drex_v3_shared PRIVATE ${DREX_COMPILE_FLAGS})
-    target_link_libraries(drex_v3_shared PUBLIC ${DREX_LINK_LIBS})
+    target_compile_options(drex_lib PRIVATE ${DREX_COMPILE_FLAGS})
+    target_link_libraries(drex_lib PUBLIC ${DREX_LINK_LIBS})
     if(MINGW)
-        target_link_options(drex_v3_shared PRIVATE -static-libgcc -static-libstdc++)
+        target_link_options(drex_lib PRIVATE -static-libgcc -static-libstdc++)
     endif()
 endif()
 
@@ -259,7 +259,7 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Windows + IntelLLVM: Stage required Intel runtime DLLs next to binaries
-# so drex_v3.dll, drex_cli.exe, drex_probe.exe & test_drex_v3.exe run without PATH edits.
+# so drex_lib.dll, drex_cli.exe, drex_probe.exe & test_drex_v3.exe run without PATH edits.
 # ---------------------------------------------------------------------------
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     get_filename_component(_INTEL_COMPILER_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -270,7 +270,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         endif()
     endforeach()
     if(_INTEL_RUNTIME_DLLS)
-        foreach(_t drex_v3_shared drex_cli drex_probe test_drex_v3)
+        foreach(_t drex_lib drex_cli drex_probe test_drex_v3)
             if(TARGET ${_t})
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different

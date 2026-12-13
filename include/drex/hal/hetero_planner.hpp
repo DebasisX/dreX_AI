@@ -11,8 +11,53 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace drex::hal {
+
+// ============================================================================
+// Capacity-Tiered Model Placement Plan (GPU -> NPU -> CPU Roofline Cascade)
+//
+// Fills Tier 1 (fastest GPU VRAM) completely before spilling overflow layers
+// to Tier 2 (NPU), and finally Tier 3 (CPU). Eliminates per-op host syncs when
+// layers run natively resident on the accelerator.
+// ============================================================================
+enum class PlacementMode : std::uint8_t {
+    CpuOnly         = 0,
+    GpuResidentFull = 1,
+    TieredGpuNpuCpu = 2,
+    PerOpHetero     = 3,
+};
+
+struct ModelMemoryFootprint {
+    std::vector<std::size_t> layer_weight_bytes;
+    std::size_t kv_bytes_per_layer         = 0;
+    std::size_t lm_head_bytes              = 0;
+    std::size_t activation_workspace_bytes = 0;
+    std::size_t hidden_size                = 0;
+    std::size_t intermediate_size          = 0;
+    std::size_t vocab_size                 = 0;
+    std::size_t max_seq_len                = 0;
+    bool        all_layers_gpu_supported   = true;
+    bool        lm_head_gpu_supported      = true;
+};
+
+struct ModelPlacementPlan {
+    PlacementMode mode                 = PlacementMode::CpuOnly;
+    std::size_t   num_layers           = 0;
+    std::size_t   gpu_layers           = 0;
+    std::size_t   npu_layers           = 0;
+    std::size_t   cpu_layers           = 0;
+    bool          lm_head_on_gpu       = false;
+    std::size_t   gpu_budget_bytes     = 0;
+    std::size_t   gpu_used_bytes       = 0;
+    std::size_t   npu_budget_bytes     = 0;
+    std::size_t   npu_used_bytes       = 0;
+    double        predicted_decode_ms  = 0.0;
+    double        predicted_prefill_ms = 0.0;
+    BackendKind   gpu_backend          = BackendKind::CPU;
+    BackendKind   npu_backend          = BackendKind::CPU;
+};
 
 // ============================================================================
 // HeterogeneousOpPlan — Exact per-device N-row sharding & execution plan
@@ -115,6 +160,15 @@ public:
     const AcceleratorProfile& gpu_profile() const noexcept { return gpu_prof_; }
     const AcceleratorProfile& npu_profile() const noexcept { return npu_prof_; }
 
+    void set_allowed_mask(std::uint8_t mask) noexcept {
+        mask &= kMaskAll;
+        allowed_mask_ = (mask == 0) ? kMaskCPU : mask;
+    }
+    std::uint8_t allowed_mask() const noexcept { return allowed_mask_; }
+    bool cpu_allowed() const noexcept { return (allowed_mask_ & kMaskCPU) != 0; }
+    bool gpu_allowed() const noexcept { return has_gpu_ && ((allowed_mask_ & kMaskGPU) != 0); }
+    bool npu_allowed() const noexcept { return has_npu_ && ((allowed_mask_ & kMaskNPU) != 0); }
+
     // Closed-loop runtime feedback: call after execution to adapt smoothly to thermal throttling
     void record_timing(DeviceClass dev, double actual_us, double predicted_us) noexcept {
         if (actual_us <= 1.0 || predicted_us <= 1.0) return;
@@ -180,6 +234,129 @@ public:
         return tr > 0 ? (100.0 * static_cast<double>(gpu_rows_.load(std::memory_order_relaxed)) / static_cast<double>(tr)) : 0.0;
     }
 
+    void record_resident_forward(std::uint64_t linear_ops, std::uint64_t rows) const noexcept {
+        total_ops_.fetch_add(linear_ops, std::memory_order_relaxed);
+        gpu_ops_.fetch_add(linear_ops, std::memory_order_relaxed);
+        total_rows_.fetch_add(rows, std::memory_order_relaxed);
+        gpu_rows_.fetch_add(rows, std::memory_order_relaxed);
+    }
+
+    // Capacity-Tiered Roofline Placement Solver: fill GPU first -> overflow to NPU -> overflow to CPU
+    ModelPlacementPlan plan_model_placement(const ModelMemoryFootprint& fp,
+                                            std::size_t free_gpu_bytes = 0,
+                                            std::size_t free_npu_bytes = 0) const noexcept {
+        ModelPlacementPlan plan;
+        const std::size_t L = fp.layer_weight_bytes.size();
+        plan.num_layers = L;
+        plan.cpu_layers = L;
+
+        if (L == 0 || !fp.all_layers_gpu_supported) return plan;
+
+        const bool use_gpu_hw = gpu_allowed();
+        const bool use_npu_hw = npu_allowed();
+        const bool use_cpu_hw = cpu_allowed();
+
+        const double cpu_bw = std::max(1.0, hw_.mem_bw_gbps);
+        const double cpu_gf = std::max(1.0, std::max(hw_.peak_gflops, hw_.vnni_peak_gflops));
+
+        std::size_t total_model_bytes = fp.lm_head_bytes;
+        for (std::size_t b : fp.layer_weight_bytes) total_model_bytes += b;
+
+        const double gpu_bw = use_gpu_hw ? std::max(1.0, gpu_prof_.mem_bw_gbps * std::clamp(gpu_prof_.thermal_derate, 0.4, 1.0)) : 0.0;
+        const double gpu_gf = use_gpu_hw ? std::max({1.0, gpu_prof_.peak_fp16_gflops, gpu_prof_.peak_bf16_gflops, gpu_prof_.peak_fp32_gflops}) : 0.0;
+        const bool gpu_faster_than_cpu = use_gpu_hw && (!use_cpu_hw || (gpu_bw > cpu_bw * 1.15) || (gpu_gf > cpu_gf * 1.15));
+
+        if (!gpu_faster_than_cpu && !use_npu_hw) {
+            plan.predicted_decode_ms  = (static_cast<double>(total_model_bytes) / (cpu_bw * 1e9)) * 1e3;
+            plan.predicted_prefill_ms = plan.predicted_decode_ms;
+            return plan;
+        }
+
+        if (use_gpu_hw) {
+            plan.gpu_backend = gpu_prof_.caps.backend;
+            const std::size_t cap_bytes = gpu_prof_.caps.global_mem_mb * 1024ull * 1024ull;
+            plan.gpu_budget_bytes = (free_gpu_bytes > 0)
+                ? (free_gpu_bytes * 85ull) / 100ull
+                : (cap_bytes * 80ull) / 100ull;
+        }
+        if (use_npu_hw) {
+            plan.npu_backend = npu_prof_.caps.backend;
+            const std::size_t cap_bytes = npu_prof_.caps.global_mem_mb * 1024ull * 1024ull;
+            plan.npu_budget_bytes = (free_npu_bytes > 0)
+                ? (free_npu_bytes * 80ull) / 100ull
+                : (cap_bytes * 80ull) / 100ull;
+        }
+
+        // Tier 1: Fill GPU VRAM greedily (layers 0..k-1 + activation workspace + optional lm_head)
+        std::size_t next_layer = 0;
+        if (gpu_faster_than_cpu && plan.gpu_budget_bytes > fp.activation_workspace_bytes) {
+            std::size_t used = fp.activation_workspace_bytes;
+            while (next_layer < L) {
+                const std::size_t need = fp.layer_weight_bytes[next_layer] + fp.kv_bytes_per_layer;
+                if (used + need > plan.gpu_budget_bytes) break;
+                used += need;
+                ++plan.gpu_layers;
+                ++next_layer;
+            }
+            if (fp.lm_head_gpu_supported && fp.lm_head_bytes > 0 &&
+                next_layer == L && (used + fp.lm_head_bytes <= plan.gpu_budget_bytes)) {
+                used += fp.lm_head_bytes;
+                plan.lm_head_on_gpu = true;
+            }
+            if (plan.gpu_layers > 0) {
+                plan.gpu_used_bytes = used;
+            } else {
+                plan.gpu_used_bytes = 0;
+            }
+        }
+
+        // Tier 2: Overflow remaining layers into NPU if available
+        if (next_layer < L && use_npu_hw && plan.npu_budget_bytes > 0) {
+            std::size_t used_npu = 0;
+            while (next_layer < L) {
+                const std::size_t need = fp.layer_weight_bytes[next_layer] + fp.kv_bytes_per_layer;
+                if (used_npu + need > plan.npu_budget_bytes) break;
+                used_npu += need;
+                ++plan.npu_layers;
+                ++next_layer;
+            }
+            plan.npu_used_bytes = used_npu;
+        }
+
+        // Tier 3: Overflow tail layers + any non-GPU lm_head onto CPU
+        plan.cpu_layers = L - plan.gpu_layers - plan.npu_layers;
+        if (plan.gpu_layers == L && plan.lm_head_on_gpu) {
+            plan.mode = PlacementMode::GpuResidentFull;
+        } else if (plan.gpu_layers > 0 || plan.npu_layers > 0) {
+            plan.mode = PlacementMode::TieredGpuNpuCpu;
+        } else {
+            plan.mode = PlacementMode::CpuOnly;
+        }
+
+        // Roofline decode / prefill latency estimate
+        std::size_t gpu_wt = plan.lm_head_on_gpu ? fp.lm_head_bytes : 0;
+        for (std::size_t i = 0; i < plan.gpu_layers; ++i) gpu_wt += fp.layer_weight_bytes[i];
+        std::size_t npu_wt = 0;
+        for (std::size_t i = plan.gpu_layers; i < plan.gpu_layers + plan.npu_layers; ++i) npu_wt += fp.layer_weight_bytes[i];
+        std::size_t cpu_wt = plan.lm_head_on_gpu ? 0 : fp.lm_head_bytes;
+        for (std::size_t i = plan.gpu_layers + plan.npu_layers; i < L; ++i) cpu_wt += fp.layer_weight_bytes[i];
+
+        const double npu_bw = has_npu_ ? std::max(1.0, npu_prof_.mem_bw_gbps) : cpu_bw;
+        const double t_gpu_dec_ms = (gpu_wt > 0 && gpu_bw > 0.0) ? (static_cast<double>(gpu_wt) / (gpu_bw * 1e9)) * 1e3 : 0.0;
+        const double t_npu_dec_ms = (npu_wt > 0) ? (static_cast<double>(npu_wt) / (npu_bw * 1e9)) * 1e3 : 0.0;
+        const double t_cpu_dec_ms = (cpu_wt > 0) ? (static_cast<double>(cpu_wt) / (cpu_bw * 1e9)) * 1e3 : 0.0;
+        plan.predicted_decode_ms  = t_gpu_dec_ms + t_npu_dec_ms + t_cpu_dec_ms;
+
+        // Rough 1-token vs prefill-45 ratio for compute estimate
+        const double flops_per_wt_elem = (fp.hidden_size > 0) ? 90.0 : 90.0; // 2*M*elems (M=45)
+        (void)flops_per_wt_elem;
+        const double gpu_pref_gf = (gpu_gf > 0.0) ? gpu_gf : cpu_gf;
+        plan.predicted_prefill_ms = std::max(plan.predicted_decode_ms,
+            (gpu_wt > 0 ? (static_cast<double>(gpu_wt) * 2.0 * 45.0 / (gpu_pref_gf * 1e9)) * 1e3 : 0.0)
+            + (cpu_wt > 0 ? (static_cast<double>(cpu_wt) * 2.0 * 45.0 / (cpu_gf * 1e9)) * 1e3 : 0.0));
+        return plan;
+    }
+
     // Main O(1) Heterogeneous Roofline Solver for Linear [M, K] x [N, K]^T -> [M, N]
     HeterogeneousOpPlan plan_linear(std::size_t M,
                                     std::size_t N,
@@ -196,8 +373,15 @@ public:
 
         if (M == 0 || N == 0 || K == 0) return best;
 
-        const bool use_gpu = allow_gpu && has_gpu_;
-        const bool use_npu = allow_npu && has_npu_;
+        const bool cpu_packed_fmt = (fmt == WeightFormat::Q8_VNNI4 || fmt == WeightFormat::BF16_VNNI2 ||
+                                     fmt == WeightFormat::BF16_PACKED || fmt == WeightFormat::F32_PACKED);
+        const bool gpu_unsupported =
+            cpu_packed_fmt ||
+            (gpu_prof_.caps.backend == BackendKind::CUDA &&
+             (fmt == WeightFormat::F32 || fmt == WeightFormat::GGUF_Q5_K));
+        const bool use_cpu = cpu_allowed();
+        const bool use_gpu = allow_gpu && gpu_allowed() && !gpu_unsupported;
+        const bool use_npu = allow_npu && npu_allowed() && !cpu_packed_fmt;
 
         const double bytes_per_wt = weight_bytes_per_elem(fmt);
         const double row_bytes    = static_cast<double>(K) * bytes_per_wt;
@@ -215,15 +399,17 @@ public:
 
         if (!use_gpu && !use_npu) return best;
 
-        // Require at least a 5% predicted speedup over CPU-only to justify multi-device dispatch
-        double best_time = t_cpu_only;
-        std::uint8_t best_mask = kMaskCPU;
-        std::array<double, 3> best_alpha{1.0, 0.0, 0.0};
+        const std::uint8_t eff_allowed =
+            static_cast<std::uint8_t>((use_cpu ? kMaskCPU : 0) | (use_gpu ? kMaskGPU : 0) | (use_npu ? kMaskNPU : 0));
+
+        // If CPU is enabled, require >= 5% speedup over CPU-only; if CPU is excluded, pick best accelerator subset directly
+        double best_time = use_cpu ? t_cpu_only : 1e30;
+        std::uint8_t best_mask = use_cpu ? kMaskCPU : 0;
+        std::array<double, 3> best_alpha = use_cpu ? std::array<double, 3>{1.0, 0.0, 0.0} : std::array<double, 3>{0.0, 0.0, 0.0};
 
         for (std::uint8_t mask = 1; mask <= 7; ++mask) {
-            if ((mask & kMaskGPU) && !use_gpu) continue;
-            if ((mask & kMaskNPU) && !use_npu) continue;
-            if (mask == kMaskCPU) continue;
+            if ((mask & ~eff_allowed) != 0) continue;
+            if (use_cpu && mask == kMaskCPU) continue;
 
             std::array<double, 3> c{0.0, 0.0, 0.0};
             std::array<double, 3> s{0.0, 0.0, 0.0};
@@ -273,8 +459,8 @@ public:
                 }
             }
 
-            // Require >= 5% gain over CPU-only to switch away from CPU-only
-            const double threshold = (best_mask == kMaskCPU) ? (t_cpu_only * 0.95) : best_time;
+            // When CPU is active, require >= 5% gain over CPU-only to switch away from CPU-only
+            const double threshold = (use_cpu && best_mask == kMaskCPU) ? (t_cpu_only * 0.95) : best_time;
             if (valid && active != 0 && t_star < threshold) {
                 best_time  = t_star;
                 best_mask  = active;
@@ -282,7 +468,7 @@ public:
             }
         }
 
-        if (best_mask == kMaskCPU) return best;
+        if (best_mask == 0 || best_mask == kMaskCPU) return best;
 
         // Quantize row counts to row_align multiples (preserving exact sum == N)
         const std::size_t align = std::max<std::size_t>(1, row_align);
@@ -371,6 +557,36 @@ private:
         return ai >= ridge;
     }
 
+    static const char* dtype_profile_key(WeightFormat fmt) noexcept {
+        switch (fmt) {
+            case WeightFormat::F32:
+            case WeightFormat::F32_PACKED:  return "f32";
+            case WeightFormat::BF16:
+            case WeightFormat::BF16_PACKED:
+            case WeightFormat::F16:         return "bf16";
+            case WeightFormat::BF16_VNNI2:  return "bf16_vnni2";
+            case WeightFormat::GGUF_Q8_0:
+            case WeightFormat::INT8_SCALED:
+            case WeightFormat::FP8_E4M3:    return "q8_0";
+            case WeightFormat::Q8_VNNI4:    return "q8_vnni4";
+            case WeightFormat::GGUF_Q5_0:   return "q5_0";
+            case WeightFormat::GGUF_Q4_0:   return "q4_0";
+            case WeightFormat::GGUF_Q4_K:   return "q4_k";
+            case WeightFormat::GGUF_Q5_K:   return "q5_k";
+            case WeightFormat::GGUF_Q6_K:   return "q6_k";
+            default:                        return "";
+        }
+    }
+
+    const HardwareProfile::DtypeRooflineEntry* find_dtype_roofline(WeightFormat fmt) const noexcept {
+        const char* key = dtype_profile_key(fmt);
+        if (!key[0]) return nullptr;
+        for (const auto& dr : hw_.dtype_rooflines) {
+            if (dr.dtype == key) return &dr;
+        }
+        return nullptr;
+    }
+
     const ContentionEntry* find_contention(std::uint8_t subset_mask) const noexcept {
         for (const auto& ce : hw_.contention_matrix) {
             if (ce.subset_mask == subset_mask) return &ce;
@@ -391,13 +607,20 @@ private:
                            double& out_s_us_per_row) const noexcept {
         const double scale = runtime_scale(static_cast<DeviceClass>(d));
         const auto* ce = find_contention(active_mask);
+        const auto* dr = find_dtype_roofline(fmt);
 
         if (d == 0) {
             // CPU
             double peak_gf = is_int_quant(fmt)
                 ? std::max(1.0, hw_.vnni_peak_gflops > 0.0 ? hw_.vnni_peak_gflops : hw_.peak_gflops)
                 : std::max(1.0, hw_.peak_gflops);
+            if (dr && dr->cpu_prefill_gflops > 0.0) {
+                peak_gf = dr->cpu_prefill_gflops;
+            }
             double bw_gbps = std::max(1.0, hw_.mem_bw_gbps);
+            if (dr && dr->cpu_decode_gbps > 0.0) {
+                bw_gbps = std::max(bw_gbps * 0.5, dr->cpu_decode_gbps);
+            }
 
             if (ce) {
                 if (ce->cpu_eff_gflops > 0.0) {
@@ -430,13 +653,18 @@ private:
 
         const AcceleratorProfile& ap = (d == 1) ? gpu_prof_ : npu_prof_;
         double peak_gf = 0.0;
-        if (is_q4_quant(fmt) && ap.peak_int4_gops > 0.0)       peak_gf = ap.peak_int4_gops;
+        if (dr && d == 1 && dr->gpu_prefill_gflops > 0.0)       peak_gf = dr->gpu_prefill_gflops;
+        else if (dr && d == 2 && dr->npu_prefill_gflops > 0.0)  peak_gf = dr->npu_prefill_gflops;
+        else if (is_q4_quant(fmt) && ap.peak_int4_gops > 0.0)  peak_gf = ap.peak_int4_gops;
         else if (is_int_quant(fmt) && ap.peak_int8_gops > 0.0) peak_gf = ap.peak_int8_gops;
         else if (ap.peak_fp16_gflops > 0.0)                    peak_gf = ap.peak_fp16_gflops;
         else if (ap.peak_bf16_gflops > 0.0)                    peak_gf = ap.peak_bf16_gflops;
         else                                                   peak_gf = std::max(1.0, ap.peak_fp32_gflops);
 
         double bw_gbps = std::max(1.0, ap.mem_bw_gbps);
+        if (dr && d == 1 && dr->gpu_decode_gbps > 0.0) {
+            bw_gbps = dr->gpu_decode_gbps;
+        }
 
         if (ce) {
             const double ce_gf = (d == 1) ? ce->gpu_eff_gflops : ce->npu_eff_gflops;
@@ -475,6 +703,7 @@ private:
     }
 
     HardwareProfile    hw_;
+    std::uint8_t       allowed_mask_ = kMaskAll;
     bool               has_gpu_ = false;
     bool               has_npu_ = false;
     AcceleratorProfile gpu_prof_;

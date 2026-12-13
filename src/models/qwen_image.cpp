@@ -812,8 +812,37 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
     } else {
         hw = HardwareProfile::probe_live();
     }
+    if (!opts_.enable_hetero) opts_.hw_mask = hal::kMaskCPU;
+    opts_.hw_mask &= hal::kMaskAll;
+    if (opts_.hw_mask == 0) opts_.hw_mask = hal::kMaskCPU;
+
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
+
+    if (opts_.hw_mask != hal::kMaskCPU && !hw.accelerators.empty()) {
+        auto& reg = hal::BackendRegistry::instance();
+        reg.discover_all();
+        hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
+        hetero_planner_->set_allowed_mask(opts_.hw_mask);
+        if (hetero_planner_->gpu_allowed() || hetero_planner_->npu_allowed()) {
+            shard_cache_ = std::make_unique<hal::WeightShardCache>();
+            hetero_ctx_.planner = hetero_planner_.get();
+            hetero_ctx_.cache   = shard_cache_.get();
+            planner_->set_hetero_planner_ptr(hetero_planner_.get());
+            planner_->set_hetero_hook(
+                &hetero_ctx_,
+                [](void* vctx, void* vc, void* va, const void* vw, const float* bias,
+                   const RuntimePlanner& pl, void* vpool) {
+                    auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                    auto* C   = static_cast<mdspan2d<bf16>*>(vc);
+                    auto* A   = static_cast<mdspan2d<const bf16>*>(va);
+                    auto* W   = static_cast<const QuantLinearWeight*>(vw);
+                    auto* p   = static_cast<ThreadPool*>(vpool);
+                    hal::MultiDeviceDispatcher::execute_linear_bf16_out(
+                        *C, *A, *W, bias, pl, *p, ctx->planner, nullptr, nullptr, nullptr, ctx->cache);
+                });
+        }
+    }
 }
 
 Status QwenImagePipeline::load_pipeline(const std::filesystem::path& root_dir) {
@@ -902,7 +931,7 @@ Status QwenImagePipeline::load_components(
             auto tcfg = ModelConfig::from_gguf(*garch);
             if (!tcfg) return std::unexpected(tcfg.error());
             auto tm = ModelRegistry::instance().create_from_gguf(
-                *tcfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, 1, pool_.get());
+                *tcfg, std::move(*garch), opts_.max_seq_len, opts_.pack_b, 1, pool_.get(), opts_.runtime_quant);
             if (!tm) return std::unexpected(tm.error());
             text_encoder_ = std::move(*tm);
         } else if (std::filesystem::exists(text_encoder_dir / "config.json")) {

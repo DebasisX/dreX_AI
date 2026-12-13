@@ -23,7 +23,7 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 ## 1.5 First-Time Machine Setup (`machine_setup.bat` / `machine_setup.sh`)
 
-Run the machine setup script once on any fresh machine before building or running `chat_win.bat` / `chat_linux.sh`. It checks required compilers and CMake `>= 3.25`, inspects GPU/NPU headers and runtime libraries, auto-detects NVIDIA GPUs (`nvcuda.dll` / `libcuda.so.1`) and installs/stages NVRTC (`nvidia-cuda-nvrtc-cu12`) into `lib/` so `CudaBackend` activates automatically, offers to install missing dependencies via the OS package manager (`winget`, `apt`, `dnf`, `pacman`, `brew`), builds `drex_probe` + `drex_cli` + `drex_v3_shared`, and generates your initial `drex_hw_profile.json`.
+Run the machine setup script once on any fresh machine before building or running `chat_win.bat` / `chat_linux.sh`. It checks required compilers and CMake `>= 3.25`, inspects GPU/NPU headers and runtime libraries, auto-detects NVIDIA GPUs (`nvcuda.dll` / `libcuda.so.1`) and installs/stages NVRTC (`nvidia-cuda-nvrtc-cu12`) into `lib/` so `CudaBackend` activates automatically, offers to install missing dependencies via the OS package manager (`winget`, `apt`, `dnf`, `pacman`, `brew`), builds `drex_probe` + `drex_cli` + `drex_lib`, and generates your initial `drex_hw_profile.json`.
 
 **Windows (`machine_setup.bat`):**
 ```powershell
@@ -52,27 +52,31 @@ The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspber
 
 **Windows (`chat_win.bat`):**
 ```powershell
-.\chat_win.bat                           # Interactive Chat + /bench + /peak + /tune + /models
-.\chat_win.bat --bench                   # One-shot pre-warmed TTFT + ITL benchmark
-.\chat_win.bat --tune                    # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild first
-.\chat_win.bat --model path\model.gguf   # Start with a specific GGUF model
+.\profile.bat                              # Run exhaustive per-dtype & HW-subset roofline probe first
+.\build_lib.bat                            # Compile optimized lib\drex_lib.dll & build\drex_cli.exe
+.\chat_win.bat                             # Interactive Chat + /bench + /peak + /tune + /hw + /models
+.\chat_win.bat --bench --hw-gpu            # One-shot pre-warmed TTFT + ITL benchmark on GPU
+.\chat_win.bat --bench --hw-cpu            # CPU-only reference benchmark
+.\chat_win.bat --model path\model.gguf     # Start with a specific GGUF model
 ```
 
-**Linux / Raspberry Pi / macOS (`chat_linux.bat` / `chat_linux.sh`):**
+**Linux / Raspberry Pi / macOS (`chat_linux.sh`):**
 ```bash
-bash chat_linux.bat                      # or: chmod +x chat_linux.sh && ./chat_linux.sh
-bash chat_linux.bat --bench              # One-shot pre-warmed TTFT + ITL benchmark
-bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild
+./profile.sh                               # Exhaustive per-dtype & HW-subset roofline probe
+./build_lib.sh                             # Compile optimized lib/libdrex_lib.so (.dylib) & build/drex_cli
+./chat_linux.sh                            # Interactive Chat + /bench + /peak + /tune + /hw + /models
+./chat_linux.sh --bench --hw-all         # One-shot pre-warmed TTFT + ITL benchmark
 ```
 
 ### Interactive Slash Commands (Inside `--mode chat`)
 | Command | What It Does |
 |---|---|
 | `/bench [N]` | Pre-warms GPU/NPU/CPU shards *before* timing, then measures `TTFT`, `Prefill tok/s`, `Decode tok/s`, and `ITL avg / p50 / p95 / min / max` |
-| `/peak` | Shows CPU silicon, active ISA, P/E cores, cache tiles, Pack-B/VNNI, and every profiled GPU/NPU accelerator |
+| `/peak` | Shows CPU silicon, active ISA, P/E cores, cache tiles, Pack-B/VNNI, active `--hw-*` mask, and every profiled GPU/NPU accelerator |
 | `/tune` | Runs `drex_probe` live to refresh `drex_hw_profile.json` and reloads Peak Mode |
 | `/models` / `/load <idx\|path>` | Lists all local `.gguf` models and hot-switches without restarting |
-| `/hetero on\|off` | Live toggle between Heterogeneous CPU+GPU+NPU and CPU-only execution |
+| `/hw <spec>` | Live hardware selection (`cpu`, `gpu`, `npu`, `cpu+gpu`, `all`) without restarting |
+| `/hetero on\|off` | Live toggle between Heterogeneous (`all`) and CPU-only execution |
 | `/spec on\|off` | Toggle N-gram Speculative Decoding |
 | `/temp <val>` / `/max <N>` | Adjust sampling temperature and max tokens per reply |
 | `/clear` / `/help` / `/exit` | Clear conversation & KV cache, print help, or exit |
@@ -87,24 +91,24 @@ bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Aut
 .\build.bat
 ```
 
-### 2.2 Manual CMake Build (Visual Studio / MSVC)
+### 2.2 Manual CMake Build (Visual Studio / MSVC / MinGW + Ninja)
 ```powershell
-cmake -S . -B build-v4 -DCMAKE_BUILD_TYPE=Release
-cmake --build build-v4 --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero drex_lib
 ```
-> **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_v3.dll` on Windows, `lib/libdrex_v3.so` on Linux, `lib/libdrex_v3.dylib` on macOS). On MSVC, executables are placed directly in the build directory (e.g., `build\test_drex_v4_hetero.exe`).
+> **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_lib.dll` on Windows — alongside staged `nvrtc64_120_0.dll` / `nvrtc-builtins64_129.dll` for NVIDIA CUDA NVRTC — or `lib/libdrex_lib.so` / `lib/libdrex_lib.dylib` on Linux/macOS). Executables (`drex_probe.exe`, `drex_cli.exe`, `test_*.exe`) are placed directly in `build\`.
 
 ### 2.3 Profile, Test & Run
 ```powershell
-# 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA
-.\build-v4\drex_probe.exe --output drex_hw_profile.json --emit-header build-v4\generated\drex_compiled_config.hpp
+# 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA (strictly idle)
+.\build\drex_probe.exe --output drex_hw_profile.json --emit-header build\generated\drex_compiled_config.hpp
 
 # 2. Verify all heterogeneous GPU/NPU + 23 core CPU tests
-.\build-v4\test_drex_v4_hetero.exe
-.\build-v4\test_drex_v3.exe
+ctest --test-dir build --output-on-failure -V
 
-# 3. Run inference on a GGUF model
-.\build-v4\drex_cli.exe --model path\to\model.gguf --profile drex_hw_profile.json --prompt "Explain roofline models."
+# 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
+.\build\drex_cli.exe --mode bench --model path\to\model.gguf --profile drex_hw_profile.json --max-tokens 32
+.\build\drex_cli.exe --model path\to\model.gguf --profile drex_hw_profile.json --prompt "Explain roofline models."
 ```
 - **Windows Copilot+ NPU & iGPU:** `DirectMLBackend` (`d3d12.dll` + `DirectML.dll`), `OpenCLBackend`, and `VulkanBackend` are all discovered dynamically with zero extra install steps!
 
@@ -113,8 +117,8 @@ cmake --build build-v4 --config Release --target drex_probe drex_cli test_drex_v
 ## 3. macOS Apple Silicon (M1 / M2 / M3 / M4)
 
 ```bash
-chmod +x build.sh run.sh bench.sh
-./build.sh
+chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
+./profile.sh && ./build_lib.sh
 ```
 What happens automatically on macOS:
 1. `CMakeLists.txt` detects `APPLE`, compiles `src/backends/metal/metal_backend.mm`, and links `-framework Metal -framework Foundation`.
@@ -135,8 +139,8 @@ What happens automatically on macOS:
 sudo apt update && sudo apt install -y build-essential cmake ninja-build libnuma-dev libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
 
 # Auto-profile + Auto-ISA build:
-chmod +x build.sh run.sh bench.sh
-./build.sh
+chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
+./profile.sh && ./build_lib.sh
 ```
 - **Force a specific ISA (optional override of `DREX_ISA=auto`):**
   ```bash

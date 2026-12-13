@@ -1,6 +1,6 @@
-# DREX v3 — Compile-Time Profile-Guided, Zero-Copy, Multi-ISA CPU AI Engine
+# DREX v4.1 (`dreX_AI`) — Profile-Guided, Zero-Copy, Heterogeneous CPU+GPU+NPU AI Engine
 
-DREX v3 is a C++23/C++26 CPU inference engine built for **LLMs, Multimodal VLMs, and Diffusion / Flow-Matching Image Models** (`Qwen2/2.5`, `Qwen2-VL/2.5-VL`, `Qwen3/Qwen3-MoE`, `Qwen3.5/3.6/3.8 Hybrid DeltaNet`, and `Qwen-Image-2.1`). It pairs strict zero-copy `mmap` weight streaming and universal on-load quantization/packing with **compile-time profile-guided specialization**, **zero-idle spin work-stealing parallelism**, **multi-ISA SIMD/AMX/AMD microkernels**, **full multi-sequence batching (`B >= 1`)**, and a **shared library (`drex_v3.dll` / `libdrex_v3.so`) with Python ctypes bindings**.
+DREX (`dreX_AI`) is a zero-dependency C++23/C++26 **heterogeneous CPU + GPU + NPU AI inference engine** built for **LLMs, Multimodal VLMs, and Diffusion / Flow-Matching Image Models** (`Qwen2/2.5`, `Qwen2-VL/2.5-VL`, `Qwen3/Qwen3-MoE`, `Qwen3.5/3.6/3.8 Hybrid DeltaNet`, and `Qwen-Image-2.1`). It combines strict zero-copy `mmap` weight streaming and universal on-load quantization/packing with **compile-time profile-guided specialization (`DREX_ISA=auto` + `drex_compiled_accel_config.hpp`)**, **capacity-tiered `GPU -> NPU -> CPU` model placement**, **zero-host-sync GPU-resident CUDA Graph execution** with Blackwell/Ampere+ Tensor Core (`mma.sync`) prefill + coalesced `dp4a` decode, **AVX2-VNNI4 / AVX-512 / AMX / ARMv9 CPU microkernels**, **full multi-sequence batching (`B >= 1`)**, and a single canonical **shared library (`lib/drex_lib.dll` / `lib/libdrex_lib.so`) with Python ctypes bindings**.
 
 ---
 
@@ -22,12 +22,14 @@ DREX v3 is a C++23/C++26 CPU inference engine built for **LLMs, Multimodal VLMs,
 ## 1. Key Capabilities & Design Philosophy
 
 - **Zero matrix abstractions**: 64-byte aligned `drex::aligned_vector<T>` buffers and C++23 `std::mdspan` views (`mdspan1d`, `mdspan2d`, `mdspan3d`)—no matrix class hierarchies or hidden copies.
-- **Compile-time hardware & environment specialization**: `drex_probe` sweeps microkernel shapes (`4x3`, `4x4`, `6x4`, `4x6`), `K`-unroll factors (`1, 2, 4`), L1/L2/L3 cache tiles `(MC, NC, KC)`, prefetch distances, `Pack-B` vs unpacked GEMV cold-DRAM bandwidth, and P:E core ratios—then fuses user `DREX_*` environment overrides into a generated header (`generated/drex_compiled_config.hpp`) compiled directly into `constexpr` dispatch paths so runtime execution has zero tuning branch overhead.
-- **Cross-platform builds & scripts**: Native Windows `.bat` (`build.bat`, `run.bat`, `bench.bat`) and Linux/macOS `.sh` (`build.sh`, `run.sh`, `bench.sh`) workflows building both `drex_v3_static` and shared library targets (`drex_v3.dll` / `libdrex_v3.so`), CLI (`drex_cli`), probe (`drex_probe`), and tests (`test_drex_v3`).
-- **Multi-ISA kernels**:
+- **Compile-time hardware & heterogeneous accelerator specialization**: `drex_probe` sweeps CPU microkernel shapes (`4x3`, `4x4`, `6x4`, `4x6`), `K`-unroll factors (`1, 2, 4`), L1/L2/L3 cache tiles `(MC, NC, KC)`, prefetch distances, `Pack-B` / `Q8_VNNI4` bandwidth, P:E core ratios, AND all live GPU/NPU accelerators (CUDA, OpenCL, Vulkan, Metal, DirectML, QNN HTP, Hailo) + contention matrix—then emits `generated/drex_compiled_config.hpp` and `generated/drex_compiled_accel_config.hpp` (`kPreferredGpuBackendName`, `kGpuVramMb`, `kGpuResidentPreferred`, `kGpuHasTensorCores`, `kGpuHasGraphExec`, `kDecodeOptimalMask`, `kPrefillOptimalMask`).
+- **Capacity-tiered `GPU -> NPU -> CPU` placement & GPU-resident CUDA Graphs (`v4.1`)**: `HeterogeneousPlanner::plan_model_placement()` places an entire model on GPU (`GpuResidentFull`) when model + KV cache + workspace fit in VRAM, eliminating per-op host syncs via `IResidentTransformer` (`CudaResidentTransformer`: GPU RMSNorm, Fused Residual+RMSNorm, RoPE+KV-scatter, FlashAttention-2, SwiGLU, Argmax, and `cuStreamBeginCapture_v2`/`cuGraphLaunch` for `M=1` decode). Models exceeding VRAM cascade overflow layers GPU -> NPU -> CPU (`TieredGpuNpuCpu`), while compute-bound ops can also shard across devices via the $O(1)$ roofline solver.
+- **Blackwell/Ampere+ Tensor Core & `dp4a` CUDA kernels**: Runtime-compiled (`compute_89`) NVRTC kernels accelerate prefill (`M >= 8`) via `mma.sync.aligned.m16n8k16` (`BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`) and `M <= 4` decode via `drex_quantize_x_q8_1` + coalesced `dp4a` GEMV across `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, and `Q6_K`.
+- **Cross-platform builds & scripts**: Lean, self-explanatory workflow (`machine_setup.bat/.sh` → `profile.bat/.sh` → `build_lib.bat/.sh` → `bench.bat/.sh` → `chat_win.bat` / `chat_linux.sh`) building canonical `lib/drex_lib.dll` / `lib/libdrex_lib.so`, `drex_probe`, `drex_cli`, and tests (`test_drex_v3`, `test_drex_v4_hetero`, `test_python_shared.py`). Supports composable `--hw-cpu`, `--hw-gpu`, `--hw-npu`, `--hw-all`, and `--hw <spec>` hardware flags across CLI, benchmark suite, C ABI, and Python SDK (`python/drex.py`).
+- **Multi-ISA CPU kernels**:
   - **Intel AMX** (`__AMX_TILE__`, `__AMX_BF16__`, `_tile_dpbf16ps` with OS XSAVE tile permission validation and automatic AVX-512 fallback)
   - **AVX-512** (`AVX-512F`, `AVX-512 VNNI`, `AVX-512 BF16` `_mm512_dpbf16_ps`)
-  - **AVX2 / FMA / AVX-VNNI** (`_mm256_dpbusd_epi32` INT8 quantized streaming)
+  - **AVX2 / FMA / AVX-VNNI** (`dpbusd256_u8s8` INT8 streaming across `Q8_0`, `Q4_0`, `Q8_VNNI4`, **`GGUF_Q5_0`**, **`GGUF_Q4_K`**, and **`GGUF_Q6_K`**)
   - **AMD Zen 1–5** CPUID detection + CCX L3 shared-cache sizing & prefetch tuning
   - **ARM64 & Android (`aarch64`)**: Hardware-probed (`getauxval`) **ARMv9 SVE2 (`svbfdot_f32`, `svusdot_s32`)**, **VLA SVE (`svmla_f32_m`, `svdot_s32`)**, **NEON `i8mm` / `bf16` / `dotprod` (`vbfdotq_f32`, `vusdotq_s32`, `vdotq_s32`)** across `BF16_VNNI2`, `Q8_VNNI4`, `Q4_0`, `Q8_0`, `Pack-B`, and Android big.LITTLE P/E-core frequency scheduling
   - Portable C++23 scalar fallback
@@ -41,15 +43,16 @@ DREX v3 is a C++23/C++26 CPU inference engine built for **LLMs, Multimodal VLMs,
 ## 2. Repository Structure
 
 ```text
-drex_v3/
-├── CMakeLists.txt                   # Builds drex_v3_static, drex_v3.dll/.so, drex_probe, drex_cli, test_drex_v3
-├── machine_setup.bat / .sh          # First-time machine setup (tool checks, installs, build & probe)
-├── chat_win.bat / chat_linux.sh     # One-click interactive chat, /bench, /peak, and /tune launchers
-├── build.bat / build.sh             # Cross-platform build + Intel DLL staging + hardware probe
+drex_AI/
+├── CMakeLists.txt                   # Builds drex_v3_static, lib/drex_lib (.dll/.so), drex_probe, drex_cli, tests
+├── machine_setup.bat / .sh          # One-time machine setup (compilers, CUDA NVRTC+cuBLAS staging, initial probe)
+├── profile.bat / profile.sh         # Exhaustive per-dtype & HW-subset roofline probe + compile-time header codegen
+├── build_lib.bat / build_lib.sh     # Builds optimized lib/drex_lib.dll (.so/.dylib) & drex_cli (Auto-ISA)
+├── bench.bat / bench.sh             # Model benchmark suite (--dtype, --batch, --hw-cpu/--hw-gpu/--hw-npu/--hw-all)
+├── chat_win.bat / chat_linux.sh     # Interactive chat, /bench, /peak, /tune, /hw, and /models launchers
+├── build.bat / build.sh             # Convenience wrapper (probe | shared | all incl. tests)
 ├── build-android.bat / build-android.sh # Android NDK arm64-v8a cross-build (NEON / DotProd / I8MM / SVE / SVE2)
-├── run.bat   / run.sh               # 4-phase runner: probe -> env init -> compile -> execute model
-├── bench.bat / bench.sh             # Automated benchmark suite across all models via shared library
-├── drex_hw_profile.json              # Machine-specific autotuned JSON profile
+├── drex_hw_profile.json              # Machine-specific autotuned JSON profile (schema v5 incl. per-dtype rooflines)
 ├── include/drex/
 │   ├── core/
 │   │   ├── compiled_config.hpp      # Compile-time constexpr constants + compiled_config_json()
@@ -66,6 +69,12 @@ drex_v3/
 │   │   ├── status.hpp               # Result<T> / Status (std::expected)
 │   │   ├── numa_mem.hpp             # Windows VirtualAllocExNuma & Linux mbind/numa_alloc_onnode + page sharding
 │   │   └── types.hpp                # bf16, aligned_vector (64B + NUMA), mdspan1d/2d/3d/strided
+│   ├── hal/
+│   │   ├── device.hpp / buffer.hpp  # DeviceClass, BackendKind, accelerator capability & DeviceBuffer contracts
+│   │   ├── backend.hpp              # IComputeBackend (async GEMM/GEMV, Flash-GQA, free_memory_bytes, resident factory)
+│   │   ├── resident_engine.hpp      # IResidentTransformer, ResidentModelDesc, ResidentLayerDesc
+│   │   ├── hetero_planner.hpp       # O(1) water-filling roofline solver + GPU -> NPU -> CPU capacity placement
+│   │   └── dispatcher.hpp           # WeightShardCache & async multi-device GEMM/GEMV dispatcher
 │   ├── loader/
 │   │   ├── json_lite.hpp            # Lightweight in-place JSON parser
 │   │   ├── mmap_file.hpp            # Zero-copy POSIX/Windows file mmap
@@ -81,33 +90,43 @@ drex_v3/
 │   │   ├── moe_ffn.hpp / swiglu_ffn.hpp / gelu_ffn.hpp / adaln_norm.hpp
 │   │   └── embedding.hpp / rms_norm.hpp / rope.hpp / nd_rope.hpp / timestep_embed.hpp / flow_euler_scheduler.hpp / image_io.hpp / lm_head.hpp
 │   ├── models/
-│   │   ├── model_base.hpp           # IModel interface (single & batch prefill/decode, speculative verify)
-│   │   ├── qwen2.hpp                # Unified Dense / MoE / Hybrid DeltaNet / VL model
+│   │   ├── model_base.hpp           # IModel interface (single & batch prefill/decode, resident placement hook)
+│   │   ├── qwen2.hpp                # Unified Dense / MoE / Hybrid DeltaNet / VL model + GPU-resident fast paths
 │   │   └── qwen_image.hpp           # QwenImageDiT (prefix KV-cache, forward_denoise_batch) & QwenImagePipeline
 │   └── runtime/
 │       ├── runtime.hpp              # DrexRuntime (single, batch, speculative, draft-model)
-│       └── c_api.h                  # Flat C ABI exported by drex_v3.dll / libdrex_v3.so
+│       └── c_api.h                  # Flat C ABI exported by lib/drex_lib.dll / lib/libdrex_lib.so
+├── lib/
+│   └── drex_lib.dll / libdrex_lib.so # Single canonical shared library output (+ staged NVRTC/cuBLAS DLLs on Windows)
 ├── src/
-│   ├── hw_profile.cpp               # CPUID + OS topology probe + env overrides + C++ header codegen
+│   ├── hw_profile.cpp               # CPUID + OS topology probe + accelerator probe + v5 JSON & C++ header codegen
 │   ├── parallel.cpp                 # Lock-free always-active work-stealing ThreadPool implementation
-│   ├── runtime.cpp                  # DrexRuntime + full C ABI (drex_create_ex, drex_generate_batch, drex_image_*)
+│   ├── runtime.cpp                  # DrexRuntime + full C ABI (v2 create, hw_mask, sampling, stream, speculative, batch, image)
+│   ├── backends/
+│   │   ├── backend_registry.cpp     # Dynamic GPU/NPU discovery & empirical fastest-backend selection
+│   │   ├── cuda/cuda_backend.cpp    # NVRTC + cuBLAS CUDA Driver API (Tensor Core prefill, dp4a decode, CUDA Graph resident pass)
+│   │   ├── opencl/ & vulkan/        # Mobile & desktop GPU backends (image2d_t, 64-thread GEMV, Flash-GQA)
+│   │   ├── metal/metal_backend.mm   # Apple Silicon UMA GPU backend
+│   │   └── npu/                     # DirectML (Copilot+ NPU/GPU), QNN HTP (Snapdragon 8 Elite), HailoRT (Pi AI HAT+)
 │   └── models/
-│       ├── qwen2.cpp                # Unified Qwen LLM/VLM loader & batched layer execution
+│       ├── qwen2.cpp                # Unified Qwen LLM/VLM loader, GPU-resident & tiered layer execution
 │       └── qwen_image.cpp           # Qwen-Image-2.1 DiT, T2I/I2I/OmniEdit & batched denoising
 ├── python/
-│   └── drex_v3.py                    # Zero-dependency ctypes wrapper (DrexRuntime, DrexImagePipeline, compiled_config)
+│   ├── drex.py                      # Canonical zero-dependency ctypes SDK (DrexRuntime, SamplingParams, HW masks, DrexImagePipeline)
+│   └── drex_v3.py                   # Backward-compatible re-export shim for python.drex
 ├── scripts/
 │   ├── synth_models.py              # Pure-Python deterministic Safetensors test/bench generator (all 5 families)
-│   ├── bench_models.py              # Shared-library benchmark runner across all models + real checkpoints
+│   ├── bench_models.py              # Shared-library benchmark runner (--dtype, --batch, --hw-*, sampling)
 │   ├── probe_hardware.py            # Probe wrapper
 │   ├── drex_io_helper.py             # HuggingFace tokenizer & Pillow bridge
 │   └── quantize_to_gguf.py          # Offline HF Safetensors -> GGUF (Q4_0 / Q4_K / Q8_0) converter
 ├── tools/
-│   ├── drex_probe.cpp                # Hardware probe & microkernel autotuner + --emit-header
-│   └── drex_cli.cpp                  # CLI (t2i, i2i, edit, llm, --batch, --quant, --speculative, --draft-model)
+│   ├── drex_probe.cpp               # Exhaustive hardware probe, per-dtype roofline table & header autotuner
+│   └── drex_cli.cpp                 # Unified CLI (chat, bench, llm, t2i, i2i, edit, --hw-cpu/--hw-gpu/--hw-npu/--hw-all, full sampling)
 └── tests/
-    ├── test_drex_v3.cpp              # 21 C++ unit & E2E verification tests (incl. VNNI-2 / VNNI-4)
-    └── test_python_shared.py        # 10 shared-library Python tests across all 5 model families + batching
+    ├── test_drex_v3.cpp             # 23 C++ core ISA, kernel & E2E verification tests
+    ├── test_drex_v4_hetero.cpp      # Heterogeneous planner, hw_mask, CPU VNNI K-quant, & live GPU/NPU parity tests
+    └── test_python_shared.py        # 11 shared-library Python tests (all 5 models, batching, sampling, hw_mask)
 ```
 
 ---
@@ -131,7 +150,7 @@ Traditional runtimes defer tile sizes, unroll depths, prefetch distances, and th
                CMake (-march / -QxAVX512 / -DDREX_ISA_*) compiles:
                • microkernels.hpp / pack_b.hpp (template constexpr loops)
                • planner.hpp (zero-overhead constant-folded tile plans)
-               • drex_v3.dll / libdrex_v3.so + drex_cli
+               • drex_lib.dll / libdrex_lib.so + drex_cli
 ```
 
 1. **Autotuning & Override Merge (`hw_profile.cpp` / `drex_probe.cpp`)**:
@@ -227,90 +246,73 @@ Defined in [`include/drex/core/quant_weights.hpp`](include/drex/core/quant_weigh
 
 ### 7.2 Cross-Platform Workflow Examples
 
-**First-Time Machine Setup (Windows / Linux / macOS / Raspberry Pi):**
+**Clean 5-Step Workflow (Windows / Linux / macOS / Raspberry Pi):**
 ```powershell
-# Windows (checks/installs CMake, Ninja, MinGW-w64/MSVC, builds CLI+probe, profiles HW)
+# 1. One-time machine setup (compilers, CMake, CUDA NVRTC + cuBLAS staging into lib\)
 .\machine_setup.bat             # Add --check for diagnostics, --msvc for DirectML NPU/GPU SDK
-.\chat_win.bat                  # Launch interactive chat /bench /peak /tune
-```
-```bash
-# Linux / macOS / Raspberry Pi
-chmod +x machine_setup.sh
-./machine_setup.sh              # Add --check for diagnostics, --with-hailo on RPi AI HAT+
-./chat_linux.sh                 # Launch interactive chat /bench /peak /tune
-```
 
-**Build static library, shared library (`.dll` / `.so`), CLI, probe & tests:**
-```powershell
-# Windows (Intel oneAPI icx-cl, MSVC 2022+, or MinGW-w64 GCC 13+; auto-stages Intel DLLs into build/)
-.\build.bat shared          # Build only lib\drex_v3.dll (canonical shared DLL location)
-.\build.bat all             # Probe hardware -> generate config header -> build everything
+# 2. Profile machine: prints per-dtype roofline vs. achieved % + HW subset guide, emits compiled headers
+.\profile.bat
+
+# 3. Build optimized canonical shared library (lib\drex_lib.dll) & CLI (build\drex_cli.exe)
+.\build_lib.bat
+
+# 4. Benchmark any model (pick --dtype and --hw-cpu / --hw-gpu / --hw-npu / --hw-all)
+.\bench.bat models\qwen2.5-0.5b-instruct-q4_k_m.gguf --dtype auto,bf16,q8_vnni4 --batch 1,4 --hw-all
+.\bench.bat models\qwen2.5-0.5b-instruct-q4_k_m.gguf --dtype auto,f32,q8_vnni4 --batch 1 --hw-cpu
+
+# 5. Launch interactive chat / CLI
+.\chat_win.bat                  # Interactive Chat + /bench + /peak + /tune + /hw <spec> + /models
 ```
 ```bash
-# Linux / macOS
-./build.sh shared           # Build only lib/libdrex_v3.so (or .dylib)
-./build.sh all              # Probe hardware -> generate config header -> build everything
+# Linux / macOS / Raspberry Pi equivalent
+chmod +x machine_setup.sh
+./machine_setup.sh              # Add --with-hailo on Raspberry Pi AI HAT+
+./profile.sh                    # Exhaustive per-dtype roofline & HW subset probe
+./build_lib.sh                  # Compile optimized lib/libdrex_lib.so (.dylib) & build/drex_cli
+./bench.sh models/your-model.gguf --dtype auto,bf16,q8_vnni4 --hw-all
+./chat_linux.sh                 # Interactive Chat / CLI
 
 # Android ARM64 (NDK cross-compile: neon, neon_dotprod, neon_i8mm, sve, sve2)
-DREX_ISA=sve2 ANDROID_NDK_HOME=/path/to/android-ndk ./build-android.sh all
+DREX_ISA=neon_dotprod ANDROID_NDK_HOME=/path/to/android-ndk ./build-android.sh all
 ```
 ```powershell
 # Windows -> Android ARM64 NDK cross-compile
 set ANDROID_NDK_HOME=C:\Android\Sdk\ndk\27.0.12077973&& set DREX_ISA=neon_dotprod&& .\build-android.bat all
 ```
-
-**Run any model with automatic 4-phase Hardware Profile -> Env Init -> Specialized Build -> Execution:**
-```powershell
-# Windows: force Q8_0 on-load quantization for a BF16 HuggingFace folder
-set DREX_DTYPE=q8_0&& set DREX_PACK_B=0&& .\run.bat qwen2.5-0.5b --python .\env\Scripts\python.exe --prompt "Explain BLIS cache blocking in 2 sentences." --max-tokens 64 --temp 0.0
-
-# Synthetic or local alias examples:
-.\run.bat qwen3-moe --batch 2 --max-tokens 16
-.\run.bat qwen3.5-hybrid --batch 4 --max-tokens 16
-```
-```bash
-# Linux / macOS
-DREX_DTYPE=bf16 DREX_PACK_B=1 ./run.sh qwen3-moe --batch 4 --max-tokens 16
-```
-*(When given a model alias such as `qwen2-dense-fp32`, `qwen3-moe`, `qwen3.5-hybrid`, `qwen2-vl`, or `qwen-image-2.1` that does not exist locally on disk, `run.bat` / `run.sh` automatically generates a compact synthetic checkpoint in `synth_models/` via `scripts/synth_models.py`.)*
-
-**Benchmark models through the shared library:**
-```powershell
-.\bench.bat all
-.\bench.bat qwen2-dense-fp32
-```
-```bash
-./bench.sh all
-```
+*(You can also run `.\bench.bat all` or `.\build\drex_cli.exe --mode bench --model <path> --hw-gpu --dtype bf16 --top-k 40 --top-p 0.9 --min-p 0.05 --repeat-penalty 1.1` directly.)*
 
 ---
 
 ## 8. Shared Library C ABI & Python Bindings
 
 ### 8.1 Flat C ABI ([`include/drex/runtime/c_api.h`](include/drex/runtime/c_api.h))
-Exported with `DREX_API` (`__declspec(dllexport)` / `__attribute__((visibility("default")))`) by `drex_v3.dll` / `libdrex_v3.so`:
-- **Introspection**: `drex_get_compiled_config(buf, cap)`
+Exported with `DREX_API` (`__declspec(dllexport)` / `__attribute__((visibility("default")))`) by `drex_lib.dll` / `libdrex_lib.so`:
+- **Introspection & Hardware Mask**: `drex_get_compiled_config(buf, cap)`, `drex_set_hw_mask(rt, DREX_HW_CPU|DREX_HW_GPU|DREX_HW_NPU)`, `drex_get_hw_mask(rt)`, `drex_get_placement_summary(rt, buf, cap)`, `drex_vocab_size(rt)`
 - **LLM / VLM Runtime**:
-  - `drex_create_ex(hw_profile_json, max_seq_len, max_batch_size, dtype, pack_b)` (plus backward-compatible `drex_create`)
-  - `drex_load_model(handle, model_path)` / `drex_destroy(handle)` / `drex_last_error(handle)`
-  - `drex_prefill_batch(...)`, `drex_decode_batch(...)`, `drex_generate_batch(...)`
-  - `drex_get_stats(handle, &drex_stats_t)`
+  - `drex_create_v2(hw_profile_json, max_seq_len, max_batch_size, dtype, pack_b, hw_mask)` (plus `drex_create_ex` / `drex_create`)
+  - `drex_load_model(handle, model_path)` / `drex_load_draft_model(handle, draft_path)` / `drex_destroy(handle)` / `drex_last_error(handle)`
+  - `drex_sampling_default()`, `drex_prefill_ex(...)`, `drex_decode_next_ex(...)`, `drex_generate_stream(...)`, `drex_generate_speculative(...)`, `drex_forward_logits(...)`
+  - `drex_prefill_batch_ex(...)`, `drex_decode_batch_ex(...)`, `drex_generate_batch_ex(...)` (plus legacy temperature-only overloads)
+  - `drex_get_stats(handle, &drex_stats_t)` (including `itl_p50_ms`, `itl_p95_ms`, `active_hw_mask`, `gpu_ops`, `total_ops`, `gpu_row_pct`)
 - **Diffusion / Qwen-Image-2.1**:
-  - `drex_image_create(hw_profile_json, dit_path, dit_config, vae_dir, text_encoder_dir, dtype, pack_b)`
+  - `drex_image_create_ex(hw_profile_json, dit_path, dit_config, vae_dir, text_encoder_dir, dtype, pack_b, hw_mask)`
   - `drex_image_t2i_batch(...)`, `drex_image_destroy(handle)`, `drex_image_last_error(handle)`
 
-### 8.2 Python Wrapper ([`python/drex_v3.py`](python/drex_v3.py))
-Zero external dependencies (uses standard library `ctypes`):
+### 8.2 Python SDK ([`python/drex.py`](python/drex.py))
+Zero external dependencies (uses standard library `ctypes`; `python/drex_v3.py` remains as a compatibility shim):
 
 ```python
-from python.drex_v3 import DrexRuntime, DrexImagePipeline, compiled_config
+from python.drex import DrexRuntime, SamplingParams, HW_CPU, HW_GPU, HW_ALL, compiled_config
 
 print(compiled_config())  # Inspect baked MR/NR, unroll, ISA, pack_b, no_sleep, threads
 
-with DrexRuntime(max_seq_len=512, max_batch_size=4, dtype="q8_0", pack_b=False) as rt:
-    rt.load_model("./Qwen2.5-0.5B-Instruct")
-    outputs = rt.generate_batch([[1, 2, 3], [4, 5, 6, 7]], max_new_tokens=32, temperature=0.0)
-    print(outputs, rt.stats())
+sp = SamplingParams(temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, repeat_penalty=1.1, seed=42)
+with DrexRuntime(max_seq_len=512, max_batch_size=4, dtype="auto", hw_mask=HW_ALL) as rt:
+    rt.load_model("./models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+    out = rt.generate([1, 2, 3], max_new_tokens=32, sampling=sp, on_token=lambda t: None)
+    batch_out = rt.generate_batch([[1, 2, 3], [4, 5, 6, 7]], max_new_tokens=32)
+    print(rt.placement_summary(), rt.stats())
 ```
 
 ---
@@ -319,11 +321,14 @@ with DrexRuntime(max_seq_len=512, max_batch_size=4, dtype="q8_0", pack_b=False) 
 
 ### 9.1 Running All Verification Tests
 
-**C++ Suite (22 tests):**
+**C++ Suites (`ctest --test-dir build --output-on-failure`):**
 ```powershell
-.\build-intel\test_drex_v3.exe
+ctest --test-dir build --output-on-failure -V
+# Or run individually:
+.\build\test_drex_v3.exe         # 23 core CPU/ISA/model tests
+.\build\test_drex_v4_hetero.exe  # Heterogeneous planner, CPU VNNI K-quant, & live GPU/NPU parity tests
 ```
-Verifies:
+`test_drex_v3` verifies (23 tests):
 1–4. GEMM/GEMV microkernels, Fused Gate+Up+SwiGLU, Fused Residual+RMSNorm, Flash-GQA vs FP64
 5. Heterogeneous P/E-core dynamic weighted scheduler
 6. Zero-copy mmap + Qwen2.5 prefill/decode KV-cache consistency (`max_diff=0`)
@@ -342,7 +347,7 @@ Verifies:
 22. Multi-socket NUMA & Roofline support (`DREX_NUMA`, local-first stealing, `NumaBuffer` deferred commit without Worker-0 zero-init, `commit_by_kv_head`, `bind_tensor_rows_by_workers`, and `LowEnd`/`HighEndServer` Roofline Ridge-Point checks)
 23. ARM64 NEON / DotProd / I8MM / SVE / SVE2 ISA parsing, `Q8_VNNI4` XOR-0x80 signed identity, and mobile-vs-SVE2 Roofline scaling
 
-**Python Shared-Library Suite (10 end-to-end checks via `drex_v3.dll` / `libdrex_v3.so`):**
+**Python Shared-Library Suite (10 end-to-end checks via `drex_lib.dll` / `libdrex_lib.so`):**
 ```powershell
 .\env\Scripts\python.exe -u .\tests\test_python_shared.py
 ```
@@ -350,7 +355,7 @@ Verifies `B=1` vs `B=3` bit-exact batching across `qwen2-dense-fp32` (`-> BF16+P
 
 ### 9.2 Freshly Measured Benchmarks (`i7-1165G7`, 4P/0E Cores, `avx512_vnni`, `MR=6, NR=4, unroll=2, pack_vnni=1`)
 
-Measured via `.\bench.bat all` (`scripts/bench_models.py` through `drex_v3.dll`):
+Measured via `.\bench.bat all` (`scripts/bench_models.py` through `drex_lib.dll`):
 
 | Model | Path / Format | Batch `B` | Prefill | Decode / Throughput | Wall |
 | :--- | :--- | ---: | ---: | ---: | ---: |
@@ -385,6 +390,41 @@ Measured via `.\bench.bat all` (`scripts/bench_models.py` through `drex_v3.dll`)
 | **`Qwen2.5-0.5B-Instruct` (real)** | `q4_0` | 4 | 144.0 tok/s | 95.42 tok/s | 1,895.0 ms |
 
 On real `Qwen2.5-0.5B-Instruct`, **`q8_vnni4` + VNNI-4 packing** reaches **698.9 tok/s (`B=1`) prefill**, **55.09 tok/s single-stream decode**, and **176.38 tok/s (`B=4`) batched decode** on a 4-core laptop CPU (`i7-1165G7`, `37.2 GB/s` cold DRAM bandwidth), while **`bf16_vnni2`** boosts `B=4` BF16 batched decode from **84.50 tok/s** to **114.67 tok/s** (`+35.7%`).
+
+### 9.3 Measured v4.1 GPU-Resident & Heterogeneous Benchmarks (`i7-13700HX` + `NVIDIA GeForce RTX 5050 Laptop GPU`, `sm_120`, 8,150 MB VRAM)
+
+Probed via `.\build\drex_probe.exe` on `i7-13700HX` (`avx2_vnni`, 8P/8E cores, `608.84 GF/s` BF16 / `1780.08 GF/s` VNNI4 / `45.58 GB/s` DDR5) + `RTX 5050 Laptop GPU` (`BF16 = 2247.26 GF/s`, `Q8 = 750.10 GOPS`, `Q4 = 815.09 GOPS`, `BW = 258.83 GB/s`, `launch = 17.50 us`, Aggregate CPU+GPU `2622.82 GF/s | 241.35 GB/s`):
+
+**1. Native CLI Benchmark (`drex_cli.exe --mode bench` on `qwen2.5-0.5b-instruct-q4_k_m.gguf`, 45 prompt -> 32 gen tokens):**
+
+| Metric | Per-Op Hetero Baseline | v4.1 GPU-Resident (CUDA Graph + Tensor Core + `dp4a`) | Speedup |
+| :--- | ---: | ---: | ---: |
+| **Placement** | Per-Op Split (`36.63%` GPU rows, 169 host syncs/tok) | **`GPU-Resident Full (24/24 layers + LM Head, CUDA Graph)` (`100.00%` GPU)** | Zero host syncs |
+| **TTFT** | 385.30 ms | **`20.70 ms`** | **18.6× faster** |
+| **Prefill Speed** | 116.79 tok/s | **`2,173.66 tok/s`** | **18.6× faster** |
+| **Decode Speed** | 45.53 tok/s | **`255.93 tok/s`** | **5.62× faster** |
+| **ITL Avg / p50 / min** | 21.96 ms / 20.28 ms / 14.56 ms | **`3.91 ms` / `3.60 ms` / `3.33 ms`** (`p95 = 5.51 ms`) | **5.6×–6.6× faster** |
+
+**2. Greedy Parity Check (`--temp 0`, `--tokens "151644,..."`, 10 generated tokens):**
+- **GPU-resident (`drex_cli.exe`)**: `9707 0 2585 646 358 7789 498 3351 30 151645` (`315.58 tok/s` decode, `3.17 ms/tok`).
+- **CPU-only (`--no-hetero`, `AVX2-VNNI4 Q4_K/Q6_K`)**: `9707 0 2585 646 358 7789 498 3351 30 151645` (`284.79 tok/s` prefill, `58.83 tok/s` decode) — **bit-for-bit token match**.
+
+**3. Shared-Library Suite (`.\bench.bat models\qwen2.5-0.5b-instruct-q4_k_m.gguf` via `lib\drex_lib.dll`):**
+
+| Model (`Qwen2.5-0.5B-Instruct Q4_K_M`) | Path / Format | Batch `B` | Prefill | Decode | Wall | GPU Offload |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `auto` | 1 | 2,002.5 tok/s | **288.39 tok/s** | 99.3 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `auto` | 4 | **3,249.0 tok/s** | **686.40 tok/s** | 179.4 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `bf16` | 1 | 1,903.3 tok/s | 280.27 tok/s | 102.5 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `bf16` | 4 | 3,218.0 tok/s | 720.26 tok/s | 173.4 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `q8_0` | 1 | 2,010.0 tok/s | **322.83 tok/s** | 90.3 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `q8_0` | 4 | **3,251.5 tok/s** | 710.75 tok/s | 174.5 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `q8_vnni4` | 1 | 1,934.0 tok/s | 306.09 tok/s | 95.0 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `q8_vnni4` | 4 | 3,226.9 tok/s | 707.09 tok/s | 175.8 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `q4_0` | 1 | 1,981.7 tok/s | **320.39 tok/s** | 91.3 ms | 100.0% (4056/4056 ops) |
+| `qwen2.5-0.5b-instruct-q4_k_m.gguf` | `q4_0` | 4 | 3,248.9 tok/s | **725.16 tok/s** | 171.9 ms | 100.0% (4056/4056 ops) |
+
+And `ctest` (`test_drex_v4_hetero.exe`) verifies CPU AVX2-VNNI parity on `Q5_0`/`Q4_K`/`Q6_K` (`max_rel = 0.0067–0.0106`) and live RTX 5050 CUDA `dp4a` (`M=1`) + Tensor Core `mma.sync` (`M=45`) parity across `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, and `Q6_K` (`max_rel = 0.00181–0.00699`).
 
 ---
 

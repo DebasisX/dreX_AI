@@ -5,6 +5,7 @@
 #include "drex/core/types.hpp"
 #include "drex/hal/buffer.hpp"
 #include "drex/hal/device.hpp"
+#include "drex/hal/resident_engine.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -106,6 +107,17 @@ public:
     virtual Status execute_flash_gqa(const FlashGqaDesc& desc) {
         (void)desc;
         return fail(ErrorCode::UnsupportedDtype, "Backend does not implement GPU FlashAttention-2");
+    }
+
+    // Dynamic free memory query (bytes) for capacity-tiered placement
+    virtual std::size_t free_memory_bytes() const noexcept {
+        return caps().global_mem_mb * 1024ull * 1024ull;
+    }
+
+    // Optional zero-host-sync resident transformer execution engine
+    virtual Result<std::unique_ptr<IResidentTransformer>> create_resident_transformer(const ResidentModelDesc& desc) {
+        (void)desc;
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not support resident transformer execution");
     }
 };
 

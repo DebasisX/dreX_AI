@@ -199,6 +199,22 @@ for %%N in (nvrtc64_120_0.dll nvrtc64_130_0.dll nvrtc64_112_0.dll) do (
         set "NVRTC_DESC=%%N (on PATH)"
     )
 )
+set "HAS_CUBLAS=0"
+set "CUBLAS_DESC=missing"
+for %%N in (cublas64_13.dll cublas64_12.dll) do (
+    if exist "%ROOT_DIR%\lib\%%N" (
+        set "HAS_CUBLAS=1"
+        set "CUBLAS_DESC=%ROOT_DIR%\lib\%%N"
+    )
+    if defined CUDA_PATH if exist "%CUDA_PATH%\bin\%%N" (
+        set "HAS_CUBLAS=1"
+        set "CUBLAS_DESC=%CUDA_PATH%\bin\%%N"
+    )
+    where %%N >nul 2>&1 && (
+        set "HAS_CUBLAS=1"
+        set "CUBLAS_DESC=%%N (on PATH)"
+    )
+)
 
 echo --- Toolchain Status ---
 if "%CMAKE_OK%"=="1" (
@@ -252,6 +268,11 @@ if "%DLL_CUDA%"=="present" (
     ) else (
         echo   [MISS] NVIDIA NVRTC : not found ^(needed for CUDA backend^)
     )
+    if "%HAS_CUBLAS%"=="1" (
+        echo   [OK]   NVIDIA cuBLAS: %CUBLAS_DESC%
+    ) else (
+        echo   [MISS] NVIDIA cuBLAS: not found ^(optional Tensor Core boost^)
+    )
 )
 echo.
 
@@ -275,6 +296,7 @@ if "%INSTALL_MSVC%"=="1" if "%HAS_MSVC%"=="0" set "NEED_INSTALL=1"
 
 set "NEED_NVRTC=0"
 if "%DLL_CUDA%"=="present" if "%HAS_NVRTC%"=="0" set "NEED_NVRTC=1"
+if "%DLL_CUDA%"=="present" if "%HAS_CUBLAS%"=="0" set "NEED_NVRTC=1"
 
 if "%NEED_INSTALL%"=="0" if "%NEED_NVRTC%"=="0" goto after_install
 
@@ -369,15 +391,28 @@ if not "%DO_NVRTC%"=="1" goto after_install
 
 set "PY_CMD=python"
 where python >nul 2>&1 || set "PY_CMD=py"
-echo [dreX_Setup] Installing nvidia-cuda-nvrtc-cu12 and staging NVRTC DLLs into lib\...
-"%PY_CMD%" -m pip install --upgrade --quiet nvidia-cuda-nvrtc-cu12
 if not exist "%ROOT_DIR%\lib" mkdir "%ROOT_DIR%\lib"
-"%PY_CMD%" -c "import pathlib, shutil, nvidia.cuda_nvrtc as m; base = pathlib.Path(list(m.__path__)[0]); src = base / 'bin'; dst = pathlib.Path(r'%ROOT_DIR%\lib'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(p, dst / p.name) for p in src.glob('*.dll')]"
-if exist "%ROOT_DIR%\lib\nvrtc64_120_0.dll" (
-    set "HAS_NVRTC=1"
-    echo [dreX_Setup] Staged NVRTC DLLs into "%ROOT_DIR%\lib\".
-) else (
-    echo [dreX_Setup] WARNING: Could not stage NVRTC DLLs; CUDA backend will fall back to Vulkan/OpenCL.
+if "%HAS_NVRTC%"=="0" (
+    echo [dreX_Setup] Installing nvidia-cuda-nvrtc-cu12 and staging NVRTC DLLs into lib\...
+    "%PY_CMD%" -m pip install --upgrade --quiet nvidia-cuda-nvrtc-cu12
+    "%PY_CMD%" -c "import pathlib, shutil, nvidia.cuda_nvrtc as m; base = pathlib.Path(list(m.__path__)[0]); src = base / 'bin'; dst = pathlib.Path(r'%ROOT_DIR%\lib'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(p, dst / p.name) for p in src.glob('*.dll')]"
+    if exist "%ROOT_DIR%\lib\nvrtc64_120_0.dll" (
+        set "HAS_NVRTC=1"
+        echo [dreX_Setup] Staged NVRTC DLLs into "%ROOT_DIR%\lib\".
+    ) else (
+        echo [dreX_Setup] WARNING: Could not stage NVRTC DLLs; CUDA backend will fall back to Vulkan/OpenCL.
+    )
+)
+if "%HAS_CUBLAS%"=="0" (
+    echo [dreX_Setup] Staging NVIDIA cuBLAS DLLs into lib\ ^(for vendor Tensor Core prefill^)...
+    "%PY_CMD%" -c "import importlib.util, pathlib, shutil, sys; s = importlib.util.find_spec('torch'); p = (pathlib.Path(s.origin).parent / 'lib') if s and s.origin else None; dst = pathlib.Path(r'%ROOT_DIR%\lib'); dst.mkdir(parents=True, exist_ok=True); copied = [shutil.copy2(f, dst / f.name) for f in (p.glob('cublas*.dll') if p and p.exists() else [])]; sys.exit(0 if copied else 1)" 2>nul
+    if errorlevel 1 (
+        "%PY_CMD%" -m pip install --upgrade --quiet nvidia-cublas-cu12
+        "%PY_CMD%" -c "import pathlib, shutil, nvidia.cublas as m; base = pathlib.Path(list(m.__path__)[0]); src = base / 'bin'; dst = pathlib.Path(r'%ROOT_DIR%\lib'); dst.mkdir(parents=True, exist_ok=True); [shutil.copy2(p, dst / p.name) for p in src.glob('cublas*.dll')]" 2>nul
+    )
+    if exist "%ROOT_DIR%\lib\cublas64_13.dll" set "HAS_CUBLAS=1"
+    if exist "%ROOT_DIR%\lib\cublas64_12.dll" set "HAS_CUBLAS=1"
+    if "%HAS_CUBLAS%"=="1" echo [dreX_Setup] Staged cuBLAS DLLs into "%ROOT_DIR%\lib\".
 )
 
 :after_install
@@ -398,8 +433,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [dreX_Setup] Building drex_probe, drex_cli, and drex_v3_shared...
-cmake --build "%BUILD_DIR%" --config Release --target drex_probe drex_cli drex_v3_shared
+echo [dreX_Setup] Building drex_probe, drex_cli, and drex_lib...
+cmake --build "%BUILD_DIR%" --config Release --target drex_probe drex_cli drex_lib
 if errorlevel 1 (
     echo [dreX_Setup] ERROR: Build failed.
     exit /b 1
@@ -411,9 +446,9 @@ if not exist "%BUILD_DIR%\generated" mkdir "%BUILD_DIR%\generated"
 if errorlevel 1 (
     echo [dreX_Setup] WARNING: Hardware probe returned non-zero; continuing with runtime fallback.
 ) else (
-    echo [dreX_Setup] Re-building drex_cli and lib\drex_v3.dll with Auto-ISA + compiled hardware profile...
+    echo [dreX_Setup] Re-building drex_cli and lib\drex_lib.dll with Auto-ISA + compiled hardware profile...
     cmake -S "%ROOT_DIR%" -B "%BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_TOOLS=ON >nul
-    cmake --build "%BUILD_DIR%" --config Release --target drex_cli drex_v3_shared
+    cmake --build "%BUILD_DIR%" --config Release --target drex_cli drex_lib
     if errorlevel 1 (
         echo [dreX_Setup] ERROR: Auto-ISA rebuild failed.
         exit /b 1

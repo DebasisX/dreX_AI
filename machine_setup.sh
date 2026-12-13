@@ -277,11 +277,11 @@ fi
 
 # Ensure shell launchers are executable
 chmod +x \
+    "$ROOT_DIR/profile.sh" \
+    "$ROOT_DIR/build_lib.sh" \
     "$ROOT_DIR/build.sh" \
-    "$ROOT_DIR/run.sh" \
     "$ROOT_DIR/bench.sh" \
     "$ROOT_DIR/chat_linux.sh" \
-    "$ROOT_DIR/chat_linux.bat" \
     "$ROOT_DIR/build-android.sh" \
     "$ROOT_DIR/machine_setup.sh" 2>/dev/null || true
 
@@ -293,17 +293,20 @@ chmod +x \
             case "$ANS_NV" in [Yy]*) DO_NVRTC=1 ;; *) DO_NVRTC=0 ;; esac
         fi
         if [ "$DO_NVRTC" -eq 1 ]; then
-            echo "[dreX_Setup] Installing nvidia-cuda-nvrtc-cu12 and staging libnvrtc into $ROOT_DIR/lib/..."
-            python3 -m pip install --upgrade --quiet nvidia-cuda-nvrtc-cu12 || true
+            echo "[dreX_Setup] Installing nvidia-cuda-nvrtc-cu12 + nvidia-cublas-cu12 and staging into $ROOT_DIR/lib/..."
+            python3 -m pip install --upgrade --quiet nvidia-cuda-nvrtc-cu12 nvidia-cublas-cu12 || true
             mkdir -p "$ROOT_DIR/lib"
             python3 - <<PY || true
-import pathlib, shutil, nvidia.cuda_nvrtc as m
-base = pathlib.Path(list(m.__path__)[0])
-src = base / "lib"
+import importlib.util, pathlib, shutil
 dst = pathlib.Path(r"$ROOT_DIR/lib")
 dst.mkdir(parents=True, exist_ok=True)
-for p in src.glob("libnvrtc*.so*"):
-    shutil.copy2(p, dst / p.name)
+for mod in ("nvidia.cuda_nvrtc", "nvidia.cublas"):
+    spec = importlib.util.find_spec(mod)
+    if spec and spec.submodule_search_locations:
+        src = pathlib.Path(list(spec.submodule_search_locations)[0]) / "lib"
+        if src.exists():
+            for p in src.glob("lib*.so*"):
+                shutil.copy2(p, dst / p.name)
 PY
         fi
     fi
@@ -329,15 +332,15 @@ rm -f "$BUILD_DIR/generated/drex_compiled_config.hpp" "$BUILD_DIR/generated/drex
 echo "[dreX_Setup] Configuring CMake (Release) in $BUILD_DIR..."
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_TOOLS=ON "${CMAKE_EXTRA[@]}"
 
-echo "[dreX_Setup] Building drex_probe, drex_cli, and drex_v3_shared..."
-cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_probe drex_cli drex_v3_shared
+echo "[dreX_Setup] Building drex_probe, drex_cli, and drex_lib..."
+cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_probe drex_cli drex_lib
 
 echo "[dreX_Setup] Running hardware profiler (drex_probe)..."
 mkdir -p "$BUILD_DIR/generated"
 if "$BUILD_DIR/drex_probe" --output "$PROFILE" --emit-header "$BUILD_DIR/generated/drex_compiled_config.hpp"; then
     echo "[dreX_Setup] Re-building drex_cli and shared library with Auto-ISA + compiled hardware profile..."
     cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_TOOLS=ON "${CMAKE_EXTRA[@]}" >/dev/null
-    cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_cli drex_v3_shared
+    cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_cli drex_lib
 else
     echo "[dreX_Setup] WARNING: Hardware probe returned non-zero; continuing with runtime fallback."
 fi

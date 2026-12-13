@@ -21,8 +21,25 @@
 extern "C" {
 #endif
 
+#define DREX_HW_CPU 1u
+#define DREX_HW_GPU 2u
+#define DREX_HW_NPU 4u
+#define DREX_HW_ALL 7u
+
 typedef struct drex_runtime_handle drex_runtime_t;
 typedef struct drex_image_handle   drex_image_t;
+
+typedef struct drex_sampling_params {
+    float    temperature;
+    uint32_t top_k;
+    float    top_p;
+    float    min_p;
+    float    repeat_penalty;
+    uint32_t repeat_last_n;
+    uint64_t seed;
+} drex_sampling_params_t;
+
+typedef void (*drex_token_callback_t)(uint64_t token_id, void* user_data);
 
 typedef struct drex_stats {
     uint64_t prompt_tokens;
@@ -34,21 +51,51 @@ typedef struct drex_stats {
     uint64_t gpu_ops;
     uint64_t total_ops;
     double   gpu_row_pct;
+    double   itl_p50_ms;
+    double   itl_p95_ms;
+    uint8_t  active_hw_mask;
 } drex_stats_t;
+
+DREX_API drex_sampling_params_t drex_sampling_default(void);
 
 /* Create / Destroy LLM & VLM Runtime */
 DREX_API drex_runtime_t* drex_create(const char* hw_profile_json_path, size_t max_seq_len);
 DREX_API drex_runtime_t* drex_create_ex(const char* hw_profile_json_path, size_t max_seq_len,
                                      size_t max_batch_size, const char* target_dtype, int pack_b);
+DREX_API drex_runtime_t* drex_create_v2(const char* hw_profile_json_path, size_t max_seq_len,
+                                     size_t max_batch_size, const char* target_dtype, int pack_b, uint8_t hw_mask);
 DREX_API void           drex_destroy(drex_runtime_t* rt);
+
+/* Hardware Subset Control (`DREX_HW_CPU`, `DREX_HW_GPU`, `DREX_HW_NPU`, `DREX_HW_ALL`, or bitwise OR) */
+DREX_API int            drex_set_hw_mask(drex_runtime_t* rt, uint8_t hw_mask);
+DREX_API uint8_t        drex_get_hw_mask(drex_runtime_t* rt);
+DREX_API int            drex_get_placement_summary(drex_runtime_t* rt, char* out_buf, size_t buf_size);
+DREX_API size_t         drex_vocab_size(drex_runtime_t* rt);
 
 /* Load HuggingFace dir or standalone GGUF (target & optional speculative draft) */
 DREX_API int            drex_load_model(drex_runtime_t* rt, const char* model_dir);
 DREX_API int            drex_load_draft_model(drex_runtime_t* rt, const char* draft_model_path);
 
-/* Single-sequence Inference */
+/* Single-sequence Inference (legacy temperature-only + extended sampling) */
 DREX_API int64_t        drex_prefill(drex_runtime_t* rt, const uint64_t* tokens, size_t num_tokens, float temperature);
 DREX_API int64_t        drex_decode_next(drex_runtime_t* rt, uint64_t token_id, float temperature);
+DREX_API int64_t        drex_prefill_ex(drex_runtime_t* rt, const uint64_t* tokens, size_t num_tokens,
+                                        const drex_sampling_params_t* sampling);
+DREX_API int64_t        drex_decode_next_ex(drex_runtime_t* rt, uint64_t token_id,
+                                            const drex_sampling_params_t* sampling);
+
+/* Streaming, Speculative Decoding & Raw Logits */
+DREX_API int            drex_generate_stream(drex_runtime_t* rt, const uint64_t* prompt_tokens, size_t prompt_len,
+                                             size_t max_new_tokens, const drex_sampling_params_t* sampling,
+                                             drex_token_callback_t on_token, void* user_data,
+                                             uint64_t* out_tokens, size_t* out_len);
+DREX_API int            drex_generate_speculative(drex_runtime_t* rt, const uint64_t* prompt_tokens, size_t prompt_len,
+                                                  size_t max_new_tokens, size_t draft_k,
+                                                  const drex_sampling_params_t* sampling,
+                                                  drex_token_callback_t on_token, void* user_data,
+                                                  uint64_t* out_tokens, size_t* out_len);
+DREX_API int            drex_forward_logits(drex_runtime_t* rt, const uint64_t* tokens, size_t num_tokens,
+                                            float* out_logits, size_t logits_cap);
 
 /* Multi-sequence Batched Inference (`B >= 1`) */
 DREX_API int            drex_prefill_batch(drex_runtime_t* rt, const uint64_t* flat_tokens, const size_t* seq_lens,
@@ -58,6 +105,15 @@ DREX_API int            drex_decode_batch(drex_runtime_t* rt, const uint64_t* to
 DREX_API int            drex_generate_batch(drex_runtime_t* rt, const uint64_t* flat_prompts, const size_t* prompt_lens,
                                           size_t batch_size, size_t max_new_tokens, float temperature,
                                           uint64_t* out_tokens, size_t* out_lens);
+DREX_API int            drex_prefill_batch_ex(drex_runtime_t* rt, const uint64_t* flat_tokens, const size_t* seq_lens,
+                                            size_t batch_size, const drex_sampling_params_t* sampling,
+                                            int64_t* out_next_tokens);
+DREX_API int            drex_decode_batch_ex(drex_runtime_t* rt, const uint64_t* tokens, size_t batch_size,
+                                           const drex_sampling_params_t* sampling, int64_t* out_next_tokens);
+DREX_API int            drex_generate_batch_ex(drex_runtime_t* rt, const uint64_t* flat_prompts, const size_t* prompt_lens,
+                                             size_t batch_size, size_t max_new_tokens,
+                                             const drex_sampling_params_t* sampling,
+                                             uint64_t* out_tokens, size_t* out_lens);
 
 DREX_API void           drex_reset(drex_runtime_t* rt);
 DREX_API int            drex_is_eos(drex_runtime_t* rt, uint64_t token_id);
@@ -70,6 +126,10 @@ DREX_API drex_image_t*   drex_image_create(const char* hw_profile_json_path,
                                         const char* dit_path, const char* dit_config,
                                         const char* vae_dir, const char* text_encoder_dir,
                                         const char* target_dtype, int pack_b);
+DREX_API drex_image_t*   drex_image_create_ex(const char* hw_profile_json_path,
+                                           const char* dit_path, const char* dit_config,
+                                           const char* vae_dir, const char* text_encoder_dir,
+                                           const char* target_dtype, int pack_b, uint8_t hw_mask);
 DREX_API int            drex_image_t2i_batch(drex_image_t* img, const float* text_embeds_f32,
                                            size_t text_len, size_t text_dim,
                                            size_t width, size_t height, size_t steps,

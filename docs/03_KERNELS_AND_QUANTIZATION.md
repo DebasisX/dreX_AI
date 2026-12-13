@@ -71,13 +71,14 @@ Benefits: one sequential stream per panel, a single wide load feeds a dot-produc
 A tiny descriptor: `{format, ptr, rows, cols, pack_nr, tensor_scale, row_scales}`. Factories: `from_bf16`, `from_safetensors`, `from_gguf`, `from_q8_vnni4`. Helper `is_pure_bf16()` lets code take the fast BF16 path; `row_bytes()` feeds the planner.
 
 ### `WeightFormat` enum
-`BF16, F16, F32, INT8/FP8 (+scales), GGUF_Q8_0, GGUF_Q4_0, GGUF_Q4_K, GGUF_Q5_K, GGUF_Q6_K, BF16_PACKED, F32_PACKED, BF16_VNNI2, Q8_VNNI4, Empty`.
+`BF16, F16, F32, INT8/FP8 (+scales), GGUF_Q8_0, GGUF_Q4_0, GGUF_Q5_0, GGUF_Q4_K, GGUF_Q5_K, GGUF_Q6_K, BF16_PACKED, F32_PACKED, BF16_VNNI2, Q8_VNNI4, Empty`.
 
 ### Block layouts (bytes)
 | Format | Block | Layout |
 |---|---|---|
 | Q8_0 | 32 weights = **34 B** | `fp16 d` + `int8 qs[32]` |
 | Q4_0 | 32 weights = **18 B** | `fp16 d` + `uint8 qs[16]` (low nibble = elems 0–15, high = 16–31, values biased by 8) |
+| Q5_0 | 32 weights = **22 B** | `fp16 d` (2B) + `uint32 qh` (4B, 5th bit) + `uint8 qs[16]` (4-bit nibbles, offset `-16`) |
 | Q4_K | 256 weights = **144 B** | `fp16 d, fp16 dmin, 12B packed 6-bit scales/mins, 128B nibbles` |
 | Q5_K | 256 = **176 B** | adds 32 B of high bits |
 | Q6_K | 256 = **210 B** | 128B low nibbles + 64B high 2-bits + 16 int8 scales + fp16 d |
@@ -96,9 +97,9 @@ The universal load-time converter:
 For int8 dot kernels the activation row is quantized per 32 block: `d = amax/127`, `qs = round(x/d)`, plus `d_sum8 = d*8*Σqs` (Q4_0 zero-point correction) and `d_sum128 = d*128*Σqs` (VNNI +128 offset correction).
 
 ### Dispatch inside the ops
-`ops::detail::compute_quant_rows_bf16` / `compute_quant_m_by_4_f32` / `dot_f32_quant_row` switch on `W.format`. Per-format kernels exist as: AVX-512 (`gemm_q8_0_mr_nr4`, `gemm_q4_0_mr_nr4`, Q4_K block), AVX2 (`dot4_q4_0_act_q8`...), NEON (`dot4_q4_0_act_q8`, `dot4_q8_0_act_q8` using `vdotq`/`vusdotq`), scalar fallbacks. K-quants without a vectorised path fall back to scalar row dot (correct but slower).
+`ops::detail::compute_quant_rows_bf16` / `compute_quant_m_by_4_f32` / `dot_f32_quant_row` switch on `W.format`. Per-format kernels exist as: AVX-512 (`gemm_q8_0_mr_nr4`, `gemm_q4_0_mr_nr4`, Q4_K/Q6_K block), **AVX2 / AVX-VNNI** (`dpbusd256_u8s8` 4-row + 1-row kernels: `dot4_q4_0_act_q8`, `dot4_q8_0_act_q8`, `dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q6_k_act_q8` plus `dot1_*` tails), NEON (`dot4_q4_0_act_q8`, `dot4_q8_0_act_q8` using `vdotq`/`vusdotq`), and scalar fallbacks. On NVIDIA CUDA GPUs (`cuda_backend.cpp`), prefill (`M >= 8`) dispatches Tensor Core `mma.sync.aligned.m16n8k16` kernels (`drex_tc_gemm_{bf16,q8_0,q4_0,q5_0,q4_k,q6_k}`) while decode (`M <= 4`) dispatches `drex_quantize_x_q8_1` + coalesced `dp4a` GEMV kernels (`drex_gemv_{q8_0,q4_0,q5_0,q4_k,q6_k}_dp4a`). K-quants without a vectorized path (e.g., `Q5_K` on CPU) fall back to the scalar/AVX2 reference path.
 
-> **Rule:** *every* format must have a scalar reference path. Fast paths are tested against it (and FP64) in `tests/test_drex_v3.cpp`.
+> **Rule:** *every* format must have a scalar reference path. Fast paths are tested against it (and FP64 / CPU reference) in `tests/test_drex_v3.cpp` and `tests/test_drex_v4_hetero.cpp`.
 
 ## 3.5 Other kernels (`kernels.hpp`)
 

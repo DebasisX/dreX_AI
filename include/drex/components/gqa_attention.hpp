@@ -291,6 +291,8 @@ public:
             w_.wo, nullptr, planner, pool);
     }
 
+    const GqaWeights& weights() const noexcept { return w_; }
+
 private:
     std::size_t num_heads_    = 0;
     std::size_t num_kv_heads_ = 0;

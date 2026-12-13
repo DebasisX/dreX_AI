@@ -156,10 +156,37 @@ struct HardwareProfile {
 
     std::vector<CoreInfo> cores;
 
-    // DREX v4.0 Heterogeneous Accelerators (GPU / NPU) & Concurrent Contention Matrix
-    std::uint32_t profile_schema_version = 4;
+    // Empirical per-dtype & per-HW-subset Roofline records (populated by drex_probe / profile.bat)
+    struct DtypeRooflineEntry {
+        std::string dtype;               // f32, bf16, bf16_vnni2, q8_0, q8_vnni4, q5_0, q4_0, q4_k, q5_k, q6_k
+        double bytes_per_elem      = 2.0;
+        double cpu_prefill_gflops  = 0.0;
+        double cpu_roofline_gflops = 0.0;
+        double cpu_prefill_eff_pct = 0.0;
+        double cpu_decode_gbps     = 0.0;
+        double cpu_decode_eff_pct  = 0.0;
+        double gpu_prefill_gflops  = 0.0;
+        double gpu_roofline_gflops = 0.0;
+        double gpu_prefill_eff_pct = 0.0;
+        double gpu_decode_gbps     = 0.0;
+        double gpu_decode_eff_pct  = 0.0;
+        double npu_prefill_gflops  = 0.0;
+    };
+
+    struct SubsetRooflineEntry {
+        std::uint8_t subset_mask   = 1;   // Bitmask 1..7 (CPU=1, GPU=2, NPU=4)
+        std::string  label;               // "cpu", "gpu", "npu", "cpu+gpu", "all"
+        double       peak_gflops   = 0.0;
+        double       mem_bw_gbps   = 0.0;
+        std::string  recommended_mode;
+    };
+
+    // DREX v4.0+ Heterogeneous Accelerators (GPU / NPU), Concurrent Contention & Per-Dtype Rooflines
+    std::uint32_t profile_schema_version = 5;
     std::vector<hal::AcceleratorProfile> accelerators;
     std::vector<hal::ContentionEntry>    contention_matrix;
+    std::vector<DtypeRooflineEntry>      dtype_rooflines;
+    std::vector<SubsetRooflineEntry>     subset_rooflines;
 
     // Live OS/CPUID probe fallback (if no drex_hw_profile.json is provided)
     static HardwareProfile probe_live();

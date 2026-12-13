@@ -18,10 +18,13 @@
 namespace drex {
 
 struct SamplingParams {
-    float temperature = 0.0f; // 0.0 = greedy argmax (fastest, zero logits write!)
-    std::size_t top_k = 40;
-    float top_p       = 0.9f;
-    std::uint64_t seed = 42;
+    float temperature         = 0.0f; // 0.0 = greedy argmax (fastest, zero logits write when repeat_penalty==1)
+    std::size_t top_k         = 40;
+    float top_p               = 0.9f;
+    float min_p               = 0.0f; // 0.0 = disabled
+    float repeat_penalty      = 1.0f; // 1.0 = disabled
+    std::size_t repeat_last_n = 64;
+    std::uint64_t seed        = 42;
 };
 
 class LmHead {
@@ -116,14 +119,33 @@ public:
 
     std::size_t sample_from_logits(std::span<const float> logits,
                                    const SamplingParams& params,
-                                   std::mt19937_64& rng) const {
+                                   std::mt19937_64& rng,
+                                   std::span<const std::size_t> recent_tokens = {}) const {
         const std::size_t V = logits.size();
+        const bool use_rp = (params.repeat_penalty > 1.0001f && !recent_tokens.empty());
+        const float* active_logits = logits.data();
+        static thread_local std::vector<float> penalized_buf;
+        if (use_rp) {
+            penalized_buf.assign(logits.begin(), logits.end());
+            const std::size_t win = std::min(recent_tokens.size(), params.repeat_last_n > 0 ? params.repeat_last_n : recent_tokens.size());
+            const std::size_t start = recent_tokens.size() - win;
+            const float rp = params.repeat_penalty;
+            for (std::size_t idx = start; idx < recent_tokens.size(); ++idx) {
+                const std::size_t tid = recent_tokens[idx];
+                if (tid < V) {
+                    float& sc = penalized_buf[tid];
+                    sc = (sc > 0.0f) ? (sc / rp) : (sc * rp);
+                }
+            }
+            active_logits = penalized_buf.data();
+        }
+
         if (params.temperature <= 1e-6f) {
-            return static_cast<std::size_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+            return static_cast<std::size_t>(std::max_element(active_logits, active_logits + V) - active_logits);
         }
         const float inv_t = 1.0f / params.temperature;
         std::vector<std::pair<float, std::size_t>> cands(V);
-        for (std::size_t i = 0; i < V; ++i) cands[i] = {logits[i] * inv_t, i};
+        for (std::size_t i = 0; i < V; ++i) cands[i] = {active_logits[i] * inv_t, i};
 
         std::size_t k = std::min(V, params.top_k > 0 ? params.top_k : V);
         std::nth_element(cands.begin(), cands.begin() + k, cands.end(),
@@ -138,15 +160,24 @@ public:
             c.first = std::exp(c.first - max_l);
             sum += c.first;
         }
-        float inv_s = 1.0f / sum;
+        const float inv_s = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
+        for (auto& c : cands) c.first *= inv_s;
+
+        const float min_prob_thresh = (params.min_p > 0.0f && !cands.empty())
+            ? (params.min_p * cands[0].first)
+            : 0.0f;
         float cum = 0.0f;
         std::size_t keep = cands.size();
         for (std::size_t i = 0; i < cands.size(); ++i) {
-            cands[i].first *= inv_s;
+            if (min_prob_thresh > 0.0f && i > 0 && cands[i].first < min_prob_thresh) {
+                keep = i;
+                break;
+            }
             cum += cands[i].first;
             if (cum >= params.top_p) { keep = i + 1; break; }
         }
         cands.resize(keep);
+        if (cum <= 0.0f) return cands[0].second;
 
         std::uniform_real_distribution<float> dist(0.0f, cum);
         float r = dist(rng);
@@ -163,14 +194,16 @@ public:
                        std::mt19937_64& rng,
                        aligned_vector<float>& logits_scratch,
                        const RuntimePlanner& planner,
-                       ThreadPool& pool) const {
-        if (params.temperature <= 1e-6f) {
+                       ThreadPool& pool,
+                       std::span<const std::size_t> recent_tokens = {}) const {
+        const bool use_rp = (params.repeat_penalty > 1.0001f && !recent_tokens.empty());
+        if (params.temperature <= 1e-6f && !use_rp) {
             return forward_argmax(last_hidden, planner, pool);
         }
         const std::size_t V = weight_.rows;
         if (logits_scratch.size() < V) logits_scratch.resize(V);
         forward_logits(last_hidden, std::span<float>(logits_scratch.data(), V), planner, pool);
-        return sample_from_logits(std::span<const float>(logits_scratch.data(), V), params, rng);
+        return sample_from_logits(std::span<const float>(logits_scratch.data(), V), params, rng, recent_tokens);
     }
 
     std::size_t vocab_size() const noexcept { return weight_.rows; }

@@ -129,8 +129,11 @@ public:
     }
 
     virtual void reset() noexcept = 0;
+    virtual void invalidate_placement() noexcept {}
     virtual bool is_eos(std::size_t token_id) const noexcept = 0;
     virtual std::size_t kv_seq_len() const noexcept = 0;
+    virtual std::string placement_summary(const RuntimePlanner* = nullptr) const { return "CPU-Only"; }
+    virtual std::size_t vocab_size() const noexcept { return config().vocab_size; }
 };
 
 using ModelFactoryFn = std::function<Result<std::unique_ptr<IModel>>(
@@ -148,7 +151,8 @@ using GgufModelFactoryFn = std::function<Result<std::unique_ptr<IModel>>(
     std::size_t max_seq_len,
     bool pack_b,
     std::size_t max_batch_size,
-    ThreadPool* quant_pool)>;
+    ThreadPool* quant_pool,
+    WeightFormat runtime_quant)>;
 
 class ModelRegistry {
 public:
@@ -185,14 +189,15 @@ public:
         std::size_t max_seq_len,
         bool pack_b = cfg::kPackB,
         std::size_t max_batch_size = cfg::kDefaultBatchSize,
-        ThreadPool* quant_pool = nullptr) const
+        ThreadPool* quant_pool = nullptr,
+        WeightFormat runtime_quant = WeightFormat::Empty) const
     {
         auto it = gguf_factories_.find(cfg.model_type);
         if (it == gguf_factories_.end()) {
             return fail(ErrorCode::UnsupportedModel,
                         "No GGUF model factory registered for model_type: " + cfg.model_type);
         }
-        return it->second(cfg, std::move(archive), max_seq_len, pack_b, max_batch_size, quant_pool);
+        return it->second(cfg, std::move(archive), max_seq_len, pack_b, max_batch_size, quant_pool, runtime_quant);
     }
 
 private:

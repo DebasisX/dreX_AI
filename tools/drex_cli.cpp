@@ -169,7 +169,14 @@ void print_usage() {
         "  --max-tokens <N>         Max new tokens to generate (default: 64)\n"
         "  --max-seq <N>            KV cache capacity (default: 2048)\n"
         "  --temp <T>               Sampling temperature (0.0 = greedy argmax)\n"
-        "  --no-hetero              Disable GPU/NPU heterogeneous offload (CPU-only)\n";
+        "  --top-k <K>              Top-K sampling cutoff (default: 40)\n"
+        "  --top-p <P>              Top-P nucleus sampling cutoff (default: 0.9)\n"
+        "  --min-p <P>              Min-P probability cutoff (default: 0.0 = off)\n"
+        "  --repeat-penalty <R>     Repetition penalty (default: 1.0 = off)\n"
+        "  --repeat-last-n <N>      Repetition penalty lookback window (default: 64)\n"
+        "  --hw-cpu / --hw-gpu / --hw-npu / --hw-all  Composable hardware mask flags\n"
+        "  --hw <cpu|gpu|npu|cpu+gpu|all>             Explicit hardware combination\n"
+        "  --no-hetero              Alias for --hw-cpu (CPU-only execution)\n";
 }
 
 // ============================================================================
@@ -231,7 +238,8 @@ void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOption
               << " (MRxNR=" << hw.gemm_mr << "x" << hw.gemm_nr << ", GEMV NR=" << hw.gemv_nr << ")\n";
     std::cout << std::left << std::setw(24) << "  Pack-B / VNNI:"      << (opts.pack_b ? "ON" : "Per-Shard")
               << " / " << (hw.pack_vnni ? "ON" : "OFF") << "\n";
-    std::cout << std::left << std::setw(24) << "  Heterogeneous v4:"   << (opts.enable_hetero ? "ENABLED (CPU+GPU+NPU)" : "OFF (CPU-Only)") << "\n";
+    std::cout << std::left << std::setw(24) << "  Active HW Mask:"     << drex::hal::hw_mask_name(opts.hw_mask)
+              << " | " << rt.placement_summary() << "\n";
     std::cout << std::left << std::setw(24) << "  Loaded Model:"       << (model_path.empty() ? "(none)" : fs::path(model_path).filename().string()) << "\n";
 
     if (!hw.accelerators.empty()) {
@@ -263,7 +271,7 @@ void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOption
 }
 
 void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
-                         std::size_t gen_tokens, float temp, std::uint64_t seed) {
+                         std::size_t gen_tokens, const drex::SamplingParams& sp_in) {
     std::vector<std::size_t> prompt;
     if (tok.is_loaded()) {
         std::string p = "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n"
@@ -275,9 +283,7 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
         prompt = parse_tokens_csv("151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,9707,151645,198,151644,77091,198");
     }
 
-    drex::SamplingParams sp;
-    sp.temperature = temp;
-    sp.seed        = seed;
+    drex::SamplingParams sp = sp_in;
 
     // Pre-warm GPU/NPU/CPU weight shards BEFORE timing (benchmark integrity rule!)
     std::cout << "[BENCH] Pre-warming weight shards & GPU/NPU caches (excluded from timing)...\n" << std::flush;
@@ -342,6 +348,10 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
         std::cout << "  GPU Offload    : " << hp->gpu_row_pct() << "% rows ("
                   << hp->gpu_ops() << "/" << hp->total_ops() << " linear ops)\n";
     }
+    if (rt.model()) {
+        std::cout << "  HW Mask        : " << drex::hal::hw_mask_name(rt.hw_mask())
+                  << "   |   Placement: " << rt.placement_summary() << "\n";
+    }
     std::cout << "=======================================================================\n\n";
     rt.reset();
 }
@@ -354,6 +364,7 @@ void print_chat_help() {
         "  /tune            Run drex_probe Auto-Tune and reload Peak Mode profile\n"
         "  /models          List all local GGUF models in this workspace\n"
         "  /load <#|path>   Switch to another model by index (from /models) or path\n"
+        "  /hw <spec>       Select hardware: cpu, gpu, npu, cpu+gpu, all\n"
         "  /hetero on|off   Toggle Heterogeneous CPU+GPU+NPU execution\n"
         "  /spec on|off     Toggle N-gram Speculative Decoding\n"
         "  /temp <val>      Set sampling temperature (0.0 = greedy, 0.7 = creative)\n"
@@ -411,11 +422,13 @@ int main(int argc, char** argv) {
         int bval = std::atoi(eb);
         if (bval > 0) batch_size = static_cast<std::size_t>(bval);
     }
-    int pack_b_cli         = -1; // -1 = inherit from compiled config / env
-    float temperature      = 0.0f;
-    bool speculative       = false;
-    bool enable_hetero_cli = true;
-    std::size_t draft_k    = 4;
+    int pack_b_cli           = -1; // -1 = inherit from compiled config / env
+    drex::SamplingParams sp_cli;
+    sp_cli.seed              = seed;
+    bool speculative         = false;
+    bool hw_flag_seen        = false;
+    std::uint8_t hw_mask_cli = 0;
+    std::size_t draft_k      = 4;
     std::string quant_str;
 
 #if defined(_WIN32)
@@ -486,14 +499,41 @@ int main(int argc, char** argv) {
             strength = std::stof(argv[++i]);
         } else if (std::strcmp(a, "--seed") == 0 && i + 1 < argc) {
             seed = std::stoull(argv[++i]);
+            sp_cli.seed = seed;
         } else if (std::strcmp(a, "--max-tokens") == 0 && i + 1 < argc) {
             max_new = std::stoull(argv[++i]);
         } else if (std::strcmp(a, "--max-seq") == 0 && i + 1 < argc) {
             max_seq = std::stoull(argv[++i]);
         } else if (std::strcmp(a, "--temp") == 0 && i + 1 < argc) {
-            temperature = std::stof(argv[++i]);
+            sp_cli.temperature = std::stof(argv[++i]);
+        } else if (std::strcmp(a, "--top-k") == 0 && i + 1 < argc) {
+            sp_cli.top_k = std::stoull(argv[++i]);
+        } else if (std::strcmp(a, "--top-p") == 0 && i + 1 < argc) {
+            sp_cli.top_p = std::stof(argv[++i]);
+        } else if (std::strcmp(a, "--min-p") == 0 && i + 1 < argc) {
+            sp_cli.min_p = std::stof(argv[++i]);
+        } else if (std::strcmp(a, "--repeat-penalty") == 0 && i + 1 < argc) {
+            sp_cli.repeat_penalty = std::stof(argv[++i]);
+        } else if (std::strcmp(a, "--repeat-last-n") == 0 && i + 1 < argc) {
+            sp_cli.repeat_last_n = std::stoull(argv[++i]);
+        } else if (std::strcmp(a, "--hw-cpu") == 0) {
+            hw_flag_seen = true;
+            hw_mask_cli |= drex::hal::kMaskCPU;
+        } else if (std::strcmp(a, "--hw-gpu") == 0) {
+            hw_flag_seen = true;
+            hw_mask_cli |= drex::hal::kMaskGPU;
+        } else if (std::strcmp(a, "--hw-npu") == 0) {
+            hw_flag_seen = true;
+            hw_mask_cli |= drex::hal::kMaskNPU;
+        } else if (std::strcmp(a, "--hw-all") == 0) {
+            hw_flag_seen = true;
+            hw_mask_cli = drex::hal::kMaskAll;
+        } else if (std::strcmp(a, "--hw") == 0 && i + 1 < argc) {
+            hw_flag_seen = true;
+            hw_mask_cli |= drex::hal::parse_hw_mask(argv[++i]);
         } else if (std::strcmp(a, "--no-hetero") == 0) {
-            enable_hetero_cli = false;
+            hw_flag_seen = true;
+            hw_mask_cli = drex::hal::kMaskCPU;
         }
     }
 
@@ -520,11 +560,13 @@ int main(int argc, char** argv) {
     }
 
     const fs::path helper_script = find_helper_script(argv[0]);
+    const std::uint8_t eff_hw_mask = hw_flag_seen ? (hw_mask_cli ? hw_mask_cli : drex::hal::kMaskCPU) : drex::hal::kMaskAll;
     drex::RuntimeOptions opts;
     opts.hw_profile_path = profile_path;
     opts.max_seq_len     = max_seq;
     opts.max_batch_size  = batch_size;
-    opts.enable_hetero   = enable_hetero_cli;
+    opts.hw_mask         = eff_hw_mask;
+    opts.enable_hetero   = (eff_hw_mask != drex::hal::kMaskCPU);
     if (pack_b_cli >= 0) opts.pack_b = (pack_b_cli != 0);
     if (!quant_str.empty()) {
         std::string ql = quant_str;
@@ -700,7 +742,7 @@ int main(int argc, char** argv) {
         print_peak_telemetry(*rt, opts, model_dir);
 
         if (mode == "bench") {
-            run_benchmark_suite(*rt, tok, max_new, temperature, seed);
+            run_benchmark_suite(*rt, tok, max_new, sp_cli);
             return 0;
         }
 
@@ -748,7 +790,7 @@ int main(int argc, char** argv) {
                 if (line.size() > 7) {
                     try { n_tok = std::max<std::size_t>(8, std::stoull(line.substr(7))); } catch (...) {}
                 }
-                run_benchmark_suite(*rt, tok, n_tok, temperature, seed);
+                run_benchmark_suite(*rt, tok, n_tok, sp_cli);
                 continue;
             }
             if (line == "/tune") {
@@ -760,11 +802,19 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            if (line.rfind("/hw ", 0) == 0) {
+                std::uint8_t m = drex::hal::parse_hw_mask(line.substr(4));
+                opts.hw_mask = m;
+                opts.enable_hetero = (m != drex::hal::kMaskCPU);
+                rt->set_hw_mask(m);
+                print_peak_telemetry(*rt, opts, model_dir);
+                continue;
+            }
             if (line == "/hetero on" || line == "/hetero off") {
-                opts.enable_hetero = (line == "/hetero on");
-                rt = std::make_unique<drex::DrexRuntime>(opts);
-                history.clear();
-                load_active_model(model_dir);
+                std::uint8_t m = (line == "/hetero on") ? drex::hal::kMaskAll : drex::hal::kMaskCPU;
+                opts.hw_mask = m;
+                opts.enable_hetero = (m != drex::hal::kMaskCPU);
+                rt->set_hw_mask(m);
                 print_peak_telemetry(*rt, opts, model_dir);
                 continue;
             }
@@ -774,8 +824,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line.rfind("/temp ", 0) == 0) {
-                try { temperature = std::stof(line.substr(6)); } catch (...) {}
-                std::cout << "[Temperature = " << temperature << "]\n";
+                try { sp_cli.temperature = std::stof(line.substr(6)); } catch (...) {}
+                std::cout << "[Temperature = " << sp_cli.temperature << "]\n";
                 continue;
             }
             if (line.rfind("/max ", 0) == 0) {
@@ -802,9 +852,8 @@ int main(int argc, char** argv) {
                 prompt_ids = std::move(*py_ids);
             }
 
-            drex::SamplingParams sp;
-            sp.temperature = temperature;
-            sp.seed        = seed++;
+            drex::SamplingParams sp = sp_cli;
+            sp.seed = seed++;
 
             std::cout << "\ndreX_AI > " << std::flush;
             drex::BpeTokenizer::StreamDecoder sdec;
@@ -932,9 +981,8 @@ int main(int argc, char** argv) {
         prompt = parse_tokens_csv("151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,9707,151645,198,151644,77091,198");
     }
 
-    drex::SamplingParams sp;
-    sp.temperature = temperature;
-    sp.seed        = seed;
+    drex::SamplingParams sp = sp_cli;
+    sp.seed = seed;
 
     if (!vlm_patches.empty()) {
         auto first = rt.prefill_multimodal(

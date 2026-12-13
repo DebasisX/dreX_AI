@@ -273,7 +273,7 @@ flowchart LR
     B --> C["3. Writes drex_hw_profile.json (best_isa) + drex_compiled_config.hpp"]
     C --> D["4. build.sh / build.bat re-configures CMake"]
     D --> E["5. CMake reads best_isa from JSON -> sets exact -march / /arch flags"]
-    E --> F["6. Full optimized build of libdrex_v3, drex_cli & tests"]
+    E --> F["6. Full optimized build of libdrex_lib, drex_cli & tests"]
 ```
 
 In `CMakeLists.txt`:
@@ -301,9 +301,9 @@ What `best_isa` automatically selects on every machine with **zero manual flags*
 
 ## 3. Generated Compile-Time Artifacts
 
-1. **`drex_hw_profile.json` (v4 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`), and `contention_matrix[]`.
-2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`).
-3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Static heterogeneous `constexpr` constants (`kHasGpuBackend`, `kHasNpuBackend`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).
+1. **`drex_hw_profile.json` (v4 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`, including `supports_tensor_cores` and `supports_graph_exec`), and `contention_matrix[]`.
+2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`) plus fallback heterogeneous defaults exposed via `compiled_config_json()`.
+3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Ranks live GPUs by **tier first (`CUDA > discrete !is_uma > UMA`)** before selecting the primary accelerator, and emits static heterogeneous v4.1 `constexpr` constants (`DREX_COMPILED_ACCEL_V41_PRESENT`, `kHasGpuBackend`, `kHasNpuBackend`, `kIsUmaZeroCopy`, `kPreferredGpuBackendName`, `kGpuVramMb`, `kGpuResidentPreferred`, `kGpuHasTensorCores`, `kGpuHasGraphExec`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).
 
 ---
 
@@ -368,9 +368,12 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 | `BF16` | 1 | 2 | 16.00 | IEEE bfloat16 (`uint16_t` upper 16 bits of `float32`) |
 | `GGUF_Q8_0` | 32 | 34 | 8.50 | `fp16 d` (2B) + `int8 qs[32]` (32B) |
 | `GGUF_Q4_0` | 32 | 18 | 4.50 | `fp16 d` (2B) + `uint8 qs[16]` (32 4-bit nibbles, offset `-8`) |
+| `GGUF_Q5_0` | 32 | 22 | 5.50 | `fp16 d` (2B) + `uint32 qh` (4B, 5th bit) + `uint8 qs[16]` (offset `-16`) |
 | `GGUF_Q4_K` | 256 | 144 | 4.50 | `fp16 d, dmin` (4B) + 6-bit packed `scales[12]` + `uint8 qs[128]` (8 sub-blocks of 32) |
 | `GGUF_Q5_K` | 256 | 176 | 5.50 | `fp16 d, dmin` (4B) + `scales[12]` + `uint8 qh[32]` (5th bit) + `uint8 qs[128]` |
 | `GGUF_Q6_K` | 256 | 210 | 6.56 | `uint8 ql[128]` + `uint8 qh[64]` + `int8 scales[16]` + `fp16 d` (2B at offset 208) |
+
+> **CPU AVX2-VNNI4 Fast Paths (`quant_weights.hpp`):** In addition to `Q4_0`, `Q8_0`, and packed `Q8_VNNI4`, DREX v4.1 includes `dpbusd256_u8s8` 4-row + 1-row kernels (`dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q6_k_act_q8`, plus `dot1_*` tails) so `GGUF_Q5_0`, `GGUF_Q4_K`, and `GGUF_Q6_K` stream directly through AVX-VNNI integer dot units (`max_rel = 0.0067–0.0106`).
 
 ---
 
@@ -414,9 +417,11 @@ Compiled on macOS/iOS with `-framework Metal -framework Foundation`:
 - Compiles MSL kernels (`drex_gemm_bf16`, `drex_gemm_q8_0`, `drex_gemm_q4_0`, `drex_nop`, `drex_bw_stream`) and dispatches asynchronously via `MTLCommandBuffer` (`[cmd commit]` in `launch_linear_async`, `[cmd waitUntilCompleted]` in `wait`).
 
 ### 3.4 NVIDIA CUDA Backend (`src/backends/cuda/cuda_backend.cpp`)
-Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_*.dll` / `libnvrtc.so`):
-- Compiles embedded CUDA C++ kernels to PTX at runtime for the detected SM architecture (`compute_75`..`compute_90`) without requiring CUDA headers at build time.
-- Uses dedicated `CUstream` async execution (`cuMemcpyHtoDAsync`, `cuLaunchKernel`, `cuMemcpyDtoHAsync`, `cuStreamSynchronize`).
+Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_120_0.dll` / `libnvrtc.so`, zero compile-time CUDA SDK headers required):
+- **PTX Compilation (`compute_89` / SM 80+ / Blackwell SM 120):** Embedded CUDA C++ kernels compile at runtime to PTX for all supported compute capabilities, driving a dedicated `CUstream` asynchronously (`cuMemcpyHtoDAsync`, `cuLaunchKernel`, `cuMemcpyDtoHAsync`, `cuStreamSynchronize`).
+- **Tensor Core Prefill GEMMs (`M >= 8`, `__CUDA_ARCH__ >= 800`):** `drex_tc_gemm_bf16`, `drex_tc_gemm_q8_0`, `drex_tc_gemm_q4_0`, `drex_tc_gemm_q5_0`, `drex_tc_gemm_q4_k`, and `drex_tc_gemm_q6_k` execute `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` directly on Ampere/Ada/Blackwell Tensor Cores (`32×36`-padded shared-memory tiles with on-the-fly dequantization in shared memory). Achieves **`2,247.26 GF/s`** live on RTX 5050 Laptop GPU (`2,173.66 tok/s` prefill on `Qwen2.5-0.5B Q4_K_M`).
+- **Coalesced `dp4a` Decode GEMVs (`M <= 4`):** `drex_quantize_x_q8_1` quantizes input activations into `Q8_1` (`40B/32` with precomputed sum compensation), then dispatches warp-cooperative `dp4a.s32.s32` kernels (`drex_gemv_q8_0_dp4a`, `drex_gemv_q4_0_dp4a`, `drex_gemv_q5_0_dp4a`, `drex_gemv_q4_k_dp4a`, `drex_gemv_q6_k_dp4a`) — live verified against CPU reference (`max_rel = 0.00181–0.00699`).
+- **Zero-Host-Sync GPU-Resident Transformer + CUDA Graphs (`CudaResidentTransformer`):** For models fitting in VRAM, all transformer weights and BF16 KV caches stay resident on device and execute end-to-end without returning to host between layers (`drex_rmsnorm_bf16`, `drex_fused_res_rmsnorm_bf16`, `drex_residual_add_bf16`, `drex_rope_kv_scatter_bf16`, `drex_flash_gqa_resident_bf16`, `drex_swiglu_inplace_bf16`, `drex_gather_last_rows_bf16`, `drex_argmax_stage1_bf16`, `drex_argmax_stage2`, `drex_bf16_to_f32`), capturing `M=1` decode via `cuStreamBeginCapture_v2` / `cuGraphInstantiate_v2` / `cuGraphLaunch` (**`3.60 ms` p50 / `3.33 ms` min ITL**).
 
 ---
 
@@ -460,17 +465,22 @@ Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows S
 > - Threading & Affinity: `include/drex/core/parallel.hpp`, `src/parallel.cpp`
 > - Platform Builds: `CMakeLists.txt`, `android/app/src/main/cpp/CMakeLists.txt`, `android/app/build.gradle.kts`, `android/app/src/main/java/com/drex/ai/MainActivity.kt`
 
-This book explains **every execution path** inside DREX v4.0 and how each hardware platform — **Windows Laptops**, **macOS Apple Silicon**, **Android Flagships (Snapdragon 8 Elite)**, **Raspberry Pi 4/5 + Hailo AI HAT+**, and **x86/ARM Servers** — is optimized down to the silicon level.
+This book explains **every execution path** inside DREX v4.1 and how each hardware platform — **Windows Laptops**, **macOS Apple Silicon**, **Android Flagships (Snapdragon 8 Elite)**, **Raspberry Pi 4/5 + Hailo AI HAT+**, and **x86/ARM Servers** — is optimized down to the silicon level.
 
 ---
 
-## 1. End-to-End Linear Execution Path Decision Tree
+## 1. End-to-End Execution & Capacity-Tiered Placement Decision Tree
 
-Every matrix multiply $(M, N, K, \text{fmt})$ follows this exact deterministic decision pipeline:
+Before launching individual ops, **DREX v4.1** solves model-level memory placement (`HeterogeneousPlanner::plan_model_placement()`): if the model + KV cache + workspace fit in GPU VRAM (`kGpuResidentPreferred`), the entire forward pass runs **GPU-resident** with zero per-op host syncs; if larger than VRAM, layers cascade **`GPU -> NPU -> CPU`** (`TieredGpuNpuCpu`), and CPU/multi-device linear ops follow the $O(1)$ roofline dispatch below:
 
 ```mermaid
 flowchart TD
-    Start["linear_quant_bf16_out(Y, X, W, bias, M, N, K, fmt)"] --> CheckHook{"Heterogeneous hook active & GPU or NPU available?"}
+    ModelLoad["Model Load (Qwen2Model)"] --> PlanModel["HeterogeneousPlanner::plan_model_placement()"]
+    PlanModel -->|Fits in VRAM| ResGpu["PlacementMode::GpuResidentFull\nUpload weights + KV cache once;\nCUDA Graph M=1 decode + Tensor Core prefill"]
+    PlanModel -->|Exceeds VRAM| Cascade["PlacementMode::TieredGpuNpuCpu\nFill GPU VRAM -> Overflow NPU -> Remainder CPU"]
+    Cascade --> Start["linear_quant_bf16_out(Y, X, W, bias, M, N, K, fmt)"]
+    PlanModel -->|CPU Only| Start
+    Start --> CheckHook{"Heterogeneous hook active & GPU or NPU available?"}
     CheckHook -- No --> CpuOnly["CPU-Only Fast Path"]
     CheckHook -- Yes --> Roofline["HeterogeneousPlanner::plan_linear(M, N, K, fmt)\n(Evaluates all 7 subsets S in O(1))"]
     Roofline --> SmallGuard{"Tiny op / launch latency c_d > T_CPU\nor thermal headroom critical?"}
@@ -485,7 +495,7 @@ flowchart TD
     Fault -- Yes --> Fallback["CPU computes failed row range seamlessly"] --> Done
 
     CpuOnly --> CheckM{"M == 1 (Decode)?"}
-    CheckM -- Yes --> Gemv["CPU GEMV Path\n(optimal_gemv_threads, gemv_nr row unroll,\ndirect quant or Pack-B/VNNI)"] --> Done
+    CheckM -- Yes --> Gemv["CPU GEMV Path\n(optimal_gemv_threads, gemv_nr row unroll,\ndirect quant / AVX2-VNNI4 / Pack-B)"] --> Done
     CheckM -- No --> Gemm["CPU 3-Level Tiled GEMM\n(MCxKC L2, NCxKC L3, MRxNR regs,\nAMX / VNNI2 / VNNI4 / Pack-B)"] --> Done
 ```
 
@@ -501,9 +511,9 @@ Because $Y_{m, n} = \sum_{k=0}^{K-1} X_{m, k} W_{n, k} + b_n$ is completely inde
 
 ### 2.1 Windows Laptops (Intel Core / Core Ultra, AMD Ryzen AI, NVIDIA/Intel/AMD GPUs)
 - **CPU:** Auto-ISA selects `avx512_vnni` / `avx2_vnni` / `avx2` / `amd` automatically from `drex_hw_profile.json`. Hybrid P-core / E-core thread weighting (`ThreadPool`) gives P-cores proportionally larger chunks (`weight = 2` vs `1`) so E-cores never stall the barrier.
-- **GPU (Fastest Backend Wins):**
-  - **NVIDIA Laptop GPU:** `CudaBackend` (Driver + NVRTC) runs first if present.
-  - **Intel Iris Xe / Arc / AMD Radeon:** `OpenCLBackend` (184.4 GF/s via `image2d_t` L1 texture cache + 64-thread Decode GEMV + `Q4_K`/`Q5_K`/`Q6_K`) competes head-to-head against `VulkanBackend` (132.4 GF/s via 16×16 `shared` tiled SPIR-V + 64-thread GEMV + K-quants) during `drex_probe`, and `BackendRegistry::set_preferred_backend` locks in whichever measures faster!
+- **GPU (Tier-First Selection: Discrete CUDA > Intel/AMD Vulkan/OpenCL):**
+  - **NVIDIA Laptop GPU (`CudaBackend`):** Ranked first in `emit_compiled_accel_header()`. When a model fits in VRAM (e.g., `Qwen2.5-0.5B Q4_K_M` ~392 MB decode weights in RTX 5050's 8,150 MB VRAM), `CudaResidentTransformer` keeps all weights and KV caches resident on device — running `mma.sync` Tensor Cores for prefill (**2,173.66 tok/s**, **20.70 ms TTFT**), `dp4a` GEMV for decode, and **CUDA Graphs** to eliminate per-op host sync bottlenecks (**3.60 ms p50 ITL**, **255.93 tok/s** CLI / **288–323 tok/s** `bench.bat` `B=1` / **686–725 tok/s** `B=4`).
+  - **Intel Iris Xe / Arc / AMD Radeon:** `OpenCLBackend` (`image2d_t` L1 texture cache + 64-thread Decode GEMV + `Q4_K`/`Q5_K`/`Q6_K`) competes head-to-head against `VulkanBackend` (16×16 `shared` tiled SPIR-V + 64-thread GEMV + K-quants) during `drex_probe`, and `BackendRegistry::set_preferred_backend` locks in whichever measures faster!
 - **Windows Copilot+ NPU (`DirectMLBackend`):**
   - Discovers MCDM Compute-Only NPUs (Intel AI Boost, Snapdragon X Elite, AMD XDNA) via `DXGI` / `D3D12` + `DirectML.dll`, packs weights once to `FP16`, and executes `DML_OPERATOR_GEMM` asynchronously on a compute queue.
 
@@ -680,27 +690,31 @@ The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspber
 
 **Windows (`chat_win.bat`):**
 ```powershell
-.\chat_win.bat                           # Interactive Chat + /bench + /peak + /tune + /models
-.\chat_win.bat --bench                   # One-shot pre-warmed TTFT + ITL benchmark
-.\chat_win.bat --tune                    # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild first
-.\chat_win.bat --model path\model.gguf   # Start with a specific GGUF model
+.\profile.bat                              # Run exhaustive per-dtype & HW-subset roofline probe first
+.\build_lib.bat                            # Compile optimized lib\drex_lib.dll & build\drex_cli.exe
+.\chat_win.bat                             # Interactive Chat + /bench + /peak + /tune + /hw + /models
+.\chat_win.bat --bench --hw-gpu            # One-shot pre-warmed TTFT + ITL benchmark on GPU
+.\chat_win.bat --bench --hw-cpu            # CPU-only reference benchmark
+.\chat_win.bat --model path\model.gguf     # Start with a specific GGUF model
 ```
 
-**Linux / Raspberry Pi / macOS (`chat_linux.bat` / `chat_linux.sh`):**
+**Linux / Raspberry Pi / macOS (`chat_linux.sh`):**
 ```bash
-bash chat_linux.bat                      # or: chmod +x chat_linux.sh && ./chat_linux.sh
-bash chat_linux.bat --bench              # One-shot pre-warmed TTFT + ITL benchmark
-bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Auto-ISA rebuild
+./profile.sh                               # Exhaustive per-dtype & HW-subset roofline probe
+./build_lib.sh                             # Compile optimized lib/libdrex_lib.so (.dylib) & build/drex_cli
+./chat_linux.sh                            # Interactive Chat + /bench + /peak + /tune + /hw + /models
+./chat_linux.sh --bench --hw-all         # One-shot pre-warmed TTFT + ITL benchmark
 ```
 
 ### Interactive Slash Commands (Inside `--mode chat`)
 | Command | What It Does |
 |---|---|
 | `/bench [N]` | Pre-warms GPU/NPU/CPU shards *before* timing, then measures `TTFT`, `Prefill tok/s`, `Decode tok/s`, and `ITL avg / p50 / p95 / min / max` |
-| `/peak` | Shows CPU silicon, active ISA, P/E cores, cache tiles, Pack-B/VNNI, and every profiled GPU/NPU accelerator |
+| `/peak` | Shows CPU silicon, active ISA, P/E cores, cache tiles, Pack-B/VNNI, active `--hw-*` mask, and every profiled GPU/NPU accelerator |
 | `/tune` | Runs `drex_probe` live to refresh `drex_hw_profile.json` and reloads Peak Mode |
 | `/models` / `/load <idx\|path>` | Lists all local `.gguf` models and hot-switches without restarting |
-| `/hetero on\|off` | Live toggle between Heterogeneous CPU+GPU+NPU and CPU-only execution |
+| `/hw <spec>` | Live hardware selection (`cpu`, `gpu`, `npu`, `cpu+gpu`, `all`) without restarting |
+| `/hetero on\|off` | Live toggle between Heterogeneous (`all`) and CPU-only execution |
 | `/spec on\|off` | Toggle N-gram Speculative Decoding |
 | `/temp <val>` / `/max <N>` | Adjust sampling temperature and max tokens per reply |
 | `/clear` / `/help` / `/exit` | Clear conversation & KV cache, print help, or exit |
@@ -715,24 +729,24 @@ bash chat_linux.bat --tune               # Re-run drex_probe (CPU+GPU+NPU) & Aut
 .\build.bat
 ```
 
-### 2.2 Manual CMake Build (Visual Studio / MSVC)
+### 2.2 Manual CMake Build (Visual Studio / MSVC / MinGW + Ninja)
 ```powershell
-cmake -S . -B build-v4 -DCMAKE_BUILD_TYPE=Release
-cmake --build build-v4 --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero drex_lib
 ```
-> **Note:** On MSVC, `CMakeLists.txt` places Release `.exe` and `.dll` outputs directly in `build-v4\` (e.g., `build-v4\test_drex_v4_hetero.exe`, `build-v4\drex_v3.dll`).
+> **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_lib.dll` on Windows — alongside staged `nvrtc64_120_0.dll` / `nvrtc-builtins64_129.dll` for NVIDIA CUDA NVRTC — or `lib/libdrex_lib.so` / `lib/libdrex_lib.dylib` on Linux/macOS). Executables (`drex_probe.exe`, `drex_cli.exe`, `test_*.exe`) are placed directly in `build\`.
 
 ### 2.3 Profile, Test & Run
 ```powershell
-# 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA
-.\build-v4\drex_probe.exe --output drex_hw_profile.json --emit-header build-v4\generated\drex_compiled_config.hpp
+# 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA (strictly idle)
+.\build\drex_probe.exe --output drex_hw_profile.json --emit-header build\generated\drex_compiled_config.hpp
 
 # 2. Verify all heterogeneous GPU/NPU + 23 core CPU tests
-.\build-v4\test_drex_v4_hetero.exe
-.\build-v4\test_drex_v3.exe
+ctest --test-dir build --output-on-failure -V
 
-# 3. Run inference on a GGUF model
-.\build-v4\drex_cli.exe --model path\to\model.gguf --profile drex_hw_profile.json --prompt "Explain roofline models."
+# 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
+.\build\drex_cli.exe --mode bench --model path\to\model.gguf --profile drex_hw_profile.json --max-tokens 32
+.\build\drex_cli.exe --model path\to\model.gguf --profile drex_hw_profile.json --prompt "Explain roofline models."
 ```
 - **Windows Copilot+ NPU & iGPU:** `DirectMLBackend` (`d3d12.dll` + `DirectML.dll`), `OpenCLBackend`, and `VulkanBackend` are all discovered dynamically with zero extra install steps!
 
@@ -741,8 +755,8 @@ cmake --build build-v4 --config Release --target drex_probe drex_cli test_drex_v
 ## 3. macOS Apple Silicon (M1 / M2 / M3 / M4)
 
 ```bash
-chmod +x build.sh run.sh bench.sh
-./build.sh
+chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
+./profile.sh && ./build_lib.sh
 ```
 What happens automatically on macOS:
 1. `CMakeLists.txt` detects `APPLE`, compiles `src/backends/metal/metal_backend.mm`, and links `-framework Metal -framework Foundation`.
@@ -763,8 +777,8 @@ What happens automatically on macOS:
 sudo apt update && sudo apt install -y build-essential cmake ninja-build libnuma-dev libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
 
 # Auto-profile + Auto-ISA build:
-chmod +x build.sh run.sh bench.sh
-./build.sh
+chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
+./profile.sh && ./build_lib.sh
 ```
 - **Force a specific ISA (optional override of `DREX_ISA=auto`):**
   ```bash
@@ -873,12 +887,12 @@ adb install -r dreX_AI.apk
 
 ---
 
-# Book 11: DREX v4.0 — Heterogeneous CPU + GPU + NPU Compute Architecture
+# Book 11: DREX v4.1 — Heterogeneous CPU + GPU + NPU Compute Architecture
 
 > **Source Files Covered:**
-> - HAL Core: `include/drex/hal/{device.hpp,buffer.hpp,backend.hpp,hetero_planner.hpp,dispatcher.hpp}`
+> - HAL Core: `include/drex/hal/{device.hpp,buffer.hpp,backend.hpp,resident_engine.hpp,hetero_planner.hpp,dispatcher.hpp}`
 > - Backend Registry: `src/backends/backend_registry.cpp`
-> - Runtime Wiring: `src/runtime.cpp`, `include/drex/runtime/runtime.hpp`, `include/drex/core/planner.hpp`
+> - Runtime Wiring: `src/runtime.cpp`, `include/drex/runtime/runtime.hpp`, `include/drex/core/planner.hpp`, `src/models/qwen2.cpp`
 > - All 7 Accelerator Backends: `src/backends/{opencl,vulkan,cuda,metal,npu}/*`
 > - Verification Suite: `tests/test_drex_v4_hetero.cpp`
 
@@ -922,9 +936,17 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 - **`record_timing(DeviceClass, predicted_us, actual_us)`:** Exponentially smooths per-device correction factors if live workloads experience OS scheduling noise or cache pressure.
 - **`set_thermal_headroom(float headroom)`:** Wired to Android `PowerManager.getThermalHeadroom(10)` (`0.0` = cool → `1.0` = throttling). Smoothly scales down GPU/NPU thermal derate factors before the SoC hits hard frequency throttling.
 
+### 2.5 Capacity-Tiered Placement (`GPU -> NPU -> CPU`) & Zero-Host-Sync GPU-Resident Execution (`IResidentTransformer`)
+Per-op host-synchronized GPU offload copies activations CPU ↔ GPU on every linear op (`169 ops/token` on a 24-layer transformer × ~20–33 µs launch/sync overhead = 3.4–5.6 ms of pure sync overhead). For models smaller than GPU VRAM, DREX v4.1 eliminates per-op host round-trips completely:
+- **`PlacementMode` (`hetero_planner.hpp`):** `CpuOnly`, `GpuResidentFull`, `TieredGpuNpuCpu`, and `PerOpHetero`.
+- **`plan_model_placement(ModelMemoryFootprint, gpu_free_bytes, npu_free_bytes)`:** Packs layers + KV cache + workspace into GPU VRAM first.
+  - When all layers + `lm_head` + KV cache + workspace fit in GPU VRAM, selects **`GpuResidentFull`**.
+  - When a large model (e.g., 14B–32B) exceeds VRAM, fills GPU VRAM to capacity (`gpu_layers`), overflows remaining layers to NPU (`npu_layers` up to NPU memory), and runs the residual tail (`cpu_layers`) on CPU (`TieredGpuNpuCpu`).
+- **`IResidentTransformer` & `CudaResidentTransformer` (`resident_engine.hpp`, `cuda_backend.cpp`):** Keeps all layer weights and BF16 KV caches in GPU VRAM and runs GPU RMSNorm, Fused Residual+RMSNorm, RoPE+KV-scatter, FlashAttention-2, SwiGLU, and Argmax end-to-end on `CUstream` — capturing the entire `M=1` decode forward pass into a **CUDA Graph** (`cuStreamBeginCapture_v2` / `cuGraphInstantiate_v2` / `cuGraphLaunch`) so decode incurs one single graph launch per token instead of ~169 host syncs.
+
 ---
 
-## 3. Supported Accelerator Backends Matrix (v4.0)
+## 3. Supported Accelerator Backends Matrix (v4.1)
 
 | `BackendKind` | Class | Target Hardware | Key Kernels & Formats | Async Mechanism | Status |
 |---|---|---|---|---|---|
@@ -932,7 +954,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 | `Vulkan` | GPU | Android (Adreno/Mali/Xclipse), Raspberry Pi 4/5 (`v3dv`), Windows/Linux | 9 AOT SPIR-V shaders: 16×16 `shared` tiled BF16, 64-thread tree-reduced Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` | `VkQueueSubmit` + `VkFence` | **Live Verified (`max_err=0`)** |
 | `DirectML` | NPU / GPU | Windows Copilot+ NPUs (`DXCore.dll` MCDM: Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` (`BF16`, `F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`) | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`Q4_K/Q5_K/Q6_K` < 1.8% FP16 rel_err)** |
 | `Metal` | GPU | Apple Silicon M1/M2/M3/M4 (UMA Zero-Copy) | MSL `BF16`, `Q8_0`, `Q4_0` on `MTLResourceStorageModeShared` | `MTLCommandBuffer` | **Implemented (macOS)** |
-| `CUDA` | GPU | NVIDIA GeForce / RTX / Hopper / Jetson | Dynamic Driver API + NVRTC PTX `BF16`, `Q8_0`, `Q4_0` | `CUstream` async | **Implemented** |
+| `CUDA` | GPU | NVIDIA GeForce / RTX / Hopper / Jetson | Dynamic Driver API + NVRTC `compute_89` PTX: Tensor Core `mma.sync` prefill (`M >= 8`), `Q8_1` + coalesced `dp4a` GEMV (`M <= 4`) across `BF16`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q6_K`, + `CudaResidentTransformer` | `CUstream` + **CUDA Graph** | **Live Verified (`RTX 5050 sm_120`, `max_rel <= 0.0070`)** |
 | `QnnHtp` | NPU | Qualcomm Snapdragon 8 Elite (Hexagon HTP v79, 8 MB VTCM) & 8 Gen 2/3 | Official `qnn-runtime:2.53.0` bundled in APK + complete `QnnGraph` MatMul under `DREX_HAS_QNN_SDK` | `QnnGraph_execute` + safe fallback | **Bundled + Graph Wired** |
 | `Hailo` | NPU | Raspberry Pi 5 AI HAT+ (Hailo-8L 13T / Hailo-8 26T / Hailo-10H 40T) & PCIe | Native HailoRT `VDevice` + `ConfiguredInferModel::run_async` over `.hef` tiles + zero-SDK sysfs probe | `hailort::AsyncInferJob` | **Implemented + Roofline Verified** |
 
@@ -954,7 +976,14 @@ Verified directly on Windows host (Intel Core + Iris Xe Graphics) and synthetic 
    - **DirectML FP16:** `is_fp16 = true` — `M=16` & `M=1`: `max_err = 0.00195`, `Q4_K`/`Q5_K`/`Q6_K`: `rel_err = 0.0078–0.0176`.
    - **Profile-Guided FlashAttention-2 Dispatch (`src/runtime.cpp`):** Compares profiled `T_gpu_us` (launch + sync + transfer + compute/BW roofline) vs `T_cpu_us`; offloads to GPU **only when `T_gpu_us < 0.90 * T_cpu_us`** (zero magic constants!).
    - **Live `chat_win.bat --bench` (`qwen2.5-0.5b-q4_0.gguf`, zero-Python native BPE):** `0.03 s` load, **`190.30 tok/s`** prefill (`TTFT 236.5 ms`), **`85.25 tok/s`** decode (`ITL avg 11.73 ms`, `p95 12.92 ms`).
-4. **Fault-Tolerance Verification:** Simulated `DeviceLost` on both GPU and NPU transparently recovered on CPU with exact parity (`max_err < 1e-3`).
+4. **Live RTX 5050 Laptop GPU (`sm_120`, 8,150 MB VRAM) + `i7-13700HX` (`avx2_vnni`, 16C 8P/8E) Benchmarks (`Qwen2.5-0.5B-Instruct Q4_K_M`):**
+   - **Hardware Probe (`drex_probe`):** RTX 5050 CUDA `BF16 = 2,247.26 GF/s`, `Q8 = 750.10 GOPS`, `Q4 = 815.09 GOPS`, `BW = 258.83 GB/s`, `launch = 17.50 µs`; CPU `608.84 GF/s` BF16 / `1,780.08 GF/s` VNNI4 / `45.58 GB/s` DDR5; Aggregate `[CPU+GPU]` `2,622.82 GF/s | 241.35 GB/s`.
+   - **Kernel Parity (`test_drex_v4_hetero`):** CPU AVX2-VNNI `Q5_0` (`max_rel = 0.00670`), `Q4_K` (`0.00677`), `Q6_K` (`0.01063`); Live CUDA `M=1 dp4a` & `M=45 mma.sync` across `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K` (`max_rel = 0.00181–0.00699`).
+   - **Native CLI (`drex_cli.exe --mode bench`, 45 prompt → 32 gen tokens):** Placement `GPU-Resident Full (24/24 layers + LM Head, CUDA Graph)`, `100.00%` GPU (`5408/5408` ops), **TTFT `20.70 ms`** (**`2,173.66 tok/s`**, **18.6× faster** than `385.30 ms` before), **Decode `255.93 tok/s`** (**`3.91 ms` avg / `3.60 ms` p50 / `3.33 ms` min ITL**, **5.62× faster** than `45.53 tok/s` before).
+   - **Shared Library (`bench.bat` via `lib\drex_lib.dll`):** `auto B=1`: **`2,002.5 tok/s` prefill / `288.39 tok/s` decode**; `auto B=4`: **`3,249.0 tok/s` prefill / `686.40 tok/s` decode**; `q8_0 B=1`: **`322.83 tok/s`**; `q4_0 B=4`: **`725.16 tok/s`** (all `100.0%` GPU).
+   - **Greedy Parity (`--temp 0`):** GPU-resident (`315.58 tok/s` decode) matches CPU-only `--no-hetero` (`284.79 tok/s` prefill / `58.83 tok/s` decode) bit-for-bit across 10 generated tokens (`9707 0 2585 646 358 7789 498 3351 30 151645`).
+   - **Roofline View:** At `3.10–3.47 ms/tok` (`288–323 tok/s`), decode reaches **~44–49% of the raw `1.48 ms` GPU DRAM streaming floor** (~391.86 MB decode weights at 258.8 GB/s).
+5. **Fault-Tolerance Verification:** Simulated `DeviceLost` on both GPU and NPU transparently recovered on CPU with exact parity (`max_err < 1e-3`).
 
 ---
 

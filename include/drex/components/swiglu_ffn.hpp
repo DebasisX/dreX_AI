@@ -69,6 +69,8 @@ public:
             w_.w_down, nullptr, planner, pool);
     }
 
+    const SwigluWeights& weights() const noexcept { return w_; }
+
 private:
     SwigluWeights w_;
 };

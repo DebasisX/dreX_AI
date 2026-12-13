@@ -14,15 +14,15 @@ CMake notes: C++23 (C++26 with Intel LLVM); options `DREX_BUILD_SHARED`, `DREX_B
 ## 5.2 Scripts
 
 ```powershell
-.\machine_setup.bat             # First-time setup: checks/installs tools, builds CLI+probe, profiles HW
-.\machine_setup.bat --check     # Read-only toolchain & accelerator DLL diagnostic
-.\chat_win.bat                  # One-click interactive chat /bench /peak /tune
-.\build.bat shared | all        # all = probe -> generate header -> build everything
-.\run.bat <alias|path> [cli args]
-.\bench.bat all | <model-alias>
+.\machine_setup.bat             # First-time setup: checks/installs tools + CUDA NVRTC/cuBLAS staging
+.\profile.bat                   # Exhaustive per-dtype roofline vs. achieved % + HW subset guide + header codegen
+.\build_lib.bat                 # Compile optimized lib\drex_lib.dll (.so) & build\drex_cli.exe
+.\bench.bat <model.gguf> --dtype auto,bf16,q8_vnni4 --batch 1,4 --hw-all
+.\chat_win.bat                  # One-click interactive chat /bench /peak /tune /hw
+.\build.bat all                 # Full build including C++ test binaries
 .\build-android.bat all         # needs ANDROID_NDK_HOME (+ optional DREX_ISA, ANDROID_ABI, ANDROID_PLATFORM)
 ```
-On Linux / macOS / Raspberry Pi, run `./machine_setup.sh` (or `./machine_setup.sh --with-hailo` on Raspberry Pi AI HAT+) before `./chat_linux.sh` or `./build.sh`.
+On Linux / macOS / Raspberry Pi, run `./machine_setup.sh` (or `./machine_setup.sh --with-hailo` on Raspberry Pi AI HAT+), then `./profile.sh` → `./build_lib.sh` → `./bench.sh` / `./chat_linux.sh`.
 `build-android.bat` details: ABI `arm64-v8a`, API `android-29`, default ISA `neon_dotprod`, build dir `build-android-<ISA>`, uses Ninja if found else NDK's `make.exe`.
 
 ### Which ISA for a phone?
@@ -51,39 +51,52 @@ On Linux / macOS / Raspberry Pi, run `./machine_setup.sh` (or `./machine_setup.s
 ## 5.4 CLI (`tools/drex_cli.cpp`)
 
 ```
-drex_cli --mode llm --model <dir|file.gguf> --prompt "text" --max-tokens 64 --temp 0.0
-         [--tokenizer <dir>] [--tokens 1,2,3] [--batch N] [--dtype q8_0] [--pack-b]
+drex_cli --mode chat|bench|llm --model <dir|file.gguf> --prompt "text" --max-tokens 64 --temp 0.0
+         [--top-k 40 --top-p 0.9 --min-p 0.0 --repeat-penalty 1.0 --seed 42]
+         [--tokenizer <dir>] [--tokens 1,2,3] [--batch N] [--dtype auto|f32|bf16|bf16_vnni2|q8_0|q8_vnni4|q4_0] [--pack-b]
+         [--hw-cpu | --hw-gpu | --hw-npu | --hw-all | --hw cpu+gpu] [--no-hetero]
          [--speculative] [--draft-model <gguf>] [--draft-k 4] [--max-seq 2048] [--profile drex_hw_profile.json]
-modes: llm | t2i | i2i | edit   (image modes take --dit --vae --text-encoder --width --height --steps --cfg --seed)
+modes: chat | bench | llm | t2i | i2i | edit   (image modes take --dit --vae --text-encoder --width --height --steps --cfg --seed)
 ```
-The CLI tokenizes by calling `scripts/drex_io_helper.py` (HuggingFace tokenizer) — pass `--tokens` to bypass Python. It prints `Prefill: N tok in X ms` and `Decode: N tok in Y ms`.
+For GGUF models, `drex_cli` uses the zero-Python native BPE tokenizer; `--tokens` passes explicit token IDs directly. `--mode bench` pre-warms shards/resident buffers and prints `TTFT`, `Prefill Speed`, `Decode Speed`, `ITL Avg/p50/p95/min/max`, `GPU Offload`, `HW Mask`, and `Placement` (`GPU-Resident Full`, `Tiered`, `CPU-Only`). Composable hardware flags (`--hw-cpu`, `--hw-gpu`, `--hw-npu`, `--hw-all`, `--hw cpu+gpu`) route execution through `HeterogeneousPlanner::set_allowed_mask(...)`, while `--dtype` converts compressed GGUFs cleanly on load when requested.
 
 ## 5.5 Tests
 
 ```powershell
-.\build-intel\test_drex_v3.exe                         # 23 C++ tests
-.\env\Scripts\python.exe -u .\tests\test_python_shared.py   # 10 shared-library tests
+ctest --test-dir build --output-on-failure -V          # Recommended: runs both C++ suites
+.\build\test_drex_v3.exe                               # 23 core CPU/ISA/model tests
+.\build\test_drex_v4_hetero.exe                        # Heterogeneous planner, CPU VNNI K-quant, & live GPU/NPU parity tests
+python .\tests\test_python_shared.py                          # 11 shared-library tests (via lib\drex_lib.dll)
 ```
-What the C++ suite covers: microkernel/GEMV vs FP64; fused SwiGLU; fused residual-norm; flash-GQA vs FP64; P/E scheduler; mmap + prefill/decode KV consistency (`max_diff=0`); MoE; hybrid DeltaNet; VL; GELU; quantized kernels; Q4_0/Q4_K/Q6_K; GGUF E2E; speculative decoding; Pack-B; universal conversion; thread pool; batching bit-exactness; C ABI; VNNI-2/4; NUMA/roofline; ARM ISA parsing.
+What the C++ suites cover:
+- `test_drex_v3` (23 tests): microkernel/GEMV vs FP64; fused SwiGLU; fused residual-norm; flash-GQA vs FP64; P/E scheduler; mmap + prefill/decode KV consistency (`max_diff=0`); MoE; hybrid DeltaNet; VL; GELU; quantized kernels; Q4_0/Q4_K/Q6_K; GGUF E2E; speculative decoding; Pack-B; universal conversion; thread pool; batching bit-exactness; C ABI; VNNI-2/4; NUMA/roofline; ARM ISA parsing.
+- `test_drex_v4_hetero`: multi-device $O(1)$ roofline planner, capacity-tiered `GPU -> NPU -> CPU` placement (`GpuResidentFull` & `TieredGpuNpuCpu`), CPU AVX2-VNNI `Q5_0`/`Q4_K`/`Q6_K` parity (`max_rel <= 0.0106`), live CUDA `M=1 dp4a` & `M=45 tc_mma` parity (`max_rel <= 0.0070`), OpenCL/Vulkan parity & FlashAttention-2, and simulated `DeviceLost` CPU fallback.
 
 Synthetic test models are generated by `scripts/synth_models.py` (deterministic random weights for each architecture), so tests do not need downloads.
 
 ## 5.6 Benchmarks
 
-`scripts/bench_models.py` (via `bench.bat`) drives the shared library and prints prefill tok/s, decode tok/s, wall time per `(model, dtype, B)`. Reference results on an i7-1165G7 (4P, avx512_vnni, 37 GB/s) for real Qwen2.5-0.5B: `q8_vnni4` B=1 prefill 699 tok/s, decode 55 tok/s, B=4 decode 176 tok/s. Interpretation: decode throughput ≈ bandwidth ÷ bytes-per-token.
+`scripts/bench_models.py` (via `bench.bat`) drives the single canonical shared library (`lib/drex_lib.dll` / `lib/libdrex_lib.so`) and prints prefill tok/s, decode tok/s, wall time, and GPU offload per `(model, dtype, B)`.
+- **RTX 5050 + i7-13700HX (`Qwen2.5-0.5B-Instruct Q4_K_M`, v4.1 GPU-Resident + CUDA Graph):**
+  - `drex_cli.exe --mode bench` (`45 -> 32` tok): Placement `GPU-Resident Full (24/24 layers + LM Head, CUDA Graph)`, `100.00%` GPU, **TTFT `20.70 ms`** (**`2,173.66 tok/s`**), **Decode `255.93 tok/s`** (**ITL `3.91 ms` avg, `3.60 ms` p50, `3.33 ms` min**).
+  - `bench.bat` (`lib/drex_lib.dll`): `auto B=1` prefill **2,002.5 tok/s** / decode **288.39 tok/s**, `auto B=4` prefill **3,249.0 tok/s** / decode **686.40 tok/s**, `q8_0 B=1` **322.83 tok/s**, `q4_0 B=4` **725.16 tok/s** (`100.0%` GPU).
+  - CPU-only reference (`--no-hetero`, `i7-13700HX` `avx2_vnni`): prefill **284.79 tok/s**, decode **58.83 tok/s** (exact greedy token parity with GPU-resident).
+- **CPU-only laptop reference (`i7-1165G7`, 4P, `avx512_vnni`, 37 GB/s) for Qwen2.5-0.5B:** `q8_vnni4` `B=1` prefill 699 tok/s, decode 55 tok/s, `B=4` decode 176 tok/s.
 
-Benchmarking rules: warm up once; fix `--temp 0`; use identical prompts; run 3+ times; close other apps; on phones keep the device cool and plugged in/at the same thermal state.
+Benchmarking rules: warm up once; fix `--temp 0`; use identical prompts; run 3+ times; close other apps (and run probes/builds/benchmarks strictly one at a time); on laptops/phones stay plugged in and in a consistent thermal/power state.
 
 ## 5.7 Shared library and Python
 
-`lib/drex_v3.dll` (Windows) / `lib/libdrex_v3.so` (Linux) / `lib/libdrex_v3.dylib` (macOS) is the single canonical shared library output location and exports the C ABI in `runtime/c_api.h` (see doc 02 §2.9). Python wrapper `python/drex_v3.py`:
+`lib/drex_lib.dll` (Windows) / `lib/libdrex_lib.so` (Linux) / `lib/libdrex_lib.dylib` (macOS) is the single canonical shared library output location and exports the C ABI in `runtime/c_api.h` (`drex_create_v2`, `drex_set_hw_mask`, `drex_sampling_default`, `drex_generate_stream`, `drex_generate_speculative`, `drex_forward_logits`, `drex_generate_batch_ex`, `drex_image_create_ex`). Python SDK [`python/drex.py`](../python/drex.py) (with `python/drex_v3.py` compatibility shim):
 
 ```python
-from python.drex_v3 import DrexRuntime, compiled_config
-with DrexRuntime(max_seq_len=512, max_batch_size=4, dtype="q8_0", pack_b=False) as rt:
-    rt.load_model("./Qwen2.5-0.5B-Instruct")
-    out = rt.generate_batch([[1,2,3],[4,5,6,7]], max_new_tokens=32, temperature=0.0)
-    print(out, rt.stats())
+from python.drex import DrexRuntime, SamplingParams, HW_CPU, HW_ALL, compiled_config
+sp = SamplingParams(temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, repeat_penalty=1.1, seed=42)
+with DrexRuntime(max_seq_len=512, max_batch_size=4, dtype="auto", hw_mask=HW_ALL) as rt:
+    rt.load_model("./models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+    out = rt.generate([1, 2, 3], max_new_tokens=32, sampling=sp)
+    batch_out = rt.generate_batch([[1,2,3],[4,5,6,7]], max_new_tokens=32)
+    print(rt.placement_summary(), rt.stats())
 ```
 Ownership rules: caller allocates output buffers; `drex_destroy` frees the runtime; errors via negative return + `drex_last_error`.
 

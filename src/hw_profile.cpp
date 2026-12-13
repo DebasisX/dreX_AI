@@ -768,6 +768,8 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
             if (auto* x = elem.get("supports_int8_dp4a")) ap.caps.supports_int8_dp4a = x->as_bool(false);
             if (auto* x = elem.get("supports_int4"))    ap.caps.supports_int4    = x->as_bool(false);
             if (auto* x = elem.get("supports_image2d")) ap.caps.supports_image2d = x->as_bool(false);
+            if (auto* x = elem.get("supports_tensor_cores")) ap.caps.supports_tensor_cores = x->as_bool(false);
+            if (auto* x = elem.get("supports_graph_exec"))   ap.caps.supports_graph_exec   = x->as_bool(false);
             if (auto* x = elem.get("compute_units"))    ap.caps.compute_units    = static_cast<std::uint32_t>(x->as_size());
             if (auto* x = elem.get("max_clock_mhz"))    ap.caps.max_clock_mhz    = static_cast<std::uint32_t>(x->as_size());
             if (auto* x = elem.get("global_mem_mb"))    ap.caps.global_mem_mb    = x->as_size();
@@ -814,6 +816,42 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
             if (auto* x = elem.get("aggregate_gflops"))  ce.aggregate_gflops  = x->as_double(0.0);
             if (auto* x = elem.get("aggregate_bw_gbps")) ce.aggregate_bw_gbps = x->as_double(0.0);
             p.contention_matrix.push_back(ce);
+        }
+    }
+
+    if (auto* dr_v = root.get("dtype_rooflines"); dr_v && dr_v->is_array()) {
+        p.dtype_rooflines.clear();
+        for (const auto& elem : dr_v->as_array()) {
+            if (!elem.is_object()) continue;
+            DtypeRooflineEntry de;
+            if (auto* x = elem.get("dtype"))               de.dtype               = x->as_string_or("");
+            if (auto* x = elem.get("bytes_per_elem"))      de.bytes_per_elem      = x->as_double(2.0);
+            if (auto* x = elem.get("cpu_prefill_gflops"))  de.cpu_prefill_gflops  = x->as_double(0.0);
+            if (auto* x = elem.get("cpu_roofline_gflops")) de.cpu_roofline_gflops = x->as_double(0.0);
+            if (auto* x = elem.get("cpu_prefill_eff_pct")) de.cpu_prefill_eff_pct = x->as_double(0.0);
+            if (auto* x = elem.get("cpu_decode_gbps"))     de.cpu_decode_gbps     = x->as_double(0.0);
+            if (auto* x = elem.get("cpu_decode_eff_pct"))  de.cpu_decode_eff_pct  = x->as_double(0.0);
+            if (auto* x = elem.get("gpu_prefill_gflops"))  de.gpu_prefill_gflops  = x->as_double(0.0);
+            if (auto* x = elem.get("gpu_roofline_gflops")) de.gpu_roofline_gflops = x->as_double(0.0);
+            if (auto* x = elem.get("gpu_prefill_eff_pct")) de.gpu_prefill_eff_pct = x->as_double(0.0);
+            if (auto* x = elem.get("gpu_decode_gbps"))     de.gpu_decode_gbps     = x->as_double(0.0);
+            if (auto* x = elem.get("gpu_decode_eff_pct"))  de.gpu_decode_eff_pct  = x->as_double(0.0);
+            if (auto* x = elem.get("npu_prefill_gflops"))  de.npu_prefill_gflops  = x->as_double(0.0);
+            if (!de.dtype.empty()) p.dtype_rooflines.push_back(std::move(de));
+        }
+    }
+
+    if (auto* sr_v = root.get("subset_rooflines"); sr_v && sr_v->is_array()) {
+        p.subset_rooflines.clear();
+        for (const auto& elem : sr_v->as_array()) {
+            if (!elem.is_object()) continue;
+            SubsetRooflineEntry se;
+            if (auto* x = elem.get("subset_mask"))      se.subset_mask      = static_cast<std::uint8_t>(x->as_size(1));
+            if (auto* x = elem.get("label"))            se.label            = x->as_string_or("");
+            if (auto* x = elem.get("peak_gflops"))      se.peak_gflops      = x->as_double(0.0);
+            if (auto* x = elem.get("mem_bw_gbps"))      se.mem_bw_gbps      = x->as_double(0.0);
+            if (auto* x = elem.get("recommended_mode")) se.recommended_mode = x->as_string_or("");
+            if (!se.label.empty()) p.subset_rooflines.push_back(std::move(se));
         }
     }
 
@@ -929,6 +967,8 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"supports_int8_dp4a\": " << (a.caps.supports_int8_dp4a ? "true" : "false") << ", "
           << "\"supports_int4\": " << (a.caps.supports_int4 ? "true" : "false") << ", "
           << "\"supports_image2d\": " << (a.caps.supports_image2d ? "true" : "false") << ", "
+          << "\"supports_tensor_cores\": " << (a.caps.supports_tensor_cores ? "true" : "false") << ", "
+          << "\"supports_graph_exec\": " << (a.caps.supports_graph_exec ? "true" : "false") << ", "
           << "\"compute_units\": " << a.caps.compute_units << ", "
           << "\"max_clock_mhz\": " << a.caps.max_clock_mhz << ", "
           << "\"global_mem_mb\": " << a.caps.global_mem_mb << ", "
@@ -973,6 +1013,38 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"aggregate_gflops\": " << ce.aggregate_gflops << ", "
           << "\"aggregate_bw_gbps\": " << ce.aggregate_bw_gbps << "}"
           << (i + 1 < contention_matrix.size() ? "," : "") << "\n";
+    }
+    f << "  ],\n";
+    f << "  \"dtype_rooflines\": [\n";
+    for (std::size_t i = 0; i < dtype_rooflines.size(); ++i) {
+        const auto& de = dtype_rooflines[i];
+        f << "    {"
+          << "\"dtype\": \"" << esc(de.dtype) << "\", "
+          << "\"bytes_per_elem\": " << de.bytes_per_elem << ", "
+          << "\"cpu_prefill_gflops\": " << de.cpu_prefill_gflops << ", "
+          << "\"cpu_roofline_gflops\": " << de.cpu_roofline_gflops << ", "
+          << "\"cpu_prefill_eff_pct\": " << de.cpu_prefill_eff_pct << ", "
+          << "\"cpu_decode_gbps\": " << de.cpu_decode_gbps << ", "
+          << "\"cpu_decode_eff_pct\": " << de.cpu_decode_eff_pct << ", "
+          << "\"gpu_prefill_gflops\": " << de.gpu_prefill_gflops << ", "
+          << "\"gpu_roofline_gflops\": " << de.gpu_roofline_gflops << ", "
+          << "\"gpu_prefill_eff_pct\": " << de.gpu_prefill_eff_pct << ", "
+          << "\"gpu_decode_gbps\": " << de.gpu_decode_gbps << ", "
+          << "\"gpu_decode_eff_pct\": " << de.gpu_decode_eff_pct << ", "
+          << "\"npu_prefill_gflops\": " << de.npu_prefill_gflops << "}"
+          << (i + 1 < dtype_rooflines.size() ? "," : "") << "\n";
+    }
+    f << "  ],\n";
+    f << "  \"subset_rooflines\": [\n";
+    for (std::size_t i = 0; i < subset_rooflines.size(); ++i) {
+        const auto& se = subset_rooflines[i];
+        f << "    {"
+          << "\"subset_mask\": " << static_cast<int>(se.subset_mask) << ", "
+          << "\"label\": \"" << esc(se.label) << "\", "
+          << "\"peak_gflops\": " << se.peak_gflops << ", "
+          << "\"mem_bw_gbps\": " << se.mem_bw_gbps << ", "
+          << "\"recommended_mode\": \"" << esc(se.recommended_mode) << "\"}"
+          << (i + 1 < subset_rooflines.size() ? "," : "") << "\n";
     }
     f << "  ]\n";
     f << "}\n";
@@ -1079,33 +1151,71 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
     if (!f) return fail(ErrorCode::IoError, "Cannot write compiled accel header: " + header_path.string());
 
     bool has_gpu = false, has_npu = false, is_uma = false, use_img = false;
+    bool gpu_tc = false, gpu_graph = false, gpu_res_pref = false;
     std::size_t tm = 32, tn = 64, tk = 32, wgx = 16, wgy = 16, splitk = 4, npu_m = 128, vtcm = 0;
+    std::size_t gpu_vram_mb = 0;
+    const char* pref_gpu_name = "cpu";
     std::uint8_t dec_mask = hal::kMaskCPU;
     std::uint8_t pre_mask = hal::kMaskCPU;
 
+    const hal::AcceleratorProfile* best_gpu = nullptr;
+    int best_gpu_tier = -1;
+    double best_gpu_score = -1.0;
+    const hal::AcceleratorProfile* best_npu = nullptr;
+
     for (const auto& a : accelerators) {
         if (!a.caps.available) continue;
-        if (a.caps.device_class == hal::DeviceClass::GPU && !has_gpu) {
-            has_gpu = true;
-            is_uma  = is_uma || (a.caps.is_uma && a.caps.supports_zero_copy);
-            tm = a.tile_m; tn = a.tile_n; tk = a.tile_k;
-            wgx = a.wg_x; wgy = a.wg_y; splitk = a.gemv_split_k;
-            use_img = a.use_image2d;
-            pre_mask |= hal::kMaskGPU;
-        } else if (a.caps.device_class == hal::DeviceClass::NPU && !has_npu) {
-            has_npu = true;
-            is_uma  = is_uma || (a.caps.is_uma && a.caps.supports_zero_copy);
-            npu_m   = a.npu_chunk_m;
-            vtcm    = a.caps.local_sram_kb;
-            pre_mask |= hal::kMaskNPU;
+        if (a.caps.device_class == hal::DeviceClass::GPU) {
+            int tier = (a.caps.backend == hal::BackendKind::CUDA) ? 2 : (!a.caps.is_uma ? 1 : 0);
+            double score = a.peak_fp16_gflops + a.mem_bw_gbps * 5.0;
+            if (!best_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
+                best_gpu       = &a;
+                best_gpu_tier  = tier;
+                best_gpu_score = score;
+            }
+        } else if (a.caps.device_class == hal::DeviceClass::NPU) {
+            if (!best_npu || a.peak_int8_gops > best_npu->peak_int8_gops) {
+                best_npu = &a;
+            }
         }
     }
 
-    double best_bw = mem_bw_gbps;
-    for (const auto& ce : contention_matrix) {
-        if (ce.aggregate_bw_gbps > best_bw * 1.05) {
-            best_bw  = ce.aggregate_bw_gbps;
-            dec_mask = ce.subset_mask;
+    if (best_gpu) {
+        has_gpu       = true;
+        pref_gpu_name = hal::backend_kind_name(best_gpu->caps.backend);
+        gpu_vram_mb   = best_gpu->caps.global_mem_mb;
+        is_uma        = best_gpu->caps.is_uma && best_gpu->caps.supports_zero_copy;
+        tm = best_gpu->tile_m; tn = best_gpu->tile_n; tk = best_gpu->tile_k;
+        wgx = best_gpu->wg_x; wgy = best_gpu->wg_y; splitk = best_gpu->gemv_split_k;
+        use_img   = best_gpu->use_image2d;
+        gpu_tc    = best_gpu->caps.supports_tensor_cores;
+        gpu_graph = best_gpu->caps.supports_graph_exec;
+        const double best_gpu_peak = std::max({best_gpu->peak_fp16_gflops, best_gpu->peak_bf16_gflops, best_gpu->peak_fp32_gflops});
+        gpu_res_pref = (gpu_vram_mb >= 512) &&
+                       (best_gpu->mem_bw_gbps > mem_bw_gbps * 1.25 || best_gpu_peak > peak_gflops * 1.25);
+        pre_mask |= hal::kMaskGPU;
+    }
+    if (best_npu) {
+        has_npu = true;
+        is_uma  = is_uma || (best_npu->caps.is_uma && best_npu->caps.supports_zero_copy);
+        npu_m   = best_npu->npu_chunk_m;
+        vtcm    = best_npu->caps.local_sram_kb;
+        pre_mask |= hal::kMaskNPU;
+    }
+
+    if (gpu_res_pref && best_gpu && !best_gpu->caps.is_uma) {
+        dec_mask = hal::kMaskGPU;
+        const double best_gpu_peak = std::max({best_gpu->peak_fp16_gflops, best_gpu->peak_bf16_gflops, best_gpu->peak_fp32_gflops});
+        if (best_gpu_peak >= std::max(peak_gflops, vnni_peak_gflops) * 0.85) {
+            pre_mask = static_cast<std::uint8_t>(hal::kMaskGPU | (has_npu ? hal::kMaskNPU : 0));
+        }
+    } else {
+        double best_bw = mem_bw_gbps;
+        for (const auto& ce : contention_matrix) {
+            if (ce.aggregate_bw_gbps > best_bw * 1.05) {
+                best_bw  = ce.aggregate_bw_gbps;
+                dec_mask = ce.subset_mask;
+            }
         }
     }
 
@@ -1114,23 +1224,29 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
     f << "#include <cstddef>\n";
     f << "#include <cstdint>\n\n";
     f << "#ifndef DREX_COMPILED_ACCEL_PRESENT\n";
-    f << "#define DREX_COMPILED_ACCEL_PRESENT 1\n\n";
+    f << "#define DREX_COMPILED_ACCEL_PRESENT 1\n";
+    f << "#define DREX_COMPILED_ACCEL_V41_PRESENT 1\n\n";
     f << "namespace drex::cfg {\n\n";
-    f << "inline constexpr bool         kHasCompiledAccel       = true;\n";
-    f << "inline constexpr bool         kHasGpuBackend          = " << (has_gpu ? "true" : "false") << ";\n";
-    f << "inline constexpr bool         kHasNpuBackend          = " << (has_npu ? "true" : "false") << ";\n";
-    f << "inline constexpr bool         kIsUmaZeroCopy          = " << (is_uma ? "true" : "false") << ";\n";
-    f << "inline constexpr std::size_t  kGpuTileM               = " << tm << ";\n";
-    f << "inline constexpr std::size_t  kGpuTileN               = " << tn << ";\n";
-    f << "inline constexpr std::size_t  kGpuTileK               = " << tk << ";\n";
-    f << "inline constexpr std::size_t  kGpuWgX                 = " << wgx << ";\n";
-    f << "inline constexpr std::size_t  kGpuWgY                 = " << wgy << ";\n";
-    f << "inline constexpr std::size_t  kGpuSplitK              = " << splitk << ";\n";
-    f << "inline constexpr bool         kGpuUseImage2d          = " << (use_img ? "true" : "false") << ";\n";
-    f << "inline constexpr std::size_t  kNpuChunkM              = " << npu_m << ";\n";
-    f << "inline constexpr std::size_t  kNpuVtcmKb              = " << vtcm << ";\n";
-    f << "inline constexpr std::uint8_t kDecodeOptimalMask      = " << static_cast<int>(dec_mask) << ";\n";
-    f << "inline constexpr std::uint8_t kPrefillOptimalMask     = " << static_cast<int>(pre_mask) << ";\n";
+    f << "inline constexpr bool         kHasCompiledAccel        = true;\n";
+    f << "inline constexpr bool         kHasGpuBackend           = " << (has_gpu ? "true" : "false") << ";\n";
+    f << "inline constexpr bool         kHasNpuBackend           = " << (has_npu ? "true" : "false") << ";\n";
+    f << "inline constexpr bool         kIsUmaZeroCopy           = " << (is_uma ? "true" : "false") << ";\n";
+    f << "inline constexpr const char*  kPreferredGpuBackendName = \"" << pref_gpu_name << "\";\n";
+    f << "inline constexpr std::size_t  kGpuVramMb               = " << gpu_vram_mb << ";\n";
+    f << "inline constexpr bool         kGpuResidentPreferred    = " << (gpu_res_pref ? "true" : "false") << ";\n";
+    f << "inline constexpr bool         kGpuHasTensorCores       = " << (gpu_tc ? "true" : "false") << ";\n";
+    f << "inline constexpr bool         kGpuHasGraphExec         = " << (gpu_graph ? "true" : "false") << ";\n";
+    f << "inline constexpr std::size_t  kGpuTileM                = " << tm << ";\n";
+    f << "inline constexpr std::size_t  kGpuTileN                = " << tn << ";\n";
+    f << "inline constexpr std::size_t  kGpuTileK                = " << tk << ";\n";
+    f << "inline constexpr std::size_t  kGpuWgX                  = " << wgx << ";\n";
+    f << "inline constexpr std::size_t  kGpuWgY                  = " << wgy << ";\n";
+    f << "inline constexpr std::size_t  kGpuSplitK               = " << splitk << ";\n";
+    f << "inline constexpr bool         kGpuUseImage2d           = " << (use_img ? "true" : "false") << ";\n";
+    f << "inline constexpr std::size_t  kNpuChunkM               = " << npu_m << ";\n";
+    f << "inline constexpr std::size_t  kNpuVtcmKb               = " << vtcm << ";\n";
+    f << "inline constexpr std::uint8_t kDecodeOptimalMask       = " << static_cast<int>(dec_mask) << ";\n";
+    f << "inline constexpr std::uint8_t kPrefillOptimalMask      = " << static_cast<int>(pre_mask) << ";\n";
     f << "\n} // namespace drex::cfg\n\n";
     f << "#endif // DREX_COMPILED_ACCEL_PRESENT\n";
     return {};
