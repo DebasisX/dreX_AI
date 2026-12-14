@@ -182,7 +182,8 @@ public:
             mdspan2d<bf16>(kv_lat_buf.data(), total_tok, lat_dim),
             x, w_.kv_a_proj_mqa, nullptr, planner, pool);
 
-        const float scale = 1.0f / std::sqrt(static_cast<float>(q_head_dim));
+        // HF DeepSeek: softmax_scale = qk_head_dim^-0.5 * mscale(factor, mscale_all_dim)^2 under YaRN
+        const float scale = softmax_mscale_ / std::sqrt(static_cast<float>(q_head_dim));
         std::size_t offset = 0;
 
         for (std::size_t b = 0; b < B; ++b) {
@@ -281,6 +282,7 @@ public:
     }
 
     const MlaWeights& weights() const noexcept { return w_; }
+    void set_softmax_mscale(float m) noexcept { softmax_mscale_ = (m > 0.0f) ? m : 1.0f; }
 
 private:
     std::size_t num_heads_    = 0;
@@ -289,6 +291,7 @@ private:
     std::size_t nope_dim_     = 0;
     std::size_t rope_dim_     = 0;
     std::size_t v_dim_        = 0;
+    float       softmax_mscale_ = 1.0f;
     MlaWeights  w_;
 };
 

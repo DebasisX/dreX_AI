@@ -577,22 +577,28 @@ inline QuantLinearWeight convert_and_pack_weight(
                         for (int j = 0; j < 32; ++j) fblk[j] = read_elem_f32(r, k0 + j);
                     }
                     float amax = 0.0f;
-                    for (int j = 0; j < 32; ++j) amax = std::max(amax, std::abs(fblk[j]));
+                    float smax = 0.0f; // signed value with the largest magnitude
+                    for (int j = 0; j < 32; ++j) {
+                        if (std::abs(fblk[j]) > amax) { amax = std::abs(fblk[j]); smax = fblk[j]; }
+                    }
                     if (is_q4) {
-                        std::uint16_t dh = f32_to_fp16(amax / 7.5f);
-                        float d = fp16_to_f32(dh);
-                        float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+                        // llama.cpp quantize_row_q4_0_ref: d = max / -8 maps the extreme value exactly onto code 0
+                        // and uses the full asymmetric [-8, 7] range (~40% lower error than a symmetric amax/7.5).
+                        const float d_f = smax / -8.0f;
+                        const float inv_d = d_f != 0.0f ? (1.0f / d_f) : 0.0f;
+                        std::uint16_t dh = f32_to_fp16(d_f);
                         std::uint8_t* bp = dr + b * 18;
                         std::memcpy(bp, &dh, 2);
                         for (int j = 0; j < 16; ++j) {
-                            int q0 = std::clamp(static_cast<int>(std::round(fblk[j] * inv_d)) + 8, 0, 15);
-                            int q1 = std::clamp(static_cast<int>(std::round(fblk[j + 16] * inv_d)) + 8, 0, 15);
-                            bp[2 + j] = static_cast<std::uint8_t>(q0 | (q1 << 4));
+                            int q0 = std::min(15, static_cast<int>(static_cast<std::int8_t>(fblk[j] * inv_d + 8.5f)));
+                            int q1 = std::min(15, static_cast<int>(static_cast<std::int8_t>(fblk[j + 16] * inv_d + 8.5f)));
+                            bp[2 + j] = static_cast<std::uint8_t>(std::max(0, q0) | (std::max(0, q1) << 4));
                         }
                     } else {
-                        std::uint16_t dh = f32_to_fp16(amax / 127.0f);
-                        float d = fp16_to_f32(dh);
-                        float inv_d = d > 0.0f ? (1.0f / d) : 0.0f;
+                        // llama.cpp quantize_row_q8_0_ref: id = 1 / (amax / 127) from the unrounded scale
+                        const float d_f = amax / 127.0f;
+                        std::uint16_t dh = f32_to_fp16(d_f);
+                        float inv_d = d_f > 0.0f ? (1.0f / d_f) : 0.0f;
                         std::uint8_t* bp = dr + b * 34;
                         std::memcpy(bp, &dh, 2);
                         std::int8_t* qs = reinterpret_cast<std::int8_t*>(bp + 2);
@@ -3989,6 +3995,38 @@ inline void linear_quant_f32_out(
         return;
     }
 
+#if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
+    // Same integer act-Q8 kernels as linear_quant_bf16_out / linear_argmax_quant: logits used for sampling,
+    // forward_logits and batched greedy decode must equal the ones the B=1 greedy path ranks.
+    if (detail::format_needs_act_q8(W.format, K) && detail::is_act_q8_unpacked_fmt(W.format, K)) {
+        const std::size_t nbk = K / 32;
+        auto& qbuf = vnni::tls_act_q8_scratch(M * nbk);
+        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * nbk, K);
+        const vnni::ActBlockQ8* a_q8 = qbuf.data();
+        const std::size_t stride = W.row_bytes();
+        auto run_q8 = [&](std::size_t n0, std::size_t n1, std::size_t) {
+            alignas(16) float tmp4[4];
+            std::size_t n = n0;
+            for (; n + 4 <= n1; n += 4) {
+                const float* b4 = bias ? (bias + n) : nullptr;
+                for (std::size_t m = 0; m < M; ++m) {
+                    detail::eval_dot4_act_q8(W.format, a_q8 + m * nbk, nbk, W.ptr + n * stride, stride, b4, tmp4);
+                    std::memcpy(c_base + m * N + n, tmp4, 4 * sizeof(float));
+                }
+            }
+            for (; n < n1; ++n) {
+                const float bn = bias ? bias[n] : 0.0f;
+                for (std::size_t m = 0; m < M; ++m) {
+                    c_base[m * N + n] = detail::eval_dot1_act_q8(W.format, a_q8 + m * nbk, nbk, W.ptr + n * stride) + bn;
+                }
+            }
+        };
+        if (M == 1) pool.parallel_for_static(N, 4, plan.num_threads, run_q8);
+        else        pool.parallel_for(N, plan.min_grain, plan.num_threads, run_q8);
+        return;
+    }
+#endif
+
     auto run_slice = [&](std::size_t n0, std::size_t n1, std::size_t) {
         auto& c_m4 = detail::tls_c_scratch(M * 4);
         std::size_t n = n0;
@@ -4311,7 +4349,8 @@ inline void linear_batch_argmax_quant(
     const float* a_ptr = a_wide.data();
     const bf16* a_bf16 = hidden_rows.data_handle();
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    if ((W_vocab.format == WeightFormat::Q8_VNNI4 || W_vocab.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) {
+    if (((W_vocab.format == WeightFormat::Q8_VNNI4 || W_vocab.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) ||
+        detail::format_needs_act_q8(W_vocab.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
         for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
         a_q8 = qbuf.data();
@@ -4365,6 +4404,30 @@ inline void linear_batch_argmax_quant(
                 return;
             }
 
+#if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
+            if (a_q8 != nullptr && detail::is_act_q8_unpacked_fmt(W_vocab.format, K)) {
+                // identical kernels to linear_argmax_quant (B=1) so greedy decode is batch-size independent
+                const std::size_t nbk = K / 32;
+                const std::size_t stride = W_vocab.row_bytes();
+                alignas(16) float tmp4[4];
+                std::size_t n = n0;
+                for (; n + 4 <= n1; n += 4) {
+                    for (std::size_t m = 0; m < M; ++m) {
+                        detail::eval_dot4_act_q8(W_vocab.format, a_q8 + m * nbk, nbk, W_vocab.ptr + n * stride, stride, nullptr, tmp4);
+                        for (std::size_t j = 0; j < 4; ++j) {
+                            if (tmp4[j] > bval[m]) { bval[m] = tmp4[j]; bidx[m] = n + j; }
+                        }
+                    }
+                }
+                for (; n < n1; ++n) {
+                    for (std::size_t m = 0; m < M; ++m) {
+                        const float v = detail::eval_dot1_act_q8(W_vocab.format, a_q8 + m * nbk, nbk, W_vocab.ptr + n * stride);
+                        if (v > bval[m]) { bval[m] = v; bidx[m] = n; }
+                    }
+                }
+                return;
+            }
+#endif
             auto& c_m4 = detail::tls_c_scratch(M * 4);
             std::size_t n = n0;
             for (; n + 4 <= n1; n += 4) {

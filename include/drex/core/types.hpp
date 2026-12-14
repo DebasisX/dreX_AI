@@ -118,6 +118,10 @@ public:
     using element_type = T;
     constexpr mdspan1d() noexcept = default;
     constexpr mdspan1d(T* p, std::size_t d0) noexcept : ptr_(p), d0_(d0) {}
+    // Implicit mutable -> const view conversion (mirrors std::mdspan semantics).
+    template <typename U>
+        requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
+    constexpr mdspan1d(const mdspan1d<U>& o) noexcept : mdspan1d(o.data_handle(), o.extent(0)) {}
     constexpr T* data_handle() const noexcept { return ptr_; }
     constexpr std::size_t extent(std::size_t r) const noexcept { return r == 0 ? d0_ : 0; }
     constexpr std::size_t size() const noexcept { return d0_; }
@@ -134,6 +138,10 @@ public:
     using element_type = T;
     constexpr mdspan2d() noexcept = default;
     constexpr mdspan2d(T* p, std::size_t r, std::size_t c) noexcept : ptr_(p), d0_(r), d1_(c) {}
+    // Implicit mutable -> const view conversion (mirrors std::mdspan semantics).
+    template <typename U>
+        requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
+    constexpr mdspan2d(const mdspan2d<U>& o) noexcept : mdspan2d(o.data_handle(), o.extent(0), o.extent(1)) {}
     constexpr T* data_handle() const noexcept { return ptr_; }
     constexpr std::size_t extent(std::size_t r) const noexcept { return r == 0 ? d0_ : d1_; }
     constexpr std::size_t size() const noexcept { return d0_ * d1_; }
@@ -152,6 +160,9 @@ public:
     constexpr mdspan3d() noexcept = default;
     constexpr mdspan3d(T* p, std::size_t d0, std::size_t d1, std::size_t d2) noexcept
         : ptr_(p), d0_(d0), d1_(d1), d2_(d2) {}
+    template <typename U>
+        requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
+    constexpr mdspan3d(const mdspan3d<U>& o) noexcept : mdspan3d(o.data_handle(), o.extent(0), o.extent(1), o.extent(2)) {}
     constexpr T* data_handle() const noexcept { return ptr_; }
     constexpr std::size_t extent(std::size_t r) const noexcept {
         return r == 0 ? d0_ : (r == 1 ? d1_ : d2_);
@@ -172,6 +183,9 @@ public:
     constexpr mdspan4d() noexcept = default;
     constexpr mdspan4d(T* p, std::size_t d0, std::size_t d1, std::size_t d2, std::size_t d3) noexcept
         : ptr_(p), d0_(d0), d1_(d1), d2_(d2), d3_(d3) {}
+    template <typename U>
+        requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
+    constexpr mdspan4d(const mdspan4d<U>& o) noexcept : mdspan4d(o.data_handle(), o.extent(0), o.extent(1), o.extent(2), o.extent(3)) {}
     constexpr T* data_handle() const noexcept { return ptr_; }
     constexpr std::size_t extent(std::size_t r) const noexcept {
         return r == 0 ? d0_ : (r == 1 ? d1_ : (r == 2 ? d2_ : d3_));

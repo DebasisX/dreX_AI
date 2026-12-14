@@ -801,15 +801,19 @@ int main() {
             aligned_vector<float> C_q8(M * N);
             ops::linear_quant_f32_out(mdspan2d<float>(C_q8.data(), M, N),
                                       mdspan2d<const bf16>(A.data(), M, K), *qw_q8, nullptr, planner, pool);
-            double err_q8 = 0.0;
+            double err_q8 = 0.0, max_ref = 0.0;
             for (std::size_t m = 0; m < M; ++m) {
                 for (std::size_t n = 0; n < N; ++n) {
                     double ref = 0.0;
                     for (std::size_t k = 0; k < K; ++k) ref += A[m * K + k].to_float() * static_cast<double>(w_i8[n * K + k]);
                     err_q8 = std::max(err_q8, std::abs(ref - C_q8[m * N + n]));
+                    max_ref = std::max(max_ref, std::abs(ref));
                 }
             }
-            CHECK(err_q8 < 1e-4, "GGUF Q8_0 linear error: " + std::to_string(err_q8));
+            // linear_quant_f32_out uses the same integer act-Q8 kernels as linear_quant_bf16_out and the greedy LM
+            // head (llama.cpp semantics), so activations are rounded to 8 bits per 32-block: relative tolerance.
+            CHECK(err_q8 < 1e-2 * std::max(1.0, max_ref), "GGUF Q8_0 linear error: " + std::to_string(err_q8) +
+                                                              " (max |ref| " + std::to_string(max_ref) + ")");
         }
         std::filesystem::remove(tmp_gguf);
         std::cout << "[PASS] 11. Zero-copy Quantized Kernels (INT8 Scaled & GGUF Q8_0 mmap)\n";
@@ -1006,7 +1010,7 @@ int main() {
         aligned_vector<float> C_q4(M * N);
         ops::linear_quant_f32_out(mdspan2d<float>(C_q4.data(), M, N),
                                   mdspan2d<const bf16>(A.data(), M, K), qw_q4, nullptr, planner, pool);
-        double err_q4 = 0.0;
+        double err_q4 = 0.0, err_q4_ref = 0.0;
         for (std::size_t m = 0; m < M; ++m) {
             for (std::size_t n = 0; n < N; ++n) {
                 double ref = 0.0;
@@ -1020,9 +1024,12 @@ int main() {
                     }
                 }
                 err_q4 = std::max(err_q4, std::abs(ref - C_q4[m * N + n]));
+                err_q4_ref = std::max(err_q4_ref, std::abs(ref));
             }
         }
-        CHECK(err_q4 < 1e-4, "Q4_0 vectorized linear error: " + std::to_string(err_q4));
+        // act-Q8 formats: linear_quant_f32_out rounds activations to 8 bits per 32-block (same kernels as the
+        // hidden-layer and greedy LM-head paths, llama.cpp semantics) -> relative tolerance against FP64.
+        CHECK(err_q4 < 1e-2 * std::max(1.0, err_q4_ref), "Q4_0 vectorized linear error: " + std::to_string(err_q4));
 
         // 13b) Q4_K (144B / 256 elems) vs exact FP64 scalar reference
         std::vector<std::uint8_t> q4k_buf(N * 144, 0);
@@ -1039,7 +1046,7 @@ int main() {
         aligned_vector<float> C_q4k(M * N);
         ops::linear_quant_f32_out(mdspan2d<float>(C_q4k.data(), M, N),
                                   mdspan2d<const bf16>(A.data(), M, K), qw_q4k, nullptr, planner, pool);
-        double err_q4k = 0.0;
+        double err_q4k = 0.0, err_q4k_ref = 0.0;
         for (std::size_t n = 0; n < N; ++n) {
             const std::uint8_t* bp = q4k_buf.data() + n * 144;
             const std::uint8_t* sc = bp + 4;
@@ -1061,9 +1068,12 @@ int main() {
                 double ref = 0.0;
                 for (std::size_t k = 0; k < K; ++k) ref += A[m * K + k].to_float() * w_exact[k];
                 err_q4k = std::max(err_q4k, std::abs(ref - C_q4k[m * N + n]));
+                err_q4k_ref = std::max(err_q4k_ref, std::abs(ref));
             }
         }
-        CHECK(err_q4k < 1e-3, "Q4_K vectorized linear error: " + std::to_string(err_q4k));
+        // act-Q8 formats: linear_quant_f32_out rounds activations to 8 bits per 32-block (same kernels as the
+        // hidden-layer and greedy LM-head paths, llama.cpp semantics) -> relative tolerance against FP64.
+        CHECK(err_q4k < 1e-2 * std::max(1.0, err_q4k_ref), "Q4_K vectorized linear error: " + std::to_string(err_q4k));
 
         // 13c) Q6_K (210B / 256 elems) vs exact FP64 scalar reference
         std::vector<std::uint8_t> q6k_buf(N * 210, 0);
@@ -1078,7 +1088,7 @@ int main() {
         aligned_vector<float> C_q6k(M * N);
         ops::linear_quant_f32_out(mdspan2d<float>(C_q6k.data(), M, N),
                                   mdspan2d<const bf16>(A.data(), M, K), qw_q6k, nullptr, planner, pool);
-        double err_q6k = 0.0;
+        double err_q6k = 0.0, err_q6k_ref = 0.0;
         for (std::size_t n = 0; n < N; ++n) {
             const std::uint8_t* bp = q6k_buf.data() + n * 210;
             const std::uint8_t* ql = bp;
@@ -1102,9 +1112,12 @@ int main() {
                 double ref = 0.0;
                 for (std::size_t k = 0; k < K; ++k) ref += A[m * K + k].to_float() * w_exact[k];
                 err_q6k = std::max(err_q6k, std::abs(ref - C_q6k[m * N + n]));
+                err_q6k_ref = std::max(err_q6k_ref, std::abs(ref));
             }
         }
-        CHECK(err_q6k < 1e-3, "Q6_K vectorized linear error: " + std::to_string(err_q6k));
+        // act-Q8 formats: linear_quant_f32_out rounds activations to 8 bits per 32-block (same kernels as the
+        // hidden-layer and greedy LM-head paths, llama.cpp semantics) -> relative tolerance against FP64.
+        CHECK(err_q6k < 1e-2 * std::max(1.0, err_q6k_ref), "Q6_K vectorized linear error: " + std::to_string(err_q6k));
 
         // 13d) Batch Argmax consistency vs C_q4
         std::vector<std::size_t> batch_ids(M);
