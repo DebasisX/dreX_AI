@@ -485,6 +485,8 @@ __kernel void drex_flash_gqa_bf16(
     uint seq_q, uint past_len, uint max_seq,
     uint num_heads, uint num_kv_heads, uint head_dim, float scale)
 {
+    __local float smem[64];
+    __local float tile_scores[32];
     uint wi  = get_group_id(0);
     uint lid = get_local_id(0);
     if (wi >= num_heads * seq_q) return;
@@ -505,15 +507,12 @@ __kernel void drex_flash_gqa_bf16(
         acc_reg[r] = 0.0f;
     }
 
-    __local float smem[64];
-    __local float tile_scores[32];
-    __local float tile_meta[4]; // [0]=m_max, [1]=l_sum, [2]=rescale
 
-    if (lid == 0u) {
-        tile_meta[0] = -3.402823466e+38f;
-        tile_meta[1] = 0.0f;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    // Online softmax state lives in every lane's registers (all lanes derive identical m/l from the shared tile
+    // scores). No single-lane state region: PoCL 5 mis-executes `if (lid == 0)` blocks between barriers inside
+    // this loop, and it saves two barriers per tile on real GPUs.
+    float m_run = -3.402823466e+38f;
+    float l_run = 0.0f;
 
     for (uint t0 = 0u; t0 < kv_len; t0 += 32u) {
         uint tile_len = min(32u, kv_len - t0);
@@ -533,36 +532,20 @@ __kernel void drex_flash_gqa_bf16(
                 if (lid < s) smem[lid] += smem[lid + s];
                 barrier(CLK_LOCAL_MEM_FENCE);
             }
-            if (lid == 0u) {
-                tile_scores[j] = smem[0] * scale;
-            }
+            tile_scores[j] = smem[0] * scale;  // every lane stores the same value
             barrier(CLK_LOCAL_MEM_FENCE);
         }
 
-        if (lid == 0u) {
-            float m_tile = -3.402823466e+38f;
-            for (uint j = 0u; j < tile_len; ++j) m_tile = fmax(m_tile, tile_scores[j]);
-            float m_old = tile_meta[0];
-            float l_old = tile_meta[1];
-            float m_new = fmax(m_old, m_tile);
-            float rescale = (l_old > 0.0f) ? exp(m_old - m_new) : 0.0f;
-            float l_new = l_old * rescale;
-            for (uint j = 0u; j < tile_len; ++j) {
-                float p = exp(tile_scores[j] - m_new);
-                tile_scores[j] = p;
-                l_new += p;
-            }
-            tile_meta[0] = m_new;
-            tile_meta[1] = l_new;
-            tile_meta[2] = rescale;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-
-        float rescale = tile_meta[2];
+        float m_tile = -3.402823466e+38f;
+        for (uint j = 0u; j < tile_len; ++j) m_tile = fmax(m_tile, tile_scores[j]);
+        const float m_new = fmax(m_run, m_tile);
+        const float rescale = (l_run > 0.0f) ? exp(m_run - m_new) : 0.0f;
+        l_run *= rescale;
         for (uint r = 0u; r < 4u; ++r) acc_reg[r] *= rescale;
 
         for (uint j = 0u; j < tile_len; ++j) {
-            float prob = tile_scores[j];
+            const float prob = exp(tile_scores[j] - m_new);
+            l_run += prob;
             ulong v_row = kv_off + (ulong)(t0 + j) * (ulong)head_dim;
             for (uint r = 0u; r < 4u; ++r) {
                 uint d = lid + r * 64u;
@@ -571,10 +554,11 @@ __kernel void drex_flash_gqa_bf16(
                 }
             }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
+        m_run = m_new;
+        barrier(CLK_LOCAL_MEM_FENCE);  // tile_scores / smem are rewritten by the next tile
     }
 
-    float inv_l = (tile_meta[1] > 0.0f) ? (1.0f / tile_meta[1]) : 0.0f;
+    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
     for (uint r = 0u; r < 4u; ++r) {
         uint d = lid + r * 64u;
         if (d < head_dim) {
@@ -944,9 +928,9 @@ __kernel void drex_flash_gqa_resident_bf16(
     }
     __local float smem[64];
     __local float tile_scores[32];
-    __local float tile_meta[4];
-    if (lid == 0u) { tile_meta[0] = -3.402823466e+38f; tile_meta[1] = 0.0f; }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    // Online softmax state is kept per lane (identical in every lane): see drex_flash_gqa_bf16 for why there is
+    // no single-lane `if (lid == 0)` state block between the barriers of this loop.
+    float m_run = -3.402823466e+38f, l_run = 0.0f;
 
     for (uint t0 = 0u; t0 < kv_len; t0 += 32u) {
         uint tile_len = min(32u, kv_len - t0);
@@ -960,33 +944,28 @@ __kernel void drex_flash_gqa_resident_bf16(
             smem[lid] = psum;
             barrier(CLK_LOCAL_MEM_FENCE);
             for (uint s = 32u; s > 0u; s >>= 1u) { if (lid < s) smem[lid] += smem[lid + s]; barrier(CLK_LOCAL_MEM_FENCE); }
-            if (lid == 0u) tile_scores[j] = smem[0] * scale;
+            tile_scores[j] = smem[0] * scale;
             barrier(CLK_LOCAL_MEM_FENCE);
         }
-        if (lid == 0u) {
-            float m_tile = -3.402823466e+38f;
-            for (uint j = 0u; j < tile_len; ++j) m_tile = fmax(m_tile, tile_scores[j]);
-            float m_old = tile_meta[0], l_old = tile_meta[1];
-            float m_new = fmax(m_old, m_tile);
-            float rescale = (l_old > 0.0f) ? exp(m_old - m_new) : 0.0f;
-            float l_new = l_old * rescale;
-            for (uint j = 0u; j < tile_len; ++j) { float p = exp(tile_scores[j] - m_new); tile_scores[j] = p; l_new += p; }
-            tile_meta[0] = m_new; tile_meta[1] = l_new; tile_meta[2] = rescale;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float rescale = tile_meta[2];
+        float m_tile = -3.402823466e+38f;
+        for (uint j = 0u; j < tile_len; ++j) m_tile = fmax(m_tile, tile_scores[j]);
+        const float m_new = fmax(m_run, m_tile);
+        const float rescale = (l_run > 0.0f) ? exp(m_run - m_new) : 0.0f;
+        l_run *= rescale;
         for (uint r = 0u; r < 4u; ++r) acc_reg[r] *= rescale;
         for (uint j = 0u; j < tile_len; ++j) {
-            float prob = tile_scores[j];
+            const float prob = exp(tile_scores[j] - m_new);
+            l_run += prob;
             ulong v_row = kv_off + (ulong)(t0 + j) * head_dim;
             for (uint r = 0u; r < 4u; ++r) {
                 uint d = lid + r * 64u;
                 if (d < head_dim) acc_reg[r] = fma(prob, bf16_to_f32(V_cache[v_row + d]), acc_reg[r]);
             }
         }
+        m_run = m_new;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    float inv_l = (tile_meta[1] > 0.0f) ? (1.0f / tile_meta[1]) : 0.0f;
+    float inv_l = (l_run > 0.0f) ? (1.0f / l_run) : 0.0f;
     for (uint r = 0u; r < 4u; ++r) {
         uint d = lid + r * 64u;
         if (d < head_dim) Out[q_off + d] = f32_to_bf16(acc_reg[r] * inv_l);

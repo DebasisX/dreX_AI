@@ -48,8 +48,15 @@ TOL = {
 BASELINE_SLACK = {"q8_0": 0.01, "q4_0": 0.08}
 
 
-def tolerance(tier: str, meta: dict) -> dict:
+def tolerance(tier: str, meta: dict, oracle: Optional[dict] = None) -> dict:
     t = dict(TOL[tier])
+    floor = (oracle or {}).get("noise_floor_cos")
+    if tier == "gguf" and floor is not None and floor < 1.0:
+        # widen to twice the oracle's own measured sensitivity to activation-sized noise (see build_reference_models)
+        t["min_cos"] = min(t["min_cos"], 1.0 - 2.0 * (1.0 - floor))
+        t["max_rel_l2"] = max(t["max_rel_l2"], 2.0 * (2.0 * (1.0 - floor)) ** 0.5)
+        if floor < 0.99:  # an ill-conditioned oracle flips near-tied argmaxes under rounding noise alone
+            t["min_argmax"] = min(t["min_argmax"], 0.6)
     base = meta.get("quant_baseline", {}).get(tier)
     if base:  # calibrate the on-load quantisation tiers to the reference quantiser's own loss
         t["min_cos"] = min(t["min_cos"], base["min_cos"] - BASELINE_SLACK[tier])
@@ -69,7 +76,7 @@ def run_variant(fx: Path, meta: dict, model_path: Path, dtype: str, pack_b: Opti
     V = meta["vocab"]
     ref = np.fromfile(fx / oracle["logits"], dtype=np.float32).reshape(len(meta["prefix_lens"]), V)
     res = {"model": model_path.name, "dtype": dtype, "pack_b": pack_b, "status": "pass", "checks": {}}
-    tol = tolerance(tol_key, meta)
+    tol = tolerance(tol_key, meta, oracle)
     t0 = time.perf_counter()
     try:
         with DrexRuntime(max_seq_len=128, max_batch_size=2, dtype=dtype, pack_b=pack_b, hw_mask="cpu") as rt:
@@ -117,14 +124,17 @@ def run_variant(fx: Path, meta: dict, model_path: Path, dtype: str, pack_b: Opti
             res["checks"]["greedy"] = {"match_prefix": match, "of": len(oracle["greedy"]), "required": need, "got": out[:12],
                                        "ref": oracle["greedy"][:12], "ok": match >= need}
 
+            # B=2 decode must reproduce B=1 decode. Quantised weights ("gguf" tier) use the same per-row kernels at any
+            # batch size, so all 12 tokens must be bit-identical; BF16/F32 weights use different GEMV vs GEMM kernels
+            # and only need to agree up to the first step where the oracle itself is ambiguous.
+            strict = tol_key == "gguf"
+            n_new = 12 if strict else 6
             rt.reset()
-            b2 = rt.generate_batch([p, meta["prompt"][3:9]], max_new_tokens=6, temperature=0.0)
+            b2 = rt.generate_batch([p, meta["prompt"][3:9]], max_new_tokens=n_new, temperature=0.0)
             rt.reset()
-            b1 = rt.generate_batch([p], max_new_tokens=6, temperature=0.0)
-            # B=2 decode must reproduce B=1 decode up to the first step where the oracle itself is ambiguous
-            # (BF16 rounding-order differences may legitimately flip exact near-ties).
-            n_cmp = max(1, min(6, unambiguous))
-            res["checks"]["batch"] = {"compared": n_cmp, "ok": b2[0][:n_cmp] == b1[0][:n_cmp]}
+            b1 = rt.generate_batch([p], max_new_tokens=n_new, temperature=0.0)
+            n_cmp = min(len(b1[0]), len(b2[0])) if strict else max(1, min(6, unambiguous))
+            res["checks"]["batch"] = {"compared": n_cmp, "strict": strict, "ok": b2[0][:n_cmp] == b1[0][:n_cmp]}
     except Exception as exc:  # noqa: BLE001 - report every failure mode
         res["status"] = "error"
         res["error"] = f"{type(exc).__name__}: {exc}"

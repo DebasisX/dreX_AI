@@ -74,7 +74,10 @@ def _common(**kw):
     base = dict(vocab_size=VOCAB, hidden_size=256, intermediate_size=512, num_hidden_layers=3,
                 num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=4096,
                 rms_norm_eps=1e-6, initializer_range=0.08, tie_word_embeddings=False,
-                bos_token_id=1, eos_token_id=2, pad_token_id=0)
+                bos_token_id=1, eos_token_id=2, pad_token_id=0,
+                # The oracle must use eager attention: HF's SDPA path silently drops Gemma 2's attn_logit_softcapping
+                # (only eager/flash honour it), which makes the reference wrong whenever attention scores are large.
+                attn_implementation="eager")
     base.update(kw)
     return base
 
@@ -203,6 +206,55 @@ def round_to_bf16_(model: torch.nn.Module) -> None:
     with torch.no_grad():
         for p in model.parameters():
             p.copy_(p.to(torch.bfloat16).to(torch.float32))
+
+
+@torch.no_grad()
+def noise_floor_cos(model, prompt: List[int], rows: np.ndarray, eps: float = 1e-3, seeds: int = 3) -> float:
+    """How far the oracle itself moves under precision-sized changes (min cosine over prefixes):
+      * every linear-layer input perturbed by `eps` relative noise (about BF16 / Q8-activation rounding), 3 seeds;
+      * a BF16-activation emulation: outputs of embeddings, norms, linears, decoder layers and post-RoPE Q/K rounded
+        to BF16, mirroring DREX's BF16 residual stream and KV cache (llama.cpp keeps F32 activations).
+    Tiny random-weight models can have near one-hot attention or near-tied routing at some positions, where such
+    noise legitimately moves the logits; GGUF tolerances widen to twice this measured floor, so tests flag real
+    bugs rather than the model's own conditioning."""
+    def worst_vs(full) -> float:
+        w = 1.0
+        for i, n in enumerate(PREFIX_LENS):
+            a, b = rows[i].astype(np.float64), full[n - 1].numpy().astype(np.float64)
+            w = min(w, float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30)))
+        return w
+
+    ids = torch.tensor([prompt], dtype=torch.long)
+    worst = 1.0
+    for seed in range(seeds):
+        g = torch.Generator().manual_seed(seed)
+        hooks = [mod.register_forward_pre_hook(
+                     lambda mod, a: (a[0] * (1 + eps * torch.randn(a[0].shape, generator=g)),), prepend=True)
+                 for mod in model.modules() if isinstance(mod, torch.nn.Linear)]
+        try:
+            worst = min(worst, worst_vs(model(ids).logits[0].float()))
+        finally:
+            for h in hooks:
+                h.remove()
+
+    bf = lambda t: t.to(torch.bfloat16).float()  # noqa: E731
+    def round_out(mod, args, out):
+        return (bf(out[0]),) + tuple(out[1:]) if isinstance(out, tuple) else bf(out)
+    hooks = [mod.register_forward_hook(round_out) for mod in model.modules()
+             if isinstance(mod, (torch.nn.Linear, torch.nn.Embedding))
+             or type(mod).__name__.endswith(("RMSNorm", "DecoderLayer"))]
+    mmod = sys.modules.get(type(model).__module__)
+    rope = getattr(mmod, "apply_rotary_pos_emb", None)
+    if rope is not None:
+        setattr(mmod, "apply_rotary_pos_emb", lambda q, k, *a, **kw: tuple(bf(x) for x in rope(q, k, *a, **kw)))
+    try:
+        worst = min(worst, worst_vs(model(ids).logits[0].float()))
+    finally:
+        for h in hooks:
+            h.remove()
+        if rope is not None:
+            setattr(mmod, "apply_rotary_pos_emb", rope)
+    return worst
 
 
 @torch.no_grad()
@@ -398,7 +450,8 @@ def build_family(fam: Family, out_root: Path, gguf_types: List[str]) -> dict:
                 qrows, _, qgreedy, qmargins = oracle(qmodel, PROMPT, fixed_greedy_prompt=greedy_prompt)
                 qrows.tofile(fdir / f"ref_logits-{qn}.bin")
                 meta["gguf"][qn] = {"file": f"model-{qn}.gguf", "logits": f"ref_logits-{qn}.bin", "greedy": qgreedy,
-                                    "greedy_margins": [round(m, 5) for m in qmargins]}
+                                    "greedy_margins": [round(m, 5) for m in qmargins],
+                                    "noise_floor_cos": round(noise_floor_cos(qmodel, PROMPT, qrows), 5)}
             except Exception as exc:  # record and continue with the remaining formats
                 meta["gguf"][qn] = {"error": f"{type(exc).__name__}: {exc}"}
     (fdir / "ref.json").write_text(json.dumps(meta, indent=2))

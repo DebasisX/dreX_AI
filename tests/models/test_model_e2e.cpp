@@ -77,6 +77,7 @@ struct Variant {
     std::string logits_file;
     std::vector<std::size_t> greedy;
     std::vector<double> margins;
+    double noise_floor = 1.0;  // oracle self-sensitivity (fixture "noise_floor_cos"), GGUF variants only
 };
 
 void run_variant(drex_test::Ctx& t, const Variant& v, const json::Value& meta) {
@@ -134,6 +135,13 @@ void run_variant(drex_test::Ctx& t, const Variant& v, const json::Value& meta) {
     bool is_moe = false;
     for (const auto& tg : meta.get("tags")->as_array()) is_moe |= tg.as_string() == "moe";
     Tol eff = tol;
+    if (v.tier_name == "gguf" && v.noise_floor < 1.0) {
+        // widen to twice the oracle's own measured sensitivity to activation-sized noise (build_reference_models.py)
+        eff.min_cos = std::min(eff.min_cos, 1.0 - 2.0 * (1.0 - v.noise_floor));
+        eff.max_rel = std::max(eff.max_rel, 2.0 * std::sqrt(2.0 * (1.0 - v.noise_floor)));
+        // an ill-conditioned oracle (floor < 0.99) flips near-tied argmaxes under rounding noise alone
+        if (v.noise_floor < 0.99) eff.min_argmax = std::min(eff.min_argmax, 0.6);
+    }
     if (is_moe && coss.size() > 2) {
         // Random-weight routers have near-tied experts; BF16 / Q8 activation noise may legitimately select the other
         // expert at a position. Allow one outlier prefix for BF16, and a looser tier once weights are quantised.
@@ -162,7 +170,11 @@ void run_variant(drex_test::Ctx& t, const Variant& v, const json::Value& meta) {
     t.expect(match >= need, "greedy tokens match oracle for " + std::to_string(match) + "/" +
                                 std::to_string(v.greedy.size()) + " (need " + std::to_string(need) + ")");
 
-    // batch: B=max_b decode must reproduce B=1 decode (up to the first ambiguous oracle step)
+    // batch: B=max_b decode must reproduce B=1 decode. Quantised weights ("gguf" tier) run the same integer / per-row
+    // kernels at any batch size, so their greedy decode must be bit-identical for all 12 tokens. BF16/F32 weights use
+    // different (faster) GEMV vs GEMM kernels, so they only need to agree up to the first ambiguous oracle step.
+    const bool strict_batch = v.tier_name == "gguf";
+    const std::size_t batch_new = strict_batch ? 12 : 6;
     std::vector<std::vector<std::size_t>> prompts(max_b);
     std::vector<std::span<const std::size_t>> spans;
     for (std::size_t b = 0; b < max_b; ++b) {
@@ -170,11 +182,12 @@ void run_variant(drex_test::Ctx& t, const Variant& v, const json::Value& meta) {
         spans.emplace_back(prompts[b]);
     }
     rt.reset();
-    auto bb = rt.generate_batch(spans, 6, greedy_sp);
+    auto bb = rt.generate_batch(spans, batch_new, greedy_sp);
     rt.reset();
-    auto b1 = rt.generate_batch(std::span<const std::span<const std::size_t>>(spans.data(), 1), 6, greedy_sp);
+    auto b1 = rt.generate_batch(std::span<const std::span<const std::size_t>>(spans.data(), 1), batch_new, greedy_sp);
     if (t.expect(bb.has_value() && b1.has_value(), "generate_batch")) {
-        const std::size_t n_cmp = std::max<std::size_t>(1, std::min<std::size_t>(6, unamb));
+        const std::size_t n_cmp = strict_batch ? std::min((*bb)[0].size(), (*b1)[0].size())
+                                               : std::max<std::size_t>(1, std::min<std::size_t>(6, unamb));
         t.expect(std::equal((*bb)[0].begin(), (*bb)[0].begin() + n_cmp, (*b1)[0].begin()),
                  "B=" + std::to_string(max_b) + " decode reproduces B=1 decode (first " + std::to_string(n_cmp) + " tokens)");
     }
@@ -254,9 +267,11 @@ int main(int argc, char** argv) {
             for (const auto& [qn, info] : g->as_object()) {
                 if (!info.get("file")) continue;
                 if (!fmt_filter.empty() && std::find(fmt_filter.begin(), fmt_filter.end(), qn) == fmt_filter.end()) continue;
-                add(Variant{fam, std::string(pack_b == 1 ? "gguf_packb_" : "gguf_") + qn, fx, fx / info.get("file")->as_string(),
-                            WeightFormat::Empty, KvCacheDtype::BF16, pack_b, (qn == "f32" || qn == "f16" || qn == "bf16") ? "bf16" : "gguf",
-                            info.get("logits")->as_string(), as_ids(info.get("greedy")), as_dbl(info.get("greedy_margins"))});
+                Variant gv{fam, std::string(pack_b == 1 ? "gguf_packb_" : "gguf_") + qn, fx, fx / info.get("file")->as_string(),
+                           WeightFormat::Empty, KvCacheDtype::BF16, pack_b, (qn == "f32" || qn == "f16" || qn == "bf16") ? "bf16" : "gguf",
+                           info.get("logits")->as_string(), as_ids(info.get("greedy")), as_dbl(info.get("greedy_margins"))};
+                if (const auto* nf = info.get("noise_floor_cos")) gv.noise_floor = nf->as_double(1.0);
+                add(gv);
             }
         }
     }

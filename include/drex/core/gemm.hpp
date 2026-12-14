@@ -11,6 +11,14 @@
 #include <limits>
 #include <span>
 
+#ifndef DREX_NOINLINE
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define DREX_NOINLINE __declspec(noinline)
+#  else
+#    define DREX_NOINLINE __attribute__((noinline))
+#  endif
+#endif
+
 namespace drex::ops {
 
 namespace detail {
@@ -223,7 +231,10 @@ inline void linear_bf16_out(
         });
 }
 
-inline void apply_swiglu_f32_to_bf16(
+// Kept out of line on purpose: the library is built with -ffast-math, and when this helper (whose 4-wide calls take
+// the scalar tail) is inlined into different callers the compiler may lower its division/exp differently, so the
+// same row could round differently at batch size 1 vs >1 and greedy decode would depend on batch composition.
+DREX_NOINLINE inline void apply_swiglu_f32_to_bf16(
     const float* __restrict g, const float* __restrict u,
     bf16* __restrict dst, std::size_t len) noexcept
 {

@@ -178,6 +178,34 @@ def run_profile(profile: str, spec: dict, args) -> dict:
         else:
             entry["tail"] = out.strip().splitlines()[-5:]
         res["suites"][suite] = entry
+
+    # The runtime prefers Vulkan when both GPU APIs are present, so the GPU-resident model test would never reach
+    # OpenCL (the Android-preferred path). Re-probe with Vulkan hidden and, if an OpenCL device shows up, run the
+    # resident-model test against it as its own suite.
+    if "hardware" in spec["suites"] and not spec.get("cross") and (bdir / "drex_probe").exists():
+        ocl_env = dict(base_env, VK_ICD_FILENAMES="/nonexistent", VK_DRIVER_FILES="/nonexistent")
+        prof = outdir / "hw_profile_opencl.json"
+        rc, _, _ = run([str(bdir / "drex_probe"), "--quick", "--output", str(prof)], env=ocl_env, timeout=1800)
+        has_ocl = False
+        if rc == 0 and prof.exists():
+            try:
+                has_ocl = any(a.get("backend") == "opencl" and a.get("available", True)
+                              for a in json.loads(prof.read_text()).get("accelerators", []))
+            except Exception:  # noqa: BLE001
+                has_ocl = False
+        if has_ocl:
+            ocl_env["DREX_TEST_HW_PROFILE"] = str(prof)
+            out_json = outdir / "hardware_opencl.json"
+            log(f"{profile}: hardware_opencl")
+            rc, out, dt = run([str(bdir / BINARIES["hardware"]), "--filter", "resident", "--json", str(out_json)],
+                              env=ocl_env, timeout=3600)
+            (outdir / "hardware_opencl.log").write_text(out)
+            entry = {"rc": rc, "seconds": round(dt, 1), "crashed": rc < 0 and rc != -999, "timeout": rc == -999}
+            if out_json.exists():
+                data = json.loads(out_json.read_text())
+                entry["tests"] = [{"name": t["name"] + "[opencl]", "status": t["status"],
+                                   "detail": t.get("detail", "")[:400]} for t in data["tests"]]
+            res["suites"]["hardware_opencl"] = entry
     return res
 
 
