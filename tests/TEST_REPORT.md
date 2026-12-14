@@ -93,4 +93,19 @@ present.
 
 ## 4. Device profiles
 
-(filled from `tests/results/summary.json`; see section 4 table below)
+Passed / failed / skipped per suite from the final `tests/run_all.py` run (`legacy_*` = the pre-existing suites).
+
+| Profile | kernels | tokenizer | legacy core | models (C++) | other |
+|---|---|---|---|---|---|
+| laptop-avx2 | 14/0 | 12/0 | pass | 175/4 | hardware 8 pass, 16 skip |
+| laptop-avx2-vnni | 14/0 | – | pass | 124/4 | |
+| laptop-avx512 | 14/0 | – | pass | 95/4 | |
+| server-x86-amx | 14/0 | 12/0 | pass | 217/4 | serve 27/0; python shared-lib pass; hardware 9/1 (OpenCL attention, 3.3); legacy_hetero 6 failures with PoCL (3.3) |
+| android-arm64-i8mm (app ISA) | 14/0 | 12/0 | pass | 62/4 | Peak Mode (Pack-B) 62/4 |
+| android-arm64-dotprod | 14/0 | – | pass | 20/1 | |
+| edge-rpi5 (A76) | – | – | – | 22/1 | |
+| edge-rpi4 (A72, NEON) | 14/0 | – | pass | 27/1 | |
+| server-arm64-sve2 | 14/0 | – | pass | 27/0 | |
+
+Every model failure in every profile is the Gemma K-quant drift of 3.1 (same variants, same numbers on x86 and ARM).
+The Python runner's 5 MoE failures in that run came from a tolerance mismatch with the C++ runner, since fixed.
