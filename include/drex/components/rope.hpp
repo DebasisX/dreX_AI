@@ -12,11 +12,13 @@
 namespace drex {
 
 struct RopeScalingConfig {
-    std::string type;
-    float       factor          = 1.0f;
-    float       low_freq_factor  = 1.0f;
-    float       high_freq_factor = 4.0f;
-    std::size_t orig_max_pos    = 8192;
+    std::string        type;
+    float              factor          = 1.0f;
+    float              low_freq_factor  = 1.0f;
+    float              high_freq_factor = 4.0f;
+    std::size_t        orig_max_pos    = 8192;
+    std::vector<float> freq_factors;   // Optional per-frequency divisor (Llama 3 rope_freqs / Phi-4 LongRoPE)
+    bool               interleaved     = false; // GGUF LLAMA_ROPE_TYPE_NORM (2i, 2i+1) vs NeoX half-split
 };
 
 // ============================================================================
@@ -34,6 +36,7 @@ public:
           rotary_dim_(rotary_dim),
           half_dim_(rotary_dim / 2),
           has_mrope_(has_mrope),
+          interleaved_(scaling.interleaved),
           mrope_section_(mrope_section),
           cos_table_(max_seq_len * (rotary_dim / 2)),
           sin_table_(max_seq_len * (rotary_dim / 2))
@@ -42,7 +45,10 @@ public:
         for (std::size_t j = 0; j < half_dim_; ++j) {
             double inv_freq = 1.0 / std::pow(static_cast<double>(theta),
                                              (2.0 * static_cast<double>(j)) / static_cast<double>(rotary_dim));
-            if (scaling.factor > 1.0f && !scaling.type.empty()) {
+            if (j < scaling.freq_factors.size() && scaling.freq_factors[j] > 0.0f) {
+                // Explicit per-frequency scaling divisors override parametric scaling (GGUF rope_freqs / HF LongRoPE)
+                inv_freq /= static_cast<double>(scaling.freq_factors[j]);
+            } else if (scaling.factor > 1.0f && !scaling.type.empty()) {
                 if (scaling.type == "llama3") {
                     double wavelen = kTwoPi / inv_freq;
                     const double low_f  = std::max(1e-6, static_cast<double>(scaling.low_freq_factor));
@@ -78,7 +84,11 @@ public:
         std::span<bf16> rot_slice(head.data(), std::min(rotary_dim_, head.size()));
         std::span<const float> c(cos_table_.data() + p * half_dim_, half_dim_);
         std::span<const float> s(sin_table_.data() + p * half_dim_, half_dim_);
-        ops::apply_rope_half_split_bf16(rot_slice, c, s);
+        if (interleaved_) {
+            ops::apply_rope_interleaved_bf16(rot_slice, c, s);
+        } else {
+            ops::apply_rope_half_split_bf16(rot_slice, c, s);
+        }
     }
 
     // 3D M-RoPE for multimodal tokens (t, h, w) split across mrope_section[3]
@@ -109,6 +119,7 @@ public:
 
     std::size_t  rotary_dim() const noexcept { return rotary_dim_; }
     std::size_t  max_seq_len() const noexcept { return max_seq_len_; }
+    bool         interleaved() const noexcept { return interleaved_; }
     const float* cos_ptr() const noexcept { return cos_table_.data(); }
     const float* sin_ptr() const noexcept { return sin_table_.data(); }
 
@@ -117,6 +128,7 @@ private:
     std::size_t rotary_dim_  = 0;
     std::size_t half_dim_    = 0;
     bool        has_mrope_   = false;
+    bool        interleaved_ = false;
     std::array<std::size_t, 3> mrope_section_ = {16, 24, 24};
     aligned_vector<float> cos_table_;
     aligned_vector<float> sin_table_;

@@ -134,6 +134,7 @@ public:
     bool has_f32(const std::string& key) const noexcept { return kv_f32_.contains(key); }
     bool has_str(const std::string& key) const noexcept { return kv_str_.contains(key); }
     bool has_str_array(const std::string& key) const noexcept { return kv_str_arr_.contains(key); }
+    bool has_i32_array(const std::string& key) const noexcept { return kv_i32_arr_.contains(key); }
 
     std::size_t get_u64(const std::string& key, std::size_t def = 0) const noexcept {
         auto it = kv_u64_.find(key);
@@ -154,6 +155,12 @@ public:
         static const std::vector<std::string> empty;
         auto it = kv_str_arr_.find(key);
         return it == kv_str_arr_.end() ? empty : it->second;
+    }
+
+    const std::vector<std::int32_t>& get_i32_array(const std::string& key) const noexcept {
+        static const std::vector<std::int32_t> empty;
+        auto it = kv_i32_arr_.find(key);
+        return it == kv_i32_arr_.end() ? empty : it->second;
     }
 
     const std::unordered_map<std::string, GgufTensorView>& tensors() const noexcept { return tensors_; }
@@ -233,13 +240,14 @@ private:
             if (!c.read_str(key) || !c.read(vtype)) {
                 return fail(ErrorCode::ParseError, "Malformed GGUF KV entry");
             }
-            if (vtype == 9 && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges")) {
+            if (vtype == 9 && (key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges" ||
+                               key == "tokenizer.ggml.token_type")) {
                 std::uint32_t etype = 0;
                 std::uint64_t count = 0;
                 if (!c.read(etype) || !c.read(count)) {
                     return fail(ErrorCode::ParseError, "Malformed GGUF array header for: " + key);
                 }
-                if (etype == 8) {
+                if (etype == 8 && key != "tokenizer.ggml.token_type") {
                     if (count > c.size - c.pos) {
                         return fail(ErrorCode::ParseError, "GGUF string array exceeds file bounds: " + key);
                     }
@@ -251,6 +259,19 @@ private:
                             return fail(ErrorCode::ParseError, "Malformed GGUF string array item for: " + key);
                         }
                         vec.push_back(std::move(item));
+                    }
+                } else if ((etype == 4 || etype == 5) && key == "tokenizer.ggml.token_type") {
+                    if (count > (c.size - c.pos) / sizeof(std::int32_t)) {
+                        return fail(ErrorCode::ParseError, "GGUF i32 array exceeds file bounds: " + key);
+                    }
+                    auto& vec = kv_i32_arr_[key];
+                    vec.reserve(std::min<std::size_t>(static_cast<std::size_t>(count), 524288));
+                    for (std::uint64_t j = 0; j < count; ++j) {
+                        std::int32_t item = 0;
+                        if (!c.read(item)) {
+                            return fail(ErrorCode::ParseError, "Malformed GGUF i32 array item for: " + key);
+                        }
+                        vec.push_back(item);
                     }
                 } else {
                     for (std::uint64_t j = 0; j < count; ++j) {
@@ -365,6 +386,7 @@ private:
     std::unordered_map<std::string, float>                     kv_f32_;
     std::unordered_map<std::string, std::string>               kv_str_;
     std::unordered_map<std::string, std::vector<std::string>>  kv_str_arr_;
+    std::unordered_map<std::string, std::vector<std::int32_t>> kv_i32_arr_;
 };
 
 } // namespace drex

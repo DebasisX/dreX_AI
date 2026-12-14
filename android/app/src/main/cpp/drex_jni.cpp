@@ -350,7 +350,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
        << "\"gemvThreads\":" << hw.optimal_gemv_threads << ","
        << "\"packB\":" << (eff_pack_b ? "true" : "false") << ","
        << "\"peakMode\":" << (peak_mode ? "true" : "false") << ","
-       << "\"placement\":\"" << json_escape(placement) << "\""
+       << "\"placement\":\"" << json_escape(placement) << "\","
+       << "\"chatTemplate\":\"" << engine().tokenizer.chat_template_name() << "\""
        << "}";
     return to_jstring(env, ss.str());
 }
@@ -513,8 +514,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
         }
     }
 
-    auto base_tokens = engine().tokenizer.encode(
-        "<|im_start|>user\nExplain how quantized matrix multiplication and KV caching optimize LLM inference on ARMv9 mobile processors.<|im_end|>\n<|im_start|>assistant\n");
+    auto base_tokens = engine().tokenizer.encode(engine().tokenizer.format_chat(
+        "Explain how quantized matrix multiplication and KV caching optimize LLM inference on ARMv9 mobile processors."));
     if (base_tokens.empty()) base_tokens = {1, 2, 3, 4};
 
     std::vector<std::size_t> prompt_tokens;

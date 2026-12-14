@@ -90,6 +90,7 @@ struct VkResRopePC {
     std::int32_t  zero_centered;
     std::int32_t  has_qn;
     std::int32_t  has_kn;
+    std::int32_t  rope_interleaved;
 };
 
 struct VkResFlashPC {
@@ -966,6 +967,7 @@ public:
         has_lm_head_ = desc.has_lm_head;
         final_eps_   = desc.final_norm_eps;
         final_zc_    = desc.final_norm_zero_centered ? 1 : 0;
+        rope_interleaved_ = desc.rope_interleaved ? 1 : 0;
 
         auto up_raw = [&](const void* src, std::size_t bytes) -> VkBufAlloc {
             VkBufAlloc b = backend_.alloc_buf(bytes);
@@ -1413,7 +1415,8 @@ private:
                     static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
                     static_cast<std::uint32_t>(desc_hd_), static_cast<std::uint32_t>(desc_rd_),
                     static_cast<std::uint32_t>(desc_max_), static_cast<std::uint32_t>(li),
-                    static_cast<std::uint32_t>(desc_layers_), l.eps, l.zero_centered, l.has_qn, l.has_kn
+                    static_cast<std::uint32_t>(desc_layers_), l.eps, l.zero_centered, l.has_qn, l.has_kn,
+                    rope_interleaved_
                 };
                 backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_rope_8_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(total_tok), 1);
@@ -1515,6 +1518,7 @@ private:
     bool has_lm_head_ = false;
     float final_eps_ = 1e-6f;
     int final_zc_ = 0;
+    int rope_interleaved_ = 0;
 
     std::vector<LayerBufs> layers_;
     VkBufAlloc d_final_norm_, d_lm_head_;

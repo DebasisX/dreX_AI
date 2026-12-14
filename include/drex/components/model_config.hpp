@@ -82,12 +82,16 @@ struct ModelConfig {
     std::size_t linear_conv_kernel_dim  = 4;
 
     // RoPE Scaling (Llama 3 / 3.1 / 3.2 / 3.3, Linear, YaRN, LongRoPE, Gemma 3 local)
-    std::string rope_scaling_type;
-    float       rope_scaling_factor    = 1.0f;
-    float       rope_low_freq_factor   = 1.0f;
-    float       rope_high_freq_factor  = 4.0f;
-    std::size_t rope_orig_max_pos      = 8192;
-    float       rope_local_base_freq   = 0.0f;
+    std::string        rope_scaling_type;
+    float              rope_scaling_factor    = 1.0f;
+    float              rope_low_freq_factor   = 1.0f;
+    float              rope_high_freq_factor  = 4.0f;
+    std::size_t        rope_orig_max_pos      = 8192;
+    float              rope_local_base_freq   = 0.0f;
+    std::size_t        rope_dim_override      = 0;      // Explicit GGUF rope.dimension_count (e.g. Phi-4 Mini 96 vs head_dim 128)
+    bool               rope_interleaved       = false;  // GGUF LLAMA_ROPE_TYPE_NORM (llama, mistral, mixtral, deepseek2)
+    std::vector<float> rope_short_factors;              // HF rope_scaling.short_factor / GGUF rope_factors_short.weight
+    std::vector<float> rope_long_factors;               // HF rope_scaling.long_factor / GGUF rope_factors_long.weight
 
     // Gemma 2/3 & Mistral (Sliding Window Attention, Soft-Capping, GeGLU)
     std::size_t sliding_window         = 0;
@@ -129,6 +133,9 @@ struct ModelConfig {
     std::unordered_set<std::size_t> eos_token_ids = {151645, 151643};
 
     std::size_t rotary_dim() const noexcept {
+        if (rope_dim_override > 0 && rope_dim_override <= head_dim) {
+            return (rope_dim_override / 2) * 2;
+        }
         std::size_t rd = static_cast<std::size_t>(static_cast<float>(head_dim) * partial_rotary_factor);
         return (rd / 2) * 2;
     }
@@ -269,6 +276,15 @@ struct ModelConfig {
             if (auto* pr = rs->get("partial_rotary_factor")) {
                 cfg.partial_rotary_factor = static_cast<float>(pr->as_double(cfg.partial_rotary_factor));
             }
+            auto read_factor_arr = [](const json::Value* v, std::vector<float>& out) {
+                if (!v || !v->is_array()) return;
+                out.clear();
+                for (const auto& item : v->as_array()) {
+                    out.push_back(static_cast<float>(item.as_double(1.0)));
+                }
+            };
+            read_factor_arr(rs->get("short_factor"), cfg.rope_short_factors);
+            read_factor_arr(rs->get("long_factor"), cfg.rope_long_factors);
         }
         if (auto* rp = get_val("rope_parameters"); rp && rp->is_object()) {
             if (auto* rt = rp->get("rope_theta")) cfg.rope_theta = static_cast<float>(rt->as_double(cfg.rope_theta));
@@ -404,6 +420,19 @@ struct ModelConfig {
         cfg.rms_norm_eps            = g.get_f32(p + "attention.layer_norm_rms_epsilon", cfg.rms_norm_eps);
         cfg.rope_theta              = g.get_f32(p + "rope.freq_base", cfg.rope_theta);
         cfg.rope_local_base_freq    = g.get_f32(p + "rope.freq_base_swa", 0.0f);
+        cfg.rope_dim_override       = g.get_u64(p + "rope.dimension_count", 0);
+        if (g.has_str(p + "rope.scaling.type")) {
+            cfg.rope_scaling_type = g.get_str(p + "rope.scaling.type");
+        }
+        if (g.has_f32(p + "rope.scaling.factor")) {
+            cfg.rope_scaling_factor = g.get_f32(p + "rope.scaling.factor", 1.0f);
+        }
+        if (g.has_u64(p + "rope.scaling.original_context_length")) {
+            cfg.rope_orig_max_pos = g.get_u64(p + "rope.scaling.original_context_length", cfg.rope_orig_max_pos);
+        }
+        // llama.cpp permutes Q/K weights to interleaved (2i, 2i+1) for LLAMA_ROPE_TYPE_NORM architectures;
+        // qwen*, gemma*, phi3/phi4 keep NeoX half-split (i, i + half).
+        cfg.rope_interleaved = (arch == "llama" || arch == "mistral" || arch == "mixtral" || arch == "deepseek2");
 
         cfg.sliding_window          = g.get_u64(p + "attention.sliding_window", cfg.sliding_window);
         cfg.attn_logit_softcapping  = g.get_f32(p + "attn_logit_softcapping", 0.0f);
@@ -456,6 +485,21 @@ struct ModelConfig {
         if (g.has_u64("tokenizer.ggml.eos_token_id")) {
             cfg.eos_token_ids.clear();
             cfg.eos_token_ids.insert(g.get_u64("tokenizer.ggml.eos_token_id"));
+        }
+        if (g.has_str_array("tokenizer.ggml.tokens") && g.has_i32_array("tokenizer.ggml.token_type")) {
+            const auto& toks  = g.get_str_array("tokenizer.ggml.tokens");
+            const auto& types = g.get_i32_array("tokenizer.ggml.token_type");
+            if (toks.size() == types.size()) {
+                for (std::size_t tid = 0; tid < toks.size(); ++tid) {
+                    if (types[tid] != 3) continue; // GGUF CONTROL token
+                    const auto& s = toks[tid];
+                    if (s == "<|eot_id|>" || s == "<|end|>" || s == "<|im_end|>" ||
+                        s == "<|end_of_text|>" || s == "<|endoftext|>" || s == "<end_of_turn>" ||
+                        s == "</s>") {
+                        cfg.eos_token_ids.insert(tid);
+                    }
+                }
+            }
         }
         return cfg;
     }

@@ -24,6 +24,7 @@ layout(push_constant) uniform PC {
     int   zero_centered;
     int   has_qn;
     int   has_kn;
+    int   rope_interleaved;
 } pc;
 
 shared float smem[64];
@@ -87,14 +88,24 @@ void main() {
         barrier();
     }
 
-    for (uint p = tid; p < half_p; p += 64u) {
-        vec2 x0 = unpack_bf16x2(Q[q_off_p + p]);
-        vec2 x1 = unpack_bf16x2(Q[q_off_p + half_p + p]);
-        uint d  = p * 2u;
-        vec2 c  = vec2(rope_tbl[cs_off + d], rope_tbl[cs_off + d + 1u]);
-        vec2 s  = vec2(rope_tbl[sn_off + d], rope_tbl[sn_off + d + 1u]);
-        Q[q_off_p + p]          = pack_bf16x2(x0 * c - x1 * s);
-        Q[q_off_p + half_p + p] = pack_bf16x2(x1 * c + x0 * s);
+    if (pc.rope_interleaved != 0) {
+        uint rd_p = pc.rotary_dim >> 1u;
+        for (uint idx = tid; idx < rd_p; idx += 64u) {
+            vec2 v = unpack_bf16x2(Q[q_off_p + idx]);
+            float c = rope_tbl[cs_off + idx];
+            float s = rope_tbl[sn_off + idx];
+            Q[q_off_p + idx] = pack_bf16x2(vec2(v.x * c - v.y * s, v.y * c + v.x * s));
+        }
+    } else {
+        for (uint p = tid; p < half_p; p += 64u) {
+            vec2 x0 = unpack_bf16x2(Q[q_off_p + p]);
+            vec2 x1 = unpack_bf16x2(Q[q_off_p + half_p + p]);
+            uint d  = p * 2u;
+            vec2 c  = vec2(rope_tbl[cs_off + d], rope_tbl[cs_off + d + 1u]);
+            vec2 s  = vec2(rope_tbl[sn_off + d], rope_tbl[sn_off + d + 1u]);
+            Q[q_off_p + p]          = pack_bf16x2(x0 * c - x1 * s);
+            Q[q_off_p + half_p + p] = pack_bf16x2(x1 * c + x0 * s);
+        }
     }
 
     if (h < pc.num_kv_heads) {
@@ -121,16 +132,25 @@ void main() {
         uint b_str = pc.num_layers * l_str;
         uint dst_p = b * b_str + pc.layer_idx * l_str + (h * pc.max_seq + pos) * hd_p;
 
-        for (uint p = tid; p < half_p; p += 64u) {
-            vec2 x0 = unpack_bf16x2(K[kv_off_p + p]);
-            vec2 x1 = unpack_bf16x2(K[kv_off_p + half_p + p]);
-            uint d  = p * 2u;
-            vec2 c  = vec2(rope_tbl[cs_off + d], rope_tbl[cs_off + d + 1u]);
-            vec2 s  = vec2(rope_tbl[sn_off + d], rope_tbl[sn_off + d + 1u]);
-            K_cache[dst_p + p]          = pack_bf16x2(x0 * c - x1 * s);
-            K_cache[dst_p + half_p + p] = pack_bf16x2(x1 * c + x0 * s);
-        }
         uint rd_p = pc.rotary_dim >> 1u;
+        if (pc.rope_interleaved != 0) {
+            for (uint idx = tid; idx < rd_p; idx += 64u) {
+                vec2 v = unpack_bf16x2(K[kv_off_p + idx]);
+                float c = rope_tbl[cs_off + idx];
+                float s = rope_tbl[sn_off + idx];
+                K_cache[dst_p + idx] = pack_bf16x2(vec2(v.x * c - v.y * s, v.y * c + v.x * s));
+            }
+        } else {
+            for (uint p = tid; p < half_p; p += 64u) {
+                vec2 x0 = unpack_bf16x2(K[kv_off_p + p]);
+                vec2 x1 = unpack_bf16x2(K[kv_off_p + half_p + p]);
+                uint d  = p * 2u;
+                vec2 c  = vec2(rope_tbl[cs_off + d], rope_tbl[cs_off + d + 1u]);
+                vec2 s  = vec2(rope_tbl[sn_off + d], rope_tbl[sn_off + d + 1u]);
+                K_cache[dst_p + p]          = pack_bf16x2(x0 * c - x1 * s);
+                K_cache[dst_p + half_p + p] = pack_bf16x2(x1 * c + x0 * s);
+            }
+        }
         for (uint p = tid + rd_p; p < hd_p; p += 64u) K_cache[dst_p + p] = K[kv_off_p + p];
         for (uint p = tid; p < hd_p; p += 64u)        V_cache[dst_p + p] = V[kv_off_p + p];
     }

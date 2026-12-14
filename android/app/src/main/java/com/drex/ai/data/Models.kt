@@ -88,6 +88,7 @@ data class ActiveModelState(
     val gemvThreads: Int = 0,
     val packB: Boolean = false,
     val peakMode: Boolean = false,
+    val chatTemplate: String = "chatml",
     val error: String? = null
 )
 

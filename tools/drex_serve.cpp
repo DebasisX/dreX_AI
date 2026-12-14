@@ -171,8 +171,9 @@ bool read_http_request(sock_t s, HttpRequest& out) {
     return true;
 }
 
-std::string build_chatml_from_messages(const drex::json::Array& msgs) {
-    std::ostringstream ss;
+std::string build_chat_from_messages(const drex::BpeTokenizer& tok, const drex::json::Array& msgs) {
+    std::vector<drex::BpeTokenizer::ChatMessage> list;
+    list.reserve(msgs.size());
     for (const auto& m : msgs) {
         if (!m.is_object()) continue;
         std::string role = m.get("role") ? m.get("role")->as_string_or("user") : "user";
@@ -188,10 +189,9 @@ std::string build_chatml_from_messages(const drex::json::Array& msgs) {
                 }
             }
         }
-        ss << "<|im_start|>" << role << "\n" << content << "<|im_end|>\n";
+        list.push_back({std::move(role), std::move(content)});
     }
-    ss << "<|im_start|>assistant\n";
-    return ss.str();
+    return tok.format_messages(list);
 }
 
 void print_help() {
@@ -453,7 +453,7 @@ int main(int argc, char** argv) {
                         close_sock(cli);
                         return;
                     }
-                    prompt_text = build_chatml_from_messages(msgs->as_array());
+                    prompt_text = build_chat_from_messages(tokenizer, msgs->as_array());
                 } else {
                     const auto* pv = parsed->get("prompt");
                     prompt_text = (pv && pv->is_string()) ? pv->as_string() : "";

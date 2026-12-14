@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -21,6 +22,15 @@ namespace drex {
 
 class BpeTokenizer {
 public:
+    static constexpr std::size_t kInvalidToken = std::numeric_limits<std::size_t>::max();
+
+    enum class ChatTemplateKind { ChatML, Llama3, Phi, Gemma, Mistral, Plain };
+
+    struct ChatMessage {
+        std::string role;
+        std::string content;
+    };
+
     BpeTokenizer() { init_byte_tables(); }
 
     bool is_loaded() const noexcept { return !id_to_token_.empty(); }
@@ -32,8 +42,139 @@ public:
     std::size_t im_start_id() const noexcept { return im_start_id_; }
 
     bool is_stop_token(std::size_t id) const noexcept {
-        return id == eos_id_ || id == im_end_id_ ||
-               (eot_id_ != std::numeric_limits<std::size_t>::max() && id == eot_id_);
+        if (id == kInvalidToken) return false;
+        return id == eos_id_ || id == im_end_id_ || id == eot_id_ || stop_ids_.contains(id);
+    }
+
+    ChatTemplateKind detect_chat_template() const noexcept {
+        if (token_to_id_.contains("<|start_of_header_id|>") && token_to_id_.contains("<|eot_id|>")) {
+            return ChatTemplateKind::Llama3;
+        }
+        if (token_to_id_.contains("<|user|>") && token_to_id_.contains("<|end|>")) {
+            return ChatTemplateKind::Phi;
+        }
+        if (token_to_id_.contains("<start_of_turn>") && token_to_id_.contains("<end_of_turn>")) {
+            return ChatTemplateKind::Gemma;
+        }
+        if (token_to_id_.contains("[INST]") && token_to_id_.contains("[/INST]") &&
+            !token_to_id_.contains("<|im_start|>")) {
+            return ChatTemplateKind::Mistral;
+        }
+        if (token_to_id_.contains("<|im_start|>")) {
+            return ChatTemplateKind::ChatML;
+        }
+        return ChatTemplateKind::Plain;
+    }
+
+    const char* chat_template_name() const noexcept {
+        switch (detect_chat_template()) {
+            case ChatTemplateKind::Llama3:  return "llama3";
+            case ChatTemplateKind::Phi:     return "phi";
+            case ChatTemplateKind::Gemma:   return "gemma";
+            case ChatTemplateKind::Mistral: return "mistral";
+            case ChatTemplateKind::ChatML:  return "chatml";
+            default:                        return "plain";
+        }
+    }
+
+    std::string format_messages(const std::vector<ChatMessage>& msgs,
+                                std::string_view system_prompt = "") const {
+        std::string eff_sys(system_prompt);
+        for (const auto& m : msgs) {
+            if (m.role == "system" && !m.content.empty()) {
+                eff_sys = m.content;
+                break;
+            }
+        }
+        const ChatTemplateKind kind = detect_chat_template();
+        std::ostringstream ss;
+        switch (kind) {
+            case ChatTemplateKind::Llama3: {
+                if (token_to_id_.contains("<|begin_of_text|>")) ss << "<|begin_of_text|>";
+                if (!eff_sys.empty()) {
+                    ss << "<|start_of_header_id|>system<|end_of_header_id|>\n\n" << eff_sys << "<|eot_id|>";
+                }
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    std::string r = m.role.empty() ? "user" : m.role;
+                    ss << "<|start_of_header_id|>" << r << "<|end_of_header_id|>\n\n" << m.content << "<|eot_id|>";
+                }
+                ss << "<|start_of_header_id|>assistant<|end_of_header_id|>\n\n";
+                break;
+            }
+            case ChatTemplateKind::Phi: {
+                if (!eff_sys.empty()) ss << "<|system|>" << eff_sys << "<|end|>";
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    const char* tag = (m.role == "assistant") ? "<|assistant|>" : "<|user|>";
+                    ss << tag << m.content << "<|end|>";
+                }
+                ss << "<|assistant|>";
+                break;
+            }
+            case ChatTemplateKind::Gemma: {
+                if (token_to_id_.contains("<bos>")) ss << "<bos>";
+                bool sys_pending = !eff_sys.empty();
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    const char* tag = (m.role == "assistant" || m.role == "model") ? "model" : "user";
+                    ss << "<start_of_turn>" << tag << "\n";
+                    if (sys_pending && std::string_view(tag) == "user") {
+                        ss << eff_sys << "\n\n";
+                        sys_pending = false;
+                    }
+                    ss << m.content << "<end_of_turn>\n";
+                }
+                ss << "<start_of_turn>model\n";
+                break;
+            }
+            case ChatTemplateKind::Mistral: {
+                if (token_to_id_.contains("<s>")) ss << "<s>";
+                bool sys_pending = !eff_sys.empty();
+                const bool has_eos_str = token_to_id_.contains("</s>");
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    if (m.role == "assistant") {
+                        ss << m.content;
+                        if (has_eos_str) ss << "</s>";
+                    } else {
+                        ss << "[INST] ";
+                        if (sys_pending) { ss << eff_sys << "\n\n"; sys_pending = false; }
+                        ss << m.content << " [/INST]";
+                    }
+                }
+                break;
+            }
+            case ChatTemplateKind::ChatML: {
+                if (!eff_sys.empty()) {
+                    ss << "<|im_start|>system\n" << eff_sys << "<|im_end|>\n";
+                }
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    std::string r = m.role.empty() ? "user" : m.role;
+                    ss << "<|im_start|>" << r << "\n" << m.content << "<|im_end|>\n";
+                }
+                ss << "<|im_start|>assistant\n";
+                break;
+            }
+            case ChatTemplateKind::Plain:
+            default: {
+                if (!eff_sys.empty()) ss << eff_sys << "\n\n";
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    ss << ((m.role == "assistant") ? "Assistant: " : "User: ") << m.content << "\n";
+                }
+                ss << "Assistant:";
+                break;
+            }
+        }
+        return ss.str();
+    }
+
+    std::string format_chat(std::string_view user_prompt, std::string_view system_prompt = "") const {
+        std::vector<ChatMessage> msgs;
+        msgs.push_back(ChatMessage{"user", std::string(user_prompt)});
+        return format_messages(msgs, system_prompt);
     }
 
     bool load_from_gguf(const drex::GgufArchive& arch) {
@@ -48,9 +189,22 @@ public:
 
         id_to_token_ = tokens;
         token_to_id_.reserve(tokens.size() * 2);
+        const auto& tok_types = arch.get_i32_array("tokenizer.ggml.token_type");
+        const bool has_tok_types = (tok_types.size() == tokens.size());
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             token_to_id_[tokens[i]] = i;
-            register_if_special(tokens[i], i);
+            if (has_tok_types && tok_types[i] == 3) {
+                register_special(tokens[i], i);
+            } else {
+                register_if_special(tokens[i], i);
+            }
+        }
+
+        const std::string pre = arch.get_str("tokenizer.ggml.pre");
+        if (pre == "llama-bpe" || pre == "llama3" || pre == "llama-v3" ||
+            pre == "deepseek-llm" || pre == "deepseek3" || pre == "gpt-4o" ||
+            pre == "o200k" || pre == "phi4") {
+            digit_group_max_ = 3;
         }
 
         bool has_explicit_eos = arch.has_u64("tokenizer.ggml.eos_token_id");
@@ -271,12 +425,14 @@ private:
     std::array<std::string, 256> byte_to_gpt2_;
     std::unordered_map<std::uint32_t, std::uint8_t> gpt2_cp_to_byte_;
 
-    std::size_t eos_id_      = 151645;
-    std::size_t im_end_id_   = 151645;
-    std::size_t im_start_id_ = 151644;
-    std::size_t bos_id_      = 151643;
-    std::size_t eot_id_      = std::numeric_limits<std::size_t>::max();
-    std::size_t max_tok_bytes_ = 32;
+    std::size_t eos_id_          = kInvalidToken;
+    std::size_t im_end_id_       = kInvalidToken;
+    std::size_t im_start_id_     = kInvalidToken;
+    std::size_t bos_id_          = kInvalidToken;
+    std::size_t eot_id_          = kInvalidToken;
+    std::unordered_set<std::size_t> stop_ids_;
+    std::size_t max_tok_bytes_   = 32;
+    std::size_t digit_group_max_ = 1;
     bool        is_sentencepiece_ = false;
 
     static std::string cp_to_utf8(std::uint32_t cp) {
@@ -316,12 +472,14 @@ private:
         special_tokens_.clear();
         special_first_char_.fill(false);
         special_id_set_.clear();
-        eos_id_ = 151645;
-        im_end_id_ = 151645;
-        im_start_id_ = 151644;
-        bos_id_ = 151643;
-        eot_id_ = std::numeric_limits<std::size_t>::max();
-        max_tok_bytes_ = 32;
+        eos_id_          = kInvalidToken;
+        im_end_id_       = kInvalidToken;
+        im_start_id_     = kInvalidToken;
+        bos_id_          = kInvalidToken;
+        eot_id_          = kInvalidToken;
+        stop_ids_.clear();
+        max_tok_bytes_   = 32;
+        digit_group_max_ = 1;
         is_sentencepiece_ = false;
     }
 
@@ -391,6 +549,17 @@ private:
                 eot_id_ = it->second;
                 break;
             }
+        }
+        if (eos_id_ != kInvalidToken) stop_ids_.insert(eos_id_);
+        for (const char* st : {"<|im_end|>", "<|eot_id|>", "<|end|>", "<end_of_turn>",
+                               "<|end_of_text|>", "<|endoftext|>", "<eos>", "</s>"}) {
+            if (auto it = token_to_id_.find(st); it != token_to_id_.end()) {
+                stop_ids_.insert(it->second);
+            }
+        }
+        if (digit_group_max_ == 1 && !is_sentencepiece_ &&
+            (merges_.contains("1 2") || merges_.contains("1 0"))) {
+            digit_group_max_ = 3;
         }
     }
 
@@ -532,10 +701,15 @@ private:
                 continue;
             }
 
-            // 3. \p{N} (single digit)
+            // 3. \p{N}{1,digit_group_max_} (1 digit for Qwen2/GPT2, up to 3 digits for Llama 3 / GPT-4o / Phi-4)
             if (is_ascii_digit(c)) {
-                bpe_encode_piece(s.substr(i, 1), out);
-                ++i;
+                std::size_t j = i + 1;
+                while (j < n && (j - i) < digit_group_max_ &&
+                       is_ascii_digit(static_cast<unsigned char>(s[j]))) {
+                    ++j;
+                }
+                bpe_encode_piece(s.substr(i, j - i), out);
+                i = j;
                 continue;
             }
 

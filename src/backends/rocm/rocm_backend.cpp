@@ -933,7 +933,7 @@ __global__ void drex_res_rope_kv(
     const unsigned int* __restrict__ meta,
     unsigned int B, unsigned int total_tok, unsigned int nh, unsigned int nkv,
     unsigned int hd, unsigned int rd, unsigned int max_seq, unsigned int layer_idx,
-    unsigned int num_layers, float eps, int zc, int has_qn, int has_kn)
+    unsigned int num_layers, float eps, int zc, int has_qn, int has_kn, int rope_interleaved)
 {
     __shared__ float sm[64];
     unsigned int h = blockIdx.x, gt = blockIdx.y, tid = threadIdx.x;
@@ -970,11 +970,20 @@ __global__ void drex_res_rope_kv(
         }
         __syncthreads();
     }
-    for (unsigned int i = tid; i < half_rd; i += 64u) {
-        float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
-        float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
-        Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
-        Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+    if (rope_interleaved != 0) {
+        for (unsigned int i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + 2u * i]), x1 = bf16_to_f32(Q[q_off + 2u * i + 1u]);
+            float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+            Q[q_off + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+        }
+    } else {
+        for (unsigned int i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
+            float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+            Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        }
     }
 
     if (h < nkv) {
@@ -998,11 +1007,20 @@ __global__ void drex_res_rope_kv(
         unsigned long long b_str = (unsigned long long)num_layers * l_str;
         unsigned long long dst   = (unsigned long long)b * b_str + (unsigned long long)layer_idx * l_str +
                                    ((unsigned long long)h * max_seq + pos) * hd;
-        for (unsigned int i = tid; i < half_rd; i += 64u) {
-            float x0 = bf16_to_f32(K[kv_off + i]), x1 = bf16_to_f32(K[kv_off + half_rd + i]);
-            float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
-            K_cache[dst + i]           = f32_to_bf16(x0 * c - x1 * s);
-            K_cache[dst + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        if (rope_interleaved != 0) {
+            for (unsigned int i = tid; i < half_rd; i += 64u) {
+                float x0 = bf16_to_f32(K[kv_off + 2u * i]), x1 = bf16_to_f32(K[kv_off + 2u * i + 1u]);
+                float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+                K_cache[dst + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+            }
+        } else {
+            for (unsigned int i = tid; i < half_rd; i += 64u) {
+                float x0 = bf16_to_f32(K[kv_off + i]), x1 = bf16_to_f32(K[kv_off + half_rd + i]);
+                float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+                K_cache[dst + i]           = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+            }
         }
         for (unsigned int d = tid + rd; d < hd; d += 64u) K_cache[dst + d] = K[kv_off + d];
         for (unsigned int d = tid; d < hd; d += 64u)      V_cache[dst + d] = V[kv_off + d];
@@ -2065,6 +2083,7 @@ public:
         has_lm_head_ = desc.has_lm_head;
         final_eps_ = desc.final_norm_eps;
         final_zc_ = desc.final_norm_zero_centered ? 1 : 0;
+        rope_interleaved_ = desc.rope_interleaved ? 1 : 0;
 
         auto up_raw = [&](const void* src, std::size_t bytes) -> void* {
             void* p = nullptr;
@@ -2446,7 +2465,7 @@ private:
                 void* qkn = l.qk_norm ? l.qk_norm : d_dummy_;
                 int hq = l.has_qn, hk = l.has_kn;
                 void* a[] = {&d_q_, &d_k_, &d_v_, &d_k_cache_, &d_v_cache_, &qkn, &d_rope_tbl_, &d_meta_u32_,
-                             &uB, &uT, &unH, &unKV, &uHD, &uRD, &uMax, &uLi, &uNL, &eps, &zc, &hq, &hk};
+                             &uB, &uT, &unH, &unKV, &uHD, &uRD, &uMax, &uLi, &uNL, &eps, &zc, &hq, &hk, &rope_interleaved_};
                 launch(backend_.f_res_rope_kv_, unH, uT, 64, 1, a);
             }
             {
@@ -2527,6 +2546,7 @@ private:
     bool has_lm_head_ = false;
     float final_eps_ = 1e-6f;
     int final_zc_ = 0;
+    int rope_interleaved_ = 0;
 
     std::vector<LayerDev> layers_;
     void* d_final_norm_ = nullptr; void* d_lm_head_ = nullptr;

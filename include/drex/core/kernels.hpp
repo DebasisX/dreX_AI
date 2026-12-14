@@ -362,6 +362,62 @@ inline void apply_rope_half_split_bf16(
 }
 
 // ============================================================================
+// Interleaved RoPE (GGUF LLAMA_ROPE_TYPE_NORM: Llama / Mistral / DeepSeek):
+//   x[2i]     = x[2i] * cos[i] - x[2i + 1] * sin[i]
+//   x[2i + 1] = x[2i + 1] * cos[i] + x[2i] * sin[i]
+// ============================================================================
+inline void apply_rope_interleaved_bf16(
+    std::span<bf16> head,
+    std::span<const float> cos_row,
+    std::span<const float> sin_row) noexcept
+{
+    const std::size_t half = head.size() / 2;
+    bf16* hp = head.data();
+    const float* cp = cos_row.data();
+    const float* sp = sin_row.data();
+
+    std::size_t i = 0;
+#if defined(__AVX2__)
+    const __m256i mask_hi = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
+    for (; i + 8 <= half; i += 8) {
+        __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(hp + 2 * i));
+        __m256  x0  = _mm256_castsi256_ps(_mm256_slli_epi32(raw, 16));
+        __m256  x1  = _mm256_castsi256_ps(_mm256_and_si256(raw, mask_hi));
+        __m256  cv  = _mm256_loadu_ps(cp + i);
+        __m256  sv  = _mm256_loadu_ps(sp + i);
+        __m256  r0  = _mm256_fmsub_ps(x0, cv, _mm256_mul_ps(x1, sv));
+        __m256  r1  = _mm256_fmadd_ps(x0, sv, _mm256_mul_ps(x1, cv));
+        __m128i b0  = simd::f32_to_bf16_8(r0);
+        __m128i b1  = simd::f32_to_bf16_8(r1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(hp + 2 * i),     _mm_unpacklo_epi16(b0, b1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(hp + 2 * i + 8), _mm_unpackhi_epi16(b0, b1));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    for (; i + 4 <= half; i += 4) {
+        uint16x4x2_t pair = vld2_u16(reinterpret_cast<const std::uint16_t*>(hp + 2 * i));
+        float32x4_t x0 = vreinterpretq_f32_u32(vshll_n_u16(pair.val[0], 16));
+        float32x4_t x1 = vreinterpretq_f32_u32(vshll_n_u16(pair.val[1], 16));
+        float32x4_t cv = vld1q_f32(cp + i);
+        float32x4_t sv = vld1q_f32(sp + i);
+        float32x4_t r0 = vfmsq_f32(vmulq_f32(x0, cv), x1, sv);
+        float32x4_t r1 = vfmaq_f32(vmulq_f32(x1, cv), x0, sv);
+        uint16x4x2_t out_p;
+        out_p.val[0] = simd::f32_to_bf16_4(r0);
+        out_p.val[1] = simd::f32_to_bf16_4(r1);
+        vst2_u16(reinterpret_cast<std::uint16_t*>(hp + 2 * i), out_p);
+    }
+#endif
+    for (; i < half; ++i) {
+        float x0 = hp[2 * i].to_float();
+        float x1 = hp[2 * i + 1].to_float();
+        float c  = cp[i];
+        float s  = sp[i];
+        hp[2 * i]     = bf16::from_float(x0 * c - x1 * s);
+        hp[2 * i + 1] = bf16::from_float(x1 * c + x0 * s);
+    }
+}
+
+// ============================================================================
 // SIMD Dot Product (FP32 x BF16), Scale & AXPY (AVX-512 / AVX2 / ARM64 NEON)
 // Used by Block-Tiled FlashAttention-2 GQA
 // ============================================================================

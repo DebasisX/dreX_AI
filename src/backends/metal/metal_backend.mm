@@ -543,6 +543,7 @@ struct MetalResRopePC {
     std::int32_t  zero_centered;
     std::int32_t  has_qn;
     std::int32_t  has_kn;
+    std::int32_t  rope_interleaved;
 };
 
 struct MetalResFlashPC {
@@ -561,7 +562,7 @@ static NSString* const kMetalResidentKernelsSrc = @R"MSL(
 struct ResNormPC { uint M; uint D; float eps; int zc; };
 struct ResRopePC {
     uint B; uint total_tok; uint nh; uint nkv; uint hd; uint rd;
-    uint max_seq; uint layer_idx; uint num_layers; float eps; int zc; int has_qn; int has_kn;
+    uint max_seq; uint layer_idx; uint num_layers; float eps; int zc; int has_qn; int has_kn; int rope_interleaved;
 };
 struct ResFlashPC {
     uint B; uint total_tok; uint nh; uint nkv; uint hd;
@@ -699,11 +700,20 @@ kernel void drex_res_rope_kv(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (uint i = tid; i < half_rd; i += 64u) {
-        float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
-        float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
-        Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
-        Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+    if (pc.rope_interleaved != 0) {
+        for (uint i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + 2u * i]), x1 = bf16_to_f32(Q[q_off + 2u * i + 1u]);
+            float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+            Q[q_off + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+        }
+    } else {
+        for (uint i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
+            float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+            Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        }
     }
 
     if (h < pc.nkv) {
@@ -724,11 +734,20 @@ kernel void drex_res_rope_kv(
         ulong l_str = ulong(pc.nkv) * pc.max_seq * pc.hd;
         ulong b_str = ulong(pc.num_layers) * l_str;
         ulong dst   = ulong(b) * b_str + ulong(pc.layer_idx) * l_str + (ulong(h) * pc.max_seq + pos) * pc.hd;
-        for (uint i = tid; i < half_rd; i += 64u) {
-            float x0 = bf16_to_f32(K[kv_off + i]), x1 = bf16_to_f32(K[kv_off + half_rd + i]);
-            float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
-            K_cache[dst + i]           = f32_to_bf16(x0 * c - x1 * s);
-            K_cache[dst + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        if (pc.rope_interleaved != 0) {
+            for (uint i = tid; i < half_rd; i += 64u) {
+                float x0 = bf16_to_f32(K[kv_off + 2u * i]), x1 = bf16_to_f32(K[kv_off + 2u * i + 1u]);
+                float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+                K_cache[dst + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+            }
+        } else {
+            for (uint i = tid; i < half_rd; i += 64u) {
+                float x0 = bf16_to_f32(K[kv_off + i]), x1 = bf16_to_f32(K[kv_off + half_rd + i]);
+                float c = rope_tbl[cs_off + i], s = rope_tbl[sn_off + i];
+                K_cache[dst + i]           = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+            }
         }
         for (uint d = tid + pc.rd; d < pc.hd; d += 64u) K_cache[dst + d] = K[kv_off + d];
         for (uint d = tid; d < pc.hd; d += 64u)         V_cache[dst + d] = V[kv_off + d];
@@ -1404,6 +1423,7 @@ public:
         has_lm_head_ = desc.has_lm_head;
         final_eps_ = desc.final_norm_eps;
         final_zc_ = desc.final_norm_zero_centered ? 1 : 0;
+        rope_interleaved_ = desc.rope_interleaved ? 1 : 0;
 
         @autoreleasepool {
             auto mk_buf = [&](const void* src, std::size_t bytes) -> id<MTLBuffer> {
@@ -1691,7 +1711,8 @@ private:
                         uB, uT, static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
                         static_cast<std::uint32_t>(desc_hd_), static_cast<std::uint32_t>(desc_rd_),
                         static_cast<std::uint32_t>(desc_max_), static_cast<std::uint32_t>(li),
-                        static_cast<std::uint32_t>(desc_layers_), l.eps, l.zero_centered, l.has_qn, l.has_kn
+                        static_cast<std::uint32_t>(desc_layers_), l.eps, l.zero_centered, l.has_qn, l.has_kn,
+                        rope_interleaved_
                     };
                     [enc setComputePipelineState:backend_.pso_res_rope_kv_];
                     [enc setBuffer:d_q_ offset:0 atIndex:0]; [enc setBuffer:d_k_ offset:0 atIndex:1];
@@ -1809,6 +1830,7 @@ private:
     bool has_lm_head_ = false;
     float final_eps_ = 1e-6f;
     int final_zc_ = 0;
+    int rope_interleaved_ = 0;
 
     std::vector<LayerBufs> layers_;
     id<MTLBuffer> d_final_norm_ = nil, d_lm_head_ = nil;

@@ -664,12 +664,21 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
 
     const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
     const std::size_t eff_rope_dim = cfg.is_mla() ? cfg.qk_rope_head_dim : cfg.rotary_dim();
-    const RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
-                                cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
+    RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
+                          cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
+    rsc.interleaved = cfg.rope_interleaved;
+    if (eff_max_seq > cfg.rope_orig_max_pos && !cfg.rope_long_factors.empty()) {
+        rsc.freq_factors = cfg.rope_long_factors;
+    } else if (!cfg.rope_short_factors.empty()) {
+        rsc.freq_factors = cfg.rope_short_factors;
+    }
     model->rope_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_theta,
                                    cfg.has_mrope, cfg.mrope_section, rsc);
     if (cfg.rope_local_base_freq > 0.0f && cfg.sliding_window_pattern > 0 && !cfg.is_mla()) {
-        model->rope_local_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_local_base_freq);
+        RopeScalingConfig l_rsc;
+        l_rsc.interleaved = cfg.rope_interleaved;
+        model->rope_local_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_local_base_freq,
+                                             false, {16, 24, 24}, l_rsc);
     }
     const bool defer_kv_numa = (quant_pool && quant_pool->numa_aware());
     model->kv_cache_ = KVCache(std::max<std::size_t>(1, num_full_attn_layers),
@@ -1027,14 +1036,45 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
         model->layers_.push_back(std::move(layer));
     }
 
+    auto get_gguf_f32_vec = [&](const std::string& k) -> std::vector<float> {
+        std::vector<float> v;
+        if (!g.contains(k)) return v;
+        auto tv = g.get(k);
+        if (!tv) return v;
+        const std::size_t n = tv->numel();
+        if (tv->type == GgmlType::F32) {
+            const auto* fp = reinterpret_cast<const float*>(tv->ptr);
+            v.assign(fp, fp + n);
+        } else if (tv->type == GgmlType::F16) {
+            const auto* sp = reinterpret_cast<const std::uint16_t*>(tv->ptr);
+            v.resize(n);
+            for (std::size_t i = 0; i < n; ++i) v[i] = fp16_to_f32(sp[i]);
+        } else if (tv->type == GgmlType::BF16) {
+            v.resize(n);
+            simd::bf16_to_f32_row(reinterpret_cast<const bf16*>(tv->ptr), v.data(), n);
+        }
+        return v;
+    };
+
     const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
     const std::size_t eff_rope_dim = cfg.is_mla() ? cfg.qk_rope_head_dim : cfg.rotary_dim();
-    const RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
-                                cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
+    RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
+                          cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
+    rsc.interleaved = cfg.rope_interleaved;
+    if (g.contains("rope_freqs.weight")) {
+        rsc.freq_factors = get_gguf_f32_vec("rope_freqs.weight");
+    } else if (eff_max_seq > cfg.rope_orig_max_pos && g.contains("rope_factors_long.weight")) {
+        rsc.freq_factors = get_gguf_f32_vec("rope_factors_long.weight");
+    } else if (g.contains("rope_factors_short.weight")) {
+        rsc.freq_factors = get_gguf_f32_vec("rope_factors_short.weight");
+    }
     model->rope_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_theta,
                                    cfg.has_mrope, cfg.mrope_section, rsc);
     if (cfg.rope_local_base_freq > 0.0f && cfg.sliding_window_pattern > 0 && !cfg.is_mla()) {
-        model->rope_local_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_local_base_freq);
+        RopeScalingConfig l_rsc;
+        l_rsc.interleaved = cfg.rope_interleaved;
+        model->rope_local_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_local_base_freq,
+                                             false, {16, 24, 24}, l_rsc);
     }
     const bool defer_kv_numa = (quant_pool && quant_pool->numa_aware());
     model->kv_cache_ = KVCache(std::max<std::size_t>(1, num_full_attn_layers),
@@ -1214,6 +1254,7 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         desc.max_seq_len       = rope_.max_seq_len();
         desc.max_batch_size    = kv_cache_.batch_size();
         desc.kv_dtype          = kv_cache_.dtype();
+        desc.rope_interleaved  = rope_.interleaved();
         desc.cos_table         = rope_.cos_ptr();
         desc.sin_table         = rope_.sin_ptr();
 

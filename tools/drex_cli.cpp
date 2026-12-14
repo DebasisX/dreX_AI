@@ -333,9 +333,9 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
                          std::size_t gen_tokens, const drex::SamplingParams& sp_in) {
     std::vector<std::size_t> prompt;
     if (tok.is_loaded()) {
-        std::string p = "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n"
-                        "<|im_start|>user\nExplain the Roofline performance model and how CPU, GPU, and NPU work together to accelerate large language model inference.<|im_end|>\n"
-                        "<|im_start|>assistant\n";
+        std::string p = tok.format_chat(
+            "Explain the Roofline performance model and how CPU, GPU, and NPU work together to accelerate large language model inference.",
+            "You are a helpful AI assistant.");
         prompt = tok.encode(p);
     }
     if (prompt.empty()) {
@@ -915,18 +915,21 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            // Build ChatML multi-turn prompt
-            std::ostringstream chat;
-            chat << "<|im_start|>system\nYou are dreX_AI, a fast local AI assistant.<|im_end|>\n";
+            // Build multi-turn prompt using the loaded model's native chat template
+            std::vector<drex::BpeTokenizer::ChatMessage> msgs;
+            msgs.reserve(history.size() * 2 + 1);
             for (const auto& [u, a] : history) {
-                chat << "<|im_start|>user\n" << u << "<|im_end|>\n"
-                     << "<|im_start|>assistant\n" << a << "<|im_end|>\n";
+                msgs.push_back({"user", u});
+                msgs.push_back({"assistant", a});
             }
-            chat << "<|im_start|>user\n" << line << "<|im_end|>\n<|im_start|>assistant\n";
+            msgs.push_back({"user", line});
+            std::string chat = tok.is_loaded()
+                ? tok.format_messages(msgs, "You are dreX_AI, a fast local AI assistant.")
+                : line;
 
             std::vector<std::size_t> prompt_ids;
             if (tok.is_loaded()) {
-                prompt_ids = tok.encode(chat.str());
+                prompt_ids = tok.encode(chat);
             } else {
                 auto py_ids = tokenize_with_python(get_python_exe(), helper_script, tokenizer_path, line, true, 0);
                 if (!py_ids) { std::cerr << "[Error] " << py_ids.error().message << "\n"; continue; }
@@ -1056,8 +1059,7 @@ int main(int argc, char** argv) {
         prompt = parse_tokens_csv(tokens_csv);
     } else if (!prompt_text.empty()) {
         if (has_native_tok && vlm_vis_tokens == 0) {
-            std::string chatml = "<|im_start|>user\n" + prompt_text + "<|im_end|>\n<|im_start|>assistant\n";
-            prompt = native_tok.encode(chatml);
+            prompt = native_tok.encode(native_tok.format_chat(prompt_text));
         } else {
             auto ids = tokenize_with_python(get_python_exe(), helper_script, tokenizer_path, prompt_text, true, vlm_vis_tokens);
             if (!ids) {

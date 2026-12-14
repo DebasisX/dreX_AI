@@ -62,6 +62,7 @@ struct ResidentModelDesc {
     std::size_t max_seq_len     = 0;
     std::size_t max_batch_size  = 1;
     KvCacheDtype kv_dtype       = KvCacheDtype::BF16;
+    bool        rope_interleaved = false;
 
     const float* cos_table      = nullptr; // [max_seq_len, rotary_dim / 2]
     const float* sin_table      = nullptr; // [max_seq_len, rotary_dim / 2]

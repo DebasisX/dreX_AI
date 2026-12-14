@@ -2355,7 +2355,7 @@ __global__ void drex_rope_kv_scatter_bf16(
     unsigned int num_heads, unsigned int num_kv_heads, unsigned int head_dim,
     unsigned int rotary_dim, unsigned int max_seq,
     unsigned int layer_idx, unsigned int num_layers,
-    float eps, int zero_centered, int has_qn, int has_kn)
+    float eps, int zero_centered, int has_qn, int has_kn, int rope_interleaved)
 {
     unsigned int h  = blockIdx.x;
     unsigned int gt = blockIdx.y;
@@ -2407,12 +2407,22 @@ __global__ void drex_rope_kv_scatter_bf16(
         __syncthreads();
     }
 
-    for (unsigned int d = tid; d < half; d += 64u) {
-        float x0 = bf16_to_f32(qh[d]);
-        float x1 = bf16_to_f32(qh[d + half]);
-        float c  = cs[d], s = sn[d];
-        qh[d]        = f32_to_bf16(x0 * c - x1 * s);
-        qh[d + half] = f32_to_bf16(x1 * c + x0 * s);
+    if (rope_interleaved != 0) {
+        for (unsigned int d = tid; d < half; d += 64u) {
+            float x0 = bf16_to_f32(qh[2u * d]);
+            float x1 = bf16_to_f32(qh[2u * d + 1u]);
+            float c  = cs[d], s = sn[d];
+            qh[2u * d]      = f32_to_bf16(x0 * c - x1 * s);
+            qh[2u * d + 1u] = f32_to_bf16(x1 * c + x0 * s);
+        }
+    } else {
+        for (unsigned int d = tid; d < half; d += 64u) {
+            float x0 = bf16_to_f32(qh[d]);
+            float x1 = bf16_to_f32(qh[d + half]);
+            float c  = cs[d], s = sn[d];
+            qh[d]        = f32_to_bf16(x0 * c - x1 * s);
+            qh[d + half] = f32_to_bf16(x1 * c + x0 * s);
+        }
     }
 
     if (h < num_kv_heads) {
@@ -2442,12 +2452,22 @@ __global__ void drex_rope_kv_scatter_bf16(
         const unsigned long long dst_off      = (unsigned long long)b * batch_stride
                                               + (unsigned long long)layer_idx * layer_stride
                                               + ((unsigned long long)h * max_seq + pos) * head_dim;
-        for (unsigned int d = tid; d < half; d += 64u) {
-            float x0 = bf16_to_f32(kh[d]);
-            float x1 = bf16_to_f32(kh[d + half]);
-            float c  = cs[d], s = sn[d];
-            K_cache[dst_off + d]        = f32_to_bf16(x0 * c - x1 * s);
-            K_cache[dst_off + d + half] = f32_to_bf16(x1 * c + x0 * s);
+        if (rope_interleaved != 0) {
+            for (unsigned int d = tid; d < half; d += 64u) {
+                float x0 = bf16_to_f32(kh[2u * d]);
+                float x1 = bf16_to_f32(kh[2u * d + 1u]);
+                float c  = cs[d], s = sn[d];
+                K_cache[dst_off + 2u * d]      = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst_off + 2u * d + 1u] = f32_to_bf16(x1 * c + x0 * s);
+            }
+        } else {
+            for (unsigned int d = tid; d < half; d += 64u) {
+                float x0 = bf16_to_f32(kh[d]);
+                float x1 = bf16_to_f32(kh[d + half]);
+                float c  = cs[d], s = sn[d];
+                K_cache[dst_off + d]        = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst_off + d + half] = f32_to_bf16(x1 * c + x0 * s);
+            }
         }
         for (unsigned int d = tid + rotary_dim; d < head_dim; d += 64u) {
             K_cache[dst_off + d] = kh[d];
@@ -3694,7 +3714,7 @@ __global__ void drex_rope_kv_scatter_qkv(
     const unsigned int* __restrict__ d_seq_lens,
     unsigned int B, unsigned int total_tok, unsigned int nh, unsigned int nkv,
     unsigned int hd, unsigned int rd, unsigned int max_seq, unsigned int layer_idx,
-    unsigned int num_layers, float eps, int zc, int hqn, int hkn, int kv_mode)
+    unsigned int num_layers, float eps, int zc, int hqn, int hkn, int kv_mode, int rope_interleaved)
 {
     __shared__ float sm[4];
     __shared__ float k_sh[256];
@@ -3727,11 +3747,20 @@ __global__ void drex_rope_kv_scatter_qkv(
         }
         __syncthreads();
     }
-    for (unsigned int i = tid; i < half_rd; i += 64u) {
-        float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
-        float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
-        Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
-        Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+    if (rope_interleaved != 0) {
+        for (unsigned int i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + 2u * i]), x1 = bf16_to_f32(Q[q_off + 2u * i + 1u]);
+            float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+            Q[q_off + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+        }
+    } else {
+        for (unsigned int i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
+            float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+            Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        }
     }
 
     if (h < nkv) {
@@ -3754,11 +3783,20 @@ __global__ void drex_rope_kv_scatter_qkv(
             }
             __syncthreads();
         }
-        for (unsigned int i = tid; i < half_rd; i += 64u) {
-            float x0 = k_sh[i], x1 = k_sh[half_rd + i];
-            float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
-            k_sh[i]           = x0 * c - x1 * s;
-            k_sh[half_rd + i] = x1 * c + x0 * s;
+        if (rope_interleaved != 0) {
+            for (unsigned int i = tid; i < half_rd; i += 64u) {
+                float x0 = k_sh[2u * i], x1 = k_sh[2u * i + 1u];
+                float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+                k_sh[2u * i]      = x0 * c - x1 * s;
+                k_sh[2u * i + 1u] = x1 * c + x0 * s;
+            }
+        } else {
+            for (unsigned int i = tid; i < half_rd; i += 64u) {
+                float x0 = k_sh[i], x1 = k_sh[half_rd + i];
+                float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+                k_sh[i]           = x0 * c - x1 * s;
+                k_sh[half_rd + i] = x1 * c + x0 * s;
+            }
         }
         __syncthreads();
         float ka = 0.0f, va = 0.0f;
@@ -3820,7 +3858,7 @@ __global__ void drex_rope_kv_scatter_paged(
     const unsigned int* __restrict__ d_seq_lens, const unsigned int* __restrict__ block_tables,
     unsigned int B, unsigned int total_tok, unsigned int nh, unsigned int nkv,
     unsigned int hd, unsigned int rd, unsigned int max_blocks_per_seq, unsigned int block_size,
-    unsigned int layer_idx, unsigned int num_layers, float eps, int zc, int hqn, int hkn)
+    unsigned int layer_idx, unsigned int num_layers, float eps, int zc, int hqn, int hkn, int rope_interleaved)
 {
     __shared__ float sm[4];
     unsigned int h = blockIdx.x, gt = blockIdx.y, tid = threadIdx.x;
@@ -3847,11 +3885,20 @@ __global__ void drex_rope_kv_scatter_paged(
         }
         __syncthreads();
     }
-    for (unsigned int i = tid; i < half_rd; i += 64u) {
-        float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
-        float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
-        Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
-        Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+    if (rope_interleaved != 0) {
+        for (unsigned int i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + 2u * i]), x1 = bf16_to_f32(Q[q_off + 2u * i + 1u]);
+            float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+            Q[q_off + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+        }
+    } else {
+        for (unsigned int i = tid; i < half_rd; i += 64u) {
+            float x0 = bf16_to_f32(Q[q_off + i]), x1 = bf16_to_f32(Q[q_off + half_rd + i]);
+            float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+            Q[q_off + i]           = f32_to_bf16(x0 * c - x1 * s);
+            Q[q_off + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        }
     }
 
     if (h < nkv) {
@@ -3873,11 +3920,20 @@ __global__ void drex_rope_kv_scatter_paged(
         unsigned int boff = pos % block_size;
         unsigned long long dst = (((unsigned long long)blk * num_layers + layer_idx) * nkv + h) * ((unsigned long long)block_size * hd)
                                + (unsigned long long)boff * hd;
-        for (unsigned int i = tid; i < half_rd; i += 64u) {
-            float x0 = bf16_to_f32(K[kv_off + i]), x1 = bf16_to_f32(K[kv_off + half_rd + i]);
-            float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
-            K_pool[dst + i]           = f32_to_bf16(x0 * c - x1 * s);
-            K_pool[dst + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+        if (rope_interleaved != 0) {
+            for (unsigned int i = tid; i < half_rd; i += 64u) {
+                float x0 = bf16_to_f32(K[kv_off + 2u * i]), x1 = bf16_to_f32(K[kv_off + 2u * i + 1u]);
+                float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+                K_pool[dst + 2u * i]      = f32_to_bf16(x0 * c - x1 * s);
+                K_pool[dst + 2u * i + 1u] = f32_to_bf16(x1 * c + x0 * s);
+            }
+        } else {
+            for (unsigned int i = tid; i < half_rd; i += 64u) {
+                float x0 = bf16_to_f32(K[kv_off + i]), x1 = bf16_to_f32(K[kv_off + half_rd + i]);
+                float c = cos_table[(unsigned long long)pos * half_rd + i], s = sin_table[(unsigned long long)pos * half_rd + i];
+                K_pool[dst + i]           = f32_to_bf16(x0 * c - x1 * s);
+                K_pool[dst + half_rd + i] = f32_to_bf16(x1 * c + x0 * s);
+            }
         }
         for (unsigned int d = tid + rd; d < hd; d += 64u) K_pool[dst + d] = K[kv_off + d];
         for (unsigned int d = tid; d < hd; d += 64u)      V_pool[dst + d] = V[kv_off + d];
@@ -5600,6 +5656,7 @@ public:
         max_seq_      = desc.max_seq_len;
         max_batch_    = std::max<std::size_t>(1, desc.max_batch_size);
         kv_dtype_     = desc.kv_dtype;
+        rope_interleaved_ = desc.rope_interleaved ? 1 : 0;
         q_dim_        = num_heads_ * head_dim_;
         kv_dim_       = num_kv_heads_ * head_dim_;
 
@@ -6489,7 +6546,7 @@ private:
                     void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_paged_k_pool_, &d_paged_v_pool_, &qn, &kn,
                                      &d_cos_tbl_, &d_sin_tbl_, &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &d_block_tables_,
                                      &uB, &uM, &u_nh, &u_nk, &u_hd, &u_rd, &u_mb, &u_bs,
-                                     &u_li, &u_nl, &eps, &zc, &hqn, &hkn};
+                                     &u_li, &u_nl, &eps, &zc, &hqn, &hkn, &rope_interleaved_};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_paged_, u_nh, uM, 1, 64, 1, 1, 0,
                                                 parent_.stream_, rargs, nullptr) != CUDA_SUCCESS) return false;
                 } else if (kv_mode != 0 && parent_.f_rope_kv_qkv_) {
@@ -6497,13 +6554,13 @@ private:
                     void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_kv_k_, &d_kv_v_, &d_kv_k_scales_, &d_kv_v_scales_,
                                      &qn, &kn, &d_cos_tbl_, &d_sin_tbl_, &d_pos_arr_, &d_seq_offs_, &d_seq_lens_,
                                      &uB, &uM, &u_nh, &u_nk, &u_hd, &u_rd, &u_ms, &u_li, &u_nl,
-                                     &eps, &zc, &hqn, &hkn, &m_kv};
+                                     &eps, &zc, &hqn, &hkn, &m_kv, &rope_interleaved_};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_qkv_, u_nh, uM, 1, 64, 1, 1, 0,
                                                 parent_.stream_, rargs, nullptr) != CUDA_SUCCESS) return false;
                 } else {
                     void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_kv_k_, &d_kv_v_, &qn, &kn, &d_cos_tbl_, &d_sin_tbl_,
                                      &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &uB, &uM, &u_nh, &u_nk, &u_hd,
-                                     &u_rd, &u_ms, &u_li, &u_nl, &eps, &zc, &hqn, &hkn};
+                                     &u_rd, &u_ms, &u_li, &u_nl, &eps, &zc, &hqn, &hkn, &rope_interleaved_};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_, u_nh, uM, 1, 64, 1, 1, 0,
                                                 parent_.stream_, rargs, nullptr) != CUDA_SUCCESS) return false;
                 }
@@ -6760,6 +6817,7 @@ private:
     std::size_t max_seq_ = 0, max_batch_ = 1, q_dim_ = 0, kv_dim_ = 0;
     bool has_lm_head_ = false;
     bool any_output_gate_ = false;
+    int  rope_interleaved_ = 0;
     float final_norm_eps_ = 1e-6f;
     float final_logit_softcap_ = 0.0f;
     int final_norm_zero_centered_ = 0;
@@ -6842,6 +6900,7 @@ public:
         has_lm_head_  = desc.has_lm_head;
         final_norm_eps_           = desc.final_norm_eps;
         final_norm_zero_centered_ = desc.final_norm_zero_centered ? 1 : 0;
+        rope_interleaved_         = desc.rope_interleaved ? 1 : 0;
 
         auto lock_all = [&]() {
             std::vector<std::unique_lock<std::mutex>> locks;
@@ -7453,7 +7512,8 @@ private:
                 int zc = lay.zero_centered, hqn = lay.has_qn, hkn = lay.has_kn;
                 void* rargs[] = {&rs.d_q, &rs.d_k, &rs.d_v, &rs.d_kv_k, &rs.d_kv_v, &qn, &kn,
                                  &rs.d_cos_tbl, &rs.d_sin_tbl, &rs.d_pos_arr, &rs.d_seq_offs, &rs.d_seq_lens,
-                                 &uB, &uM, &u_nh, &u_nk, &u_hd, &u_rd, &u_ms, &u_li, &u_nl, &eps, &zc, &hqn, &hkn};
+                                 &uB, &uM, &u_nh, &u_nk, &u_hd, &u_rd, &u_ms, &u_li, &u_nl, &eps, &zc, &hqn, &hkn,
+                                 &rope_interleaved_};
                 if (b->cuLaunchKernel_(b->f_rope_kv_, u_nh, uM, 1, 64, 1, 1, 0, b->stream_, rargs, nullptr) != CUDA_SUCCESS) return false;
                 void* aargs[] = {&rs.d_q, &rs.d_kv_k, &rs.d_kv_v, &rs.d_attn_out, &rs.d_pos_arr, &rs.d_seq_offs, &rs.d_seq_lens,
                                  &uB, &uM, &u_nh, &u_nk, &u_hd, &u_ms, &u_li, &u_nl, &attn_scale};
@@ -7572,6 +7632,7 @@ private:
     std::size_t head_dim_ = 0, rotary_dim_ = 0, max_seq_ = 0, max_batch_ = 1;
     std::size_t local_q_dim_ = 0, local_kv_dim_ = 0;
     bool has_lm_head_ = false, p2p_ready_ = false;
+    int  rope_interleaved_ = 0;
     float final_norm_eps_ = 1e-6f;
     int final_norm_zero_centered_ = 0;
     CUdeviceptr d_final_norm_ = 0, d_logits_ = 0, d_logits_f32_ = 0;

@@ -1069,7 +1069,9 @@ public:
         has_lm_head_  = desc.has_lm_head;
 
         if (desc.cos_table && desc.sin_table && max_seq_ > 0 && rotary_dim_ >= 2) {
-            rope_ = RotaryEmbedding(max_seq_, rotary_dim_, 10000.0f);
+            RopeScalingConfig rsc;
+            rsc.interleaved = desc.rope_interleaved;
+            rope_ = RotaryEmbedding(max_seq_, rotary_dim_, 10000.0f, false, {16, 24, 24}, rsc);
             std::memcpy(const_cast<float*>(rope_.cos_ptr()), desc.cos_table, max_seq_ * (rotary_dim_ / 2) * sizeof(float));
             std::memcpy(const_cast<float*>(rope_.sin_ptr()), desc.sin_table, max_seq_ * (rotary_dim_ / 2) * sizeof(float));
         }

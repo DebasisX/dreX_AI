@@ -202,7 +202,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
         )
         replaceSession(withUser)
 
-        val prompt = repo.buildChatMlPrompt(withUser)
+        val prompt = repo.buildChatPrompt(withUser, _ui.value.activeModel.chatTemplate)
         val temp = _ui.value.temperature
         val maxNew = _ui.value.maxNewTokens
 
@@ -429,7 +429,8 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
                             threads = obj.optInt("threads"),
                             gemvThreads = obj.optInt("gemvThreads"),
                             packB = obj.optBoolean("packB"),
-                            peakMode = obj.optBoolean("peakMode")
+                            peakMode = obj.optBoolean("peakMode"),
+                            chatTemplate = obj.optString("chatTemplate", "chatml")
                         )
                     )
                 }

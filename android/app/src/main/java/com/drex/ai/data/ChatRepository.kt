@@ -34,37 +34,94 @@ class ChatRepository(private val rootDir: File) {
         File(chatsDir, "$sessionId.json").delete()
     }
 
-    /**
-     * Builds a Qwen ChatML prompt preserving multi-turn conversation history,
-     * trimming the oldest turns if needed so context stays within character/token budget.
-     */
-    fun buildChatMlPrompt(session: ChatSession, maxCharBudget: Int = 5500): String {
-        val sysBlock = "<|im_start|>system\n${session.systemPrompt}<|im_end|>\n"
-        val turns = mutableListOf<String>()
-        for (msg in session.messages) {
-            if (msg.role == MessageRole.ASSISTANT &&
-                (msg.content.isBlank() || msg.content.startsWith("[Engine error:"))
-            ) continue
-            val roleTag = if (msg.role == MessageRole.USER) "user" else "assistant"
-            turns.add("<|im_start|>$roleTag\n${msg.content}<|im_end|>\n")
+    fun buildChatPrompt(
+        session: ChatSession,
+        chatTemplate: String = "chatml",
+        maxCharBudget: Int = 5500
+    ): String {
+        val sys = session.systemPrompt.trim()
+        val rawMsgs = session.messages.filterNot {
+            it.role == MessageRole.ASSISTANT &&
+                (it.content.isBlank() || it.content.startsWith("[Engine error:"))
+        }
+
+        fun formatTurn(role: MessageRole, content: String, sysPrefix: String?): String =
+            when (chatTemplate) {
+                "llama3" -> {
+                    val tag = if (role == MessageRole.USER) "user" else "assistant"
+                    "<|start_of_header_id|>$tag<|end_of_header_id|>\n\n$content<|eot_id|>"
+                }
+                "phi" -> {
+                    val tag = if (role == MessageRole.USER) "<|user|>" else "<|assistant|>"
+                    "$tag$content<|end|>"
+                }
+                "gemma" -> {
+                    val tag = if (role == MessageRole.USER) "user" else "model"
+                    val body = if (!sysPrefix.isNullOrEmpty() && role == MessageRole.USER) "$sysPrefix\n\n$content" else content
+                    "<start_of_turn>$tag\n$body<end_of_turn>\n"
+                }
+                "mistral" -> {
+                    if (role == MessageRole.USER) {
+                        val body = if (!sysPrefix.isNullOrEmpty()) "$sysPrefix\n\n$content" else content
+                        "[INST] $body [/INST]"
+                    } else {
+                        "$content</s>"
+                    }
+                }
+                "plain" -> {
+                    val tag = if (role == MessageRole.USER) "User: " else "Assistant: "
+                    "$tag$content\n"
+                }
+                else -> {
+                    val tag = if (role == MessageRole.USER) "user" else "assistant"
+                    "<|im_start|>$tag\n$content<|im_end|>\n"
+                }
+            }
+
+        val header = when (chatTemplate) {
+            "llama3" -> if (sys.isNotEmpty()) "<|begin_of_text|><|start_of_header_id|>system<|end_of_header_id|>\n\n$sys<|eot_id|>" else "<|begin_of_text|>"
+            "phi" -> if (sys.isNotEmpty()) "<|system|>$sys<|end|>" else ""
+            "gemma" -> "<bos>"
+            "mistral" -> "<s>"
+            "plain" -> if (sys.isNotEmpty()) "$sys\n\n" else ""
+            else -> if (sys.isNotEmpty()) "<|im_start|>system\n$sys<|im_end|>\n" else ""
+        }
+        val footer = when (chatTemplate) {
+            "llama3" -> "<|start_of_header_id|>assistant<|end_of_header_id|>\n\n"
+            "phi" -> "<|assistant|>"
+            "gemma" -> "<start_of_turn>model\n"
+            "mistral" -> ""
+            "plain" -> "Assistant:"
+            else -> "<|im_start|>assistant\n"
         }
 
         // Keep newest turns within budget (always keep at least the latest user turn)
-        val kept = ArrayDeque<String>()
-        var totalChars = sysBlock.length + "<|im_start|>assistant\n".length
-        for (i in turns.indices.reversed()) {
-            val t = turns[i]
-            if (kept.isNotEmpty() && totalChars + t.length > maxCharBudget) break
-            kept.addFirst(t)
-            totalChars += t.length
+        val keptMsgs = ArrayDeque<ChatMessage>()
+        var totalChars = header.length + footer.length
+        for (i in rawMsgs.indices.reversed()) {
+            val m = rawMsgs[i]
+            val est = formatTurn(m.role, m.content, null).length
+            if (keptMsgs.isNotEmpty() && totalChars + est > maxCharBudget) break
+            keptMsgs.addFirst(m)
+            totalChars += est
         }
 
-        val sb = StringBuilder(totalChars + 32)
-        sb.append(sysBlock)
-        for (t in kept) sb.append(t)
-        sb.append("<|im_start|>assistant\n")
+        val sb = StringBuilder(totalChars + sys.length + 32)
+        sb.append(header)
+        var sysPending = (chatTemplate == "gemma" || chatTemplate == "mistral") && sys.isNotEmpty()
+        for (m in keptMsgs) {
+            val useSys = if (sysPending && m.role == MessageRole.USER) {
+                sysPending = false
+                sys
+            } else null
+            sb.append(formatTurn(m.role, m.content, useSys))
+        }
+        sb.append(footer)
         return sb.toString()
     }
+
+    fun buildChatMlPrompt(session: ChatSession, maxCharBudget: Int = 5500): String =
+        buildChatPrompt(session, "chatml", maxCharBudget)
 
     fun loadBenchmarks(): List<BenchmarkResult> {
         if (!benchFile.exists()) return emptyList()

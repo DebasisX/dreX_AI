@@ -805,7 +805,7 @@ __kernel void drex_rope_kv_scatter_bf16(
     __global const uint*   d_seq_lens,
     uint B, uint total_tok, uint num_heads, uint num_kv_heads, uint head_dim,
     uint rotary_dim, uint max_seq, uint layer_idx, uint num_layers,
-    float eps, int zero_centered, int has_qn, int has_kn)
+    float eps, int zero_centered, int has_qn, int has_kn, int rope_interleaved)
 {
     uint h   = get_group_id(0);
     uint gt  = get_group_id(1);
@@ -846,11 +846,20 @@ __kernel void drex_rope_kv_scatter_bf16(
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    for (uint d = tid; d < half_rd; d += 64u) {
-        float x0 = bf16_to_f32(qh[d]), x1 = bf16_to_f32(qh[d + half_rd]);
-        float c = cs[d], s = sn[d];
-        qh[d] = f32_to_bf16(x0 * c - x1 * s);
-        qh[d + half_rd] = f32_to_bf16(x1 * c + x0 * s);
+    if (rope_interleaved != 0) {
+        for (uint d = tid; d < half_rd; d += 64u) {
+            float x0 = bf16_to_f32(qh[2u * d]), x1 = bf16_to_f32(qh[2u * d + 1u]);
+            float c = cs[d], s = sn[d];
+            qh[2u * d]      = f32_to_bf16(x0 * c - x1 * s);
+            qh[2u * d + 1u] = f32_to_bf16(x1 * c + x0 * s);
+        }
+    } else {
+        for (uint d = tid; d < half_rd; d += 64u) {
+            float x0 = bf16_to_f32(qh[d]), x1 = bf16_to_f32(qh[d + half_rd]);
+            float c = cs[d], s = sn[d];
+            qh[d] = f32_to_bf16(x0 * c - x1 * s);
+            qh[d + half_rd] = f32_to_bf16(x1 * c + x0 * s);
+        }
     }
 
     if (h < num_kv_heads) {
@@ -873,11 +882,20 @@ __kernel void drex_rope_kv_scatter_bf16(
         ulong l_stride = (ulong)num_kv_heads * max_seq * head_dim;
         ulong b_stride = (ulong)num_layers * l_stride;
         ulong dst_off  = (ulong)b * b_stride + (ulong)layer_idx * l_stride + ((ulong)h * max_seq + pos) * head_dim;
-        for (uint d = tid; d < half_rd; d += 64u) {
-            float x0 = bf16_to_f32(kh[d]), x1 = bf16_to_f32(kh[d + half_rd]);
-            float c = cs[d], s = sn[d];
-            K_cache[dst_off + d]           = f32_to_bf16(x0 * c - x1 * s);
-            K_cache[dst_off + d + half_rd] = f32_to_bf16(x1 * c + x0 * s);
+        if (rope_interleaved != 0) {
+            for (uint d = tid; d < half_rd; d += 64u) {
+                float x0 = bf16_to_f32(kh[2u * d]), x1 = bf16_to_f32(kh[2u * d + 1u]);
+                float c = cs[d], s = sn[d];
+                K_cache[dst_off + 2u * d]      = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst_off + 2u * d + 1u] = f32_to_bf16(x1 * c + x0 * s);
+            }
+        } else {
+            for (uint d = tid; d < half_rd; d += 64u) {
+                float x0 = bf16_to_f32(kh[d]), x1 = bf16_to_f32(kh[d + half_rd]);
+                float c = cs[d], s = sn[d];
+                K_cache[dst_off + d]           = f32_to_bf16(x0 * c - x1 * s);
+                K_cache[dst_off + d + half_rd] = f32_to_bf16(x1 * c + x0 * s);
+            }
         }
         for (uint d = tid + rotary_dim; d < head_dim; d += 64u) K_cache[dst_off + d] = kh[d];
         for (uint d = tid; d < head_dim; d += 64u)              V_cache[dst_off + d] = vh[d];
@@ -2079,6 +2097,7 @@ public:
         num_heads_ = desc.num_heads; num_kv_heads_ = desc.num_kv_heads;
         head_dim_ = desc.head_dim; rotary_dim_ = desc.rotary_dim > 0 ? desc.rotary_dim : desc.head_dim;
         max_seq_ = desc.max_seq_len; max_batch_ = std::max<std::size_t>(1, desc.max_batch_size);
+        rope_interleaved_ = desc.rope_interleaved ? 1 : 0;
         q_dim_ = num_heads_ * head_dim_; kv_dim_ = num_kv_heads_ * head_dim_;
 
         cl_int err = CL_SUCCESS;
@@ -2516,6 +2535,7 @@ private:
             parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 22, sizeof(cl_int), &zc);
             parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 23, sizeof(cl_int), &hqn);
             parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 24, sizeof(cl_int), &hkn);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 25, sizeof(cl_int), &rope_interleaved_);
             std::size_t rl[2] = {64, 1}, rg[2] = {num_heads_ * 64, total_tok};
             if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_rope_kv_, 2, nullptr, rg, rl, 0, nullptr, nullptr) != CL_SUCCESS) return false;
 
@@ -2639,6 +2659,7 @@ private:
     std::size_t H_ = 0, I_ = 0, V_ = 0, num_heads_ = 0, num_kv_heads_ = 0, head_dim_ = 0, rotary_dim_ = 0;
     std::size_t max_seq_ = 0, max_batch_ = 1, q_dim_ = 0, kv_dim_ = 0;
     bool has_lm_head_ = false;
+    int  rope_interleaved_ = 0;
     float final_norm_eps_ = 1e-6f;
     int final_norm_zero_centered_ = 0;
     std::vector<OpenCLResidentLayer> layers_;
