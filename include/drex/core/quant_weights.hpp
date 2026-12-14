@@ -7,6 +7,7 @@
 #include "drex/core/planner.hpp"
 #include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
+#include "drex/core/iq_grids_ext.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/safetensors.hpp"
 
@@ -80,6 +81,11 @@ enum class WeightFormat : std::uint8_t {
     ST_AWQ_INT4,  // Safetensors AWQ INT4 [N, K/8] uint32 + group scales + packed qzeros
     ST_GPTQ_INT4, // Safetensors GPTQ INT4 [N, K/8] uint32 + group scales + packed qzeros
     ST_MXFP4,     // Safetensors OCP MXFP4 [N, K/2] E2M1 nibbles + [N, K/32] E8M0 uint8 scales
+    GGUF_IQ2_XS,  // Zero-copy GGUF IQ2_XS (74B / 256 elems)  -- llama.cpp IQ2_XXS / IQ1 mixes
+    GGUF_IQ2_S,   // Zero-copy GGUF IQ2_S  (82B / 256 elems)  -- llama.cpp IQ3_XXS mixes (attn q/k)
+    GGUF_IQ3_S,   // Zero-copy GGUF IQ3_S  (110B / 256 elems) -- llama.cpp IQ3_XXS / IQ2_S / IQ2_M mixes
+    GGUF_IQ1_S,   // Zero-copy GGUF IQ1_S  (50B / 256 elems)
+    GGUF_IQ1_M,   // Zero-copy GGUF IQ1_M  (56B / 256 elems)
 };
 
 inline WeightFormat parse_weight_format(const std::string& s) noexcept {
@@ -105,6 +111,11 @@ inline WeightFormat parse_weight_format(const std::string& s) noexcept {
     if (s == "iq4_xs")                 return WeightFormat::GGUF_IQ4_XS;
     if (s == "iq3_xxs")                return WeightFormat::GGUF_IQ3_XXS;
     if (s == "iq2_xxs")                return WeightFormat::GGUF_IQ2_XXS;
+    if (s == "iq2_xs")                 return WeightFormat::GGUF_IQ2_XS;
+    if (s == "iq2_s")                  return WeightFormat::GGUF_IQ2_S;
+    if (s == "iq3_s")                  return WeightFormat::GGUF_IQ3_S;
+    if (s == "iq1_s")                  return WeightFormat::GGUF_IQ1_S;
+    if (s == "iq1_m")                  return WeightFormat::GGUF_IQ1_M;
     if (s == "awq" || s == "awq_int4") return WeightFormat::ST_AWQ_INT4;
     if (s == "gptq" || s == "gptq_int4") return WeightFormat::ST_GPTQ_INT4;
     if (s == "mxfp4")                  return WeightFormat::ST_MXFP4;
@@ -211,6 +222,11 @@ struct QuantLinearWeight {
             case WeightFormat::GGUF_IQ4_XS:  return (cols / 256) * 136;
             case WeightFormat::GGUF_IQ3_XXS: return (cols / 256) * 98;
             case WeightFormat::GGUF_IQ2_XXS: return (cols / 256) * 66;
+            case WeightFormat::GGUF_IQ2_XS:  return (cols / 256) * 74;
+            case WeightFormat::GGUF_IQ2_S:   return (cols / 256) * 82;
+            case WeightFormat::GGUF_IQ3_S:   return (cols / 256) * 110;
+            case WeightFormat::GGUF_IQ1_S:   return (cols / 256) * 50;
+            case WeightFormat::GGUF_IQ1_M:   return (cols / 256) * 56;
             case WeightFormat::ST_AWQ_INT4:
             case WeightFormat::ST_GPTQ_INT4: return (cols / 8) * 4;
             case WeightFormat::ST_MXFP4:     return cols / 2;
@@ -314,6 +330,11 @@ struct QuantLinearWeight {
             case GgmlType::IQ4_XS:  q.format = WeightFormat::GGUF_IQ4_XS; break;
             case GgmlType::IQ3_XXS: q.format = WeightFormat::GGUF_IQ3_XXS; break;
             case GgmlType::IQ2_XXS: q.format = WeightFormat::GGUF_IQ2_XXS; break;
+            case GgmlType::IQ2_XS:  q.format = WeightFormat::GGUF_IQ2_XS; break;
+            case GgmlType::IQ2_S:   q.format = WeightFormat::GGUF_IQ2_S; break;
+            case GgmlType::IQ3_S:   q.format = WeightFormat::GGUF_IQ3_S; break;
+            case GgmlType::IQ1_S:   q.format = WeightFormat::GGUF_IQ1_S; break;
+            case GgmlType::IQ1_M:   q.format = WeightFormat::GGUF_IQ1_M; break;
             default: return fail(ErrorCode::UnsupportedDtype, "Unsupported GGUF weight quant type");
         }
         return q;
@@ -2186,8 +2207,125 @@ inline OutT convert_dequant_out(float v) noexcept {
     }
 }
 
+// Dequantise one 256-element super-block of the extended i-quants (IQ2_XS, IQ2_S, IQ3_S, IQ1_S, IQ1_M).
+// Semantics follow llama.cpp ggml-quants.c dequantize_row_iq*.
+inline bool is_iq_ext_format(WeightFormat f) noexcept {
+    return f == WeightFormat::GGUF_IQ2_XS || f == WeightFormat::GGUF_IQ2_S || f == WeightFormat::GGUF_IQ3_S ||
+           f == WeightFormat::GGUF_IQ1_S || f == WeightFormat::GGUF_IQ1_M;
+}
+inline std::size_t iq_ext_block_bytes(WeightFormat f) noexcept {
+    switch (f) {
+        case WeightFormat::GGUF_IQ2_XS: return 74;
+        case WeightFormat::GGUF_IQ2_S:  return 82;
+        case WeightFormat::GGUF_IQ3_S:  return 110;
+        case WeightFormat::GGUF_IQ1_S:  return 50;
+        case WeightFormat::GGUF_IQ1_M:  return 56;
+        default:                        return 0;
+    }
+}
+inline void dequant_iq_ext_block(WeightFormat f, const std::uint8_t* bp, float* y) noexcept {
+    using namespace ops::detail;
+    auto rd16 = [](const std::uint8_t* p) { std::uint16_t v = 0; std::memcpy(&v, p, 2); return v; };
+    switch (f) {
+        case WeightFormat::GGUF_IQ2_XS: {
+            const float d = fp16_to_f32(rd16(bp));
+            const std::uint8_t* qs8 = bp + 2;
+            const std::uint8_t* scales = bp + 66;
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                for (int l = 0; l < 4; ++l, y += 8) {
+                    const std::uint16_t q = rd16(qs8 + 2 * (4 * ib32 + l));
+                    const float db = d * (0.5f + static_cast<float>((scales[ib32] >> (4 * (l / 2))) & 0x0F)) * 0.25f;
+                    const std::uint8_t* g = k_iq2xs_grid_ext[q & 511u];
+                    const std::uint8_t signs = k_ksigns_iq2xs[q >> 9];
+                    for (int j = 0; j < 8; ++j) y[j] = db * g[j] * ((signs & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ2_S: {
+            const float d = fp16_to_f32(rd16(bp));
+            const std::uint8_t* qs = bp + 2;
+            const std::uint8_t* signs = bp + 34;
+            const std::uint8_t* qh = bp + 66;
+            const std::uint8_t* scales = bp + 74;
+            for (int i = 0; i < 32; ++i, y += 8) {
+                const unsigned idx = qs[i] | (((qh[i / 4] >> (2 * (i % 4))) & 3u) << 8);
+                const float db = d * (0.5f + static_cast<float>((scales[i / 4] >> (4 * ((i / 2) % 2))) & 0x0F)) * 0.25f;
+                const std::uint8_t* g = k_iq2s_grid_ext[idx];
+                for (int j = 0; j < 8; ++j) y[j] = db * g[j] * ((signs[i] & k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ3_S: {
+            const float d = fp16_to_f32(rd16(bp));
+            const std::uint8_t* qs = bp + 2;
+            const std::uint8_t* qh = bp + 66;
+            const std::uint8_t* signs = bp + 74;
+            const std::uint8_t* scales = bp + 106;
+            for (int i = 0; i < 64; ++i) {
+                const unsigned idx = qs[i] | (((qh[i / 8] >> (i % 8)) & 1u) << 8);
+                const int sb = (4 * i) / 32;
+                const float db = d * static_cast<float>(1 + 2 * ((scales[sb / 2] >> (4 * (sb % 2))) & 0x0F));
+                const std::uint8_t* g = k_iq3s_grid_ext[idx];
+                for (int j = 0; j < 4; ++j) {
+                    const int e = 4 * i + j;
+                    y[e] = db * g[j] * (((signs[e / 8] >> (e % 8)) & 1u) ? -1.0f : 1.0f);
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ1_S: {
+            const float d = fp16_to_f32(rd16(bp));
+            const std::uint8_t* qs = bp + 2;
+            const std::uint8_t* qh8 = bp + 34;
+            for (int k = 0; k < 8; ++k) {
+                const std::uint16_t h = rd16(qh8 + 2 * k);
+                const float dl = d * static_cast<float>(2 * ((h >> 12) & 7) + 1);
+                const float delta = (h & 0x8000u) ? -k_iq1_delta : k_iq1_delta;
+                for (int l = 0; l < 4; ++l, y += 8) {
+                    const unsigned idx = qs[4 * k + l] | (((h >> (3 * l)) & 7u) << 8);
+                    const std::int8_t* g = k_iq1s_grid_ext[idx];
+                    for (int j = 0; j < 8; ++j) y[j] = dl * (static_cast<float>(g[j]) + delta);
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ1_M: {
+            const std::uint8_t* qs = bp;
+            const std::uint8_t* qh = bp + 32;
+            std::uint16_t sc[4];
+            for (int w = 0; w < 4; ++w) sc[w] = rd16(bp + 48 + 2 * w);
+            const std::uint16_t dbits = static_cast<std::uint16_t>((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
+                                                                    ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
+            const float d = fp16_to_f32(dbits);
+            for (int i = 0; i < 32; ++i, y += 8) {
+                const int s = i / 2; // one 3-bit scale per 16 elements
+                const float dl = d * static_cast<float>(2 * ((sc[s / 4] >> (3 * (s % 4))) & 7) + 1);
+                const unsigned nib = (qh[i / 2] >> (4 * (i % 2))) & 0x0Fu;
+                const unsigned idx = qs[i] | ((nib & 7u) << 8);
+                const float delta = (nib & 8u) ? -k_iq1_delta : k_iq1_delta;
+                const std::int8_t* g = k_iq1s_grid_ext[idx];
+                for (int j = 0; j < 8; ++j) y[j] = dl * (static_cast<float>(g[j]) + delta);
+            }
+            return;
+        }
+        default:
+            for (int j = 0; j < 256; ++j) y[j] = 0.0f;
+    }
+}
+
 template <typename OutT>
 inline void dequantize_row_impl(const QuantLinearWeight& W, std::size_t row_idx, OutT* __restrict out) noexcept {
+    if (is_iq_ext_format(W.format)) {
+        const std::size_t nb = W.cols / 256, bb = iq_ext_block_bytes(W.format);
+        const std::uint8_t* bp = W.ptr + row_idx * nb * bb;
+        alignas(64) float tmp[256];
+        for (std::size_t b = 0; b < nb; ++b, bp += bb) {
+            dequant_iq_ext_block(W.format, bp, tmp);
+            for (int j = 0; j < 256; ++j) out[b * 256 + j] = convert_dequant_out<OutT>(tmp[j]);
+        }
+        return;
+    }
     const std::size_t K = W.cols;
     (void)K;
     switch (W.format) {
@@ -3471,7 +3609,16 @@ inline float dot_f32_quant_row(const float* __restrict a,
             return total;
         }
 
-        default: return 0.0f;
+        default: {
+            // Formats without a hand-written dot product (extended i-quants, ...): dequantise the row and dot.
+            if (!W.valid() || W.cols == 0) return 0.0f;
+            static thread_local std::vector<float> row_buf;
+            if (row_buf.size() < W.cols) row_buf.resize(W.cols);
+            dequantize_row_to_f32(W, row_idx, row_buf.data());
+            float acc = 0.0f;
+            for (std::size_t k = 0; k < W.cols; ++k) acc += a[k] * row_buf[k];
+            return acc;
+        }
     }
 }
 

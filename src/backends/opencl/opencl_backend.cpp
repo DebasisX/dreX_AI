@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "drex/hal/backend.hpp"
 #include "opencl_dyn.hpp"
 
@@ -1125,12 +1126,16 @@ public:
         // Pick best GPU device (prefer highest compute_units * clock)
         cl_device_id best_dev = nullptr;
         double best_score = -1.0;
+        // Opt-in for CI / testing on software OpenCL (PoCL CPU device): DREX_OPENCL_ALLOW_CPU=1
+        const char* allow_cpu_env = std::getenv("DREX_OPENCL_ALLOW_CPU");
+        const cl_device_type want_type = (allow_cpu_env && allow_cpu_env[0] == '1')
+                                             ? (CL_DEVICE_TYPE_GPU | CL_DEVICE_TYPE_CPU) : CL_DEVICE_TYPE_GPU;
         for (auto plat : plats) {
             cl_uint num_devs = 0;
-            if (cl_.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, 0, nullptr, &num_devs) != CL_SUCCESS || num_devs == 0)
+            if (cl_.clGetDeviceIDs(plat, want_type, 0, nullptr, &num_devs) != CL_SUCCESS || num_devs == 0)
                 continue;
             std::vector<cl_device_id> devs(num_devs);
-            cl_.clGetDeviceIDs(plat, CL_DEVICE_TYPE_GPU, num_devs, devs.data(), nullptr);
+            cl_.clGetDeviceIDs(plat, want_type, num_devs, devs.data(), nullptr);
             for (auto dev : devs) {
                 cl_uint cu = 0, clk = 0;
                 cl_.clGetDeviceInfo(dev, CL_DEVICE_MAX_COMPUTE_UNITS, sizeof(cu), &cu, nullptr);

@@ -28,7 +28,7 @@ import gguf_export  # noqa: E402
 
 N, K, M_MAX = 37, 512, 17
 FORMATS = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
-           "iq2_xxs", "iq3_xxs", "iq4_nl", "iq4_xs"]
+           "iq2_xxs", "iq3_xxs", "iq4_nl", "iq4_xs", "iq2_xs", "iq2_s", "iq3_s", "iq1_s", "iq1_m"]
 
 
 def rope_cases():

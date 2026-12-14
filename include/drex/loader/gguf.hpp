@@ -31,9 +31,14 @@ enum class GgmlType : std::uint32_t {
     Q5_K    = 13,
     Q6_K    = 14,
     IQ2_XXS = 16,
+    IQ2_XS  = 17,
     IQ3_XXS = 18,
+    IQ1_S   = 19,
     IQ4_NL  = 20,
+    IQ3_S   = 21,
+    IQ2_S   = 22,
     IQ4_XS  = 23,
+    IQ1_M   = 29,
     BF16    = 30,
     Unknown = 0xFFFFFFFFu,
 };
@@ -55,7 +60,12 @@ inline std::size_t ggml_block_elements(GgmlType t) noexcept {
         case GgmlType::Q5_K:
         case GgmlType::Q6_K:
         case GgmlType::IQ2_XXS:
+        case GgmlType::IQ2_XS:
+        case GgmlType::IQ2_S:
         case GgmlType::IQ3_XXS:
+        case GgmlType::IQ3_S:
+        case GgmlType::IQ1_S:
+        case GgmlType::IQ1_M:
         case GgmlType::IQ4_XS:  return 256;
         default:                return 0;
     }
@@ -76,6 +86,11 @@ inline std::size_t ggml_block_bytes(GgmlType t) noexcept {
         case GgmlType::Q4_K:    return 144; // fp16 d (2B) + fp16 dmin (2B) + 12B scales + 128B qs
         case GgmlType::Q5_K:    return 176; // fp16 d (2B) + fp16 dmin (2B) + 12B scales + 32B qh + 128B qs
         case GgmlType::Q6_K:    return 210; // 128B ql + 64B qh + 16B scales + 2B d
+        case GgmlType::IQ2_XS:  return 74;  // fp16 d + 32 x u16 qs + 8B scales
+        case GgmlType::IQ2_S:   return 82;  // fp16 d + 32B qs + 32B signs + 8B qh + 8B scales
+        case GgmlType::IQ3_S:   return 110; // fp16 d + 64B qs + 8B qh + 32B signs + 4B scales
+        case GgmlType::IQ1_S:   return 50;  // fp16 d + 32B qs + 8 x u16 qh
+        case GgmlType::IQ1_M:   return 56;  // 32B qs + 16B qh + 8B packed scales (fp16 d spread over 4 u16)
         case GgmlType::IQ2_XXS: return 66;  // 2B d + 64B qs
         case GgmlType::IQ3_XXS: return 98;  // 2B d + 96B qs
         case GgmlType::IQ4_NL:  return 18;  // 2B d + 16B qs (32 weights)

@@ -7,7 +7,7 @@
 //   DREX_E2E_FORMATS   GGUF formats to run (default: all present; "none" disables GGUF)
 //   DREX_E2E_DTYPES    on-load runtime dtypes for the HF checkpoint (default "bf16,q8_0,q4_0")
 //   DREX_E2E_KV        extra KV-cache dtypes to check on the bf16 variant (default "int8,fp8,q4_0")
-//   DREX_E2E_PACK_B    0/1 force Pack-B for on-load variants (default: unset = library default)
+//   DREX_E2E_PACK_B    0/1 force Pack-B (Android "Peak Mode") for all variants (default: unset = library default)
 //   DREX_E2E_MAX_BATCH batch used for the batch-consistency check (default 2)
 #include "common/drex_test.hpp"
 
@@ -206,8 +206,10 @@ int main(int argc, char** argv) {
     std::sort(fams.begin(), fams.end());
     const auto fam_filter = env_list("DREX_E2E_FAMILIES", "");
     const auto fmt_filter = env_list("DREX_E2E_FORMATS", "");
-    const auto dtypes = env_list("DREX_E2E_DTYPES", "bf16,q8_0,q4_0");
-    const auto kvs = env_list("DREX_E2E_KV", "int8,fp8,q4_0");
+    auto dtypes = env_list("DREX_E2E_DTYPES", "bf16,q8_0,q4_0");
+    if (dtypes.size() == 1 && dtypes[0] == "none") dtypes.clear();
+    auto kvs = env_list("DREX_E2E_KV", "int8,fp8,q4_0");
+    if (kvs.size() == 1 && kvs[0] == "none") kvs.clear();
     const auto pack_env = env_list("DREX_E2E_PACK_B", "");
     const int pack_b = pack_env.empty() ? -1 : std::stoi(pack_env[0]);
     static std::vector<json::Value> metas;
@@ -252,8 +254,8 @@ int main(int argc, char** argv) {
             for (const auto& [qn, info] : g->as_object()) {
                 if (!info.get("file")) continue;
                 if (!fmt_filter.empty() && std::find(fmt_filter.begin(), fmt_filter.end(), qn) == fmt_filter.end()) continue;
-                add(Variant{fam, "gguf_" + qn, fx, fx / info.get("file")->as_string(), WeightFormat::Empty,
-                            KvCacheDtype::BF16, -1, (qn == "f32" || qn == "f16" || qn == "bf16") ? "bf16" : "gguf",
+                add(Variant{fam, std::string(pack_b == 1 ? "gguf_packb_" : "gguf_") + qn, fx, fx / info.get("file")->as_string(),
+                            WeightFormat::Empty, KvCacheDtype::BF16, pack_b, (qn == "f32" || qn == "f16" || qn == "bf16") ? "bf16" : "gguf",
                             info.get("logits")->as_string(), as_ids(info.get("greedy")), as_dbl(info.get("greedy_margins"))});
             }
         }

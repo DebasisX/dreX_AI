@@ -34,17 +34,70 @@ QTYPES: Dict[str, QT] = {
     "f32": QT.F32, "f16": QT.F16, "bf16": QT.BF16, "q8_0": QT.Q8_0, "q4_0": QT.Q4_0, "q4_1": QT.Q4_1,
     "q5_0": QT.Q5_0, "q5_1": QT.Q5_1, "q2_k": QT.Q2_K, "q3_k": QT.Q3_K, "q4_k": QT.Q4_K, "q5_k": QT.Q5_K,
     "q6_k": QT.Q6_K, "iq2_xxs": QT.IQ2_XXS, "iq3_xxs": QT.IQ3_XXS, "iq4_nl": QT.IQ4_NL, "iq4_xs": QT.IQ4_XS,
+    "iq2_xs": QT.IQ2_XS, "iq2_s": QT.IQ2_S, "iq3_s": QT.IQ3_S, "iq1_s": QT.IQ1_S, "iq1_m": QT.IQ1_M,
 }
 # byte offsets of the fp16 scale fields inside one block (randomised formats only)
 _SCALE_FIELDS = {
     QT.Q2_K: [80, 82], QT.Q3_K: [108], QT.Q4_K: [0, 2], QT.Q5_K: [0, 2], QT.Q6_K: [208],
     QT.IQ2_XXS: [0], QT.IQ3_XXS: [0], QT.IQ4_NL: [0], QT.IQ4_XS: [0],
+    QT.IQ2_XS: [0], QT.IQ2_S: [0], QT.IQ3_S: [0], QT.IQ1_S: [0],
 }
+
+
+def dequantize(data: np.ndarray, qt: QT) -> np.ndarray:
+    """gguf-py reference dequantiser, except IQ1_M where gguf-py has an operator-precedence bug
+    (`qh & 0x08 == 0`); that one follows llama.cpp's dequantize_row_iq1_m exactly."""
+    if qt != QT.IQ1_M:
+        return gguf.quants.dequantize(data, qt)
+    q1 = gguf.quants.IQ1_M
+    q1.init_grid()
+    grid = q1.grid.reshape(2048, 8)
+    blocks = data.reshape(-1, 56)
+    nb = blocks.shape[0]
+    qs, qh, sc = blocks[:, :32], blocks[:, 32:48], blocks[:, 48:56].copy().view(np.uint16)
+    dbits = ((sc[:, 0] >> 12) | ((sc[:, 1] >> 8) & 0x00F0) | ((sc[:, 2] >> 4) & 0x0F00) | (sc[:, 3] & 0xF000)).astype(np.uint16)
+    d = dbits.view(np.float16).astype(np.float32)
+    out = np.empty((nb, 256), dtype=np.float32)
+    for i in range(32):
+        s = i // 2
+        dl = d * (2 * ((sc[:, s // 4] >> (3 * (s % 4))) & 7) + 1)
+        nib = (qh[:, i // 2] >> (4 * (i % 2))) & 0x0F
+        idx = qs[:, i].astype(np.int64) | ((nib & 7).astype(np.int64) << 8)
+        delta = np.where(nib & 8, -q1.delta, q1.delta).astype(np.float32)
+        out[:, 8 * i:8 * i + 8] = dl[:, None] * (grid[idx] + delta[:, None])
+    return out.reshape(data.shape[:-1] + (-1,)) if data.ndim > 1 else out.reshape(-1)
 _NATIVE = {QT.F32, QT.F16, QT.BF16, QT.Q8_0, QT.Q4_0, QT.Q4_1, QT.Q5_0, QT.Q5_1}
 
 ARCH = {"llama": "llama", "mistral": "llama", "qwen2": "qwen2", "qwen3": "qwen3", "qwen2_moe": "qwen2moe",
         "qwen3_moe": "qwen3moe", "phi3": "phi3", "gemma": "gemma", "gemma2": "gemma2", "gemma3_text": "gemma3",
         "mixtral": "llama"}
+
+
+# llama-quantize style per-tensor mixes (src/llama-quant.cpp llama_tensor_get_type, no imatrix, small n_gqa):
+# role -> GGUF type. Real "IQ3_XXS" / "IQ2_XXS" files mix several i-quant and K-quant types.
+MIXES = {
+    "mix_q4_k_m": {"default": "q4_k", "attn_v": "q6_k", "ffn_down": "q6_k", "output": "q6_k", "token_embd": "q4_k"},
+    "mix_iq3_xxs": {"default": "iq3_xxs", "attn_q": "iq2_s", "attn_k": "iq2_s", "attn_qkv": "iq3_s", "attn_output": "iq3_s",
+                    "attn_v": "q4_k", "ffn_down": "q3_k", "ffn_down_first": "q4_k", "token_embd": "iq3_s", "output": "q6_k"},
+    "mix_iq2_xxs": {"default": "iq2_xxs", "attn_v": "q4_k", "attn_output": "iq2_xs", "ffn_down": "q2_k",
+                    "token_embd": "q2_k", "output": "q5_k"},
+    "mix_iq1_s": {"default": "iq1_s", "attn_v": "q4_k", "ffn_down": "iq2_xxs", "attn_output": "iq1_m",
+                  "token_embd": "iq2_xs", "output": "q5_k"},
+}
+
+
+def mix_type(qname: str, gname: str) -> str:
+    if qname not in MIXES:
+        return qname
+    m = MIXES[qname]
+    role = gname.split(".")[-2] if gname.startswith("blk.") else gname.split(".")[0]
+    if role == "ffn_down" and gname.startswith("blk.0.") and "ffn_down_first" in m:
+        return m["ffn_down_first"]
+    if role in ("ffn_gate_exps", "ffn_up_exps"):
+        role = "default"
+    if role == "ffn_down_exps":
+        role = "ffn_down"
+    return m.get(role, m["default"])
 
 
 def supported(model_type: str) -> bool:
@@ -66,6 +119,20 @@ def _random_blocks(w: np.ndarray, qt: QT, rng: np.random.Generator) -> np.ndarra
     rows, cols = w.shape
     assert cols % blk == 0, f"{qt.name} needs cols % {blk} == 0 (got {cols})"
     raw = rng.integers(0, 256, size=(rows, cols // blk, nbytes), dtype=np.uint8)
+    if qt == QT.IQ1_M:
+        def set_d(r, dval):
+            words = r[..., 48:56].copy().view(np.uint16)
+            bits = np.asarray(dval, dtype=np.float16).view(np.uint16)
+            words[..., 0] = (words[..., 0] & 0x0FFF) | ((bits & 0x000F) << 12)
+            words[..., 1] = (words[..., 1] & 0x0FFF) | ((bits & 0x00F0) << 8)
+            words[..., 2] = (words[..., 2] & 0x0FFF) | ((bits & 0x0F00) << 4)
+            words[..., 3] = (words[..., 3] & 0x0FFF) | (bits & 0xF000)
+            r[..., 48:56] = words.view(np.uint8)
+        set_d(raw, np.full(raw.shape[:2], 1.0, dtype=np.float16))
+        deq = dequantize(raw.reshape(rows, -1), qt)
+        scale = (float(np.std(w)) or 1e-3) / (float(np.std(deq)) + 1e-12)
+        set_d(raw, np.full(raw.shape[:2], scale, dtype=np.float16))
+        return raw.reshape(rows, -1)
     if qt == QT.IQ4_NL:
         # IQ4_NL's fixed codebook is asymmetric (mean -6.4 of +-127) and has no block minimum, so uniform codes
         # give every row the same negative bias. Draw codes from an exponentially tilted distribution whose
@@ -92,13 +159,13 @@ def _random_blocks(w: np.ndarray, qt: QT, rng: np.random.Generator) -> np.ndarra
         one = np.float16(1.0).view(np.uint16)
         m_only[..., offs[0]] = 0; m_only[..., offs[0] + 1] = 0
         m_only[..., offs[1]] = one & 0xFF; m_only[..., offs[1] + 1] = one >> 8
-        a = gguf.quants.dequantize(d_only.reshape(rows, -1), qt).reshape(rows, cols // blk, blk).mean(-1)
-        b = -gguf.quants.dequantize(m_only.reshape(rows, -1), qt).reshape(rows, cols // blk, blk).mean(-1)
+        a = dequantize(d_only.reshape(rows, -1), qt).reshape(rows, cols // blk, blk).mean(-1)
+        b = -dequantize(m_only.reshape(rows, -1), qt).reshape(rows, cols // blk, blk).mean(-1)
         dmin = np.where(np.abs(b) > 1e-6, a / np.where(np.abs(b) > 1e-6, b, 1.0), 0.0).astype(np.float16).view(np.uint16)
         raw[..., offs[1]] = (dmin & 0xFF).astype(np.uint8)
         raw[..., offs[1] + 1] = (dmin >> 8).astype(np.uint8)
     q = raw.reshape(rows, -1)
-    deq = gguf.quants.dequantize(q, qt).astype(np.float32)
+    deq = dequantize(q, qt).astype(np.float32)
     deq_mean = float(np.mean(deq))
     target = float(np.std(w)) or 1e-3
     s = target / (float(np.std(deq)) + 1e-12)
@@ -124,7 +191,7 @@ def _encode(w: np.ndarray, qt: QT, rng: np.random.Generator) -> Tuple[np.ndarray
         data = gguf.quants.quantize(w2, qt)
     else:
         data = _random_blocks(w2, qt, rng)
-    deq = gguf.quants.dequantize(data, qt).astype(np.float32).reshape(w.shape)
+    deq = dequantize(data, qt).astype(np.float32).reshape(w.shape)
     if len(w.shape) == 3:
         data = data.reshape(w.shape[0], w.shape[1], -1)
     return data, deq
@@ -142,7 +209,7 @@ class _Writer:
 def export(hf_model: torch.nn.Module, cfg, model_type: str, out_path: Path, qname: str,
            vocab_tokens: List[str]):
     """Write `out_path`; return (dequantised state dict, {HF param name: stored qtype}) for building the oracle."""
-    qt = QTYPES[qname]
+    qt = QTYPES[mix_type(qname, "blk.0.ffn_up.weight")] if qname in MIXES else QTYPES[qname]
     arch = ARCH[model_type]
     rng = np.random.default_rng(99)
     sd = {k: v.detach().float().numpy() for k, v in hf_model.state_dict().items()}
@@ -156,8 +223,9 @@ def export(hf_model: torch.nn.Module, cfg, model_type: str, out_path: Path, qnam
     tensors: List[Tuple[str, np.ndarray, QT]] = []
 
     def add_lin(gname: str, arr: np.ndarray, hf_names: List[str], splits=None, unperm=None):
-        data, deq = _encode(arr, qt if arr.shape[-1] % gguf.GGML_QUANT_SIZES[qt][0] == 0 else QT.F32, rng)
-        used_qt = qt if arr.shape[-1] % gguf.GGML_QUANT_SIZES[qt][0] == 0 else QT.F32
+        tq = QTYPES[mix_type(qname, gname)]
+        data, deq = _encode(arr, tq if arr.shape[-1] % gguf.GGML_QUANT_SIZES[tq][0] == 0 else QT.F32, rng)
+        used_qt = tq if arr.shape[-1] % gguf.GGML_QUANT_SIZES[tq][0] == 0 else QT.F32
         tensors.append((gname, data, used_qt))
         for n in hf_names:
             used[n] = used_qt.name.lower()
@@ -222,11 +290,12 @@ def export(hf_model: torch.nn.Module, cfg, model_type: str, out_path: Path, qnam
             for nm, gname in zip(names, ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")):
                 keys = [f"{m}experts.{e}.{nm}.weight" for e in range(E)]
                 stacked = np.stack([sd[k] for k in keys])
-                data, deq = _encode(stacked, qt, rng)
-                tensors.append((gp + gname + ".weight", data, qt))
+                eq = QTYPES[mix_type(qname, gp + gname + ".weight")]
+                data, deq = _encode(stacked, eq, rng)
+                tensors.append((gp + gname + ".weight", data, eq))
                 for e, k in enumerate(keys):
                     deq_sd[k] = deq[e]
-                    used[k] = qt.name.lower()
+                    used[k] = eq.name.lower()
             if model_type == "qwen2_moe":
                 for nm, gname in (("gate_proj", "ffn_gate_shexp"), ("up_proj", "ffn_up_shexp"), ("down_proj", "ffn_down_shexp")):
                     add_lin(gp + gname + ".weight", sd[f"{m}shared_expert.{nm}.weight"], [f"{m}shared_expert.{nm}.weight"])

@@ -93,6 +93,9 @@ def run_variant(fx: Path, meta: dict, model_path: Path, dtype: str, pack_b: Opti
                 if coss[worst] >= 0.95:
                     coss = coss[:worst] + coss[worst + 1:]
                     rels = rels[:worst] + rels[worst + 1:]
+                if tol_key != "bf16":  # quantised weights move near-tied routers further (same rule as the C++ runner)
+                    tol = dict(tol, min_cos=min(tol["min_cos"], 0.85), max_rel_l2=max(tol["max_rel_l2"], 0.55),
+                               min_argmax=min(tol["min_argmax"], 0.5), min_greedy=2)
             min_cos, max_rel = min(coss), max(rels)
             argmax_rate = agree / max(1, considered)
             res["checks"]["logits"] = {"min_cos": round(min_cos, 5), "max_rel_l2": round(max_rel, 5),

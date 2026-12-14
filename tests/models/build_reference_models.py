@@ -48,8 +48,9 @@ PROMPT = [1, 17, 42, 99, 3, 250, 7, 311, 64, 128, 5, 401, 23, 77, 190, 2, 333, 1
 PREFIX_LENS = [1, 2, 3, 5, 8, 12, 16, 20]
 GREEDY_NEW = 12
 ALL_FORMATS = ["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k",
-               "iq2_xxs", "iq3_xxs", "iq4_nl", "iq4_xs"]
-REDUCED_FORMATS = ["f32", "q8_0", "q4_k"]
+               "iq2_xxs", "iq3_xxs", "iq4_nl", "iq4_xs", "iq2_xs", "iq2_s", "iq3_s", "iq1_s", "iq1_m",
+               "mix_q4_k_m", "mix_iq3_xxs", "mix_iq2_xxs", "mix_iq1_s"]
+REDUCED_FORMATS = ["f32", "q8_0", "q4_k", "mix_q4_k_m", "mix_iq3_xxs"]
 FULL_FORMAT_FAMILIES = {"llama3", "qwen2", "phi4_mini"}
 
 try:
