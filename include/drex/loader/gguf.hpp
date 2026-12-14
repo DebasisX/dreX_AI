@@ -1,13 +1,14 @@
 #pragma once
 
 #include "drex/core/status.hpp"
-#include "drex/core/types.hpp"
 #include "drex/loader/mmap_file.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -22,10 +23,17 @@ enum class GgmlType : std::uint32_t {
     Q4_0    = 2,
     Q4_1    = 3,
     Q5_0    = 6,
+    Q5_1    = 7,
     Q8_0    = 8,
+    Q2_K    = 10,
+    Q3_K    = 11,
     Q4_K    = 12,
     Q5_K    = 13,
     Q6_K    = 14,
+    IQ2_XXS = 16,
+    IQ3_XXS = 18,
+    IQ4_NL  = 20,
+    IQ4_XS  = 23,
     BF16    = 30,
     Unknown = 0xFFFFFFFFu,
 };
@@ -34,31 +42,45 @@ inline std::size_t ggml_block_elements(GgmlType t) noexcept {
     switch (t) {
         case GgmlType::F32:
         case GgmlType::F16:
-        case GgmlType::BF16: return 1;
+        case GgmlType::BF16:    return 1;
         case GgmlType::Q4_0:
         case GgmlType::Q4_1:
         case GgmlType::Q5_0:
-        case GgmlType::Q8_0: return 32;
+        case GgmlType::Q5_1:
+        case GgmlType::Q8_0:
+        case GgmlType::IQ4_NL:  return 32;
+        case GgmlType::Q2_K:
+        case GgmlType::Q3_K:
         case GgmlType::Q4_K:
         case GgmlType::Q5_K:
-        case GgmlType::Q6_K: return 256;
-        default:             return 0;
+        case GgmlType::Q6_K:
+        case GgmlType::IQ2_XXS:
+        case GgmlType::IQ3_XXS:
+        case GgmlType::IQ4_XS:  return 256;
+        default:                return 0;
     }
 }
 
 inline std::size_t ggml_block_bytes(GgmlType t) noexcept {
     switch (t) {
-        case GgmlType::F32:  return 4;
+        case GgmlType::F32:     return 4;
         case GgmlType::F16:
-        case GgmlType::BF16: return 2;
-        case GgmlType::Q4_0: return 18;  // fp16 scale (2B) + 16B nibbles (32 weights)
-        case GgmlType::Q4_1: return 20;  // fp16 d (2B) + fp16 m (2B) + 16B nibbles
-        case GgmlType::Q5_0: return 22;  // fp16 d (2B) + 4B qh + 16B qs (32 weights)
-        case GgmlType::Q8_0: return 34;  // fp16 scale (2B) + 32 int8 weights
-        case GgmlType::Q4_K: return 144; // fp16 d (2B) + fp16 dmin (2B) + 12B scales + 128B qs
-        case GgmlType::Q5_K: return 176;
-        case GgmlType::Q6_K: return 210;
-        default:             return 0;
+        case GgmlType::BF16:    return 2;
+        case GgmlType::Q4_0:    return 18;  // fp16 scale (2B) + 16B nibbles (32 weights)
+        case GgmlType::Q4_1:    return 20;  // fp16 d (2B) + fp16 m (2B) + 16B nibbles
+        case GgmlType::Q5_0:    return 22;  // fp16 d (2B) + 4B qh + 16B qs (32 weights)
+        case GgmlType::Q5_1:    return 24;  // fp16 d (2B) + fp16 m (2B) + 4B qh + 16B qs
+        case GgmlType::Q8_0:    return 34;  // fp16 scale (2B) + 32 int8 weights
+        case GgmlType::Q2_K:    return 84;  // 16B scales + 64B qs + 2B d + 2B dmin
+        case GgmlType::Q3_K:    return 110; // 32B hmask + 64B qs + 12B scales + 2B d
+        case GgmlType::Q4_K:    return 144; // fp16 d (2B) + fp16 dmin (2B) + 12B scales + 128B qs
+        case GgmlType::Q5_K:    return 176; // fp16 d (2B) + fp16 dmin (2B) + 12B scales + 32B qh + 128B qs
+        case GgmlType::Q6_K:    return 210; // 128B ql + 64B qh + 16B scales + 2B d
+        case GgmlType::IQ2_XXS: return 66;  // 2B d + 64B qs
+        case GgmlType::IQ3_XXS: return 98;  // 2B d + 96B qs
+        case GgmlType::IQ4_NL:  return 18;  // 2B d + 16B qs (32 weights)
+        case GgmlType::IQ4_XS:  return 136; // 2B d + 2B scales_h + 4B scales_l + 128B qs
+        default:                return 0;
     }
 }
 
@@ -145,7 +167,7 @@ private:
 
         template <typename T>
         bool read(T& out) noexcept {
-            if (pos + sizeof(T) > size) return false;
+            if (sizeof(T) > size - pos) return false;
             std::memcpy(&out, base + pos, sizeof(T));
             pos += sizeof(T);
             return true;
@@ -153,15 +175,9 @@ private:
 
         bool read_str(std::string& out) {
             std::uint64_t len = 0;
-            if (!read(len) || pos + len > size) return false;
+            if (!read(len) || len > size - pos) return false;
             out.assign(reinterpret_cast<const char*>(base + pos), static_cast<std::size_t>(len));
             pos += static_cast<std::size_t>(len);
-            return true;
-        }
-
-        bool skip(std::size_t n) noexcept {
-            if (pos + n > size) return false;
-            pos += n;
             return true;
         }
     };
@@ -169,7 +185,9 @@ private:
     static bool skip_gguf_value(Cursor& c, std::uint32_t vtype,
                                 std::string* str_out = nullptr,
                                 std::uint64_t* u64_out = nullptr,
-                                float* f32_out = nullptr) {
+                                float* f32_out = nullptr,
+                                int depth = 0) {
+        if (depth > 32) return false;
         switch (vtype) {
             case 0: case 1: case 7: { std::uint8_t v{}; if (!c.read(v)) return false; if (u64_out) *u64_out = v; return true; }
             case 2: case 3:         { std::uint16_t v{}; if (!c.read(v)) return false; if (u64_out) *u64_out = v; return true; }
@@ -180,11 +198,12 @@ private:
                 std::uint32_t etype = 0;
                 std::uint64_t count = 0;
                 if (!c.read(etype) || !c.read(count)) return false;
+                if (count > c.size - c.pos) return false;
                 for (std::uint64_t i = 0; i < count; ++i) {
                     if (i == 0) {
-                        if (!skip_gguf_value(c, etype, str_out, u64_out, f32_out)) return false;
+                        if (!skip_gguf_value(c, etype, str_out, u64_out, f32_out, depth + 1)) return false;
                     } else {
-                        if (!skip_gguf_value(c, etype)) return false;
+                        if (!skip_gguf_value(c, etype, nullptr, nullptr, nullptr, depth + 1)) return false;
                     }
                 }
                 return true;
@@ -221,8 +240,11 @@ private:
                     return fail(ErrorCode::ParseError, "Malformed GGUF array header for: " + key);
                 }
                 if (etype == 8) {
+                    if (count > c.size - c.pos) {
+                        return fail(ErrorCode::ParseError, "GGUF string array exceeds file bounds: " + key);
+                    }
                     auto& vec = kv_str_arr_[key];
-                    vec.reserve(static_cast<std::size_t>(count));
+                    vec.reserve(std::min<std::size_t>(static_cast<std::size_t>(count), 524288));
                     for (std::uint64_t j = 0; j < count; ++j) {
                         std::string item;
                         if (!c.read_str(item)) {
@@ -264,7 +286,10 @@ private:
             std::uint64_t rel_offset;
         };
         std::vector<RawDesc> descs;
-        descs.reserve(static_cast<std::size_t>(n_tensors));
+        if (n_tensors > (c.size - c.pos)) {
+            return fail(ErrorCode::ParseError, "GGUF tensor count exceeds file bounds");
+        }
+        descs.reserve(std::min<std::size_t>(static_cast<std::size_t>(n_tensors), 65536));
 
         for (std::uint64_t i = 0; i < n_tensors; ++i) {
             RawDesc d;
@@ -289,18 +314,39 @@ private:
             descs.push_back(std::move(d));
         }
 
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > (1u << 20)) {
+            return fail(ErrorCode::ParseError, "Invalid GGUF alignment (must be power of 2 <= 1 MiB)");
+        }
+        if (c.pos > mf.size() || (alignment - 1) > (std::numeric_limits<std::size_t>::max)() - c.pos) {
+            return fail(ErrorCode::ParseError, "GGUF header alignment overflow");
+        }
         const std::size_t data_start = (c.pos + alignment - 1) & ~(alignment - 1);
+        if (data_start > mf.size()) {
+            return fail(ErrorCode::ParseError, "GGUF data offset exceeds file size");
+        }
         for (auto& d : descs) {
             std::size_t numel = 1;
-            for (auto s : d.shape) numel *= s;
+            for (auto s : d.shape) {
+                if (s != 0 && numel > (std::numeric_limits<std::size_t>::max)() / s) {
+                    return fail(ErrorCode::ParseError, "GGUF tensor element count overflow: " + d.name);
+                }
+                numel *= s;
+            }
             std::size_t blk_elems = ggml_block_elements(d.type);
             std::size_t blk_bytes = ggml_block_bytes(d.type);
             if (blk_elems == 0 || (numel % blk_elems) != 0) {
                 return fail(ErrorCode::UnsupportedDtype, "Unsupported GGUF tensor type in: " + d.name);
             }
-            std::size_t bytes = (numel / blk_elems) * blk_bytes;
+            const std::size_t n_blocks = numel / blk_elems;
+            if (n_blocks > (std::numeric_limits<std::size_t>::max)() / blk_bytes) {
+                return fail(ErrorCode::ParseError, "GGUF tensor byte size overflow: " + d.name);
+            }
+            std::size_t bytes = n_blocks * blk_bytes;
+            if (d.rel_offset > mf.size() - data_start) {
+                return fail(ErrorCode::ParseError, "GGUF tensor offset out of bounds: " + d.name);
+            }
             std::size_t abs_off = data_start + static_cast<std::size_t>(d.rel_offset);
-            if (abs_off + bytes > mf.size()) {
+            if (bytes > mf.size() - abs_off) {
                 return fail(ErrorCode::ParseError, "GGUF tensor out of file bounds: " + d.name);
             }
             GgufTensorView tv;

@@ -8,7 +8,6 @@ android {
     namespace = "com.drex.ai"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
-    ndkPath = "C:/android-ndk-r27c"
 
     defaultConfig {
         applicationId = "com.drex.ai"
@@ -23,7 +22,13 @@ android {
 
         externalNativeBuild {
             cmake {
-                arguments += listOf("-DANDROID_STL=c++_shared")
+                val cmakeArgs = mutableListOf("-DANDROID_STL=c++_shared")
+                val envQnn = System.getenv("QNN_SDK_ROOT")
+                    ?: (project.findProperty("qnnSdkRoot") as? String)
+                if (!envQnn.isNullOrBlank() && file(envQnn).exists()) {
+                    cmakeArgs += "-DDREX_QNN_SDK_ROOT=${envQnn.replace("\\", "/")}"
+                }
+                arguments += cmakeArgs
             }
         }
     }

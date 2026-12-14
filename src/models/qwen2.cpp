@@ -123,21 +123,42 @@ template <typename LoadFn, typename ConvFn>
 Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& arch, const std::string& lp,
                                     LoadFn&& load_w, ConvFn&& conv_w) {
     MoeWeights mw;
-    auto rg = load_w(lp + "mlp.gate.weight", WeightFormat::Empty);
+    std::string gate_key = lp + "mlp.gate.weight";
+    if (arch.contains(lp + "block_sparse_moe.gate.weight")) gate_key = lp + "block_sparse_moe.gate.weight";
+    else if (arch.contains(lp + "feed_forward.router.weight")) gate_key = lp + "feed_forward.router.weight";
+
+    auto rg = load_w(gate_key, WeightFormat::Empty, true);
     if (!rg) return std::unexpected(rg.error());
     mw.router_gate = *rg;
+    mw.use_sigmoid_router = cfg.moe_use_sigmoid_router;
+    mw.routed_scaling_factor = cfg.routed_scaling_factor;
+
+    if (arch.contains(lp + "mlp.gate.e_score_correction_bias")) {
+        auto rb = arch.get_f32_1d(lp + "mlp.gate.e_score_correction_bias");
+        if (rb) mw.routing_bias = rb->data_handle();
+    }
 
     const std::size_t E = cfg.num_experts;
     mw.experts.reserve(E);
 
-    if (arch.contains(lp + "mlp.experts.gate_up_proj") && arch.contains(lp + "mlp.experts.down_proj")) {
-        auto gu = arch.get_bf16_3d(lp + "mlp.experts.gate_up_proj");
-        auto dn = arch.get_bf16_3d(lp + "mlp.experts.down_proj");
+    const bool has_mlp_3d = arch.contains(lp + "mlp.experts.gate_up_proj") && arch.contains(lp + "mlp.experts.down_proj");
+    const bool has_ff_3d  = arch.contains(lp + "feed_forward.experts.gate_up_proj") && arch.contains(lp + "feed_forward.experts.down_proj");
+    if (has_mlp_3d || has_ff_3d) {
+        const std::string p3 = has_mlp_3d ? (lp + "mlp.experts.") : (lp + "feed_forward.experts.");
+        auto gu = arch.get_bf16_3d(p3 + "gate_up_proj");
+        auto dn = arch.get_bf16_3d(p3 + "down_proj");
         if (!gu) return std::unexpected(gu.error());
         if (!dn) return std::unexpected(dn.error());
+        if (E == 0 || gu->extent(0) < E || dn->extent(0) < E ||
+            gu->extent(1) < 2 || (gu->extent(1) % 2) != 0 || gu->extent(2) == 0) {
+            return fail(ErrorCode::InvalidDimension, "Invalid 3D MoE expert tensor shape in " + p3);
+        }
 
         const std::size_t inter = gu->extent(1) / 2;
         const std::size_t H     = gu->extent(2);
+        if (dn->extent(1) * dn->extent(2) != H * inter) {
+            return fail(ErrorCode::InvalidDimension, "Mismatched 3D MoE down_proj dimensions in " + p3);
+        }
         const std::size_t gu_stride = 2 * inter * H;
         const std::size_t dn_stride = H * inter;
 
@@ -148,33 +169,53 @@ Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& 
             mw.experts.push_back(SwigluWeights{
                 conv_w(QuantLinearWeight(mdspan2d<const bf16>(g_ptr, inter, H))),
                 conv_w(QuantLinearWeight(mdspan2d<const bf16>(u_ptr, inter, H))),
-                conv_w(QuantLinearWeight(mdspan2d<const bf16>(d_ptr, H, inter)))
+                conv_w(QuantLinearWeight(mdspan2d<const bf16>(d_ptr, H, inter))),
+                cfg.use_geglu
             });
         }
-    } else {
+    } else if (arch.contains(lp + "block_sparse_moe.experts.0.w1.weight")) {
         for (std::size_t e = 0; e < E; ++e) {
-            const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-            auto wg = load_w(ep + "gate_proj.weight", WeightFormat::Empty);
-            auto wu = load_w(ep + "up_proj.weight",   WeightFormat::Empty);
-            auto wd = load_w(ep + "down_proj.weight", WeightFormat::Empty);
+            const std::string ep = lp + "block_sparse_moe.experts." + std::to_string(e) + ".";
+            auto wg = load_w(ep + "w1.weight", WeightFormat::Empty, true);
+            auto wu = load_w(ep + "w3.weight", WeightFormat::Empty, true);
+            auto wd = load_w(ep + "w2.weight", WeightFormat::Empty, true);
             if (!wg) return std::unexpected(wg.error());
             if (!wu) return std::unexpected(wu.error());
             if (!wd) return std::unexpected(wd.error());
-            mw.experts.push_back(SwigluWeights{*wg, *wu, *wd});
+            mw.experts.push_back(SwigluWeights{*wg, *wu, *wd, cfg.use_geglu});
+        }
+    } else {
+        const std::string exp_base = arch.contains(lp + "feed_forward.experts.0.gate_proj.weight")
+                                         ? (lp + "feed_forward.experts.")
+                                         : (lp + "mlp.experts.");
+        for (std::size_t e = 0; e < E; ++e) {
+            const std::string ep = exp_base + std::to_string(e) + ".";
+            auto wg = load_w(ep + "gate_proj.weight", WeightFormat::Empty, true);
+            auto wu = load_w(ep + "up_proj.weight",   WeightFormat::Empty, true);
+            auto wd = load_w(ep + "down_proj.weight", WeightFormat::Empty, true);
+            if (!wg) return std::unexpected(wg.error());
+            if (!wu) return std::unexpected(wu.error());
+            if (!wd) return std::unexpected(wd.error());
+            mw.experts.push_back(SwigluWeights{*wg, *wu, *wd, cfg.use_geglu});
         }
     }
 
-    if (arch.contains(lp + "mlp.shared_expert.gate_proj.weight")) {
+    const std::string sh_prefix = arch.contains(lp + "mlp.shared_experts.gate_proj.weight")
+                                      ? (lp + "mlp.shared_experts.")
+                                      : (arch.contains(lp + "feed_forward.shared_expert.gate_proj.weight")
+                                             ? (lp + "feed_forward.shared_expert.")
+                                             : (lp + "mlp.shared_expert."));
+    if (arch.contains(sh_prefix + "gate_proj.weight")) {
         mw.has_shared_expert = true;
-        auto sg = load_w(lp + "mlp.shared_expert.gate_proj.weight", WeightFormat::Empty);
-        auto su = load_w(lp + "mlp.shared_expert.up_proj.weight",   WeightFormat::Empty);
-        auto sd = load_w(lp + "mlp.shared_expert.down_proj.weight", WeightFormat::Empty);
+        auto sg = load_w(sh_prefix + "gate_proj.weight", WeightFormat::Empty, true);
+        auto su = load_w(sh_prefix + "up_proj.weight",   WeightFormat::Empty, true);
+        auto sd = load_w(sh_prefix + "down_proj.weight", WeightFormat::Empty, true);
         if (!sg) return std::unexpected(sg.error());
         if (!su) return std::unexpected(su.error());
         if (!sd) return std::unexpected(sd.error());
-        mw.shared_expert = SwigluWeights{*sg, *su, *sd};
+        mw.shared_expert = SwigluWeights{*sg, *su, *sd, cfg.use_geglu};
         if (arch.contains(lp + "mlp.shared_expert_gate.weight")) {
-            auto sgg = load_w(lp + "mlp.shared_expert_gate.weight", WeightFormat::Empty);
+            auto sgg = load_w(lp + "mlp.shared_expert_gate.weight", WeightFormat::Empty, true);
             if (!sgg) return std::unexpected(sgg.error());
             mw.shared_expert_gate = *sgg;
         }
@@ -204,11 +245,167 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
         return convert_and_pack_weight(raw, target, allow_pack && pack_b, model->quant_arena_, quant_pool);
     };
 
+    auto load_raw_w = [&](const std::string& key) -> Result<QuantLinearWeight> {
+        if (model->archive_.contains(key)) {
+            auto tv = model->archive_.get(key);
+            if (tv && tv->dtype == DType::U8 && key.ends_with(".weight")) {
+                std::string base = key.substr(0, key.size() - 7);
+                if (model->archive_.contains(base + ".weight_scale")) {
+                    auto stv = model->archive_.get(base + ".weight_scale");
+                    if (stv && stv->dtype == DType::U8 && tv->shape.size() == 2) {
+                        std::size_t rows = tv->shape[0];
+                        std::size_t cols = tv->shape[1] * 2;
+                        std::uint16_t gs = static_cast<std::uint16_t>(cfg.quant_group_size ? cfg.quant_group_size : 32);
+                        return QuantLinearWeight::from_mxfp4(tv->ptr, stv->ptr, rows, cols, gs);
+                    }
+                }
+            }
+            return QuantLinearWeight::from_safetensors(model->archive_, key);
+        }
+        return fail(ErrorCode::InvalidArgument, "Safetensors raw weight not found: " + key);
+    };
+
     auto load_w = [&](const std::string& key, WeightFormat fmt_override = WeightFormat::Empty,
                       bool allow_pack = true) -> Result<QuantLinearWeight> {
-        auto w = QuantLinearWeight::from_safetensors(model->archive_, key);
-        if (!w) return std::unexpected(w.error());
-        return conv_w(*w, fmt_override, allow_pack);
+        if (model->archive_.contains(key)) {
+            auto tv = model->archive_.get(key);
+            if (tv && tv->dtype == DType::U8 && key.ends_with(".weight")) {
+                std::string base = key.substr(0, key.size() - 7);
+                if (model->archive_.contains(base + ".weight_scale")) {
+                    auto stv = model->archive_.get(base + ".weight_scale");
+                    if (stv && stv->dtype == DType::U8 && tv->shape.size() == 2) {
+                        std::size_t rows = tv->shape[0];
+                        std::size_t cols = tv->shape[1] * 2;
+                        std::uint16_t gs = static_cast<std::uint16_t>(cfg.quant_group_size ? cfg.quant_group_size : 32);
+                        return conv_w(QuantLinearWeight::from_mxfp4(tv->ptr, stv->ptr, rows, cols, gs),
+                                      fmt_override, allow_pack);
+                    }
+                }
+            }
+            auto w = QuantLinearWeight::from_safetensors(model->archive_, key);
+            if (!w) return std::unexpected(w.error());
+            return conv_w(*w, fmt_override, allow_pack);
+        }
+
+        std::string base = key;
+        if (base.ends_with(".weight")) base.resize(base.size() - 7);
+
+        // MXFP4 blocks + scales
+        if (model->archive_.contains(base + ".blocks") && model->archive_.contains(base + ".scales")) {
+            auto bt = model->archive_.get(base + ".blocks");
+            auto st = model->archive_.get(base + ".scales");
+            if (!bt) return std::unexpected(bt.error());
+            if (!st) return std::unexpected(st.error());
+            if (bt->shape.size() >= 2) {
+                std::size_t rows = bt->shape[0];
+                std::size_t cols = (bt->numel() / rows) * 2;
+                std::uint16_t gs = static_cast<std::uint16_t>(
+                    (bt->shape.size() == 3) ? (bt->shape[2] * 2) : (cfg.quant_group_size ? cfg.quant_group_size : 32));
+                return conv_w(QuantLinearWeight::from_mxfp4(bt->ptr, st->ptr, rows, cols, gs),
+                              fmt_override, allow_pack);
+            }
+        }
+
+        // AWQ / GPTQ qweight + scales (+ optional qzeros)
+        if (model->archive_.contains(base + ".qweight") && model->archive_.contains(base + ".scales")) {
+            auto qt = model->archive_.get(base + ".qweight");
+            auto st = model->archive_.get(base + ".scales");
+            if (!qt) return std::unexpected(qt.error());
+            if (!st) return std::unexpected(st.error());
+            if (qt->shape.size() != 2 || st->shape.size() != 2) {
+                return fail(ErrorCode::InvalidDimension, "Expected 2D qweight/scales: " + key);
+            }
+            if (st->dtype != DType::F16 && st->dtype != DType::BF16) {
+                return fail(ErrorCode::UnsupportedDtype, "Expected F16/BF16 scales for AWQ/GPTQ: " + key);
+            }
+            const bool is_awq = (cfg.quant_method == "awq") ||
+                                (cfg.quant_method.empty() && qt->shape[1] * 8 == st->shape[1]);
+            const std::size_t rows = st->shape[1];
+            const std::size_t n_groups = st->shape[0];
+            const std::size_t q_words = qt->shape[0];
+            const bool col_major_gptq = (!is_awq && qt->shape[1] == rows && qt->shape[0] * 8 > rows);
+            const bool col_major_awq  = (is_awq  && qt->shape[1] * 8 == rows);
+            const std::size_t cols = col_major_gptq ? (q_words * 8) : (qt->shape[0]);
+            if (rows == 0 || cols == 0 || (cols % 8) != 0 || (col_major_awq && (rows % 8) != 0)) {
+                return fail(ErrorCode::InvalidDimension, "Invalid AWQ/GPTQ matrix shape: " + key);
+            }
+            const std::uint16_t gs = static_cast<std::uint16_t>(
+                n_groups > 0 ? (cols / n_groups) : (cfg.quant_group_size ? cfg.quant_group_size : 128));
+            const std::uint8_t s_dtype = (st->dtype == DType::BF16) ? 1u : 0u;
+
+            // Transpose scales [n_groups, N] -> [N, n_groups]
+            const std::size_t s_row_bytes = n_groups * 2;
+            model->quant_arena_.emplace_back(rows * s_row_bytes);
+            std::uint8_t* sc_rm = model->quant_arena_.back().data();
+            for (std::size_t g = 0; g < n_groups; ++g) {
+                for (std::size_t r = 0; r < rows; ++r) {
+                    std::memcpy(sc_rm + (r * n_groups + g) * 2, st->ptr + (g * rows + r) * 2, 2);
+                }
+            }
+
+            // Re-pack qweight into canonical row-major [N, K/8] uint32 words
+            const std::size_t k_words = cols / 8;
+            model->quant_arena_.emplace_back(rows * k_words * 4, 0);
+            std::uint32_t* w_rm = reinterpret_cast<std::uint32_t*>(model->quant_arena_.back().data());
+            const std::uint32_t* qraw = reinterpret_cast<const std::uint32_t*>(qt->ptr);
+            static constexpr std::uint8_t kAwqOrder[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+            if (col_major_awq) {
+                // AWQ disk shape [K, N/8] -> transpose to [N, K/8] preserving AWQ nibble lanes
+                const std::size_t n_words = rows / 8;
+                for (std::size_t r = 0; r < rows; ++r) {
+                    const std::uint8_t sh = kAwqOrder[r & 7u] * 4u;
+                    const std::size_t  nw = r >> 3;
+                    for (std::size_t k = 0; k < cols; ++k) {
+                        std::uint32_t nib = (qraw[k * n_words + nw] >> sh) & 0x0Fu;
+                        w_rm[r * k_words + (k >> 3)] |= (nib << (kAwqOrder[k & 7u] * 4u));
+                    }
+                }
+            } else if (col_major_gptq) {
+                // GPTQ disk shape [K/8, N] -> transpose to [N, K/8]
+                for (std::size_t k = 0; k < cols; ++k) {
+                    const std::uint8_t sh = static_cast<std::uint8_t>((k & 7u) * 4u);
+                    const std::size_t  kw = k >> 3;
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        std::uint32_t nib = (qraw[kw * rows + r] >> sh) & 0x0Fu;
+                        w_rm[r * k_words + kw] |= (nib << sh);
+                    }
+                }
+            } else if (qt->shape[0] == rows && qt->shape[1] == k_words) {
+                std::memcpy(w_rm, qraw, rows * k_words * 4);
+            }
+
+            // Optional qzeros [n_groups, N/8] -> transpose to [N, ceil(n_groups/8)]
+            const std::uint32_t* z_rm = nullptr;
+            if (model->archive_.contains(base + ".qzeros")) {
+                if (auto zt = model->archive_.get(base + ".qzeros")) {
+                    const std::size_t z_kw = (n_groups + 7) / 8;
+                    const std::size_t z_nw = zt->shape.size() >= 2 ? zt->shape[1] : 0;
+                    if (zt->shape.size() < 2 || zt->shape[0] < n_groups || z_nw < ((rows + 7) / 8)) {
+                        return fail(ErrorCode::InvalidDimension, "Invalid AWQ/GPTQ qzeros shape: " + key);
+                    }
+                    model->quant_arena_.emplace_back(rows * z_kw * 4, 0);
+                    std::uint32_t* zw = reinterpret_cast<std::uint32_t*>(model->quant_arena_.back().data());
+                    const std::uint32_t* zraw = reinterpret_cast<const std::uint32_t*>(zt->ptr);
+                    for (std::size_t r = 0; r < rows; ++r) {
+                        const std::size_t nw = r >> 3;
+                        const std::uint8_t rsh = is_awq ? (kAwqOrder[r & 7u] * 4u) : static_cast<std::uint8_t>((r & 7u) * 4u);
+                        for (std::size_t g = 0; g < n_groups; ++g) {
+                            std::uint32_t nib = (zraw[g * z_nw + nw] >> rsh) & 0x0Fu;
+                            const std::uint8_t gsh = is_awq ? (kAwqOrder[g & 7u] * 4u) : static_cast<std::uint8_t>((g & 7u) * 4u);
+                            zw[r * z_kw + (g >> 3)] |= (nib << gsh);
+                        }
+                    }
+                    z_rm = zw;
+                }
+            }
+
+            QuantLinearWeight qw = is_awq
+                ? QuantLinearWeight::from_awq_int4(w_rm, sc_rm, z_rm, rows, cols, gs, s_dtype)
+                : QuantLinearWeight::from_gptq_int4(w_rm, sc_rm, z_rm, rows, cols, gs, s_dtype);
+            return conv_w(qw, fmt_override, allow_pack);
+        }
+
+        return fail(ErrorCode::InvalidArgument, "Safetensors weight not found: " + key);
     };
 
     const std::string tp = detect_text_prefix(model->archive_);
@@ -221,8 +418,12 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
         model->vision_ = std::move(*vis);
     }
 
-    // Keep embeddings unwrapped (allow_pack = false) for O(1) row lookup, converted if Q4_0 -> Q8_0
-    const WeightFormat emb_q = (runtime_quant == WeightFormat::GGUF_Q4_0) ? WeightFormat::GGUF_Q8_0 : runtime_quant;
+    // Keep embeddings unwrapped (allow_pack = false) for O(1) row lookup; unwrap CPU-packed runtime formats
+    WeightFormat emb_q = runtime_quant;
+    if (emb_q == WeightFormat::BF16_VNNI2 || emb_q == WeightFormat::BF16_PACKED) emb_q = WeightFormat::BF16;
+    if (emb_q == WeightFormat::F32_PACKED) emb_q = WeightFormat::F32;
+    if (emb_q == WeightFormat::Q8_VNNI4 || emb_q == WeightFormat::Q4_VNNI4 ||
+        emb_q == WeightFormat::GGUF_Q4_0) emb_q = WeightFormat::GGUF_Q8_0;
     auto emb = load_w(tp + "embed_tokens.weight", emb_q, false);
     if (!emb) return std::unexpected(emb.error());
     model->embedding_ = TokenEmbedding(*emb);
@@ -250,6 +451,7 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
     model->layers_.reserve(cfg.num_hidden_layers);
     std::size_t num_full_attn_layers = 0;
     std::size_t num_linear_attn_layers = 0;
+    std::size_t num_mla_attn_layers = 0;
 
     for (std::size_t i = 0; i < cfg.num_hidden_layers; ++i) {
         const std::string lp = tp + "layers." + std::to_string(i) + ".";
@@ -262,10 +464,22 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
         QwenLayer layer;
         layer.input_norm     = RMSNorm(*in_norm, cfg.rms_norm_eps, zc);
         layer.post_attn_norm = RMSNorm(*post_norm, cfg.rms_norm_eps, zc);
-        layer.attn_type      = cfg.layer_type(i);
+        if (model->archive_.contains(lp + "pre_feedforward_layernorm.weight")) {
+            auto pfn = model->archive_.get_bf16_1d(lp + "pre_feedforward_layernorm.weight");
+            if (!pfn) return std::unexpected(pfn.error());
+            layer.pre_ffn_norm = RMSNorm(*pfn, cfg.rms_norm_eps, zc);
+        }
+        if (model->archive_.contains(lp + "post_feedforward_layernorm.weight")) {
+            auto pfn2 = model->archive_.get_bf16_1d(lp + "post_feedforward_layernorm.weight");
+            if (!pfn2) return std::unexpected(pfn2.error());
+            layer.post_ffn_norm = RMSNorm(*pfn2, cfg.rms_norm_eps, zc);
+        }
 
+        layer.attn_type = cfg.layer_type(i);
         if (model->archive_.contains(lp + "linear_attn.out_proj.weight")) {
             layer.attn_type = LayerAttnType::LinearAttention;
+        } else if (cfg.is_mla() || model->archive_.contains(lp + "self_attn.kv_a_proj_with_mqa.weight")) {
+            layer.attn_type = LayerAttnType::MlaAttention;
         }
 
         if (layer.attn_type == LayerAttnType::LinearAttention) {
@@ -310,24 +524,74 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
                 cfg.linear_num_key_heads, cfg.linear_num_value_heads,
                 cfg.linear_key_head_dim, cfg.linear_value_head_dim,
                 cfg.linear_conv_kernel_dim, cfg.rms_norm_eps, dw);
+        } else if (layer.attn_type == LayerAttnType::MlaAttention) {
+            layer.mla_layer_idx = num_mla_attn_layers++;
+            const std::string ap = lp + "self_attn.";
+            MlaWeights mw_attn;
+            if (cfg.q_lora_rank > 0 && model->archive_.contains(ap + "q_a_proj.weight")) {
+                auto qa = load_w(ap + "q_a_proj.weight");
+                auto qb = load_w(ap + "q_b_proj.weight");
+                if (!qa) return std::unexpected(qa.error());
+                if (!qb) return std::unexpected(qb.error());
+                mw_attn.q_a_proj = *qa;
+                mw_attn.q_b_proj = *qb;
+                if (model->archive_.contains(ap + "q_a_layernorm.weight")) {
+                    auto qan = model->archive_.get_bf16_1d(ap + "q_a_layernorm.weight");
+                    if (!qan) return std::unexpected(qan.error());
+                    mw_attn.q_a_norm = RMSNorm(*qan, cfg.rms_norm_eps, false);
+                }
+            } else {
+                auto qp = load_w(ap + "q_proj.weight");
+                if (!qp) return std::unexpected(qp.error());
+                mw_attn.q_proj = *qp;
+            }
+            auto kva = load_w(ap + "kv_a_proj_with_mqa.weight");
+            auto kvan = model->archive_.get_bf16_1d(ap + "kv_a_layernorm.weight");
+            auto kvb = load_w(ap + "kv_b_proj.weight");
+            auto op  = load_w(ap + "o_proj.weight");
+            if (!kva)  return std::unexpected(kva.error());
+            if (!kvan) return std::unexpected(kvan.error());
+            if (!kvb)  return std::unexpected(kvb.error());
+            if (!op)   return std::unexpected(op.error());
+            mw_attn.kv_a_proj_mqa = *kva;
+            mw_attn.kv_a_norm     = RMSNorm(*kvan, cfg.rms_norm_eps, false);
+            mw_attn.kv_b_proj     = *kvb;
+            mw_attn.o_proj        = *op;
+
+            layer.mla_attn = MlaAttention(
+                cfg.num_attention_heads, cfg.q_lora_rank, cfg.kv_lora_rank,
+                cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim, mw_attn);
         } else {
             layer.kv_layer_idx = num_full_attn_layers++;
-            auto wq = load_w(lp + "self_attn.q_proj.weight");
-            auto wk = load_w(lp + "self_attn.k_proj.weight");
-            auto wv = load_w(lp + "self_attn.v_proj.weight");
-            auto wo = load_w(lp + "self_attn.o_proj.weight");
-            if (!wq) return std::unexpected(wq.error());
-            if (!wk) return std::unexpected(wk.error());
-            if (!wv) return std::unexpected(wv.error());
-            if (!wo) return std::unexpected(wo.error());
-
             GqaWeights gw;
-            gw.wq = *wq;
-            gw.wk = *wk;
-            gw.wv = *wv;
-            gw.wo = *wo;
-            gw.has_output_gate = cfg.attn_output_gate ||
-                                 (wq->rows == 2 * cfg.num_attention_heads * cfg.head_dim);
+            if (!model->archive_.contains(lp + "self_attn.q_proj.weight") &&
+                model->archive_.contains(lp + "self_attn.qkv_proj.weight")) {
+                auto raw_qkv = load_raw_w(lp + "self_attn.qkv_proj.weight");
+                auto wo      = load_w(lp + "self_attn.o_proj.weight");
+                if (!raw_qkv) return std::unexpected(raw_qkv.error());
+                if (!wo)      return std::unexpected(wo.error());
+                const std::size_t qdim  = cfg.num_attention_heads * cfg.head_dim;
+                const std::size_t kvdim = cfg.num_key_value_heads * cfg.head_dim;
+                gw.wq = conv_w(raw_qkv->slice_rows(0, qdim));
+                gw.wk = conv_w(raw_qkv->slice_rows(qdim, kvdim));
+                gw.wv = conv_w(raw_qkv->slice_rows(qdim + kvdim, kvdim));
+                gw.wo = *wo;
+            } else {
+                auto wq = load_w(lp + "self_attn.q_proj.weight");
+                auto wk = load_w(lp + "self_attn.k_proj.weight");
+                auto wv = load_w(lp + "self_attn.v_proj.weight");
+                auto wo = load_w(lp + "self_attn.o_proj.weight");
+                if (!wq) return std::unexpected(wq.error());
+                if (!wk) return std::unexpected(wk.error());
+                if (!wv) return std::unexpected(wv.error());
+                if (!wo) return std::unexpected(wo.error());
+                gw.wq = *wq;
+                gw.wk = *wk;
+                gw.wv = *wv;
+                gw.wo = *wo;
+                gw.has_output_gate = cfg.attn_output_gate ||
+                                     (wq->rows == 2 * cfg.num_attention_heads * cfg.head_dim);
+            }
 
             if (model->archive_.contains(lp + "self_attn.q_proj.bias")) {
                 auto bq = model->archive_.get_f32_1d(lp + "self_attn.q_proj.bias");
@@ -354,15 +618,36 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
                 if (!kn) return std::unexpected(kn.error());
                 gw.k_norm = RMSNorm(*kn, cfg.rms_norm_eps, zc);
             }
+            gw.sliding_window = cfg.layer_sliding_window(i);
+            gw.logit_softcap  = cfg.attn_logit_softcapping;
+            if (cfg.query_pre_attn_scalar > 0.0f) {
+                gw.scale_override = 1.0f / std::sqrt(cfg.query_pre_attn_scalar);
+            }
 
             layer.full_attn = GqaAttention(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, gw);
         }
 
-        if (cfg.is_moe() && model->archive_.contains(lp + "mlp.gate.weight")) {
+        const bool has_moe_layer = cfg.is_layer_moe(i) &&
+                                   (model->archive_.contains(lp + "mlp.gate.weight") ||
+                                    model->archive_.contains(lp + "block_sparse_moe.gate.weight") ||
+                                    model->archive_.contains(lp + "feed_forward.router.weight"));
+        if (has_moe_layer) {
             layer.is_moe = true;
             auto mw = load_moe_weights(cfg, model->archive_, lp, load_w, conv_w);
             if (!mw) return std::unexpected(mw.error());
             layer.moe_ffn = MoeFfn(cfg.num_experts_per_tok, cfg.norm_topk_prob, std::move(*mw));
+        } else if (!model->archive_.contains(lp + "mlp.gate_proj.weight") &&
+                   model->archive_.contains(lp + "mlp.gate_up_proj.weight")) {
+            layer.is_moe = false;
+            auto raw_gu = load_raw_w(lp + "mlp.gate_up_proj.weight");
+            auto w_down = load_w(lp + "mlp.down_proj.weight");
+            if (!raw_gu) return std::unexpected(raw_gu.error());
+            if (!w_down) return std::unexpected(w_down.error());
+            const std::size_t half_r = raw_gu->rows / 2;
+            layer.dense_ffn = SwigluFfn(SwigluWeights{
+                conv_w(raw_gu->slice_rows(0, half_r)),
+                conv_w(raw_gu->slice_rows(half_r, half_r)),
+                *w_down, cfg.use_geglu});
         } else {
             layer.is_moe = false;
             auto w_gate = load_w(lp + "mlp.gate_proj.weight");
@@ -371,20 +656,30 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
             if (!w_gate) return std::unexpected(w_gate.error());
             if (!w_up)   return std::unexpected(w_up.error());
             if (!w_down) return std::unexpected(w_down.error());
-            layer.dense_ffn = SwigluFfn(SwigluWeights{*w_gate, *w_up, *w_down});
+            layer.dense_ffn = SwigluFfn(SwigluWeights{*w_gate, *w_up, *w_down, cfg.use_geglu});
         }
 
         model->layers_.push_back(std::move(layer));
     }
 
     const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
-    model->rope_ = RotaryEmbedding(eff_max_seq, cfg.rotary_dim(), cfg.rope_theta,
-                                   cfg.has_mrope, cfg.mrope_section);
+    const std::size_t eff_rope_dim = cfg.is_mla() ? cfg.qk_rope_head_dim : cfg.rotary_dim();
+    const RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
+                                cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
+    model->rope_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_theta,
+                                   cfg.has_mrope, cfg.mrope_section, rsc);
+    if (cfg.rope_local_base_freq > 0.0f && cfg.sliding_window_pattern > 0 && !cfg.is_mla()) {
+        model->rope_local_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_local_base_freq);
+    }
     const bool defer_kv_numa = (quant_pool && quant_pool->numa_aware());
     model->kv_cache_ = KVCache(std::max<std::size_t>(1, num_full_attn_layers),
                                cfg.num_key_value_heads, eff_max_seq, cfg.head_dim, eff_batch, defer_kv_numa);
     if (defer_kv_numa) model->kv_cache_.numa_first_touch(*quant_pool);
     model->num_dn_layers_ = num_linear_attn_layers;
+    model->num_mla_layers_ = num_mla_attn_layers;
+    if (num_mla_attn_layers > 0) {
+        model->mla_cache_ = MlaCache(num_mla_attn_layers, eff_max_seq, cfg.kv_lora_rank + cfg.qk_rope_head_dim, eff_batch);
+    }
 
     if (num_linear_attn_layers > 0) {
         const std::size_t cdim = 2 * cfg.linear_num_key_heads * cfg.linear_key_head_dim +
@@ -421,23 +716,32 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
     const std::size_t eff_max_seq = std::min(max_seq_len, cfg.max_position_embeddings);
     const bool zc = cfg.rms_norm_zero_centered;
 
-    auto get_lin = [&](const std::string& k1, const std::string& k2 = "", bool allow_pack = true,
-                       WeightFormat fmt_override = WeightFormat::Empty) -> Result<QuantLinearWeight> {
+    auto get_lin_raw = [&](const std::string& k1, const std::string& k2 = "") -> Result<QuantLinearWeight> {
         const std::string& k = g.contains(k1) ? k1 : k2;
         if (k.empty() || !g.contains(k)) {
             return fail(ErrorCode::InvalidArgument, "Missing GGUF weight tensor: " + k1);
         }
         auto tv = g.get(k);
         if (!tv) return std::unexpected(tv.error());
-        auto qw = QuantLinearWeight::from_gguf(*tv);
-        if (!qw) return std::unexpected(qw.error());
+        return QuantLinearWeight::from_gguf(*tv);
+    };
+
+    auto conv_gguf_w = [&](const QuantLinearWeight& qw, bool allow_pack = true,
+                           WeightFormat fmt_override = WeightFormat::Empty) -> QuantLinearWeight {
         WeightFormat target = (fmt_override != WeightFormat::Empty) ? fmt_override : runtime_quant;
         if (target != WeightFormat::Empty || (allow_pack && pack_b)) {
             return convert_and_pack_weight(
-                *qw, target != WeightFormat::Empty ? target : qw->format,
+                qw, target != WeightFormat::Empty ? target : qw.format,
                 allow_pack && pack_b, model->quant_arena_, quant_pool);
         }
         return qw;
+    };
+
+    auto get_lin = [&](const std::string& k1, const std::string& k2 = "", bool allow_pack = true,
+                       WeightFormat fmt_override = WeightFormat::Empty) -> Result<QuantLinearWeight> {
+        auto qw = get_lin_raw(k1, k2);
+        if (!qw) return std::unexpected(qw.error());
+        return conv_gguf_w(*qw, allow_pack, fmt_override);
     };
 
     auto get_norm = [&](const std::string& k1, const std::string& k2 = "") -> Result<RMSNorm> {
@@ -490,7 +794,8 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
     WeightFormat emb_q = runtime_quant;
     if (emb_q == WeightFormat::BF16_VNNI2 || emb_q == WeightFormat::BF16_PACKED) emb_q = WeightFormat::BF16;
     if (emb_q == WeightFormat::F32_PACKED) emb_q = WeightFormat::F32;
-    if (emb_q == WeightFormat::Q8_VNNI4 || emb_q == WeightFormat::GGUF_Q4_0) emb_q = WeightFormat::GGUF_Q8_0;
+    if (emb_q == WeightFormat::Q8_VNNI4 || emb_q == WeightFormat::Q4_VNNI4 ||
+        emb_q == WeightFormat::GGUF_Q4_0) emb_q = WeightFormat::GGUF_Q8_0;
     if (runtime_quant == WeightFormat::Empty) emb_q = WeightFormat::Empty;
     auto emb = get_lin("token_embd.weight", "model.embed_tokens.weight", false, emb_q);
     if (!emb) return std::unexpected(emb.error());
@@ -515,67 +820,231 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
 
     // 2. Decoder blocks
     model->layers_.reserve(cfg.num_hidden_layers);
+    std::size_t num_full_attn_layers = 0;
+    std::size_t num_mla_attn_layers  = 0;
+
     for (std::size_t i = 0; i < cfg.num_hidden_layers; ++i) {
         const std::string gp = "blk." + std::to_string(i) + ".";
         const std::string hp = "model.layers." + std::to_string(i) + ".";
 
-        auto in_norm   = get_norm(gp + "attn_norm.weight", hp + "input_layernorm.weight");
-        auto post_norm = get_norm(gp + "ffn_norm.weight",  hp + "post_attention_layernorm.weight");
-        if (!in_norm)   return std::unexpected(in_norm.error());
-        if (!post_norm) return std::unexpected(post_norm.error());
+        auto in_norm = get_norm(gp + "attn_norm.weight", hp + "input_layernorm.weight");
+        if (!in_norm) return std::unexpected(in_norm.error());
 
         QwenLayer layer;
-        layer.input_norm     = *in_norm;
-        layer.post_attn_norm = *post_norm;
-        layer.attn_type      = LayerAttnType::FullAttention;
-        layer.kv_layer_idx   = i;
+        layer.input_norm = *in_norm;
 
-        auto wq = get_lin(gp + "attn_q.weight",      hp + "self_attn.q_proj.weight");
-        auto wk = get_lin(gp + "attn_k.weight",      hp + "self_attn.k_proj.weight");
-        auto wv = get_lin(gp + "attn_v.weight",      hp + "self_attn.v_proj.weight");
-        auto wo = get_lin(gp + "attn_output.weight", hp + "self_attn.o_proj.weight");
-        if (!wq) return std::unexpected(wq.error());
-        if (!wk) return std::unexpected(wk.error());
-        if (!wv) return std::unexpected(wv.error());
-        if (!wo) return std::unexpected(wo.error());
-
-        GqaWeights gw;
-        gw.wq = *wq; gw.wk = *wk; gw.wv = *wv; gw.wo = *wo;
-        gw.has_output_gate = cfg.attn_output_gate || (wq->rows == 2 * cfg.num_attention_heads * cfg.head_dim);
-        gw.bq = opt_bias(gp + "attn_q.bias", hp + "self_attn.q_proj.bias");
-        gw.bk = opt_bias(gp + "attn_k.bias", hp + "self_attn.k_proj.bias");
-        gw.bv = opt_bias(gp + "attn_v.bias", hp + "self_attn.v_proj.bias");
-
-        if (g.contains(gp + "attn_q_norm.weight") || g.contains(hp + "self_attn.q_norm.weight")) {
-            auto qn = get_norm(gp + "attn_q_norm.weight", hp + "self_attn.q_norm.weight");
-            if (!qn) return std::unexpected(qn.error());
-            gw.q_norm = *qn;
+        if (g.contains(gp + "post_attention_norm.weight")) {
+            auto pan = get_norm(gp + "post_attention_norm.weight", "");
+            if (!pan) return std::unexpected(pan.error());
+            layer.post_attn_norm = *pan;
+            if (g.contains(gp + "ffn_norm.weight")) {
+                auto pfn = get_norm(gp + "ffn_norm.weight", "");
+                if (!pfn) return std::unexpected(pfn.error());
+                layer.pre_ffn_norm = *pfn;
+            }
+            if (g.contains(gp + "post_ffw_norm.weight")) {
+                auto pfn2 = get_norm(gp + "post_ffw_norm.weight", "");
+                if (!pfn2) return std::unexpected(pfn2.error());
+                layer.post_ffn_norm = *pfn2;
+            }
+        } else {
+            auto post_norm = get_norm(gp + "ffn_norm.weight", hp + "post_attention_layernorm.weight");
+            if (!post_norm) return std::unexpected(post_norm.error());
+            layer.post_attn_norm = *post_norm;
         }
-        if (g.contains(gp + "attn_k_norm.weight") || g.contains(hp + "self_attn.k_norm.weight")) {
-            auto kn = get_norm(gp + "attn_k_norm.weight", hp + "self_attn.k_norm.weight");
-            if (!kn) return std::unexpected(kn.error());
-            gw.k_norm = *kn;
-        }
-        layer.full_attn = GqaAttention(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, gw);
 
-        auto wg = get_lin(gp + "ffn_gate.weight", hp + "mlp.gate_proj.weight");
-        auto wu = get_lin(gp + "ffn_up.weight",   hp + "mlp.up_proj.weight");
-        auto wd = get_lin(gp + "ffn_down.weight", hp + "mlp.down_proj.weight");
-        if (!wg) return std::unexpected(wg.error());
-        if (!wu) return std::unexpected(wu.error());
-        if (!wd) return std::unexpected(wd.error());
-        layer.dense_ffn = SwigluFfn(SwigluWeights{*wg, *wu, *wd});
+        const bool is_mla_blk = cfg.is_mla() || g.contains(gp + "attn_kv_a_mqa.weight");
+        if (is_mla_blk) {
+            layer.attn_type     = LayerAttnType::MlaAttention;
+            layer.mla_layer_idx = num_mla_attn_layers++;
+            MlaWeights mw_attn;
+            if (g.contains(gp + "attn_q_a.weight")) {
+                auto qa = get_lin(gp + "attn_q_a.weight", hp + "self_attn.q_a_proj.weight");
+                auto qb = get_lin(gp + "attn_q_b.weight", hp + "self_attn.q_b_proj.weight");
+                if (!qa) return std::unexpected(qa.error());
+                if (!qb) return std::unexpected(qb.error());
+                mw_attn.q_a_proj = *qa;
+                mw_attn.q_b_proj = *qb;
+                if (g.contains(gp + "attn_q_a_norm.weight")) {
+                    auto qan = get_norm(gp + "attn_q_a_norm.weight", hp + "self_attn.q_a_layernorm.weight");
+                    if (!qan) return std::unexpected(qan.error());
+                    mw_attn.q_a_norm = *qan;
+                }
+            } else {
+                auto qp = get_lin(gp + "attn_q.weight", hp + "self_attn.q_proj.weight");
+                if (!qp) return std::unexpected(qp.error());
+                mw_attn.q_proj = *qp;
+            }
+            auto kva  = get_lin(gp + "attn_kv_a_mqa.weight", hp + "self_attn.kv_a_proj_with_mqa.weight");
+            auto kvan = get_norm(gp + "attn_kv_a_norm.weight", hp + "self_attn.kv_a_layernorm.weight");
+            auto kvb  = get_lin(gp + "attn_kv_b.weight", hp + "self_attn.kv_b_proj.weight");
+            auto op   = get_lin(gp + "attn_output.weight", hp + "self_attn.o_proj.weight");
+            if (!kva)  return std::unexpected(kva.error());
+            if (!kvan) return std::unexpected(kvan.error());
+            if (!kvb)  return std::unexpected(kvb.error());
+            if (!op)   return std::unexpected(op.error());
+            mw_attn.kv_a_proj_mqa = *kva;
+            mw_attn.kv_a_norm     = *kvan;
+            mw_attn.kv_b_proj     = *kvb;
+            mw_attn.o_proj        = *op;
+            layer.mla_attn = MlaAttention(
+                cfg.num_attention_heads, cfg.q_lora_rank, cfg.kv_lora_rank,
+                cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim, mw_attn);
+        } else {
+            layer.attn_type    = LayerAttnType::FullAttention;
+            layer.kv_layer_idx = num_full_attn_layers++;
+            GqaWeights gw;
+
+            if (!g.contains(gp + "attn_q.weight") && g.contains(gp + "attn_qkv.weight")) {
+                auto raw_qkv = get_lin_raw(gp + "attn_qkv.weight", hp + "self_attn.qkv_proj.weight");
+                auto wo      = get_lin(gp + "attn_output.weight", hp + "self_attn.o_proj.weight");
+                if (!raw_qkv) return std::unexpected(raw_qkv.error());
+                if (!wo)      return std::unexpected(wo.error());
+                const std::size_t qdim  = cfg.num_attention_heads * cfg.head_dim;
+                const std::size_t kvdim = cfg.num_key_value_heads * cfg.head_dim;
+                gw.wq = conv_gguf_w(raw_qkv->slice_rows(0, qdim));
+                gw.wk = conv_gguf_w(raw_qkv->slice_rows(qdim, kvdim));
+                gw.wv = conv_gguf_w(raw_qkv->slice_rows(qdim + kvdim, kvdim));
+                gw.wo = *wo;
+            } else {
+                auto wq = get_lin(gp + "attn_q.weight",      hp + "self_attn.q_proj.weight");
+                auto wk = get_lin(gp + "attn_k.weight",      hp + "self_attn.k_proj.weight");
+                auto wv = get_lin(gp + "attn_v.weight",      hp + "self_attn.v_proj.weight");
+                auto wo = get_lin(gp + "attn_output.weight", hp + "self_attn.o_proj.weight");
+                if (!wq) return std::unexpected(wq.error());
+                if (!wk) return std::unexpected(wk.error());
+                if (!wv) return std::unexpected(wv.error());
+                if (!wo) return std::unexpected(wo.error());
+                gw.wq = *wq; gw.wk = *wk; gw.wv = *wv; gw.wo = *wo;
+                gw.has_output_gate = cfg.attn_output_gate || (wq->rows == 2 * cfg.num_attention_heads * cfg.head_dim);
+            }
+            gw.bq = opt_bias(gp + "attn_q.bias", hp + "self_attn.q_proj.bias");
+            gw.bk = opt_bias(gp + "attn_k.bias", hp + "self_attn.k_proj.bias");
+            gw.bv = opt_bias(gp + "attn_v.bias", hp + "self_attn.v_proj.bias");
+
+            if (g.contains(gp + "attn_q_norm.weight") || g.contains(hp + "self_attn.q_norm.weight")) {
+                auto qn = get_norm(gp + "attn_q_norm.weight", hp + "self_attn.q_norm.weight");
+                if (!qn) return std::unexpected(qn.error());
+                gw.q_norm = *qn;
+            }
+            if (g.contains(gp + "attn_k_norm.weight") || g.contains(hp + "self_attn.k_norm.weight")) {
+                auto kn = get_norm(gp + "attn_k_norm.weight", hp + "self_attn.k_norm.weight");
+                if (!kn) return std::unexpected(kn.error());
+                gw.k_norm = *kn;
+            }
+            gw.sliding_window = cfg.layer_sliding_window(i);
+            gw.logit_softcap  = cfg.attn_logit_softcapping;
+            if (cfg.query_pre_attn_scalar > 0.0f) {
+                gw.scale_override = 1.0f / std::sqrt(cfg.query_pre_attn_scalar);
+            }
+            layer.full_attn = GqaAttention(cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, gw);
+        }
+
+        if (cfg.is_layer_moe(i) && g.contains(gp + "ffn_gate_inp.weight") &&
+            g.contains(gp + "ffn_gate_exps.weight") && g.contains(gp + "ffn_up_exps.weight") &&
+            g.contains(gp + "ffn_down_exps.weight")) {
+            layer.is_moe = true;
+            MoeWeights mw;
+            auto rg = get_lin(gp + "ffn_gate_inp.weight");
+            if (!rg) return std::unexpected(rg.error());
+            mw.router_gate = *rg;
+            mw.use_sigmoid_router    = cfg.moe_use_sigmoid_router;
+            mw.routed_scaling_factor = cfg.routed_scaling_factor;
+            mw.routing_bias          = opt_bias(gp + "ffn_exp_probs_bias.bias");
+
+            auto load_exps_raw = [&](const std::string& name) -> Result<QuantLinearWeight> {
+                auto tv = g.get(name);
+                if (!tv) return std::unexpected(tv.error());
+                auto qw = QuantLinearWeight::from_gguf(*tv);
+                if (!qw) return std::unexpected(qw.error());
+                if (tv->shape.size() == 3) {
+                    qw->rows = tv->shape[1] * tv->shape[2];
+                    qw->cols = tv->shape[0];
+                }
+                return qw;
+            };
+            auto raw_ge = load_exps_raw(gp + "ffn_gate_exps.weight");
+            auto raw_ue = load_exps_raw(gp + "ffn_up_exps.weight");
+            auto raw_de = load_exps_raw(gp + "ffn_down_exps.weight");
+            if (!raw_ge) return std::unexpected(raw_ge.error());
+            if (!raw_ue) return std::unexpected(raw_ue.error());
+            if (!raw_de) return std::unexpected(raw_de.error());
+
+            const std::size_t E = std::max<std::size_t>(1, cfg.num_experts);
+            if (raw_ge->rows < E || (raw_ge->rows % E) != 0 || raw_ue->rows != raw_ge->rows || (raw_de->rows % E) != 0) {
+                return fail(ErrorCode::InvalidDimension, "Invalid GGUF stacked MoE expert rows in " + gp);
+            }
+            const std::size_t exp_inter = raw_ge->rows / E;
+            const std::size_t exp_H     = raw_de->rows / E;
+            if (exp_inter == 0 || exp_H == 0) {
+                return fail(ErrorCode::InvalidDimension, "Zero-sized GGUF MoE expert slice in " + gp);
+            }
+            mw.experts.reserve(E);
+            for (std::size_t e = 0; e < E; ++e) {
+                mw.experts.push_back(SwigluWeights{
+                    conv_gguf_w(raw_ge->slice_rows(e * exp_inter, exp_inter)),
+                    conv_gguf_w(raw_ue->slice_rows(e * exp_inter, exp_inter)),
+                    conv_gguf_w(raw_de->slice_rows(e * exp_H, exp_H)),
+                    cfg.use_geglu
+                });
+            }
+            if (g.contains(gp + "ffn_gate_shexp.weight") &&
+                g.contains(gp + "ffn_up_shexp.weight") &&
+                g.contains(gp + "ffn_down_shexp.weight")) {
+                mw.has_shared_expert = true;
+                auto sg = get_lin(gp + "ffn_gate_shexp.weight");
+                auto su = get_lin(gp + "ffn_up_shexp.weight");
+                auto sd = get_lin(gp + "ffn_down_shexp.weight");
+                if (!sg) return std::unexpected(sg.error());
+                if (!su) return std::unexpected(su.error());
+                if (!sd) return std::unexpected(sd.error());
+                mw.shared_expert = SwigluWeights{*sg, *su, *sd, cfg.use_geglu};
+            }
+            layer.moe_ffn = MoeFfn(cfg.num_experts_per_tok, cfg.norm_topk_prob, std::move(mw));
+        } else if (!g.contains(gp + "ffn_gate.weight") && !g.contains(hp + "mlp.gate_proj.weight") &&
+                   g.contains(gp + "ffn_up.weight")) {
+            layer.is_moe = false;
+            auto raw_up = get_lin_raw(gp + "ffn_up.weight");
+            auto wd     = get_lin(gp + "ffn_down.weight", hp + "mlp.down_proj.weight");
+            if (!raw_up) return std::unexpected(raw_up.error());
+            if (!wd)     return std::unexpected(wd.error());
+            const std::size_t half_r = raw_up->rows / 2;
+            layer.dense_ffn = SwigluFfn(SwigluWeights{
+                conv_gguf_w(raw_up->slice_rows(0, half_r)),
+                conv_gguf_w(raw_up->slice_rows(half_r, half_r)),
+                *wd, cfg.use_geglu});
+        } else {
+            layer.is_moe = false;
+            auto wg = get_lin(gp + "ffn_gate.weight", hp + "mlp.gate_proj.weight");
+            auto wu = get_lin(gp + "ffn_up.weight",   hp + "mlp.up_proj.weight");
+            auto wd = get_lin(gp + "ffn_down.weight", hp + "mlp.down_proj.weight");
+            if (!wg) return std::unexpected(wg.error());
+            if (!wu) return std::unexpected(wu.error());
+            if (!wd) return std::unexpected(wd.error());
+            layer.dense_ffn = SwigluFfn(SwigluWeights{*wg, *wu, *wd, cfg.use_geglu});
+        }
 
         model->layers_.push_back(std::move(layer));
     }
 
-    model->rope_ = RotaryEmbedding(eff_max_seq, cfg.rotary_dim(), cfg.rope_theta,
-                                   cfg.has_mrope, cfg.mrope_section);
+    const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
+    const std::size_t eff_rope_dim = cfg.is_mla() ? cfg.qk_rope_head_dim : cfg.rotary_dim();
+    const RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
+                                cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
+    model->rope_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_theta,
+                                   cfg.has_mrope, cfg.mrope_section, rsc);
+    if (cfg.rope_local_base_freq > 0.0f && cfg.sliding_window_pattern > 0 && !cfg.is_mla()) {
+        model->rope_local_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_local_base_freq);
+    }
     const bool defer_kv_numa = (quant_pool && quant_pool->numa_aware());
-    model->kv_cache_ = KVCache(std::max<std::size_t>(1, cfg.num_hidden_layers),
+    model->kv_cache_ = KVCache(std::max<std::size_t>(1, num_full_attn_layers),
                                cfg.num_key_value_heads, eff_max_seq, cfg.head_dim,
-                               std::max<std::size_t>(1, max_batch_size), defer_kv_numa);
+                               eff_batch, defer_kv_numa);
     if (defer_kv_numa) model->kv_cache_.numa_first_touch(*quant_pool);
+    model->num_mla_layers_ = num_mla_attn_layers;
+    if (num_mla_attn_layers > 0) {
+        model->mla_cache_ = MlaCache(num_mla_attn_layers, eff_max_seq, cfg.kv_lora_rank + cfg.qk_rope_head_dim, eff_batch);
+    }
     return model;
 }
 
@@ -588,6 +1057,7 @@ void Qwen2Model::ensure_hidden_scratch(std::size_t seq_len) {
 
 void Qwen2Model::ensure_batch_capacity(std::size_t batch_size) {
     kv_cache_.ensure_batch_size(batch_size);
+    mla_cache_.ensure_batch_capacity(batch_size);
     if (resident_) (void)resident_->ensure_batch_capacity(batch_size);
     if (num_dn_layers_ > 0 && dn_states_.size() < batch_size * num_dn_layers_) {
         const std::size_t old_slots = dn_states_.size();
@@ -602,6 +1072,24 @@ void Qwen2Model::ensure_batch_capacity(std::size_t batch_size) {
     }
 }
 
+void Qwen2Model::maybe_scale_embeddings(std::size_t num_tokens) noexcept {
+    if (!cfg_.scale_embeddings_sqrt_d || num_tokens == 0) return;
+    const float sc = std::sqrt(static_cast<float>(cfg_.hidden_size));
+    const std::size_t n = num_tokens * cfg_.hidden_size;
+    for (std::size_t i = 0; i < n; ++i) {
+        hidden_[i] = bf16::from_float(hidden_[i].to_float() * sc);
+    }
+}
+
+void Qwen2Model::apply_final_softcap(std::span<float> logits) const noexcept {
+    const float cap = cfg_.final_logit_softcapping;
+    if (cap <= 0.0f) return;
+    const float inv_cap = 1.0f / cap;
+    for (float& v : logits) {
+        v = cap * std::tanh(v * inv_cap);
+    }
+}
+
 void Qwen2Model::record_recent_token(std::size_t slot, std::size_t tok) {
     if (recent_tokens_.size() <= slot) recent_tokens_.resize(slot + 1);
     auto& v = recent_tokens_[slot];
@@ -609,7 +1097,7 @@ void Qwen2Model::record_recent_token(std::size_t slot, std::size_t tok) {
     if (v.size() > 256) v.erase(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() - 256));
 }
 
-bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) noexcept {
+bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
     if (resident_attempted_) return resident_ != nullptr;
     resident_attempted_ = true;
 
@@ -619,11 +1107,38 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) noexcept {
     auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
     if (!gpu || !gpu->is_available()) return false;
 
-    auto gpu_supports_wt = [](const QuantLinearWeight& W) noexcept {
+    auto gpus = hal::BackendRegistry::instance().all_for_class(hal::DeviceClass::GPU);
+    if (gpus.empty()) gpus.push_back(gpu);
+    const hal::BackendKind gpu_kind = gpu->kind();
+    const bool is_cuda_or_rocm = (gpu_kind == hal::BackendKind::CUDA || gpu_kind == hal::BackendKind::ROCm);
+    const bool can_try_tp = (gpus.size() >= 2 && gpu_kind == hal::BackendKind::CUDA &&
+                             (cfg_.num_attention_heads % gpus.size()) == 0 &&
+                             (cfg_.num_key_value_heads % gpus.size()) == 0 &&
+                             (cfg_.intermediate_size % gpus.size()) == 0);
+
+    auto gpu_supports_wt = [is_cuda_or_rocm](const QuantLinearWeight& W) noexcept {
         if (!W.ptr || W.rows == 0 || W.cols == 0) return false;
-        if (W.format == WeightFormat::BF16 || W.format == WeightFormat::GGUF_Q8_0 ||
-            W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q5_0) return true;
-        if ((W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q6_K) && (W.cols % 256) == 0) return true;
+        if (W.format == WeightFormat::BF16 || W.format == WeightFormat::F16 ||
+            W.format == WeightFormat::GGUF_Q8_0 || W.format == WeightFormat::GGUF_Q4_0 ||
+            W.format == WeightFormat::GGUF_Q5_0) {
+            return W.row_scales == nullptr;
+        }
+        if (is_cuda_or_rocm && (W.format == WeightFormat::GGUF_Q4_1 || W.format == WeightFormat::GGUF_Q5_1 ||
+                                W.format == WeightFormat::GGUF_IQ4_NL)) {
+            return W.row_scales == nullptr;
+        }
+        if ((W.format == WeightFormat::FP8_E4M3 || W.format == WeightFormat::INT8_SCALED) &&
+            W.row_scales == nullptr) {
+            return true;
+        }
+        if ((W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q5_K ||
+             W.format == WeightFormat::GGUF_Q6_K) && (W.cols % 256) == 0) {
+            return true;
+        }
+        if (is_cuda_or_rocm && (W.format == WeightFormat::GGUF_Q2_K || W.format == WeightFormat::GGUF_Q3_K ||
+                                W.format == WeightFormat::GGUF_IQ4_XS) && (W.cols % 256) == 0) {
+            return true;
+        }
         return false;
     };
 
@@ -632,22 +1147,22 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) noexcept {
     fp.intermediate_size = cfg_.intermediate_size;
     fp.vocab_size        = cfg_.vocab_size;
     fp.max_seq_len       = kv_cache_.max_seq_len();
+    const std::size_t kv_elem_bytes = (kv_cache_.dtype() == KvCacheDtype::BF16) ? sizeof(bf16) : 1u;
     fp.kv_bytes_per_layer =
-        2ull * kv_cache_.batch_size() * cfg_.num_key_value_heads * kv_cache_.max_seq_len() * cfg_.head_dim * sizeof(bf16);
+        2ull * kv_cache_.batch_size() * cfg_.num_key_value_heads * kv_cache_.max_seq_len() * cfg_.head_dim * kv_elem_bytes;
     fp.activation_workspace_bytes = 64ull * 1024ull * 1024ull;
+
+    if (rope_local_.has_value()) return false; // Gemma 3 dual-RoPE runs per-op hetero across layers
 
     fp.layer_weight_bytes.reserve(layers_.size());
     for (const auto& lay : layers_) {
         if (lay.attn_type != LayerAttnType::FullAttention || lay.is_moe) {
-            fp.all_layers_gpu_supported = false;
             break;
         }
         const auto& gw = lay.full_attn.weights();
         const auto& fw = lay.dense_ffn.weights();
-        if (gw.has_output_gate ||
-            !gpu_supports_wt(gw.wq) || !gpu_supports_wt(gw.wk) || !gpu_supports_wt(gw.wv) || !gpu_supports_wt(gw.wo) ||
+        if (!gpu_supports_wt(gw.wq) || !gpu_supports_wt(gw.wk) || !gpu_supports_wt(gw.wv) || !gpu_supports_wt(gw.wo) ||
             !gpu_supports_wt(fw.w_gate) || !gpu_supports_wt(fw.w_up) || !gpu_supports_wt(fw.w_down)) {
-            fp.all_layers_gpu_supported = false;
             break;
         }
         std::size_t lb =
@@ -657,56 +1172,99 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) noexcept {
             fw.w_down.rows * fw.w_down.row_bytes();
         fp.layer_weight_bytes.push_back(lb);
     }
-    const auto& lmw = lm_head_.weight();
-    fp.lm_head_gpu_supported = gpu_supports_wt(lmw);
-    fp.lm_head_bytes = lmw.rows * lmw.row_bytes();
-
-    if (!fp.all_layers_gpu_supported || fp.layer_weight_bytes.size() != layers_.size()) {
+    const std::size_t prefix_len = fp.layer_weight_bytes.size();
+    const bool full_model_resident = (prefix_len == layers_.size());
+    if (prefix_len == 0) {
         return false;
     }
 
-    placement_ = hp->plan_model_placement(fp, gpu->free_memory_bytes());
-    if (placement_.gpu_layers == 0) return false;
+    const auto& lmw = lm_head_.weight();
+    fp.lm_head_gpu_supported = full_model_resident && gpu_supports_wt(lmw);
+    fp.lm_head_bytes = full_model_resident ? (lmw.rows * lmw.row_bytes()) : 0ull;
+    fp.all_layers_gpu_supported = true;
 
-    hal::ResidentModelDesc desc;
-    desc.hidden_size       = cfg_.hidden_size;
-    desc.intermediate_size = cfg_.intermediate_size;
-    desc.vocab_size        = cfg_.vocab_size;
-    desc.num_heads         = cfg_.num_attention_heads;
-    desc.num_kv_heads      = cfg_.num_key_value_heads;
-    desc.head_dim          = cfg_.head_dim;
-    desc.rotary_dim        = rope_.rotary_dim();
-    desc.max_seq_len       = rope_.max_seq_len();
-    desc.max_batch_size    = kv_cache_.batch_size();
-    desc.cos_table         = rope_.cos_ptr();
-    desc.sin_table         = rope_.sin_ptr();
-
-    desc.layers.reserve(placement_.gpu_layers);
-    for (std::size_t i = 0; i < placement_.gpu_layers; ++i) {
-        const auto& lay = layers_[i];
-        const auto& gw  = lay.full_attn.weights();
-        const auto& fw  = lay.dense_ffn.weights();
-        hal::ResidentLayerDesc ld;
-        ld.in_norm_w          = lay.input_norm.weight_ptr();
-        ld.post_norm_w        = lay.post_attn_norm.weight_ptr();
-        ld.norm_eps           = lay.input_norm.eps();
-        ld.norm_zero_centered = lay.input_norm.zero_centered();
-        ld.wq = gw.wq; ld.wk = gw.wk; ld.wv = gw.wv; ld.wo = gw.wo;
-        ld.bq = gw.bq; ld.bk = gw.bk; ld.bv = gw.bv;
-        ld.q_norm_w = gw.q_norm.valid() ? gw.q_norm.weight_ptr() : nullptr;
-        ld.k_norm_w = gw.k_norm.valid() ? gw.k_norm.weight_ptr() : nullptr;
-        ld.w_gate   = fw.w_gate;
-        ld.w_up     = fw.w_up;
-        ld.w_down   = fw.w_down;
-        desc.layers.push_back(ld);
+    std::size_t avail_vram = gpu->free_memory_bytes();
+    const bool allow_tp_now = can_try_tp && full_model_resident;
+    if (allow_tp_now) {
+        std::size_t sum_vram = 0;
+        for (auto* g : gpus) {
+            if (g && g->is_available()) sum_vram += g->free_memory_bytes();
+        }
+        if (sum_vram > avail_vram) avail_vram = sum_vram;
     }
 
-    desc.has_lm_head              = placement_.lm_head_on_gpu;
-    desc.final_norm_w             = final_norm_.weight_ptr();
-    desc.final_norm_eps           = final_norm_.eps();
-    desc.final_norm_zero_centered = final_norm_.zero_centered();
-    desc.lm_head_w                = lmw;
+    placement_ = hp->plan_model_placement(fp, avail_vram);
+    if (placement_.gpu_layers == 0) return false;
+    if (!full_model_resident) {
+        placement_.mode          = hal::PlacementMode::TieredGpuNpuCpu;
+        placement_.lm_head_on_gpu = false;
+        placement_.num_layers    = layers_.size();
+        placement_.cpu_layers    = layers_.size() - placement_.gpu_layers;
+    }
 
+    auto build_desc = [&](std::size_t n_layers, bool lm_head_flag) {
+        hal::ResidentModelDesc desc;
+        desc.hidden_size       = cfg_.hidden_size;
+        desc.intermediate_size = cfg_.intermediate_size;
+        desc.vocab_size        = cfg_.vocab_size;
+        desc.num_heads         = cfg_.num_attention_heads;
+        desc.num_kv_heads      = cfg_.num_key_value_heads;
+        desc.head_dim          = cfg_.head_dim;
+        desc.rotary_dim        = rope_.rotary_dim();
+        desc.max_seq_len       = rope_.max_seq_len();
+        desc.max_batch_size    = kv_cache_.batch_size();
+        desc.kv_dtype          = kv_cache_.dtype();
+        desc.cos_table         = rope_.cos_ptr();
+        desc.sin_table         = rope_.sin_ptr();
+
+        desc.layers.reserve(n_layers);
+        for (std::size_t i = 0; i < n_layers; ++i) {
+            const auto& lay = layers_[i];
+            const auto& gw  = lay.full_attn.weights();
+            const auto& fw  = lay.dense_ffn.weights();
+            hal::ResidentLayerDesc ld;
+            ld.in_norm_w          = lay.input_norm.weight_ptr();
+            ld.post_norm_w        = lay.post_attn_norm.weight_ptr();
+            ld.norm_eps           = lay.input_norm.eps();
+            ld.norm_zero_centered = lay.input_norm.zero_centered();
+            ld.wq = gw.wq; ld.wk = gw.wk; ld.wv = gw.wv; ld.wo = gw.wo;
+            ld.bq = gw.bq; ld.bk = gw.bk; ld.bv = gw.bv;
+            ld.q_norm_w = gw.q_norm.valid() ? gw.q_norm.weight_ptr() : nullptr;
+            ld.k_norm_w = gw.k_norm.valid() ? gw.k_norm.weight_ptr() : nullptr;
+            ld.w_gate   = fw.w_gate;
+            ld.w_up     = fw.w_up;
+            ld.w_down   = fw.w_down;
+            ld.has_output_gate     = gw.has_output_gate;
+            ld.use_geglu           = fw.use_geglu;
+            ld.sliding_window      = gw.sliding_window;
+            ld.attn_logit_softcap  = gw.logit_softcap;
+            ld.attn_scale_override = gw.scale_override;
+            ld.pre_ffn_norm_w      = lay.pre_ffn_norm.valid() ? lay.pre_ffn_norm.weight_ptr() : nullptr;
+            ld.post_ffn_norm_w     = lay.post_ffn_norm.valid() ? lay.post_ffn_norm.weight_ptr() : nullptr;
+            desc.layers.push_back(ld);
+        }
+
+        desc.has_lm_head              = lm_head_flag;
+        desc.final_norm_w             = final_norm_.weight_ptr();
+        desc.final_norm_eps           = final_norm_.eps();
+        desc.final_norm_zero_centered = final_norm_.zero_centered();
+        desc.final_logit_softcap      = cfg_.final_logit_softcapping;
+        desc.lm_head_w                = lmw;
+        return desc;
+    };
+
+    if (allow_tp_now) {
+        auto desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
+        auto tp_res = hal::create_multi_gpu_resident_transformer(gpus, desc);
+        if (tp_res) {
+            resident_ = std::move(*tp_res);
+            return true;
+        }
+        placement_ = hp->plan_model_placement(fp, gpu->free_memory_bytes());
+        if (placement_.gpu_layers == 0) return false;
+    }
+
+    auto desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
     auto res = gpu->create_resident_transformer(desc);
     if (!res) {
         placement_ = hal::ModelPlacementPlan{};
@@ -741,12 +1299,12 @@ std::string Qwen2Model::placement_summary(const RuntimePlanner* planner) const {
 }
 
 void Qwen2Model::run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
-                            std::span<const std::array<std::size_t, 3>> pos3d) noexcept {
+                            std::span<const std::array<std::size_t, 3>> pos3d) {
     run_layers_batch(std::span<const std::size_t>(&seq_len, 1), planner, pool, pos3d);
 }
 
 void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
-                                  ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d) noexcept {
+                                  ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d) {
     const std::size_t B = seq_lens.size();
     std::size_t total_seq = 0;
     for (std::size_t s : seq_lens) total_seq += s;
@@ -792,7 +1350,7 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
     for (std::size_t l = start_layer; l < layers_.size(); ++l) {
         const auto& layer = layers_[l];
 
-        // 1. Attention: Full GQA (fused QKV) OR Gated DeltaNet
+        // 1. Attention: Full GQA, Gated DeltaNet, or DeepSeek MLA
         if (layer.attn_type == LayerAttnType::LinearAttention) {
             if (B == 1) {
                 layer.linear_attn.forward(normed_c, delta, dn_states_[layer.dn_layer_idx], planner, pool);
@@ -803,24 +1361,40 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
                 layer.linear_attn.forward_batch(normed_c, delta, std::span<DeltaNetState*>(dn_ptrs.data(), B),
                                                 seq_lens, planner, pool);
             }
-        } else {
+        } else if (layer.attn_type == LayerAttnType::MlaAttention) {
             if (B == 1) {
-                layer.full_attn.forward(normed_c, delta, layer.kv_layer_idx, kv_cache_, rope_,
+                layer.mla_attn.forward(normed_c, delta, layer.mla_layer_idx, mla_cache_, rope_, planner, pool);
+            } else {
+                layer.mla_attn.forward_batch(normed_c, delta, layer.mla_layer_idx, mla_cache_, rope_, planner, pool, seq_lens);
+            }
+        } else {
+            const RotaryEmbedding& layer_rope =
+                (rope_local_.has_value() && layer.full_attn.weights().sliding_window > 0) ? *rope_local_ : rope_;
+            if (B == 1) {
+                layer.full_attn.forward(normed_c, delta, layer.kv_layer_idx, kv_cache_, layer_rope,
                                         gqa_scratch_, planner, pool, pos3d);
             } else {
-                layer.full_attn.forward_batch(normed_c, delta, layer.kv_layer_idx, kv_cache_, rope_,
+                layer.full_attn.forward_batch(normed_c, delta, layer.kv_layer_idx, kv_cache_, layer_rope,
                                               gqa_scratch_, planner, pool, seq_lens, pos3d);
             }
         }
 
-        // 2. Fused Residual Add + Post-Attn RMSNorm
-        layer.post_attn_norm.forward_fused_residual(hidden, delta_c, normed, planner, pool);
+        // 2. Post-Attn Norm + Residual Add (+ optional Gemma 2/3 Pre-FFN Norm)
+        if (layer.pre_ffn_norm.valid()) {
+            layer.post_attn_norm.forward(delta_c, delta, planner, pool);
+            layer.pre_ffn_norm.forward_fused_residual(hidden, delta_c, normed, planner, pool);
+        } else {
+            layer.post_attn_norm.forward_fused_residual(hidden, delta_c, normed, planner, pool);
+        }
 
-        // 3. MLP: Sparse MoE OR Fused Dense SwiGLU
+        // 3. MLP: Sparse MoE OR Dense SwiGLU/GeGLU
         if (layer.is_moe) {
             layer.moe_ffn.forward(normed_c, delta, ffn_scratch_, planner, pool);
         } else {
             layer.dense_ffn.forward(normed_c, delta, ffn_scratch_, planner, pool);
+        }
+        if (layer.post_ffn_norm.valid()) {
+            layer.post_ffn_norm.forward(delta_c, delta, planner, pool);
         }
 
         // 4. Inter-Layer Fused Residual Add + Next Layer Input RMSNorm (saves L-1 passes & barriers!)
@@ -831,7 +1405,10 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
         }
     }
 
-    for (std::size_t b = 0; b < B; ++b) kv_cache_.advance(seq_lens[b], b);
+    for (std::size_t b = 0; b < B; ++b) {
+        kv_cache_.advance(seq_lens[b], b);
+        if (num_mla_layers_ > 0) mla_cache_.advance(seq_lens[b], b);
+    }
 }
 
 Result<std::size_t> Qwen2Model::prefill(
@@ -854,8 +1431,10 @@ Result<std::size_t> Qwen2Model::prefill(
 
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
+    maybe_scale_embeddings(seq);
 
-    if (ensure_resident_ready(planner) && placement_.mode == hal::PlacementMode::GpuResidentFull) {
+    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const std::size_t past = kv_cache_.seq_len();
         std::uint64_t ops = 0, rows = 0;
@@ -891,8 +1470,20 @@ Result<std::size_t> Qwen2Model::prefill(
     final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
 
     rng_.seed(sampling.seed);
-    std::size_t tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                                      sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+    std::size_t tok = 0;
+    if (cfg_.final_logit_softcapping > 0.0f &&
+        !(sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f)) {
+        const std::size_t V = cfg_.vocab_size;
+        if (logits_scratch_.size() < V) logits_scratch_.resize(V);
+        lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
+                                std::span<float>(logits_scratch_.data(), V), planner, pool);
+        apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
+        tok = lm_head_.sample_from_logits(
+            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+    } else {
+        tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
+                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+    }
     record_recent_token(0, tok);
     return tok;
 }
@@ -936,6 +1527,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
         embedding_.lookup(sequences[b], mdspan2d<bf16>(hidden_.data() + off * H, seq_lens[b], H));
         off += seq_lens[b];
     }
+    maybe_scale_embeddings(total_tok);
 
     if (ensure_resident_ready(planner) && placement_.mode == hal::PlacementMode::GpuResidentFull &&
         resident_->ensure_batch_capacity(B)) {
@@ -996,6 +1588,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
     if (logits_scratch_.size() < B * V) logits_scratch_.resize(B * V);
     lm_head_.forward_batch_logits(mdspan2d<const bf16>(norm_buf_.data(), B, H),
                                   mdspan2d<float>(logits_scratch_.data(), B, V), planner, pool);
+    apply_final_softcap(std::span<float>(logits_scratch_.data(), B * V));
     for (std::size_t b = 0; b < B; ++b) {
         next_tokens[b] = lm_head_.sample_from_logits(
             std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b]);
@@ -1023,9 +1616,14 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
     const std::size_t seq = tokens.size();
     const std::size_t H   = cfg_.hidden_size;
     ensure_hidden_scratch(seq);
+    cpu_kv_only_seq_ = true;
+    if (recent_tokens_.empty()) recent_tokens_.resize(1);
+    recent_tokens_[0].clear();
+    for (std::size_t t : tokens) record_recent_token(0, t);
 
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
+    maybe_scale_embeddings(seq);
 
     aligned_vector<bf16> vis_embeds = vision_.encode(image_patches, grid_thw, planner, pool);
     const std::size_t num_vis = vis_embeds.size() / H;
@@ -1065,8 +1663,22 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
     final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
 
     rng_.seed(sampling.seed);
-    return lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                           sampling, rng_, logits_scratch_, planner, pool);
+    std::size_t tok = 0;
+    if (cfg_.final_logit_softcapping > 0.0f &&
+        !(sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f)) {
+        const std::size_t V = cfg_.vocab_size;
+        if (logits_scratch_.size() < V) logits_scratch_.resize(V);
+        lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
+                                std::span<float>(logits_scratch_.data(), V), planner, pool);
+        apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
+        tok = lm_head_.sample_from_logits(
+            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+    } else {
+        tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
+                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+    }
+    record_recent_token(0, tok);
+    return tok;
 }
 
 Result<std::size_t> Qwen2Model::decode_next(
@@ -1087,8 +1699,10 @@ Result<std::size_t> Qwen2Model::decode_next(
     }
 
     embedding_.lookup_single(token_id, std::span<bf16>(hidden_.data(), H));
+    maybe_scale_embeddings(1);
 
-    if (ensure_resident_ready(planner) && placement_.mode == hal::PlacementMode::GpuResidentFull) {
+    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const std::size_t past = kv_cache_.seq_len();
         std::uint64_t ops = 0, rows = 0;
@@ -1121,8 +1735,20 @@ Result<std::size_t> Qwen2Model::decode_next(
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
     final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
 
-    std::size_t tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                                      sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+    std::size_t tok = 0;
+    if (cfg_.final_logit_softcapping > 0.0f &&
+        !(sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f)) {
+        const std::size_t V = cfg_.vocab_size;
+        if (logits_scratch_.size() < V) logits_scratch_.resize(V);
+        lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
+                                std::span<float>(logits_scratch_.data(), V), planner, pool);
+        apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
+        tok = lm_head_.sample_from_logits(
+            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+    } else {
+        tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
+                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+    }
     record_recent_token(0, tok);
     return tok;
 }
@@ -1157,9 +1783,11 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
         }
     }
     embedding_.lookup(tokens, mdspan2d<bf16>(hidden_.data(), B, H));
+    maybe_scale_embeddings(B);
 
     std::vector<std::size_t> ones(B, 1);
-    if (ensure_resident_ready(planner) && placement_.mode == hal::PlacementMode::GpuResidentFull &&
+    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull &&
         resident_->ensure_batch_capacity(B)) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         std::vector<std::size_t> past_lens(B);
@@ -1208,6 +1836,7 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
     if (logits_scratch_.size() < B * V) logits_scratch_.resize(B * V);
     lm_head_.forward_batch_logits(mdspan2d<const bf16>(norm_buf_.data(), B, H),
                                   mdspan2d<float>(logits_scratch_.data(), B, V), planner, pool);
+    apply_final_softcap(std::span<float>(logits_scratch_.data(), B * V));
     for (std::size_t b = 0; b < B; ++b) {
         next_tokens[b] = lm_head_.sample_from_logits(
             std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b]);
@@ -1232,6 +1861,19 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
     ensure_hidden_scratch(M);
 
     embedding_.lookup(batch_tokens, mdspan2d<bf16>(hidden_.data(), M, H));
+    maybe_scale_embeddings(M);
+    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull &&
+        sampling.temperature <= 1e-6f) {
+        std::uint64_t ops = 0, rows = 0;
+        if (auto res = resident_->forward_verify_greedy(hidden_.data(), M, kv_cache_.seq_len(), ops, rows)) {
+            kv_cache_.advance(M);
+            if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr())) {
+                hp->record_resident_forward(ops, rows);
+            }
+            return std::move(*res);
+        }
+    }
     run_layers(M, planner, pool);
 
     final_norm_.forward(mdspan2d<const bf16>(hidden_.data(), M, H),
@@ -1249,6 +1891,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
     lm_head_.forward_batch_logits(mdspan2d<const bf16>(norm_buf_.data(), M, H),
                                   mdspan2d<float>(logits_scratch_.data(), M, V),
                                   planner, pool);
+    apply_final_softcap(std::span<float>(logits_scratch_.data(), M * V));
     for (std::size_t m = 0; m < M; ++m) {
         preds[m] = lm_head_.sample_from_logits(
             std::span<const float>(logits_scratch_.data() + m * V, V), sampling, rng_);
@@ -1272,7 +1915,9 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
 
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
-    if (ensure_resident_ready(planner) && placement_.mode == hal::PlacementMode::GpuResidentFull) {
+    maybe_scale_embeddings(seq);
+    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull) {
         aligned_vector<float> logits(cfg_.vocab_size);
         std::array<std::size_t, 1> sl{seq}, pl{kv_cache_.seq_len()};
         std::uint64_t ops = 0, rows = 0;
@@ -1294,6 +1939,7 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
     lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
                             std::span<float>(logits.data(), logits.size()),
                             planner, pool);
+    apply_final_softcap(std::span<float>(logits.data(), logits.size()));
     return logits;
 }
 
@@ -1316,6 +1962,7 @@ Result<aligned_vector<bf16>> Qwen2Model::encode_hidden_states(
 
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
+    maybe_scale_embeddings(seq);
 
     if (vision_.valid() && !image_patches.empty()) {
         aligned_vector<bf16> vis_embeds = vision_.encode(image_patches, grid_thw, planner, pool);
@@ -1354,9 +2001,168 @@ Result<aligned_vector<bf16>> Qwen2Model::encode_hidden_states(
 
 void Qwen2Model::reset() noexcept {
     kv_cache_.reset();
+    mla_cache_.reset();
     if (resident_) resident_->reset();
     for (auto& st : dn_states_) st.reset();
     for (auto& rt : recent_tokens_) rt.clear();
+    paged_recent_tokens_.clear();
+    cpu_kv_only_seq_ = false;
+    paged_kv_on_gpu_ = false;
+}
+
+Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
+    std::span<const std::size_t> tokens_packed,
+    std::span<const std::size_t> seq_lens,
+    std::span<const std::size_t> past_lens,
+    std::span<const std::uint32_t> block_tables,
+    std::size_t max_blocks_per_seq,
+    PagedKVCache& paged_kv,
+    const SamplingParams& sampling,
+    const RuntimePlanner& planner,
+    ThreadPool& pool)
+{
+    if (!dn_states_.empty() || num_mla_layers_ > 0) {
+        return fail(ErrorCode::UnsupportedModel, "Hybrid DeltaNet / MLA models do not support PagedAttention");
+    }
+    const std::size_t B = seq_lens.size();
+    const std::size_t total_tok = tokens_packed.size();
+    if (B == 0 || total_tok == 0 || past_lens.size() != B) {
+        return std::vector<std::size_t>{};
+    }
+    for (std::size_t s : seq_lens) {
+        if (s == 0) return fail(ErrorCode::InvalidArgument, "Empty seq_len in forward_paged_batch");
+    }
+    if (tokens_packed.size() != total_tok) {
+        return fail(ErrorCode::InvalidArgument, "tokens_packed size mismatch in forward_paged_batch");
+    }
+    if (max_blocks_per_seq > 0 && block_tables.size() < B * max_blocks_per_seq) {
+        return fail(ErrorCode::InvalidDimension, "block_tables truncated in forward_paged_batch");
+    }
+
+    auto seq_key_for = [&](std::size_t b) noexcept -> std::uint32_t {
+        return (max_blocks_per_seq > 0) ? block_tables[b * max_blocks_per_seq] : static_cast<std::uint32_t>(b);
+    };
+    auto push_paged_recent = [&](std::uint32_t skey, std::size_t tok) {
+        auto& v = paged_recent_tokens_[skey];
+        v.push_back(tok);
+        if (v.size() > 256) v.erase(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() - 256));
+    };
+
+    const std::size_t H = cfg_.hidden_size;
+    ensure_hidden_scratch(total_tok);
+    {
+        std::size_t tok_off = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            const std::uint32_t skey = seq_key_for(b);
+            if (past_lens[b] == 0) paged_recent_tokens_[skey].clear();
+            for (std::size_t j = 0; j < seq_lens[b]; ++j) {
+                push_paged_recent(skey, tokens_packed[tok_off + j]);
+            }
+            tok_off += seq_lens[b];
+        }
+    }
+    embedding_.lookup(tokens_packed, mdspan2d<bf16>(hidden_.data(), total_tok, H));
+    maybe_scale_embeddings(total_tok);
+
+    const bool is_greedy = (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f);
+    bool any_past = false;
+    for (std::size_t p : past_lens) if (p > 0) { any_past = true; break; }
+    if (!is_greedy && !any_past) paged_kv_on_gpu_ = false;
+    if (paged_kv_on_gpu_ && !is_greedy && any_past) {
+        return fail(ErrorCode::UnsupportedDtype, "Cannot mix non-greedy sampling mid-sequence with GPU paged KV");
+    }
+
+    if (!cpu_kv_only_seq_ && is_greedy && (paged_kv_on_gpu_ || !any_past) &&
+        ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull &&
+        resident_ && resident_->supports_paged_kv())
+    {
+        if (!gpu_paged_kv_ready_) {
+            if (resident_->init_paged_kv(paged_kv.total_blocks(), paged_kv.block_size())) {
+                paged_kv.set_on_cow_copy([res = resident_.get()](std::uint32_t s, std::uint32_t d) {
+                    (void)res->copy_paged_block(s, d);
+                });
+                gpu_paged_kv_ready_ = true;
+            }
+        }
+        if (gpu_paged_kv_ready_) {
+            std::uint64_t ops = 0, rows = 0;
+            auto r = resident_->forward_paged_greedy(
+                hidden_.data(), seq_lens, past_lens, block_tables, max_blocks_per_seq, ops, rows);
+            if (r) {
+                paged_kv_on_gpu_ = true;
+                if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr())) {
+                    hp->record_resident_forward(ops, rows);
+                }
+                for (std::size_t b = 0; b < r->size(); ++b) {
+                    push_paged_recent(seq_key_for(b), (*r)[b]);
+                }
+                return *r;
+            }
+        }
+    }
+
+    for (auto& layer : layers_) {
+        mdspan2d<bf16>       hidden_2d(hidden_.data(), total_tok, H);
+        mdspan2d<const bf16> hidden_c(hidden_.data(), total_tok, H);
+        mdspan2d<bf16>       normed_2d(norm_buf_.data(), total_tok, H);
+        mdspan2d<const bf16> normed_c(norm_buf_.data(), total_tok, H);
+        mdspan2d<bf16>       delta_2d(delta_buf_.data(), total_tok, H);
+        mdspan2d<const bf16> delta_c(delta_buf_.data(), total_tok, H);
+
+        layer.input_norm.forward(hidden_c, normed_2d, planner, pool);
+        const RotaryEmbedding& layer_rope =
+            (rope_local_.has_value() && layer.full_attn.weights().sliding_window > 0) ? *rope_local_ : rope_;
+        layer.full_attn.forward_paged(
+            normed_c, delta_2d, layer.kv_layer_idx, paged_kv, layer_rope,
+            gqa_scratch_, planner, pool, seq_lens, past_lens, block_tables, max_blocks_per_seq);
+        if (layer.pre_ffn_norm.valid()) {
+            layer.post_attn_norm.forward(delta_c, delta_2d, planner, pool);
+            layer.pre_ffn_norm.forward_fused_residual(hidden_2d, delta_c, normed_2d, planner, pool);
+        } else {
+            layer.post_attn_norm.forward_fused_residual(hidden_2d, delta_c, normed_2d, planner, pool);
+        }
+        if (layer.is_moe) {
+            layer.moe_ffn.forward(normed_c, delta_2d, ffn_scratch_, planner, pool);
+        } else {
+            layer.dense_ffn.forward(normed_c, delta_2d, ffn_scratch_, planner, pool);
+        }
+        if (layer.post_ffn_norm.valid()) {
+            layer.post_ffn_norm.forward(delta_c, delta_2d, planner, pool);
+        }
+        ops::residual_add_bf16(hidden_2d, delta_c, planner, pool);
+    }
+
+    if (norm_buf_.size() < B * H) norm_buf_.resize(B * H);
+    std::size_t off = 0;
+    for (std::size_t b = 0; b < B; ++b) {
+        const std::size_t last_idx = off + seq_lens[b] - 1;
+        final_norm_.forward(
+            mdspan2d<const bf16>(hidden_.data() + last_idx * H, 1, H),
+            mdspan2d<bf16>(norm_buf_.data() + b * H, 1, H),
+            planner, pool);
+        off += seq_lens[b];
+    }
+
+    std::vector<std::size_t> next_tokens(B);
+    if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+        lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
+        return next_tokens;
+    }
+
+    const std::size_t V = cfg_.vocab_size;
+    if (logits_scratch_.size() < B * V) logits_scratch_.resize(B * V);
+    lm_head_.forward_batch_logits(
+        mdspan2d<const bf16>(norm_buf_.data(), B, H),
+        mdspan2d<float>(logits_scratch_.data(), B, V), planner, pool);
+    apply_final_softcap(std::span<float>(logits_scratch_.data(), B * V));
+    for (std::size_t b = 0; b < B; ++b) {
+        const std::uint32_t skey = seq_key_for(b);
+        next_tokens[b] = lm_head_.sample_from_logits(
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, paged_recent_tokens_[skey]);
+        push_paged_recent(skey, next_tokens[b]);
+    }
+    return next_tokens;
 }
 
 void register_qwen2_model() {
@@ -1384,6 +2190,11 @@ void register_qwen2_model() {
         "qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text",
         "qwen3_6", "qwen3_6_text", "qwen3_6_moe", "qwen3_6_moe_text",
         "qwen3_8", "qwen3_8_text", "qwen3_8_moe", "qwen3_8_moe_text",
+        "llama", "llama3", "llama4", "llama4_text",
+        "mistral", "mixtral",
+        "gemma", "gemma2", "gemma3", "gemma3_text",
+        "phi3", "phi4",
+        "deepseek_v2", "deepseek_v3",
     };
     for (const char* t : types) {
         reg.register_model(t, factory, gguf_factory);

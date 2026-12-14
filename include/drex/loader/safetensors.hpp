@@ -26,6 +26,7 @@ enum class DType : std::uint8_t {
     I8,
     U8,
     I32,
+    U32,
 };
 
 inline float f16_to_f32_scalar(std::uint16_t h) noexcept {
@@ -52,6 +53,7 @@ inline DType parse_dtype(std::string_view s) noexcept {
     if (s == "I8")      return DType::I8;
     if (s == "U8")      return DType::U8;
     if (s == "I32")     return DType::I32;
+    if (s == "U32")     return DType::U32;
     return DType::Unknown;
 }
 
@@ -60,7 +62,8 @@ inline std::size_t dtype_bytes(DType d) noexcept {
         case DType::BF16:
         case DType::F16:     return 2;
         case DType::F32:
-        case DType::I32:     return 4;
+        case DType::I32:
+        case DType::U32:     return 4;
         case DType::F8_E4M3:
         case DType::I8:
         case DType::U8:      return 1;
@@ -80,7 +83,10 @@ struct TensorView {
     std::size_t numel() const noexcept {
         if (shape.empty()) return 0;
         std::size_t n = 1;
-        for (auto d : shape) n *= d;
+        for (auto d : shape) {
+            if (d != 0 && n > (std::numeric_limits<std::size_t>::max)() / d) return 0;
+            n *= d;
+        }
         return n;
     }
 
@@ -89,7 +95,8 @@ struct TensorView {
         if (shape.size() != 1) {
             return fail(ErrorCode::InvalidDimension, "Expected 1D tensor");
         }
-        if (byte_size != shape[0] * sizeof(T)) {
+        if (shape[0] > (std::numeric_limits<std::size_t>::max)() / sizeof(T) ||
+            byte_size != shape[0] * sizeof(T)) {
             return fail(ErrorCode::InvalidDimension, "1D tensor byte size mismatch");
         }
         return mdspan1d<const T>(reinterpret_cast<const T*>(ptr), shape[0]);
@@ -100,7 +107,12 @@ struct TensorView {
         if (shape.size() != 2) {
             return fail(ErrorCode::InvalidDimension, "Expected 2D tensor");
         }
-        if (byte_size != shape[0] * shape[1] * sizeof(T)) {
+        if (shape[0] != 0 && shape[1] > (std::numeric_limits<std::size_t>::max)() / shape[0]) {
+            return fail(ErrorCode::InvalidDimension, "2D tensor dimension overflow");
+        }
+        const std::size_t elems = shape[0] * shape[1];
+        if (elems > (std::numeric_limits<std::size_t>::max)() / sizeof(T) ||
+            byte_size != elems * sizeof(T)) {
             return fail(ErrorCode::InvalidDimension, "2D tensor byte size mismatch");
         }
         return mdspan2d<const T>(reinterpret_cast<const T*>(ptr), shape[0], shape[1]);
@@ -315,19 +327,20 @@ private:
         }
         std::uint64_t header_len = 0;
         std::memcpy(&header_len, f.data(), sizeof(std::uint64_t));
-        if (8 + header_len > f.size()) {
+        if (header_len > f.size() - 8) {
             return fail(ErrorCode::ParseError, "Safetensors header_len exceeds file size");
         }
 
-        std::string_view header_json(reinterpret_cast<const char*>(f.data() + 8), header_len);
+        const std::size_t hdr_bytes = static_cast<std::size_t>(header_len);
+        std::string_view header_json(reinterpret_cast<const char*>(f.data() + 8), hdr_bytes);
         auto parsed = json::parse(header_json);
         if (!parsed) return std::unexpected(parsed.error());
         if (!parsed->is_object()) {
             return fail(ErrorCode::ParseError, "Safetensors header must be a JSON object");
         }
 
-        const std::uint8_t* data_base = f.data() + 8 + header_len;
-        const std::size_t data_size   = f.size() - 8 - header_len;
+        const std::uint8_t* data_base = f.data() + 8 + hdr_bytes;
+        const std::size_t data_size   = f.size() - 8 - hdr_bytes;
 
         for (const auto& [name, val] : parsed->as_object()) {
             if (name == "__metadata__") continue;
@@ -342,8 +355,13 @@ private:
                 return fail(ErrorCode::ParseError, "Malformed tensor metadata for: " + name);
             }
 
-            std::size_t off_begin = offsets_v->as_array()[0].as_size();
-            std::size_t off_end   = offsets_v->as_array()[1].as_size();
+            const auto& off_arr = offsets_v->as_array();
+            if (!off_arr[0].is_int() || !off_arr[1].is_int() ||
+                off_arr[0].as_int(-1) < 0 || off_arr[1].as_int(-1) < 0) {
+                return fail(ErrorCode::ParseError, "Negative or non-integer tensor offsets for: " + name);
+            }
+            std::size_t off_begin = off_arr[0].as_size();
+            std::size_t off_end   = off_arr[1].as_size();
             if (off_end < off_begin || off_end > data_size) {
                 return fail(ErrorCode::ParseError, "Out-of-bounds tensor offsets for: " + name);
             }
@@ -353,8 +371,23 @@ private:
             tv.byte_size = off_end - off_begin;
             tv.dtype     = parse_dtype(dtype_v->as_string());
             tv.shape.reserve(shape_v->as_array().size());
+            std::size_t elems = 1;
             for (const auto& d : shape_v->as_array()) {
-                tv.shape.push_back(d.as_size());
+                if (!d.is_int() || d.as_int(-1) < 0) {
+                    return fail(ErrorCode::ParseError, "Invalid tensor shape dim for: " + name);
+                }
+                const std::size_t dim = d.as_size();
+                if (dim != 0 && elems > (std::numeric_limits<std::size_t>::max)() / dim) {
+                    return fail(ErrorCode::InvalidDimension, "Tensor shape overflow for: " + name);
+                }
+                elems *= dim;
+                tv.shape.push_back(dim);
+            }
+            if (tv.dtype != DType::Unknown) {
+                const std::size_t eb = dtype_bytes(tv.dtype);
+                if (elems > (std::numeric_limits<std::size_t>::max)() / eb || tv.byte_size != elems * eb) {
+                    return fail(ErrorCode::ParseError, "Tensor byte_size/shape mismatch for: " + name);
+                }
             }
 
             tensors_.emplace(name, std::move(tv));

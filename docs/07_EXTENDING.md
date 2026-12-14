@@ -59,7 +59,7 @@ Make sure the engine supports the architecture (7.1) and a RAM check (`ramMb`) p
 ## 7.9 Add a C-ABI function
 1. Declare in `runtime/c_api.h` with `DREX_API`.
 2. Implement in `src/runtime.cpp` inside the `extern "C"` block; catch all exceptions, store message for `drex_last_error`.
-3. Mirror in `python/drex_v3.py` (`argtypes/restype`).
+3. Mirror in `python/drex.py` (`argtypes/restype`).
 4. Add to `tests/test_python_shared.py`.
 
 ## 7.10 Ideas / roadmap (good first issues)

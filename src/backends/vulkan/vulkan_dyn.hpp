@@ -58,6 +58,7 @@ inline constexpr VkStructureType VK_STRUCTURE_TYPE_SUBMIT_INFO                  
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO              = 5;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_FENCE_CREATE_INFO                 = 8;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO                = 12;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_MEMORY_BARRIER                    = 46;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO         = 16;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO      = 29;
@@ -83,6 +84,9 @@ inline constexpr std::uint32_t VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0u;
 inline constexpr VkFlags VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001u;
 inline constexpr VkFlags VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002u;
 inline constexpr VkFlags VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = 0x00000001u;
+inline constexpr VkFlags VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT              = 0x00000800u;
+inline constexpr VkFlags VK_ACCESS_SHADER_READ_BIT                         = 0x00000020u;
+inline constexpr VkFlags VK_ACCESS_SHADER_WRITE_BIT                        = 0x00000040u;
 inline constexpr std::uint32_t VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1u;
 inline constexpr std::uint32_t VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   = 2u;
 
@@ -105,15 +109,6 @@ struct VkInstanceCreateInfo {
     const char* const*       ppEnabledLayerNames;
     std::uint32_t            enabledExtensionCount;
     const char* const*       ppEnabledExtensionNames;
-};
-
-struct VkPhysicalDeviceLimits {
-    std::uint32_t pad0[96];
-    std::uint32_t maxComputeSharedMemorySize;
-    std::uint32_t maxComputeWorkGroupCount[3];
-    std::uint32_t maxComputeWorkGroupInvocations;
-    std::uint32_t maxComputeWorkGroupSize[3];
-    std::uint8_t  pad_tail[512];
 };
 
 struct VkPhysicalDeviceProperties {
@@ -338,6 +333,13 @@ struct VkSubmitInfo {
     const std::uint64_t*   pSignalSemaphores;
 };
 
+struct VkMemoryBarrier {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         srcAccessMask;
+    VkFlags         dstAccessMask;
+};
+
 using PFN_vkVoidFunction = void (DREX_VK_CALL*)();
 using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction (DREX_VK_CALL*)(VkInstance, const char*);
 using PFN_vkCreateInstance = VkResult (DREX_VK_CALL*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
@@ -367,6 +369,7 @@ using PFN_vkCreateComputePipelines = VkResult (DREX_VK_CALL*)(VkDevice, VkPipeli
 using PFN_vkDestroyPipeline = void (DREX_VK_CALL*)(VkDevice, VkPipeline, const void*);
 using PFN_vkCreateDescriptorPool = VkResult (DREX_VK_CALL*)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*);
 using PFN_vkDestroyDescriptorPool = void (DREX_VK_CALL*)(VkDevice, VkDescriptorPool, const void*);
+using PFN_vkResetDescriptorPool = VkResult (DREX_VK_CALL*)(VkDevice, VkDescriptorPool, VkFlags);
 using PFN_vkAllocateDescriptorSets = VkResult (DREX_VK_CALL*)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*);
 using PFN_vkFreeDescriptorSets = VkResult (DREX_VK_CALL*)(VkDevice, VkDescriptorPool, std::uint32_t, const VkDescriptorSet*);
 using PFN_vkUpdateDescriptorSets = void (DREX_VK_CALL*)(VkDevice, std::uint32_t, const VkWriteDescriptorSet*, std::uint32_t, const void*);
@@ -376,12 +379,15 @@ using PFN_vkAllocateCommandBuffers = VkResult (DREX_VK_CALL*)(VkDevice, const Vk
 using PFN_vkFreeCommandBuffers = void (DREX_VK_CALL*)(VkDevice, VkCommandPool, std::uint32_t, const VkCommandBuffer*);
 using PFN_vkBeginCommandBuffer = VkResult (DREX_VK_CALL*)(VkCommandBuffer, const VkCommandBufferBeginInfo*);
 using PFN_vkEndCommandBuffer = VkResult (DREX_VK_CALL*)(VkCommandBuffer);
+using PFN_vkResetCommandBuffer = VkResult (DREX_VK_CALL*)(VkCommandBuffer, VkFlags);
 using PFN_vkCmdBindPipeline = void (DREX_VK_CALL*)(VkCommandBuffer, std::uint32_t, VkPipeline);
 using PFN_vkCmdBindDescriptorSets = void (DREX_VK_CALL*)(VkCommandBuffer, std::uint32_t, VkPipelineLayout, std::uint32_t, std::uint32_t, const VkDescriptorSet*, std::uint32_t, const std::uint32_t*);
 using PFN_vkCmdPushConstants = void (DREX_VK_CALL*)(VkCommandBuffer, VkPipelineLayout, VkFlags, std::uint32_t, std::uint32_t, const void*);
 using PFN_vkCmdDispatch = void (DREX_VK_CALL*)(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t);
+using PFN_vkCmdPipelineBarrier = void (DREX_VK_CALL*)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const void*, std::uint32_t, const void*);
 using PFN_vkCreateFence = VkResult (DREX_VK_CALL*)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*);
 using PFN_vkDestroyFence = void (DREX_VK_CALL*)(VkDevice, VkFence, const void*);
+using PFN_vkResetFences = VkResult (DREX_VK_CALL*)(VkDevice, std::uint32_t, const VkFence*);
 using PFN_vkWaitForFences = VkResult (DREX_VK_CALL*)(VkDevice, std::uint32_t, const VkFence*, VkBool32, std::uint64_t);
 using PFN_vkQueueSubmit = VkResult (DREX_VK_CALL*)(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence);
 using PFN_vkQueueWaitIdle = VkResult (DREX_VK_CALL*)(VkQueue);
@@ -416,6 +422,7 @@ struct VulkanLib {
     PFN_vkDestroyPipeline                      vkDestroyPipeline = nullptr;
     PFN_vkCreateDescriptorPool                 vkCreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool                vkDestroyDescriptorPool = nullptr;
+    PFN_vkResetDescriptorPool                  vkResetDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets               vkAllocateDescriptorSets = nullptr;
     PFN_vkFreeDescriptorSets                   vkFreeDescriptorSets = nullptr;
     PFN_vkUpdateDescriptorSets                 vkUpdateDescriptorSets = nullptr;
@@ -425,12 +432,15 @@ struct VulkanLib {
     PFN_vkFreeCommandBuffers                   vkFreeCommandBuffers = nullptr;
     PFN_vkBeginCommandBuffer                   vkBeginCommandBuffer = nullptr;
     PFN_vkEndCommandBuffer                     vkEndCommandBuffer = nullptr;
+    PFN_vkResetCommandBuffer                   vkResetCommandBuffer = nullptr;
     PFN_vkCmdBindPipeline                      vkCmdBindPipeline = nullptr;
     PFN_vkCmdBindDescriptorSets                vkCmdBindDescriptorSets = nullptr;
     PFN_vkCmdPushConstants                     vkCmdPushConstants = nullptr;
     PFN_vkCmdDispatch                          vkCmdDispatch = nullptr;
+    PFN_vkCmdPipelineBarrier                   vkCmdPipelineBarrier = nullptr;
     PFN_vkCreateFence                          vkCreateFence = nullptr;
     PFN_vkDestroyFence                         vkDestroyFence = nullptr;
+    PFN_vkResetFences                          vkResetFences = nullptr;
     PFN_vkWaitForFences                        vkWaitForFences = nullptr;
     PFN_vkQueueSubmit                          vkQueueSubmit = nullptr;
     PFN_vkQueueWaitIdle                        vkQueueWaitIdle = nullptr;
@@ -452,9 +462,23 @@ struct VulkanLib {
 #endif
         };
         vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(sym("vkGetInstanceProcAddr"));
-        if (!vkGetInstanceProcAddr) return false;
+        if (!vkGetInstanceProcAddr) { unload(); return false; }
         vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(vkGetInstanceProcAddr(nullptr, "vkCreateInstance"));
-        return vkCreateInstance != nullptr;
+        if (!vkCreateInstance) { unload(); return false; }
+        return true;
+    }
+
+    void unload() noexcept {
+        if (handle) {
+#if defined(_WIN32)
+            FreeLibrary(static_cast<HMODULE>(handle));
+#else
+            dlclose(handle);
+#endif
+            handle = nullptr;
+        }
+        vkGetInstanceProcAddr = nullptr;
+        vkCreateInstance = nullptr;
     }
 
     bool load_instance_fns(VkInstance inst) noexcept {
@@ -485,6 +509,7 @@ struct VulkanLib {
         LOAD_VK(vkDestroyPipeline);
         LOAD_VK(vkCreateDescriptorPool);
         LOAD_VK(vkDestroyDescriptorPool);
+        LOAD_VK(vkResetDescriptorPool);
         LOAD_VK(vkAllocateDescriptorSets);
         LOAD_VK(vkFreeDescriptorSets);
         LOAD_VK(vkUpdateDescriptorSets);
@@ -494,12 +519,15 @@ struct VulkanLib {
         LOAD_VK(vkFreeCommandBuffers);
         LOAD_VK(vkBeginCommandBuffer);
         LOAD_VK(vkEndCommandBuffer);
+        LOAD_VK(vkResetCommandBuffer);
         LOAD_VK(vkCmdBindPipeline);
         LOAD_VK(vkCmdBindDescriptorSets);
         LOAD_VK(vkCmdPushConstants);
         LOAD_VK(vkCmdDispatch);
+        LOAD_VK(vkCmdPipelineBarrier);
         LOAD_VK(vkCreateFence);
         LOAD_VK(vkDestroyFence);
+        LOAD_VK(vkResetFences);
         LOAD_VK(vkWaitForFences);
         LOAD_VK(vkQueueSubmit);
         LOAD_VK(vkQueueWaitIdle);

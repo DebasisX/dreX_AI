@@ -1,6 +1,9 @@
 #include "drex/hal/backend.hpp"
+#include "drex/hal/hetero_planner.hpp"
+#include "drex/core/quant_weights.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -10,7 +13,7 @@
 #include <tuple>
 #include <vector>
 
-#if DREX_HAS_DIRECTML_HEADERS && defined(__has_include)
+#if defined(_WIN32) && defined(__has_include)
 #  if __has_include(<d3d12.h>) && __has_include(<dxgi1_6.h>) && __has_include(<dxcore.h>) && __has_include(<DirectML.h>)
 #    define DREX_HAS_DIRECTML_HEADERS 1
 #  endif
@@ -106,161 +109,14 @@ static bool dequant_weight_slice_to_f32(const QuantLinearWeight& W,
         for (std::size_t i = 0; i < row_count * K; ++i) out_f32[i] = fp16_to_f32(src[i]);
         return true;
     }
-    if (W.format == WeightFormat::GGUF_Q8_0) {
-        const std::size_t nb = (K + 31) / 32;
-        for (std::size_t r = 0; r < row_count; ++r) {
-            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 34;
-            float* dst = out_f32.data() + r * K;
-            for (std::size_t b = 0; b < nb; ++b) {
-                const std::uint8_t* blk = row_ptr + b * 34;
-                std::uint16_t d_bits = static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8);
-                float scale = fp16_to_f32(d_bits);
-                const auto* qs = reinterpret_cast<const std::int8_t*>(blk + 2);
-                const std::size_t base = b * 32;
-                const std::size_t lim  = std::min<std::size_t>(32, K - base);
-                for (std::size_t j = 0; j < lim; ++j) dst[base + j] = scale * static_cast<float>(qs[j]);
-            }
-        }
-        return true;
+    if (is_cpu_packed_format(W.format) || W.format == WeightFormat::Empty) {
+        return false;
     }
-    if (W.format == WeightFormat::GGUF_Q4_0) {
-        const std::size_t nb = (K + 31) / 32;
-        for (std::size_t r = 0; r < row_count; ++r) {
-            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 18;
-            float* dst = out_f32.data() + r * K;
-            for (std::size_t b = 0; b < nb; ++b) {
-                const std::uint8_t* blk = row_ptr + b * 18;
-                std::uint16_t d_bits = static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8);
-                float scale = fp16_to_f32(d_bits);
-                const std::uint8_t* qs = blk + 2;
-                const std::size_t base = b * 32;
-                for (std::size_t j = 0; j < 16; ++j) {
-                    std::uint8_t bv = qs[j];
-                    int q0 = static_cast<int>(bv & 0x0Fu) - 8;
-                    int q1 = static_cast<int>(bv >> 4) - 8;
-                    if (base + j < K)      dst[base + j]      = scale * static_cast<float>(q0);
-                    if (base + j + 16 < K) dst[base + j + 16] = scale * static_cast<float>(q1);
-                }
-            }
-        }
-        return true;
+    // Generic fallback for all GGUF & Safetensors quant formats via canonical core dequantizer
+    for (std::size_t r = 0; r < row_count; ++r) {
+        drex::ops::dequantize_row_to_f32(W, row_begin + r, out_f32.data() + r * K);
     }
-    if (W.format == WeightFormat::GGUF_Q4_K && (K % 256) == 0) {
-        const std::size_t nb = K / 256;
-        for (std::size_t r = 0; r < row_count; ++r) {
-            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 144;
-            float* dst = out_f32.data() + r * K;
-            for (std::size_t b = 0; b < nb; ++b) {
-                const std::uint8_t* blk = row_ptr + b * 144;
-                float d    = fp16_to_f32(static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8));
-                float dmin = fp16_to_f32(static_cast<std::uint16_t>(blk[2]) | (static_cast<std::uint16_t>(blk[3]) << 8));
-                const std::uint8_t* sc = blk + 4;
-                const std::uint8_t* qs = blk + 16;
-                float* bd = dst + b * 256;
-                std::size_t is = 0;
-                for (std::size_t j = 0; j < 256; j += 64) {
-                    std::uint8_t sc1, m1, sc2, m2;
-                    if (is < 4) {
-                        sc1 = sc[is] & 63u;      m1 = sc[is + 4] & 63u;
-                        sc2 = sc[is + 1] & 63u;  m2 = sc[is + 5] & 63u;
-                    } else {
-                        sc1 = static_cast<std::uint8_t>((sc[is + 4] & 0xFu) | ((sc[is - 4] >> 6) << 4));
-                        m1  = static_cast<std::uint8_t>((sc[is + 4] >> 4)   | ((sc[is]     >> 6) << 4));
-                        sc2 = static_cast<std::uint8_t>((sc[is + 5] & 0xFu) | ((sc[is - 3] >> 6) << 4));
-                        m2  = static_cast<std::uint8_t>((sc[is + 5] >> 4)   | ((sc[is + 1] >> 6) << 4));
-                    }
-                    float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
-                    float d2 = d * static_cast<float>(sc2), min2 = dmin * static_cast<float>(m2);
-                    const std::uint8_t* q = qs + (j >> 1);
-                    for (std::size_t l = 0; l < 32; ++l) {
-                        std::uint8_t bv = q[l];
-                        bd[j + l]      = d1 * static_cast<float>(bv & 0xFu) - min1;
-                        bd[j + l + 32] = d2 * static_cast<float>(bv >> 4)   - min2;
-                    }
-                    is += 2;
-                }
-            }
-        }
-        return true;
-    }
-    if (W.format == WeightFormat::GGUF_Q5_K && (K % 256) == 0) {
-        const std::size_t nb = K / 256;
-        for (std::size_t r = 0; r < row_count; ++r) {
-            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 176;
-            float* dst = out_f32.data() + r * K;
-            for (std::size_t b = 0; b < nb; ++b) {
-                const std::uint8_t* blk = row_ptr + b * 176;
-                float d    = fp16_to_f32(static_cast<std::uint16_t>(blk[0]) | (static_cast<std::uint16_t>(blk[1]) << 8));
-                float dmin = fp16_to_f32(static_cast<std::uint16_t>(blk[2]) | (static_cast<std::uint16_t>(blk[3]) << 8));
-                const std::uint8_t* sc = blk + 4;
-                const std::uint8_t* qh = blk + 16;
-                const std::uint8_t* qs = blk + 48;
-                float* bd = dst + b * 256;
-                std::size_t is = 0;
-                std::uint8_t u1 = 1u, u2 = 2u;
-                for (std::size_t j = 0; j < 256; j += 64) {
-                    std::uint8_t sc1, m1, sc2, m2;
-                    if (is < 4) {
-                        sc1 = sc[is] & 63u;      m1 = sc[is + 4] & 63u;
-                        sc2 = sc[is + 1] & 63u;  m2 = sc[is + 5] & 63u;
-                    } else {
-                        sc1 = static_cast<std::uint8_t>((sc[is + 4] & 0xFu) | ((sc[is - 4] >> 6) << 4));
-                        m1  = static_cast<std::uint8_t>((sc[is + 4] >> 4)   | ((sc[is]     >> 6) << 4));
-                        sc2 = static_cast<std::uint8_t>((sc[is + 5] & 0xFu) | ((sc[is - 3] >> 6) << 4));
-                        m2  = static_cast<std::uint8_t>((sc[is + 5] >> 4)   | ((sc[is + 1] >> 6) << 4));
-                    }
-                    float d1 = d * static_cast<float>(sc1), min1 = dmin * static_cast<float>(m1);
-                    float d2 = d * static_cast<float>(sc2), min2 = dmin * static_cast<float>(m2);
-                    const std::uint8_t* q = qs + (j >> 1);
-                    for (std::size_t l = 0; l < 32; ++l) {
-                        std::uint8_t bv = q[l];
-                        int q0 = static_cast<int>(bv & 0xFu) + ((qh[l] & u1) ? 16 : 0);
-                        int q1 = static_cast<int>(bv >> 4)   + ((qh[l] & u2) ? 16 : 0);
-                        bd[j + l]      = d1 * static_cast<float>(q0) - min1;
-                        bd[j + l + 32] = d2 * static_cast<float>(q1) - min2;
-                    }
-                    is += 2;
-                    u1 = static_cast<std::uint8_t>(u1 << 2);
-                    u2 = static_cast<std::uint8_t>(u2 << 2);
-                }
-            }
-        }
-        return true;
-    }
-    if (W.format == WeightFormat::GGUF_Q6_K && (K % 256) == 0) {
-        const std::size_t nb = K / 256;
-        for (std::size_t r = 0; r < row_count; ++r) {
-            const std::uint8_t* row_ptr = W.ptr + (row_begin + r) * nb * 210;
-            float* dst = out_f32.data() + r * K;
-            for (std::size_t b = 0; b < nb; ++b) {
-                const std::uint8_t* blk = row_ptr + b * 210;
-                const std::uint8_t* ql = blk;
-                const std::uint8_t* qh = blk + 128;
-                const auto* sc = reinterpret_cast<const std::int8_t*>(blk + 192);
-                float d = fp16_to_f32(static_cast<std::uint16_t>(blk[208]) | (static_cast<std::uint16_t>(blk[209]) << 8));
-                float* bd = dst + b * 256;
-                for (std::size_t n128 = 0; n128 < 2; ++n128) {
-                    const std::uint8_t* qlp = ql + n128 * 64;
-                    const std::uint8_t* qhp = qh + n128 * 32;
-                    const std::int8_t*  scp = sc + n128 * 8;
-                    float* b128 = bd + n128 * 128;
-                    for (std::size_t l = 0; l < 32; ++l) {
-                        std::size_t is = l / 16;
-                        int q1 = static_cast<int>((qlp[l]      & 0xFu) | (((qhp[l] >> 0) & 3u) << 4)) - 32;
-                        int q2 = static_cast<int>((qlp[l + 32] & 0xFu) | (((qhp[l] >> 2) & 3u) << 4)) - 32;
-                        int q3 = static_cast<int>((qlp[l]      >> 4)   | (((qhp[l] >> 4) & 3u) << 4)) - 32;
-                        int q4 = static_cast<int>((qlp[l + 32] >> 4)   | (((qhp[l] >> 6) & 3u) << 4)) - 32;
-                        b128[l]      = d * static_cast<float>(scp[is + 0]) * static_cast<float>(q1);
-                        b128[l + 32] = d * static_cast<float>(scp[is + 2]) * static_cast<float>(q2);
-                        b128[l + 64] = d * static_cast<float>(scp[is + 4]) * static_cast<float>(q3);
-                        b128[l + 96] = d * static_cast<float>(scp[is + 6]) * static_cast<float>(q4);
-                    }
-                }
-            }
-        }
-        return true;
-    }
-    return false;
+    return true;
 }
 
 struct CachedGemmOp {
@@ -501,6 +357,7 @@ public:
             shutdown_locked();
             return fail(ErrorCode::InternalError, "CreateDescriptorHeap failed");
         }
+        desc_heap_cap_ = hd.NumDescriptors;
 
         if (FAILED(dml_dev_->CreateBindingTable(nullptr, __uuidof(IDMLBindingTable), reinterpret_cast<void**>(&bind_table_)))) {
             shutdown_locked();
@@ -730,9 +587,12 @@ public:
         const UINT64 elem_sz = use_fp16_ ? sizeof(std::uint16_t) : sizeof(float);
 
         std::lock_guard<std::mutex> lk(mu_);
-        const bool has_bias = (desc.bias_f32 != nullptr);
+        wait_pending_fence_locked();
+        const bool has_bias = (desc.bias_f32 != nullptr || desc.bias_bf16 != nullptr);
         auto* op = get_or_compile_gemm_locked(desc.M, desc.row_count, desc.K, has_bias);
-        if (!op) return fail(ErrorCode::InternalError, "DirectML GEMM compile failed");
+        if (!op || !ensure_desc_heap_locked(op->desc_count)) {
+            return fail(ErrorCode::InternalError, "DirectML GEMM compile failed");
+        }
 
         auto st = std::make_unique<DmlTicketState>();
         const UINT64 x_sz = desc.M * desc.K * elem_sz;
@@ -773,10 +633,20 @@ public:
             b_sz = desc.row_count * elem_sz;
             if (use_fp16_) {
                 std::vector<std::uint16_t> b_fp16(desc.row_count);
-                for (std::size_t i = 0; i < desc.row_count; ++i) b_fp16[i] = f32_to_fp16(desc.bias_f32[desc.row_begin + i]);
+                for (std::size_t i = 0; i < desc.row_count; ++i) {
+                    const float bv = desc.bias_f32 ? desc.bias_f32[desc.row_begin + i]
+                                                   : desc.bias_bf16[desc.row_begin + i].to_float();
+                    b_fp16[i] = f32_to_fp16(bv);
+                }
                 st->b_res = upload_f32_to_default_locked(b_fp16.data(), b_sz);
-            } else {
+            } else if (desc.bias_f32) {
                 st->b_res = upload_f32_to_default_locked(desc.bias_f32 + desc.row_begin, b_sz);
+            } else {
+                std::vector<float> b_f32(desc.row_count);
+                for (std::size_t i = 0; i < desc.row_count; ++i) {
+                    b_f32[i] = desc.bias_bf16[desc.row_begin + i].to_float();
+                }
+                st->b_res = upload_f32_to_default_locked(b_f32.data(), b_sz);
             }
             if (!st->b_res) { release_ticket_locked(st.get()); return fail(ErrorCode::OutOfDeviceMemory, "DirectML bias upload failed"); }
         }
@@ -947,7 +817,15 @@ private:
         return create_buf(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
     }
 
-    void wait_queue_idle_locked() {
+    void wait_pending_fence_locked() noexcept {
+        if (fence_ && fence_event_ && fence_->GetCompletedValue() < fence_counter_) {
+            fence_->SetEventOnCompletion(fence_counter_, fence_event_);
+            WaitForSingleObject(fence_event_, INFINITE);
+        }
+    }
+
+    void wait_queue_idle_locked() noexcept {
+        if (!cmd_queue_ || !fence_ || !fence_event_) return;
         UINT64 v = ++fence_counter_;
         cmd_queue_->Signal(fence_, v);
         if (fence_->GetCompletedValue() < v) {
@@ -956,7 +834,24 @@ private:
         }
     }
 
+    bool ensure_desc_heap_locked(UINT needed) noexcept {
+        const UINT req = std::max<UINT>(needed, 8u);
+        if (desc_heap_ && req <= desc_heap_cap_) return true;
+        wait_pending_fence_locked();
+        if (desc_heap_) { desc_heap_->Release(); desc_heap_ = nullptr; desc_heap_cap_ = 0; }
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type           = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = std::max<UINT>(req, 64u);
+        hd.Flags          = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(d3d_dev_->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), reinterpret_cast<void**>(&desc_heap_)))) {
+            return false;
+        }
+        desc_heap_cap_ = hd.NumDescriptors;
+        return true;
+    }
+
     ID3D12Resource* upload_f32_to_default_locked(const void* data, UINT64 bytes) {
+        wait_pending_fence_locked();
         ID3D12Resource* up  = create_upload_buf(bytes);
         ID3D12Resource* def = create_default_buf(bytes);
         if (!up || !def) { if (up) up->Release(); if (def) def->Release(); return nullptr; }
@@ -1025,7 +920,7 @@ private:
             return nullptr;
         }
         IDMLCompiledOperator* compiled = nullptr;
-        HRESULT hr = dml_dev_->CompileOperator(dml_op, DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION,
+        HRESULT hr = dml_dev_->CompileOperator(dml_op, DML_EXECUTION_FLAG_NONE,
                                                __uuidof(IDMLCompiledOperator), reinterpret_cast<void**>(&compiled));
         dml_op->Release();
         if (FAILED(hr) || !compiled) return nullptr;
@@ -1037,14 +932,42 @@ private:
         entry.temp_bytes = exec_props.TemporaryResourceSize;
         entry.desc_count = exec_props.RequiredDescriptorCount;
 
-        if (entry.pers_bytes > 0) entry.persistent = create_default_buf(entry.pers_bytes);
-        if (entry.temp_bytes > 0) entry.temporary  = create_default_buf(entry.temp_bytes);
+        wait_pending_fence_locked();
+        if (entry.pers_bytes > 0) {
+            entry.persistent = create_default_buf(entry.pers_bytes);
+            if (!entry.persistent) {
+                compiled->Release();
+                return nullptr;
+            }
+        }
+        if (entry.temp_bytes > 0) {
+            entry.temporary = create_default_buf(entry.temp_bytes);
+            if (!entry.temporary) {
+                if (entry.persistent) entry.persistent->Release();
+                compiled->Release();
+                return nullptr;
+            }
+        }
 
         // Initialize compiled operator once on the compute queue
         dml_init_->Reset(1, &compiled);
         DML_BINDING_PROPERTIES init_props = dml_init_->GetBindingProperties();
-        ID3D12Resource* init_temp = (init_props.TemporaryResourceSize > 0)
-            ? create_default_buf(init_props.TemporaryResourceSize) : nullptr;
+        if (!ensure_desc_heap_locked(std::max<UINT>(init_props.RequiredDescriptorCount, entry.desc_count))) {
+            if (entry.temporary)  entry.temporary->Release();
+            if (entry.persistent) entry.persistent->Release();
+            compiled->Release();
+            return nullptr;
+        }
+        ID3D12Resource* init_temp = nullptr;
+        if (init_props.TemporaryResourceSize > 0) {
+            init_temp = create_default_buf(init_props.TemporaryResourceSize);
+            if (!init_temp) {
+                if (entry.temporary)  entry.temporary->Release();
+                if (entry.persistent) entry.persistent->Release();
+                compiled->Release();
+                return nullptr;
+            }
+        }
 
         DML_BINDING_TABLE_DESC ibtd{};
         ibtd.Dispatchable        = dml_init_;
@@ -1137,6 +1060,7 @@ private:
 
     void shutdown_locked() noexcept {
 #if DREX_HAS_DIRECTML_HEADERS
+        wait_queue_idle_locked();
         for (auto& [k, op] : op_cache_) {
             if (op.compiled)   op.compiled->Release();
             if (op.persistent) op.persistent->Release();
@@ -1145,6 +1069,7 @@ private:
         op_cache_.clear();
         if (bind_table_)  { bind_table_->Release(); bind_table_ = nullptr; }
         if (desc_heap_)   { desc_heap_->Release();  desc_heap_  = nullptr; }
+        desc_heap_cap_ = 0;
         if (dml_init_)    { dml_init_->Release();   dml_init_   = nullptr; }
         if (dml_rec_)     { dml_rec_->Release();    dml_rec_    = nullptr; }
         if (fence_event_) { CloseHandle(fence_event_); fence_event_ = nullptr; }
@@ -1154,6 +1079,10 @@ private:
         if (cmd_queue_)   { cmd_queue_->Release();  cmd_queue_  = nullptr; }
         if (dml_dev_)     { dml_dev_->Release();    dml_dev_    = nullptr; }
         if (d3d_dev_)     { d3d_dev_->Release();    d3d_dev_    = nullptr; }
+        if (h_dml_)       { FreeLibrary(h_dml_);    h_dml_      = nullptr; }
+        if (h_d3d12_)     { FreeLibrary(h_d3d12_);  h_d3d12_    = nullptr; }
+        if (h_dxgi_)      { FreeLibrary(h_dxgi_);   h_dxgi_     = nullptr; }
+        if (h_dxcore_)    { FreeLibrary(h_dxcore_); h_dxcore_   = nullptr; }
 #endif
         available_      = false;
         caps_.available = false;
@@ -1179,7 +1108,8 @@ private:
     UINT64                    fence_counter_ = 0;
     IDMLCommandRecorder*      dml_rec_    = nullptr;
     IDMLOperatorInitializer*  dml_init_   = nullptr;
-    ID3D12DescriptorHeap*     desc_heap_  = nullptr;
+    ID3D12DescriptorHeap*     desc_heap_     = nullptr;
+    UINT                      desc_heap_cap_ = 0;
     IDMLBindingTable*         bind_table_ = nullptr;
     bool                      use_fp16_   = false;
     std::map<OpKey, CachedGemmOp> op_cache_;

@@ -22,11 +22,13 @@ for %%F in (libQnnHtp.so libQnnSystem.so libQnnHtpPrepare.so libQnnHtpV79Stub.so
     )
 )
 
-echo [DREX v4 QNN] Copying Hexagon DSP Skel libraries (v79 = S25 Ultra / 8 Elite, v75 = 8 Gen 3)...
-for %%V in (v79 v75 v73) do (
-    if exist "%QAIRT_ROOT%\lib\hexagon-%%V\unsigned\libQnnHtp%%VSkel.so" (
-        copy /Y "%QAIRT_ROOT%\lib\hexagon-%%V\unsigned\libQnnHtp%%VSkel.so" "%DST_DIR%\" >nul
-        echo   + libQnnHtp%%VSkel.so
+echo [DREX v4 QNN] Copying Hexagon DSP Skel libraries (v79 = S25 Ultra / 8 Elite, v75 = 8 Gen 3, v73 = 8s Gen 4)...
+for %%A in ("v79:libQnnHtpV79Skel.so" "v75:libQnnHtpV75Skel.so" "v73:libQnnHtpV73Skel.so") do (
+    for /f "tokens=1,2 delims=:" %%V in ("%%~A") do (
+        if exist "%QAIRT_ROOT%\lib\hexagon-%%V\unsigned\%%W" (
+            copy /Y "%QAIRT_ROOT%\lib\hexagon-%%V\unsigned\%%W" "%DST_DIR%\%%W" >nul
+            echo   + %%W
+        )
     )
 )
 

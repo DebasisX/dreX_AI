@@ -1,4 +1,4 @@
-#include "bpe_tokenizer.hpp"
+#include "drex/loader/bpe_tokenizer.hpp"
 #include "hw_profiler_bridge.hpp"
 #include "drex/hal/backend.hpp"
 #include "drex/runtime/runtime.hpp"
@@ -35,6 +35,7 @@ struct EngineState {
     bool peak_mode = false;
     std::size_t max_seq_len = 2048;
     std::atomic<bool> stop_requested{false};
+    std::atomic<float> thermal_headroom{1.0f};
 };
 
 EngineState& engine() {
@@ -95,11 +96,14 @@ jstring to_jstring(JNIEnv* env, std::string_view utf8) {
         }
         i += adv;
         if (cp <= 0xFFFF) {
+            if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
             utf16.push_back(static_cast<jchar>(cp));
-        } else {
+        } else if (cp <= 0x10FFFF) {
             cp -= 0x10000;
             utf16.push_back(static_cast<jchar>(0xD800 + (cp >> 10)));
             utf16.push_back(static_cast<jchar>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            utf16.push_back(static_cast<jchar>(0xFFFD));
         }
     }
     return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
@@ -107,11 +111,42 @@ jstring to_jstring(JNIEnv* env, std::string_view utf8) {
 
 std::string from_jstring(JNIEnv* env, jstring js) {
     if (!js) return "";
-    const char* chars = env->GetStringUTFChars(js, nullptr);
+    const jchar* chars = env->GetStringChars(js, nullptr);
     if (!chars) return "";
-    std::string s(chars);
-    env->ReleaseStringUTFChars(js, chars);
-    return s;
+    const jsize len = env->GetStringLength(js);
+    std::string out;
+    out.reserve(static_cast<std::size_t>(len));
+    for (jsize i = 0; i < len; ++i) {
+        std::uint32_t cp = chars[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < len) {
+            std::uint32_t lo = chars[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                ++i;
+            } else {
+                cp = 0xFFFD;
+            }
+        } else if (cp >= 0xD800 && cp <= 0xDFFF) {
+            cp = 0xFFFD;
+        }
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+    env->ReleaseStringChars(js, chars);
+    return out;
 }
 
 std::string build_device_info_json(const drex::HardwareProfile& hw) {
@@ -219,8 +254,10 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunProfiler(
     jmethodID on_progress = nullptr;
     if (callback) {
         jclass cls = env->GetObjectClass(callback);
-        on_progress = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;)V");
-        env->DeleteLocalRef(cls);
+        if (cls) {
+            on_progress = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;)V");
+            env->DeleteLocalRef(cls);
+        }
     }
 
     auto cb = [&](int pct, const std::string& stage) {
@@ -228,6 +265,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunProfiler(
             jstring jstage = to_jstring(env, stage);
             env->CallVoidMethod(callback, on_progress, static_cast<jint>(pct), jstage);
             env->DeleteLocalRef(jstage);
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
     };
 
@@ -261,6 +299,9 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
             return to_jstring(env, "{\"ok\":false,\"error\":\"" + json_escape(garch.error().message) + "\"}");
         }
         tok_ok = engine().tokenizer.load_from_gguf(*garch);
+        if (!tok_ok && model_path.has_parent_path() && fs::exists(model_path.parent_path() / "tokenizer.json")) {
+            tok_ok = engine().tokenizer.load_from_tokenizer_json(model_path.parent_path() / "tokenizer.json");
+        }
     } else if (fs::is_directory(model_path)) {
         if (fs::exists(model_path / "tokenizer.json")) {
             tok_ok = engine().tokenizer.load_from_tokenizer_json(model_path / "tokenizer.json");
@@ -271,20 +312,18 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     }
 
     drex::RuntimeOptions opts;
-    opts.max_seq_len   = max_seq;
-    opts.prefetch_mmap = true;
+    opts.max_seq_len    = max_seq;
+    opts.prefetch_mmap  = true;
     opts.max_batch_size = 1;
-    if (peak_mode) {
-        if (!profile_path_str.empty() && fs::exists(profile_path_str)) {
-            opts.hw_profile_path = profile_path_str;
-        }
-        opts.pack_b = true;
-    } else {
-        opts.pack_b = false;
+    opts.enable_hetero  = true;
+    opts.hw_mask        = drex::hal::kMaskAll;
+    if (peak_mode && !profile_path_str.empty() && fs::exists(profile_path_str)) {
+        opts.hw_profile_path = profile_path_str;
     }
 
     LOGI("Loading model: %s (peak=%d, max_seq=%zu)", model_path_str.c_str(), peak_mode ? 1 : 0, max_seq);
     auto rt = std::make_unique<drex::DrexRuntime>(opts);
+    rt->set_thermal_headroom(engine().thermal_headroom.load(std::memory_order_relaxed));
     auto st = rt->load_model(model_path);
     if (!st) {
         LOGE("Load failed: %s", st.error().message.c_str());
@@ -293,6 +332,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
 
     const auto& hw = rt->hw_profile();
     const auto& cfg = rt->model()->config();
+    const bool eff_pack_b = rt->options().pack_b;
+    const std::string placement = rt->placement_summary();
     engine().runtime = std::move(rt);
     engine().loaded_model_path = model_path_str;
     engine().peak_mode = peak_mode;
@@ -307,8 +348,9 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
        << "\"isa\":\"" << drex::isa_name(hw.best_isa) << "\","
        << "\"threads\":" << hw.optimal_gemm_threads << ","
        << "\"gemvThreads\":" << hw.optimal_gemv_threads << ","
-       << "\"packB\":" << ((opts.pack_b || hw.pack_b) ? "true" : "false") << ","
-       << "\"peakMode\":" << (peak_mode ? "true" : "false")
+       << "\"packB\":" << (eff_pack_b ? "true" : "false") << ","
+       << "\"peakMode\":" << (peak_mode ? "true" : "false") << ","
+       << "\"placement\":\"" << json_escape(placement) << "\""
        << "}";
     return to_jstring(env, ss.str());
 }
@@ -327,8 +369,11 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeStopGeneration(JNIEnv* /*env*/, j
 
 JNIEXPORT void JNICALL
 Java_com_drex_ai_engine_DrexNativeEngine_nativeSetThermalHeadroom(JNIEnv* /*env*/, jobject /*thiz*/, jfloat jHeadroom) {
-    if (engine().runtime) {
-        engine().runtime->set_thermal_headroom(static_cast<float>(jHeadroom));
+    const float val = static_cast<float>(jHeadroom);
+    engine().thermal_headroom.store(val, std::memory_order_relaxed);
+    std::unique_lock<std::mutex> lock(engine().mu, std::try_to_lock);
+    if (lock.owns_lock() && engine().runtime) {
+        engine().runtime->set_thermal_headroom(val);
     }
 }
 
@@ -348,8 +393,10 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     jmethodID on_token = nullptr;
     if (callback) {
         jclass cls = env->GetObjectClass(callback);
-        on_token = env->GetMethodID(cls, "onToken", "(Ljava/lang/String;)V");
-        env->DeleteLocalRef(cls);
+        if (cls) {
+            on_token = env->GetMethodID(cls, "onToken", "(Ljava/lang/String;)V");
+            env->DeleteLocalRef(cls);
+        }
     }
 
     auto tokens = engine().tokenizer.encode(prompt);
@@ -362,7 +409,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
         const std::size_t keep = max_seq > 128 ? (max_seq - 128) : (max_seq / 2);
         tokens.erase(tokens.begin(), tokens.end() - static_cast<std::ptrdiff_t>(keep));
     }
-    const std::size_t avail = max_seq - tokens.size() - 1;
+    const std::size_t avail = (max_seq > tokens.size() + 1) ? (max_seq - tokens.size() - 1) : 0;
     max_new = std::min(max_new, avail);
     if (max_new == 0) {
         return to_jstring(env, "{\"ok\":false,\"error\":\"Context limit reached.\"}");
@@ -372,6 +419,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     sp.temperature = static_cast<float>(jTemperature);
 
     auto* rt = engine().runtime.get();
+    rt->set_thermal_headroom(engine().thermal_headroom.load(std::memory_order_relaxed));
     rt->reset();
 
     using clock = std::chrono::steady_clock;
@@ -394,6 +442,10 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
             jstring jp = to_jstring(env, piece);
             env->CallVoidMethod(callback, on_token, jp);
             env->DeleteLocalRef(jp);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                engine().stop_requested.store(true, std::memory_order_relaxed);
+            }
         }
     };
 
@@ -447,15 +499,18 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
 
     const std::size_t max_seq = engine().max_seq_len;
     std::size_t out_n = std::clamp<std::size_t>(static_cast<std::size_t>(std::max(2, jOutputTokens)), 2, 256);
-    std::size_t in_n  = std::clamp<std::size_t>(static_cast<std::size_t>(std::max(1, jInputTokens)), 1, max_seq - out_n - 4);
+    const std::size_t max_in = (max_seq > out_n + 4) ? (max_seq - out_n - 4) : 1;
+    std::size_t in_n  = std::clamp<std::size_t>(static_cast<std::size_t>(std::max(1, jInputTokens)), 1, max_in);
 
     engine().stop_requested.store(false, std::memory_order_relaxed);
 
     jmethodID on_progress = nullptr;
     if (callback) {
         jclass cls = env->GetObjectClass(callback);
-        on_progress = env->GetMethodID(cls, "onProgress", "(IIDD)V");
-        env->DeleteLocalRef(cls);
+        if (cls) {
+            on_progress = env->GetMethodID(cls, "onProgress", "(IIDD)V");
+            env->DeleteLocalRef(cls);
+        }
     }
 
     auto base_tokens = engine().tokenizer.encode(
@@ -472,6 +527,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
     sp.temperature = 0.0f; // deterministic greedy for reproducible benchmark
 
     auto* rt = engine().runtime.get();
+    rt->set_thermal_headroom(engine().thermal_headroom.load(std::memory_order_relaxed));
 
     // Pre-warm GPU/NPU weight shard cache & pipelines BEFORE starting the benchmark timer
     // so load/conversion/upload time is NEVER counted in TTFT or ITL!
@@ -494,6 +550,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
     const double ttft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (callback && on_progress) {
         env->CallVoidMethod(callback, on_progress, 1, static_cast<jint>(out_n), ttft_ms, 0.0);
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
 
     std::vector<double> itls;
@@ -520,6 +577,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
         if (callback && on_progress) {
             double avg_so_far = sum_itl / static_cast<double>(itls.size());
             env->CallVoidMethod(callback, on_progress, static_cast<jint>(step + 1), static_cast<jint>(out_n), ttft_ms, avg_so_far);
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
     }
 
@@ -530,7 +588,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunBenchmark(
         min_itl = itls.front();
         max_itl = itls.back();
         p50_itl = itls[itls.size() / 2];
-        std::size_t p95_idx = std::min(itls.size() - 1, static_cast<std::size_t>(std::ceil(itls.size() * 0.95)) - 1);
+        const std::size_t c95 = static_cast<std::size_t>(std::ceil(static_cast<double>(itls.size()) * 0.95));
+        std::size_t p95_idx = std::min(itls.size() - 1, c95 > 0 ? c95 - 1 : 0);
         p95_itl = itls[p95_idx];
     }
 

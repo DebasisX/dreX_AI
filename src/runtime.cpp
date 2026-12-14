@@ -69,6 +69,11 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
     }
     if (!opts.pack_b && hw.pack_b) opts_.pack_b = true;
     if (opts_.max_batch_size <= 1 && hw.batch_size > 1) opts_.max_batch_size = hw.batch_size;
+    if (opts_.kv_dtype == KvCacheDtype::BF16) {
+        if (const char* ekv = std::getenv("DREX_KV_DTYPE")) {
+            opts_.kv_dtype = parse_kv_dtype(ekv);
+        }
+    }
     if (!opts_.enable_hetero) opts_.hw_mask = hal::kMaskCPU;
     opts_.hw_mask &= hal::kMaskAll;
     if (opts_.hw_mask == 0) opts_.hw_mask = hal::kMaskCPU;
@@ -121,8 +126,7 @@ void DrexRuntime::configure_hetero_hooks() {
     if (hetero_planner_->gpu_allowed() || hetero_planner_->npu_allowed()) {
         // Keep model-level base weights raw so GPU/DirectML/NPU shards read zero-copy,
         // while WeightShardCache packs ONLY the CPU disjoint slice into Pack-B / VNNI!
-        if (opts_.runtime_quant != WeightFormat::BF16_VNNI2 &&
-            opts_.runtime_quant != WeightFormat::Q8_VNNI4) {
+        if (!hal::is_cpu_packed_format(opts_.runtime_quant)) {
             opts_.pack_b = false;
         }
         hetero_ctx_.planner = hetero_planner_.get();
@@ -157,7 +161,8 @@ void DrexRuntime::configure_hetero_hooks() {
                     auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
                     if (!gpu || !gpu->is_available()) return false;
                     for (const auto& ap : hw_ref.accelerators) {
-                        if (ap.caps.available && ap.caps.backend == gpu->kind()) {
+                        if (ap.caps.available && ap.caps.backend == gpu->kind() &&
+                            ap.caps.device_index == gpu->caps().device_index) {
                             gpu_prof = &ap;
                             break;
                         }
@@ -287,6 +292,7 @@ Status DrexRuntime::load_model(const std::filesystem::path& model_path) {
     auto m = load_model_impl(model_path);
     if (!m) return std::unexpected(m.error());
     model_ = std::move(*m);
+    if (opts_.kv_dtype != KvCacheDtype::BF16) model_->set_kv_dtype(opts_.kv_dtype);
     return {};
 }
 
@@ -295,20 +301,25 @@ Status DrexRuntime::load_model(const ModelConfig& cfg, const std::filesystem::pa
     auto m = load_model_cfg_impl(cfg, weights_path);
     if (!m) return std::unexpected(m.error());
     model_ = std::move(*m);
+    if (opts_.kv_dtype != KvCacheDtype::BF16) model_->set_kv_dtype(opts_.kv_dtype);
     return {};
 }
 
 Status DrexRuntime::load_draft_model(const std::filesystem::path& draft_model_path) {
+    if (shard_cache_) shard_cache_->clear();
     auto dm = load_model_impl(draft_model_path);
     if (!dm) return std::unexpected(dm.error());
     draft_model_ = std::move(*dm);
+    if (opts_.kv_dtype != KvCacheDtype::BF16) draft_model_->set_kv_dtype(opts_.kv_dtype);
     return {};
 }
 
 Status DrexRuntime::load_draft_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
+    if (shard_cache_) shard_cache_->clear();
     auto dm = load_model_cfg_impl(cfg, weights_path);
     if (!dm) return std::unexpected(dm.error());
     draft_model_ = std::move(*dm);
+    if (opts_.kv_dtype != KvCacheDtype::BF16) draft_model_->set_kv_dtype(opts_.kv_dtype);
     return {};
 }
 
@@ -346,6 +357,21 @@ Result<std::vector<std::size_t>> DrexRuntime::decode_batch(
     const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     return model_->decode_batch(tokens, sampling, *planner_, *pool_);
+}
+
+Result<std::vector<std::size_t>> DrexRuntime::forward_paged_batch(
+    std::span<const std::size_t> tokens_packed,
+    std::span<const std::size_t> seq_lens,
+    std::span<const std::size_t> past_lens,
+    std::span<const std::uint32_t> block_tables,
+    std::size_t max_blocks_per_seq,
+    PagedKVCache& paged_kv,
+    const SamplingParams& sampling)
+{
+    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    return model_->forward_paged_batch(
+        tokens_packed, seq_lens, past_lens, block_tables, max_blocks_per_seq,
+        paged_kv, sampling, *planner_, *pool_);
 }
 
 Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
@@ -629,7 +655,12 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
             }
         }
 
-        if (stopped) break;
+        if (stopped) {
+            const std::size_t valid_kv = s_target + accepted + 1;
+            model_->rewind(valid_kv);
+            if (use_draft_model) draft_model_->rewind(valid_kv);
+            break;
+        }
 
         if (accepted == k_actual) {
             // 100% draft match -> emit free bonus token (*preds)[k_actual]!
@@ -653,6 +684,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     auto d1 = clock::now();
 
     if (out_stats) {
+        *out_stats = GenerationStats{};
         out_stats->prompt_tokens    = prompt_tokens.size();
         out_stats->generated_tokens = generated.size();
         out_stats->draft_proposed   = total_proposed;
@@ -697,6 +729,19 @@ struct drex_image_handle {
     std::string last_error;
 };
 
+template <typename Handle, typename R, typename Fn>
+static R drex_c_guard(Handle* h, R err_val, Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const std::exception& e) {
+        if (h) h->last_error = e.what();
+        return err_val;
+    } catch (...) {
+        if (h) h->last_error = "Unknown C++ exception";
+        return err_val;
+    }
+}
+
 extern "C" {
 
 static drex::SamplingParams to_cpp_sampling(const drex_sampling_params_t* s) noexcept {
@@ -735,27 +780,33 @@ DREX_API drex_runtime_t* drex_create_ex(const char* hw_profile_json_path, size_t
 
 DREX_API drex_runtime_t* drex_create_v2(const char* hw_profile_json_path, size_t max_seq_len,
                                      size_t max_batch_size, const char* target_dtype, int pack_b, uint8_t hw_mask) {
-    auto* h = new drex_runtime_handle();
-    drex::RuntimeOptions opts;
-    if (hw_profile_json_path && hw_profile_json_path[0] != '\0') {
-        opts.hw_profile_path = hw_profile_json_path;
+    try {
+        auto* h = new drex_runtime_handle();
+        drex::RuntimeOptions opts;
+        if (hw_profile_json_path && hw_profile_json_path[0] != '\0') {
+            opts.hw_profile_path = hw_profile_json_path;
+        }
+        opts.max_seq_len = max_seq_len > 0 ? max_seq_len : 2048;
+        if (max_batch_size > 0) opts.max_batch_size = max_batch_size;
+        if (target_dtype && target_dtype[0] != '\0') {
+            opts.runtime_quant = drex::parse_weight_format(target_dtype);
+        }
+        if (pack_b >= 0) opts.pack_b = (pack_b != 0);
+        opts.hw_mask = (hw_mask & DREX_HW_ALL) ? static_cast<std::uint8_t>(hw_mask & DREX_HW_ALL) : DREX_HW_CPU;
+        opts.enable_hetero = (opts.hw_mask != DREX_HW_CPU);
+        h->rt = std::make_unique<drex::DrexRuntime>(opts);
+        return h;
+    } catch (...) {
+        return nullptr;
     }
-    opts.max_seq_len = max_seq_len > 0 ? max_seq_len : 2048;
-    if (max_batch_size > 0) opts.max_batch_size = max_batch_size;
-    if (target_dtype && target_dtype[0] != '\0') {
-        opts.runtime_quant = drex::parse_weight_format(target_dtype);
-    }
-    if (pack_b >= 0) opts.pack_b = (pack_b != 0);
-    opts.hw_mask = (hw_mask & DREX_HW_ALL) ? static_cast<std::uint8_t>(hw_mask & DREX_HW_ALL) : DREX_HW_CPU;
-    opts.enable_hetero = (opts.hw_mask != DREX_HW_CPU);
-    h->rt = std::make_unique<drex::DrexRuntime>(opts);
-    return h;
 }
 
 DREX_API int drex_set_hw_mask(drex_runtime_t* h, uint8_t hw_mask) {
     if (!h || !h->rt) return -1;
-    h->rt->set_hw_mask(hw_mask);
-    return 0;
+    return drex_c_guard(h, -1, [&]() {
+        h->rt->set_hw_mask(hw_mask);
+        return 0;
+    });
 }
 
 DREX_API uint8_t drex_get_hw_mask(drex_runtime_t* h) {
@@ -765,12 +816,14 @@ DREX_API uint8_t drex_get_hw_mask(drex_runtime_t* h) {
 
 DREX_API int drex_get_placement_summary(drex_runtime_t* h, char* out_buf, size_t buf_size) {
     if (!h || !h->rt) return -1;
-    std::string s = h->rt->placement_summary();
-    if (!out_buf || buf_size == 0) return static_cast<int>(s.size());
-    std::size_t n = std::min(s.size(), buf_size - 1);
-    std::memcpy(out_buf, s.data(), n);
-    out_buf[n] = '\0';
-    return static_cast<int>(n);
+    return drex_c_guard(h, -1, [&]() {
+        std::string s = h->rt->placement_summary();
+        if (!out_buf || buf_size == 0) return static_cast<int>(s.size());
+        std::size_t n = std::min(s.size(), buf_size - 1);
+        std::memcpy(out_buf, s.data(), n);
+        out_buf[n] = '\0';
+        return static_cast<int>(n);
+    });
 }
 
 DREX_API size_t drex_vocab_size(drex_runtime_t* h) {
@@ -783,65 +836,76 @@ DREX_API void drex_destroy(drex_runtime_t* h) {
 }
 
 DREX_API int drex_load_model(drex_runtime_t* h, const char* model_dir) {
-    if (!h || !model_dir) return -1;
-    auto st = h->rt->load_model(model_dir);
-    if (!st) { h->last_error = st.error().message; return -1; }
-    return 0;
+    if (!h || !h->rt || !model_dir) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        auto st = h->rt->load_model(model_dir);
+        if (!st) { h->last_error = st.error().message; return -1; }
+        return 0;
+    });
 }
 
 DREX_API int drex_load_draft_model(drex_runtime_t* h, const char* draft_model_path) {
-    if (!h || !draft_model_path) return -1;
-    auto st = h->rt->load_draft_model(draft_model_path);
-    if (!st) { h->last_error = st.error().message; return -1; }
-    return 0;
+    if (!h || !h->rt || !draft_model_path) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        auto st = h->rt->load_draft_model(draft_model_path);
+        if (!st) { h->last_error = st.error().message; return -1; }
+        return 0;
+    });
 }
 
 DREX_API int64_t drex_prefill_ex(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens,
                                 const drex_sampling_params_t* sampling) {
-    if (!h || !tokens || num_tokens == 0) return -1;
-    std::vector<std::size_t> toks(tokens, tokens + num_tokens);
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    auto t0 = std::chrono::steady_clock::now();
-    auto res = h->rt->prefill(toks, sp);
-    auto t1 = std::chrono::steady_clock::now();
-    if (!res) { h->last_error = res.error().message; return -1; }
-    h->last_stats.prompt_tokens = num_tokens;
-    h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    h->last_stats.active_hw_mask = h->rt->hw_mask();
-    return static_cast<int64_t>(*res);
+    if (!h || !h->rt || !tokens || num_tokens == 0) return -1;
+    return drex_c_guard<drex_runtime_handle, int64_t>(h, -1, [&]() -> int64_t {
+        std::vector<std::size_t> toks(tokens, tokens + num_tokens);
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = h->rt->prefill(toks, sp);
+        auto t1 = std::chrono::steady_clock::now();
+        if (!res) { h->last_error = res.error().message; return -1; }
+        h->last_stats = drex::GenerationStats{};
+        h->last_stats.prompt_tokens = num_tokens;
+        h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        h->last_stats.active_hw_mask = h->rt->hw_mask();
+        return static_cast<int64_t>(*res);
+    });
 }
 
 DREX_API int64_t drex_decode_next_ex(drex_runtime_t* h, uint64_t token_id,
                                     const drex_sampling_params_t* sampling) {
-    if (!h) return -1;
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    auto res = h->rt->decode_next(static_cast<std::size_t>(token_id), sp);
-    if (!res) { h->last_error = res.error().message; return -1; }
-    return static_cast<int64_t>(*res);
+    if (!h || !h->rt) return -1;
+    return drex_c_guard<drex_runtime_handle, int64_t>(h, -1, [&]() -> int64_t {
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        auto res = h->rt->decode_next(static_cast<std::size_t>(token_id), sp);
+        if (!res) { h->last_error = res.error().message; return -1; }
+        return static_cast<int64_t>(*res);
+    });
 }
 
 DREX_API int drex_generate_stream(drex_runtime_t* h, const uint64_t* prompt_tokens, size_t prompt_len,
                                      size_t max_new_tokens, const drex_sampling_params_t* sampling,
                                      drex_token_callback_t on_token, void* user_data,
                                      uint64_t* out_tokens, size_t* out_len) {
-    if (!h || !prompt_tokens || prompt_len == 0) return -1;
-    std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    drex::GenerationStats st{};
-    std::function<void(std::size_t)> cb;
-    if (on_token) {
-        cb = [on_token, user_data](std::size_t tok) {
-            on_token(static_cast<uint64_t>(tok), user_data);
-        };
-    }
-    auto res = h->rt->generate(prompt, max_new_tokens, sp, cb, &st);
-    if (!res) { h->last_error = res.error().message; return -1; }
-    h->last_stats = st;
-    if (out_len) *out_len = res->size();
-    if (out_tokens) {
-        for (size_t i = 0; i < res->size(); ++i) out_tokens[i] = static_cast<uint64_t>((*res)[i]);
-    }
-    return 0;
+    if (!h || !h->rt || !prompt_tokens || prompt_len == 0) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        drex::GenerationStats st{};
+        std::function<void(std::size_t)> cb;
+        if (on_token) {
+            cb = [on_token, user_data](std::size_t tok) {
+                on_token(static_cast<uint64_t>(tok), user_data);
+            };
+        }
+        auto res = h->rt->generate(prompt, max_new_tokens, sp, cb, &st);
+        if (!res) { h->last_error = res.error().message; return -1; }
+        h->last_stats = st;
+        if (out_len) *out_len = res->size();
+        if (out_tokens) {
+            for (size_t i = 0; i < res->size(); ++i) out_tokens[i] = static_cast<uint64_t>((*res)[i]);
+        }
+        return 0;
+    });
 }
 
 DREX_API int drex_generate_speculative(drex_runtime_t* h, const uint64_t* prompt_tokens, size_t prompt_len,
@@ -849,39 +913,43 @@ DREX_API int drex_generate_speculative(drex_runtime_t* h, const uint64_t* prompt
                                           const drex_sampling_params_t* sampling,
                                           drex_token_callback_t on_token, void* user_data,
                                           uint64_t* out_tokens, size_t* out_len) {
-    if (!h || !prompt_tokens || prompt_len == 0) return -1;
-    std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    drex::SpeculativeParams spec{true, draft_k > 0 ? draft_k : 4};
-    drex::GenerationStats st{};
-    std::function<void(std::size_t)> cb;
-    if (on_token) {
-        cb = [on_token, user_data](std::size_t tok) {
-            on_token(static_cast<uint64_t>(tok), user_data);
-        };
-    }
-    auto res = h->rt->generate_speculative(prompt, max_new_tokens, sp, spec, cb, &st);
-    if (!res) { h->last_error = res.error().message; return -1; }
-    h->last_stats = st;
-    if (out_len) *out_len = res->size();
-    if (out_tokens) {
-        for (size_t i = 0; i < res->size(); ++i) out_tokens[i] = static_cast<uint64_t>((*res)[i]);
-    }
-    return 0;
+    if (!h || !h->rt || !prompt_tokens || prompt_len == 0) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        drex::SpeculativeParams spec{true, draft_k > 0 ? draft_k : 4};
+        drex::GenerationStats st{};
+        std::function<void(std::size_t)> cb;
+        if (on_token) {
+            cb = [on_token, user_data](std::size_t tok) {
+                on_token(static_cast<uint64_t>(tok), user_data);
+            };
+        }
+        auto res = h->rt->generate_speculative(prompt, max_new_tokens, sp, spec, cb, &st);
+        if (!res) { h->last_error = res.error().message; return -1; }
+        h->last_stats = st;
+        if (out_len) *out_len = res->size();
+        if (out_tokens) {
+            for (size_t i = 0; i < res->size(); ++i) out_tokens[i] = static_cast<uint64_t>((*res)[i]);
+        }
+        return 0;
+    });
 }
 
 DREX_API int drex_forward_logits(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens,
                                     float* out_logits, size_t logits_cap) {
-    if (!h || !tokens || num_tokens == 0 || !out_logits) return -1;
-    std::vector<std::size_t> toks(tokens, tokens + num_tokens);
-    auto res = h->rt->forward_logits(toks);
-    if (!res) { h->last_error = res.error().message; return -1; }
-    if (logits_cap < res->size()) {
-        h->last_error = "out_logits buffer smaller than vocab size";
-        return -1;
-    }
-    std::memcpy(out_logits, res->data(), res->size() * sizeof(float));
-    return static_cast<int>(res->size());
+    if (!h || !h->rt || !tokens || num_tokens == 0 || !out_logits) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        std::vector<std::size_t> toks(tokens, tokens + num_tokens);
+        auto res = h->rt->forward_logits(toks);
+        if (!res) { h->last_error = res.error().message; return -1; }
+        if (logits_cap < res->size()) {
+            h->last_error = "out_logits buffer smaller than vocab size";
+            return -1;
+        }
+        std::memcpy(out_logits, res->data(), res->size() * sizeof(float));
+        return static_cast<int>(res->size());
+    });
 }
 
 DREX_API int64_t drex_prefill(drex_runtime_t* h, const uint64_t* tokens, size_t num_tokens, float temperature) {
@@ -899,67 +967,88 @@ DREX_API int64_t drex_decode_next(drex_runtime_t* h, uint64_t token_id, float te
 DREX_API int drex_prefill_batch_ex(drex_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
                                     size_t batch_size, const drex_sampling_params_t* sampling,
                                     int64_t* out_next_tokens) {
-    if (!h || !flat_tokens || !seq_lens || !out_next_tokens || batch_size == 0) return -1;
-    std::vector<std::vector<std::size_t>> seqs(batch_size);
-    std::vector<std::span<const std::size_t>> spans;
-    spans.reserve(batch_size);
-    std::size_t off = 0;
-    for (size_t b = 0; b < batch_size; ++b) {
-        seqs[b].assign(flat_tokens + off, flat_tokens + off + seq_lens[b]);
-        spans.push_back(seqs[b]);
-        off += seq_lens[b];
-    }
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    auto t0 = std::chrono::steady_clock::now();
-    auto res = h->rt->prefill_batch(spans, sp);
-    auto t1 = std::chrono::steady_clock::now();
-    if (!res) { h->last_error = res.error().message; return -1; }
-    for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
-    h->last_stats.prompt_tokens = off;
-    h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    h->last_stats.active_hw_mask = h->rt->hw_mask();
-    return 0;
+    if (!h || !h->rt || !flat_tokens || !seq_lens || !out_next_tokens || batch_size == 0) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        for (size_t b = 0; b < batch_size; ++b) {
+            if (seq_lens[b] == 0) {
+                h->last_error = "Empty seq_len in drex_prefill_batch_ex";
+                return -1;
+            }
+        }
+        std::vector<std::vector<std::size_t>> seqs(batch_size);
+        std::vector<std::span<const std::size_t>> spans;
+        spans.reserve(batch_size);
+        std::size_t off = 0;
+        for (size_t b = 0; b < batch_size; ++b) {
+            seqs[b].assign(flat_tokens + off, flat_tokens + off + seq_lens[b]);
+            spans.push_back(seqs[b]);
+            off += seq_lens[b];
+        }
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = h->rt->prefill_batch(spans, sp);
+        auto t1 = std::chrono::steady_clock::now();
+        if (!res) { h->last_error = res.error().message; return -1; }
+        for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
+        h->last_stats = drex::GenerationStats{};
+        h->last_stats.prompt_tokens = off;
+        h->last_stats.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        h->last_stats.active_hw_mask = h->rt->hw_mask();
+        return 0;
+    });
 }
 
 DREX_API int drex_decode_batch_ex(drex_runtime_t* h, const uint64_t* tokens, size_t batch_size,
                                    const drex_sampling_params_t* sampling, int64_t* out_next_tokens) {
-    if (!h || !tokens || !out_next_tokens || batch_size == 0) return -1;
-    std::vector<std::size_t> toks(batch_size);
-    for (size_t b = 0; b < batch_size; ++b) toks[b] = static_cast<std::size_t>(tokens[b]);
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    auto res = h->rt->decode_batch(toks, sp);
-    if (!res) { h->last_error = res.error().message; return -1; }
-    for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
-    return 0;
+    if (!h || !h->rt || !tokens || !out_next_tokens || batch_size == 0) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        std::vector<std::size_t> toks(batch_size);
+        for (size_t b = 0; b < batch_size; ++b) toks[b] = static_cast<std::size_t>(tokens[b]);
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        auto res = h->rt->decode_batch(toks, sp);
+        if (!res) { h->last_error = res.error().message; return -1; }
+        for (size_t b = 0; b < batch_size; ++b) out_next_tokens[b] = static_cast<int64_t>((*res)[b]);
+        return 0;
+    });
 }
 
 DREX_API int drex_generate_batch_ex(drex_runtime_t* h, const uint64_t* flat_prompts, const size_t* prompt_lens,
                                      size_t batch_size, size_t max_new_tokens,
                                      const drex_sampling_params_t* sampling,
                                      uint64_t* out_tokens, size_t* out_lens) {
-    if (!h || !flat_prompts || !prompt_lens || !out_tokens || !out_lens || batch_size == 0) return -1;
-    std::vector<std::vector<std::size_t>> seqs(batch_size);
-    std::vector<std::span<const std::size_t>> spans;
-    spans.reserve(batch_size);
-    std::size_t off = 0;
-    for (size_t b = 0; b < batch_size; ++b) {
-        seqs[b].assign(flat_prompts + off, flat_prompts + off + prompt_lens[b]);
-        spans.push_back(seqs[b]);
-        off += prompt_lens[b];
-    }
-    drex::SamplingParams sp = to_cpp_sampling(sampling);
-    drex::GenerationStats st{};
-    auto res = h->rt->generate_batch(spans, max_new_tokens, sp, &st);
-    if (!res) { h->last_error = res.error().message; return -1; }
-    h->last_stats = st;
-    for (size_t b = 0; b < batch_size; ++b) {
-        const auto& o = (*res)[b];
-        out_lens[b] = o.size();
-        for (size_t i = 0; i < o.size(); ++i) {
-            out_tokens[b * max_new_tokens + i] = static_cast<uint64_t>(o[i]);
+    if (!h || !h->rt || !flat_prompts || !prompt_lens || !out_lens || batch_size == 0) return -1;
+    if (max_new_tokens > 0 && !out_tokens) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        for (size_t b = 0; b < batch_size; ++b) {
+            if (prompt_lens[b] == 0) {
+                h->last_error = "Empty prompt_len in drex_generate_batch_ex";
+                return -1;
+            }
         }
-    }
-    return 0;
+        std::vector<std::vector<std::size_t>> seqs(batch_size);
+        std::vector<std::span<const std::size_t>> spans;
+        spans.reserve(batch_size);
+        std::size_t off = 0;
+        for (size_t b = 0; b < batch_size; ++b) {
+            seqs[b].assign(flat_prompts + off, flat_prompts + off + prompt_lens[b]);
+            spans.push_back(seqs[b]);
+            off += prompt_lens[b];
+        }
+        drex::SamplingParams sp = to_cpp_sampling(sampling);
+        drex::GenerationStats st{};
+        auto res = h->rt->generate_batch(spans, max_new_tokens, sp, &st);
+        if (!res) { h->last_error = res.error().message; return -1; }
+        h->last_stats = st;
+        for (size_t b = 0; b < batch_size; ++b) {
+            const auto& o = (*res)[b];
+            const size_t n = std::min(o.size(), max_new_tokens);
+            out_lens[b] = n;
+            for (size_t i = 0; i < n; ++i) {
+                out_tokens[b * max_new_tokens + i] = static_cast<uint64_t>(o[i]);
+            }
+        }
+        return 0;
+    });
 }
 
 DREX_API int drex_prefill_batch(drex_runtime_t* h, const uint64_t* flat_tokens, const size_t* seq_lens,
@@ -986,13 +1075,13 @@ DREX_API int drex_generate_batch(drex_runtime_t* h, const uint64_t* flat_prompts
 
 DREX_API void drex_reset(drex_runtime_t* h) {
     if (h) {
-        h->rt->reset();
+        if (h->rt) h->rt->reset();
         h->last_stats = drex::GenerationStats{};
     }
 }
 
 DREX_API int drex_is_eos(drex_runtime_t* h, uint64_t token_id) {
-    if (!h || !h->rt->model()) return 0;
+    if (!h || !h->rt || !h->rt->model()) return 0;
     return h->rt->model()->is_eos(static_cast<std::size_t>(token_id)) ? 1 : 0;
 }
 
@@ -1020,12 +1109,16 @@ DREX_API int drex_get_stats(drex_runtime_t* h, drex_stats_t* out_stats) {
 }
 
 DREX_API int drex_get_compiled_config(char* out_buf, size_t buf_size) {
-    std::string j = drex::cfg::compiled_config_json();
-    if (!out_buf || buf_size == 0) return static_cast<int>(j.size());
-    std::size_t n = std::min(j.size(), buf_size - 1);
-    std::memcpy(out_buf, j.data(), n);
-    out_buf[n] = '\0';
-    return static_cast<int>(n);
+    try {
+        std::string j = drex::cfg::compiled_config_json();
+        if (!out_buf || buf_size == 0) return static_cast<int>(j.size());
+        std::size_t n = std::min(j.size(), buf_size - 1);
+        std::memcpy(out_buf, j.data(), n);
+        out_buf[n] = '\0';
+        return static_cast<int>(n);
+    } catch (...) {
+        return -1;
+    }
 }
 
 DREX_API const char* drex_last_error(drex_runtime_t* h) {
@@ -1043,90 +1136,105 @@ DREX_API drex_image_t* drex_image_create_ex(const char* hw_profile_json_path,
                                          const char* dit_path, const char* dit_config,
                                          const char* vae_dir, const char* text_encoder_dir,
                                          const char* target_dtype, int pack_b, uint8_t hw_mask) {
-    auto* h = new drex_image_handle();
-    drex::RuntimeOptions opts;
-    if (hw_profile_json_path && hw_profile_json_path[0] != '\0') opts.hw_profile_path = hw_profile_json_path;
-    if (target_dtype && target_dtype[0] != '\0') opts.runtime_quant = drex::parse_weight_format(target_dtype);
-    if (pack_b >= 0) opts.pack_b = (pack_b != 0);
-    opts.hw_mask = (hw_mask & DREX_HW_ALL) ? static_cast<std::uint8_t>(hw_mask & DREX_HW_ALL) : DREX_HW_CPU;
-    opts.enable_hetero = (opts.hw_mask != DREX_HW_CPU);
-    h->pipe = std::make_unique<drex::QwenImagePipeline>(opts);
+    try {
+        auto* h = new drex_image_handle();
+        drex::RuntimeOptions opts;
+        if (hw_profile_json_path && hw_profile_json_path[0] != '\0') opts.hw_profile_path = hw_profile_json_path;
+        if (target_dtype && target_dtype[0] != '\0') opts.runtime_quant = drex::parse_weight_format(target_dtype);
+        if (pack_b >= 0) opts.pack_b = (pack_b != 0);
+        opts.hw_mask = (hw_mask & DREX_HW_ALL) ? static_cast<std::uint8_t>(hw_mask & DREX_HW_ALL) : DREX_HW_CPU;
+        opts.enable_hetero = (opts.hw_mask != DREX_HW_CPU);
+        h->pipe = std::make_unique<drex::QwenImagePipeline>(opts);
 
-    if (!dit_path || !vae_dir) {
-        h->last_error = "dit_path and vae_dir are required";
-        return h;
-    }
-    if ((!dit_config || dit_config[0] == '\0') && std::filesystem::is_directory(dit_path) &&
-        !std::filesystem::exists(std::filesystem::path(dit_path) / "config.json")) {
-        auto st = h->pipe->load_pipeline(dit_path);
-        if (!st) h->last_error = st.error().message;
-        return h;
-    }
+        if (!dit_path || !vae_dir) {
+            h->last_error = "dit_path and vae_dir are required";
+            return h;
+        }
+        if ((!dit_config || dit_config[0] == '\0') && std::filesystem::is_directory(dit_path) &&
+            !std::filesystem::exists(std::filesystem::path(dit_path) / "config.json")) {
+            auto st = h->pipe->load_pipeline(dit_path);
+            if (!st) h->last_error = st.error().message;
+            return h;
+        }
 
-    auto dcfg = (dit_config && dit_config[0] != '\0')
-        ? drex::QwenImageDiTConfig::from_json_file(dit_config)
-        : drex::QwenImageDiTConfig::from_json_file(std::filesystem::path(dit_path) / "config.json");
-    if (!dcfg) { h->last_error = dcfg.error().message; return h; }
+        auto dcfg = (dit_config && dit_config[0] != '\0')
+            ? drex::QwenImageDiTConfig::from_json_file(dit_config)
+            : drex::QwenImageDiTConfig::from_json_file(std::filesystem::path(dit_path) / "config.json");
+        if (!dcfg) { h->last_error = dcfg.error().message; return h; }
 
-    drex::VaeConfig vcfg{};
-    std::filesystem::path vae_cfg_p = std::filesystem::path(vae_dir) / "config.json";
-    if (std::filesystem::exists(vae_cfg_p)) {
-        std::ifstream vf(vae_cfg_p);
-        std::ostringstream vss;
-        vss << vf.rdbuf();
-        if (auto vp = drex::json::parse(vss.str()); vp && vp->is_object()) {
-            if (auto* v = vp->get("in_channels"))    vcfg.in_channels    = v->as_size(vcfg.in_channels);
-            if (auto* v = vp->get("out_channels"))   vcfg.out_channels   = v->as_size(vcfg.out_channels);
-            if (auto* v = vp->get("z_dim"))          vcfg.z_dim          = v->as_size(vcfg.z_dim);
-            if (auto* v = vp->get("base_dim"))       vcfg.base_dim       = v->as_size(vcfg.base_dim);
-            if (auto* v = vp->get("num_res_blocks")) vcfg.num_res_blocks = v->as_size(vcfg.num_res_blocks);
-            if (auto* v = vp->get("dim_mult"); v && v->is_array()) {
-                vcfg.dim_mult.clear();
-                for (const auto& e : v->as_array()) vcfg.dim_mult.push_back(e.as_size());
+        drex::VaeConfig vcfg{};
+        std::filesystem::path vae_cfg_p = std::filesystem::path(vae_dir) / "config.json";
+        if (std::filesystem::exists(vae_cfg_p)) {
+            std::ifstream vf(vae_cfg_p);
+            std::ostringstream vss;
+            vss << vf.rdbuf();
+            if (auto vp = drex::json::parse(vss.str()); vp && vp->is_object()) {
+                if (auto* v = vp->get("in_channels"))    vcfg.in_channels    = v->as_size(vcfg.in_channels);
+                if (auto* v = vp->get("out_channels"))   vcfg.out_channels   = v->as_size(vcfg.out_channels);
+                if (auto* v = vp->get("z_dim"))          vcfg.z_dim          = v->as_size(vcfg.z_dim);
+                if (auto* v = vp->get("base_dim"))       vcfg.base_dim       = v->as_size(vcfg.base_dim);
+                if (auto* v = vp->get("num_res_blocks")) vcfg.num_res_blocks = v->as_size(vcfg.num_res_blocks);
+                if (auto* v = vp->get("dim_mult"); v && v->is_array()) {
+                    vcfg.dim_mult.clear();
+                    for (const auto& e : v->as_array()) vcfg.dim_mult.push_back(e.as_size());
+                }
             }
         }
-    }
 
-    auto st = h->pipe->load_components(*dcfg, dit_path, vcfg, vae_dir, text_encoder_dir ? text_encoder_dir : "");
-    if (!st) h->last_error = st.error().message;
-    return h;
+        auto st = h->pipe->load_components(*dcfg, dit_path, vcfg, vae_dir, text_encoder_dir ? text_encoder_dir : "");
+        if (!st) h->last_error = st.error().message;
+        return h;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 DREX_API int drex_image_t2i_batch(drex_image_t* img, const float* text_embeds_f32,
                                 size_t text_len, size_t text_dim,
                                 size_t width, size_t height, size_t steps,
                                 size_t batch_size, uint64_t seed, uint8_t* out_rgba_buf) {
-    if (!img || !img->pipe || !text_embeds_f32 || !out_rgba_buf || batch_size == 0) return -1;
-    drex::ImageGenRequest req;
-    req.mode = drex::ImageMode::TextToImage;
-    req.width = width;
-    req.height = height;
-    req.num_inference_steps = steps;
-    req.batch_size = batch_size;
-    req.true_cfg_scale = 1.0f;
-    req.seed = seed;
-    req.prompt_embeds_override.resize(text_len * text_dim);
-    drex::simd::f32_to_bf16_row(text_embeds_f32, req.prompt_embeds_override.data(), text_len * text_dim);
-
-    auto res = img->pipe->generate_batch(req);
-    if (!res) { img->last_error = res.error().message; return -1; }
-
-    auto to_u8 = [](float x) noexcept -> std::uint8_t {
-        int v = static_cast<int>((x * 0.5f + 0.5f) * 255.0f + 0.5f);
-        return static_cast<std::uint8_t>(std::clamp(v, 0, 255));
-    };
-    std::size_t off = 0;
-    for (const auto& buf : *res) {
-        const std::size_t px = buf.width * buf.height;
-        for (std::size_t i = 0; i < px; ++i) {
-            out_rgba_buf[off + i * 4 + 0] = to_u8(buf.data[0 * px + i]);
-            out_rgba_buf[off + i * 4 + 1] = to_u8(buf.channels > 1 ? buf.data[1 * px + i] : buf.data[i]);
-            out_rgba_buf[off + i * 4 + 2] = to_u8(buf.channels > 2 ? buf.data[2 * px + i] : buf.data[i]);
-            out_rgba_buf[off + i * 4 + 3] = buf.channels > 3 ? to_u8(buf.data[3 * px + i]) : 255;
-        }
-        off += px * 4;
+    if (!img || !img->pipe || !text_embeds_f32 || !out_rgba_buf ||
+        text_len == 0 || text_dim == 0 || width == 0 || height == 0 || steps == 0 || batch_size == 0) {
+        if (img) img->last_error = "Invalid arguments to drex_image_t2i_batch";
+        return -1;
     }
-    return 0;
+    return drex_c_guard(img, -1, [&]() {
+        drex::ImageGenRequest req;
+        req.mode = drex::ImageMode::TextToImage;
+        req.width = width;
+        req.height = height;
+        req.num_inference_steps = steps;
+        req.batch_size = batch_size;
+        req.true_cfg_scale = 1.0f;
+        req.seed = seed;
+        req.prompt_embeds_override.resize(text_len * text_dim);
+        drex::simd::f32_to_bf16_row(text_embeds_f32, req.prompt_embeds_override.data(), text_len * text_dim);
+
+        auto res = img->pipe->generate_batch(req);
+        if (!res) { img->last_error = res.error().message; return -1; }
+
+        auto to_u8 = [](float x) noexcept -> std::uint8_t {
+            int v = static_cast<int>((x * 0.5f + 0.5f) * 255.0f + 0.5f);
+            return static_cast<std::uint8_t>(std::clamp(v, 0, 255));
+        };
+        const std::size_t cap_px = width * height;
+        std::size_t off = 0;
+        for (const auto& buf : *res) {
+            const std::size_t px = buf.width * buf.height;
+            if (px > cap_px) {
+                img->last_error = "Generated image dimensions exceed caller buffer capacity";
+                return -1;
+            }
+            for (std::size_t i = 0; i < px; ++i) {
+                out_rgba_buf[off + i * 4 + 0] = to_u8(buf.data[0 * px + i]);
+                out_rgba_buf[off + i * 4 + 1] = to_u8(buf.channels > 1 ? buf.data[1 * px + i] : buf.data[i]);
+                out_rgba_buf[off + i * 4 + 2] = to_u8(buf.channels > 2 ? buf.data[2 * px + i] : buf.data[i]);
+                out_rgba_buf[off + i * 4 + 3] = buf.channels > 3 ? to_u8(buf.data[3 * px + i]) : 255;
+            }
+            off += px * 4;
+        }
+        return 0;
+    });
 }
 
 DREX_API void drex_image_destroy(drex_image_t* img) {

@@ -148,10 +148,19 @@ chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
   DREX_ISA=amx ./build.sh              # Intel Sapphire/Emerald/Granite Rapids
   DREX_ISA=sve2 ./build.sh             # ARMv9 Grace / Neoverse V2
   ```
-- **Dedicated Server Low-Latency Mode:**
+- **Dedicated Server OpenAI HTTP + Continuous Batching (`drex_serve`):**
   ```bash
-  DREX_NO_SLEEP=1 ./build/drex_cli --model model.gguf --profile drex_hw_profile.json
+  DREX_NO_SLEEP=1 ./build/drex_serve \
+      --model /models/qwen2.5-7b-q4_k_m.gguf \
+      --profile drex_hw_profile.json \
+      --port 8000 \
+      --max-batch 16 \
+      --max-seq 4096 \
+      --kv-blocks 2048 \
+      --kv-dtype int8 \
+      --hw all
   ```
+  Exposes OpenAI-compatible `POST /v1/chat/completions` (SSE `stream: true` & JSON), `POST /v1/completions`, `GET /v1/models`, `GET /health`, and Prometheus `GET /metrics` over true `PagedKVCache` iteration-level batching. Works identically on Windows (`build_msvc\drex_serve.exe`) and multi-GPU CUDA / AMD ROCm / Intel OpenVINO Linux servers.
 
 ---
 
@@ -184,7 +193,7 @@ chmod +x build.sh
    `[DREX Hailo NPU] Found HailoRT SDK (/usr/lib/libhailort.so) — enabling native VDevice + InferModel::run_async!`
 3. **Compile `.hef` Linear Tiles (on a host with Hailo Dataflow Compiler):**
    ```bash
-   python3 tools/hailo_export_linear_hef.py \
+   python3 scripts/hailo_export_linear_hef.py \
        --weights shard_2048x1024.npy \
        --out-dir ./hailo_hefs \
        --hw-arch hailo8l \
@@ -199,7 +208,7 @@ chmod +x build.sh
 
 ---
 
-## 6. Android (Samsung Galaxy S25 Ultra & ARM64 Phones)
+## 6. Android (Snapdragon 8 Elite / 8s Gen 4 / Mali / Xclipse)
 
 ### 6.1 Build the Signed Release APK (`dreX_AI.apk`)
 ```powershell
@@ -209,14 +218,17 @@ C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 - Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied to root `dreX_AI.apk`).
 - **What is bundled automatically:**
   - `libdrex_jni.so` compiled with `-O3 -ffast-math -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16`.
-  - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV79Skel.so`/`Stub.so` for S25 Ultra, plus V68–V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
+  - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV73Skel.so`/`Stub.so` for 8s Gen 4 / 8 Gen 2 / 8s Gen 3, `libQnnHtpV75Skel.so`/`Stub.so` for 8 Gen 3, `libQnnHtpV79Skel.so`/`Stub.so` for 8 Elite, plus V68/V69/V81/V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
   - All 9 precompiled Vulkan SPIR-V shaders (16×16 tiled GEMM, 64-thread Decode GEMV, `Q4_K`/`Q5_K`/`Q6_K`) + OpenCL `image2d_t` / tiled / GEMV / K-quant kernels.
 
-### 6.2 Optional: Enable Full Compiled Qualcomm QNN Graph Execution
-If you have downloaded the Qualcomm QAIRT SDK (containing `include/QNN/QnnInterface.h` & `QnnGraph.h`) from Qualcomm Software Center:
+### 6.2 Compiled Qualcomm QNN Graph HTP NPU Execution (`DREX_HAS_QNN_SDK=1`)
+`android/app/build.gradle.kts` and `android/app/src/main/cpp/CMakeLists.txt` automatically wire the Qualcomm QAIRT SDK when present:
+1. Checks `QNN_SDK_ROOT` environment variable, or falls back to your local QAIRT SDK folder (e.g., `C:/Users/debas/Downloads/v2.44.0.260225/qairt/2.44.0.260225`).
+2. `CMakeLists.txt` resolves both `${DREX_QNN_SDK_ROOT}/include/QNN/QnnInterface.h` and nested version directories (`*/include/QNN/QnnInterface.h`), defining `DREX_HAS_QNN_SDK=1`.
+3. To override explicitly:
 ```powershell
-# Pass DREX_QNN_SDK_ROOT into Gradle's CMake externalNativeBuild arguments:
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease -Pandroid.cmake.arguments="-DDREX_QNN_SDK_ROOT=C:/qairt/2.31.0"
+$env:QNN_SDK_ROOT = "C:/path/to/qairt/2.44.0.260225"
+C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 ```
 
 ### 6.3 Install & First-Run Workflow on Phone
@@ -224,8 +236,8 @@ C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease -Pandroid.cmake.arguments
 adb install -r dreX_AI.apk
 ```
 1. **Models Tab:** Download any GGUF model (e.g., Qwen2.5-0.5B `Q4_K_M` or `Q8_0`) and tap **Load**.
-2. **Peak Mode Tab:** Toggle **Peak Performance Mode** ON and tap **Auto Tune** once. This runs the on-device profiler across Oryon Prime/Perf cores + Adreno GPU + Hexagon HTP and saves `drex_hw_profile.json`.
-3. **Benchmark Tab:** Tap **Run Benchmark**. DREX automatically pre-warms GPU/CPU weight shards *before* starting the timer so TTFT and ITL measure pure inference speed.
+2. **Peak Mode Tab:** Toggle **Peak Performance Mode** ON and tap **Auto Tune** once. This runs the on-device profiler across CPU Prime/Perf/Eff cores + Adreno GPU (OpenCL vs Vulkan) + Hexagon HTP NPU (live `QnnGraph` compute/BW benchmarks), builds the 4-way UMA contention matrix + per-dtype rooflines + subset rooflines, and saves `drex_hw_profile.json`.
+3. **Benchmark Tab:** Tap **Run Benchmark**. DREX automatically pre-warms GPU/NPU/CPU weight shards *before* starting the timer so TTFT and ITL measure pure inference speed using the optimal placement path (`CpuOnly`, Full GPU, Full NPU, Tiered GPU/NPU/CPU, or Combined).
 4. **Chat Tab:** Offline streaming chat with full IME keyboard-aware input bar and auto-scroll.
 
 ---
@@ -239,10 +251,13 @@ adb install -r dreX_AI.apk
 | `DREX_QUICK_PROBE=1` | `0` | Runs a faster probe sweep during CI or rapid iteration. |
 | `DREX_PACK_B=1` | Profile-driven | Enables/disables load-time `Pack-B` panel reordering (`NR`-wide contiguous strips). |
 | `DREX_NO_SLEEP=1/0` | `1` (server) / `0` (Android) | `1` keeps CPU workers spinning for sub-µs wakeup; `0` spins `40000` iters then parks at 0% CPU (always forced to `0` on Android for thermal safety). |
-| `DREX_DTYPE` | Model native | Selects/converts weight storage precision (`bf16`, `q8_0`, `q4_0`). |
+| `DREX_DTYPE` | Model native | Selects/converts weight storage precision (`bf16`, `f16`, `fp8`, `q8_0`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, etc.). |
+| `DREX_KV_DTYPE` / `--kv-dtype` | `bf16` | Compresses runtime KV cache storage & FlashGQA (`bf16`, `int8`, `fp8`, `q4_0`) on both CPU and `CudaResidentTransformer`. |
+| `DREX_QNN_ACT` | `fp16` | Sets Qualcomm Hexagon HTP activation precision (`fp16` = `FLOAT_16`, `u16` = `UFIXED_POINT_16`, `fp32` = `FLOAT_32`). |
+| `DREX_NPU_CACHE_DIR` | `<temp>/drex_npu_cache` | Directory persisting compiled Hexagon HTP `.qnnbin` contexts (`NpuBinaryCache`) and OpenVINO `"CACHE_DIR"` NPU/iGPU artifacts for instant warm startup. |
 | `DREX_HAILO_HEF_DIR` | `./hailo_hefs` | Directory containing compiled Hailo `.hef` linear tiles (`linear_<N>x<K>.hef`). |
-| `DREX_QNN_SDK_ROOT` (CMake) | Unset | Path to Qualcomm QAIRT SDK headers to enable full `QnnGraph` MatMul execution on Hexagon HTP. |
-| `ADSP_LIBRARY_PATH` (Android) | Auto-set in `MainActivity.kt` | Points Qualcomm FastRPC (`libcdsprpc.so`) to `nativeLibraryDir` for `libQnnHtpV79Skel.so`. |
+| `DREX_QNN_SDK_ROOT` (CMake) | Auto-detected if `QNN_SDK_ROOT` / QAIRT exists | Path to Qualcomm QAIRT SDK headers (direct or parent `qairt/` dir) to compile `QnnGraph` MatMul execution on Hexagon HTP (`DREX_HAS_QNN_SDK=1`). |
+| `ADSP_LIBRARY_PATH` (Android) | Auto-set (`MainActivity.kt` + `dladdr`) | Points Qualcomm FastRPC (`libcdsprpc.so`) to `nativeLibraryDir` for `libQnnHtpV73Skel.so` / `libQnnHtpV79Skel.so`. |
 | **Speculative Decoding** | Optional | Load a small draft model via `rt->load_draft_model(path)` or rely on zero-RAM `draft_ngram_lookup` in `generate_speculative()`. |
 | **Batched Inference (`B >= 1`)** | `max_batch_size` | `prefill_batch` / `decode_batch` / `generate_batch` (C++ & C ABI) turns memory-bound decode into compute-bound GEMM across CPU+GPU+NPU. |
 | **NUMA Binding** | Auto (`numa_nodes > 1`) | Automatically binds weight pages (`row-mbind`) and KV-cache heads (`commit_by_kv_head`) to local NUMA nodes when `libnuma` is present. |

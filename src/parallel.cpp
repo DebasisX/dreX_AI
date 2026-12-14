@@ -1,7 +1,6 @@
 #include "drex/core/parallel.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -125,19 +124,26 @@ ThreadPool::~ThreadPool() {
 }
 
 void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx) {
+    if (active_threads <= 1) {
+        fn(ctx, 0);
+        return;
+    }
     thread_local std::uint64_t tls_pinned_pool_id = 0;
     if (tls_pinned_pool_id != pool_id_ && !workers_.empty()) {
         pin_current_thread(workers_[0].os_cpu_id, workers_[0].processor_group);
         tls_pinned_pool_id = pool_id_;
     }
 
-    current_fn_  = fn;
-    current_ctx_ = ctx;
-    active_count_.store(active_threads, std::memory_order_relaxed);
-    completed_.store(0, std::memory_order_relaxed);
+    const std::uint64_t next_gen = generation_.load(std::memory_order_relaxed) + 1;
+    DispatchSlot& slot = slots_[next_gen & (kDispatchSlots - 1)];
+    slot.fn             = fn;
+    slot.ctx            = ctx;
+    slot.active_threads = active_threads;
+    slot.completed.store(0, std::memory_order_relaxed);
+    slot.gen.store(next_gen, std::memory_order_release);
 
     // Lock-free wakeup fast path: only touch sleep_mtx_ / notify_all() if a worker actually parked!
-    generation_.fetch_add(1, std::memory_order_seq_cst);
+    generation_.store(next_gen, std::memory_order_seq_cst);
     if (parked_count_.load(std::memory_order_seq_cst) > 0) {
         {
             std::lock_guard<std::mutex> lk(sleep_mtx_);
@@ -150,11 +156,9 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
 
     // Wait for workers 1 .. active_threads-1 to finish
     const std::size_t need = active_threads - 1;
-    while (completed_.load(std::memory_order_acquire) < need) {
+    while (slot.completed.load(std::memory_order_acquire) < need) {
         DREX_CPU_PAUSE();
     }
-    current_fn_  = nullptr;
-    current_ctx_ = nullptr;
 }
 
 void ThreadPool::worker_loop(std::size_t worker_id) {
@@ -202,11 +206,12 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
 
         if (stop_.load(std::memory_order_acquire)) return;
 
-        seen_gen = generation_.load(std::memory_order_acquire);
-        std::size_t active = active_count_.load(std::memory_order_relaxed);
-        if (worker_id < active) {
-            current_fn_(current_ctx_, worker_id);
-            completed_.fetch_add(1, std::memory_order_release);
+        const std::uint64_t cur_gen = generation_.load(std::memory_order_acquire);
+        seen_gen = cur_gen;
+        DispatchSlot& slot = slots_[cur_gen & (kDispatchSlots - 1)];
+        if (slot.gen.load(std::memory_order_acquire) == cur_gen && worker_id < slot.active_threads) {
+            slot.fn(slot.ctx, worker_id);
+            slot.completed.fetch_add(1, std::memory_order_release);
         }
     }
 }

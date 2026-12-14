@@ -1,16 +1,13 @@
 #pragma once
 
-#include "drex/core/gemm.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/quant_weights.hpp"
-#include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <numeric>
 #include <random>
 #include <span>
 #include <vector>
@@ -36,7 +33,7 @@ public:
     // Greedy argmax: zero logits buffer write (supports BF16 & quantized GGUF/Safetensors!)
     std::size_t forward_argmax(std::span<const bf16> last_hidden,
                                const RuntimePlanner& planner,
-                               ThreadPool& pool) const noexcept {
+                               ThreadPool& pool) const {
         if (planner.hetero_fn() != nullptr && weight_.rows > 0) {
             static thread_local aligned_vector<bf16> logits_bf16;
             if (logits_bf16.size() < weight_.rows) logits_bf16.resize(weight_.rows);
@@ -58,7 +55,7 @@ public:
     void forward_batch_argmax(mdspan2d<const bf16> hidden_rows,
                               std::span<std::size_t> out_ids,
                               const RuntimePlanner& planner,
-                              ThreadPool& pool) const noexcept {
+                              ThreadPool& pool) const {
         if (planner.hetero_fn() != nullptr && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
             const std::size_t M = hidden_rows.extent(0);
             const std::size_t V = weight_.rows;
@@ -85,7 +82,7 @@ public:
     void forward_logits(std::span<const bf16> last_hidden,
                         std::span<float> logits_out,
                         const RuntimePlanner& planner,
-                        ThreadPool& pool) const noexcept {
+                        ThreadPool& pool) const {
         mdspan2d<const bf16> A(last_hidden.data(), 1, last_hidden.size());
         if (planner.hetero_fn() != nullptr && weight_.rows > 0) {
             static thread_local aligned_vector<bf16> logits_bf16;
@@ -102,7 +99,7 @@ public:
     void forward_batch_logits(mdspan2d<const bf16> hidden_rows,
                               mdspan2d<float> logits_out,
                               const RuntimePlanner& planner,
-                              ThreadPool& pool) const noexcept {
+                              ThreadPool& pool) const {
         if (planner.hetero_fn() != nullptr && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
             const std::size_t M = hidden_rows.extent(0);
             const std::size_t V = weight_.rows;
@@ -122,16 +119,20 @@ public:
                                    std::mt19937_64& rng,
                                    std::span<const std::size_t> recent_tokens = {}) const {
         const std::size_t V = logits.size();
+        if (V == 0) return 0;
         const bool use_rp = (params.repeat_penalty > 1.0001f && !recent_tokens.empty());
         const float* active_logits = logits.data();
         static thread_local std::vector<float> penalized_buf;
+        static thread_local std::vector<std::size_t> unique_recent;
         if (use_rp) {
             penalized_buf.assign(logits.begin(), logits.end());
             const std::size_t win = std::min(recent_tokens.size(), params.repeat_last_n > 0 ? params.repeat_last_n : recent_tokens.size());
             const std::size_t start = recent_tokens.size() - win;
+            unique_recent.assign(recent_tokens.begin() + start, recent_tokens.end());
+            std::sort(unique_recent.begin(), unique_recent.end());
+            unique_recent.erase(std::unique(unique_recent.begin(), unique_recent.end()), unique_recent.end());
             const float rp = params.repeat_penalty;
-            for (std::size_t idx = start; idx < recent_tokens.size(); ++idx) {
-                const std::size_t tid = recent_tokens[idx];
+            for (const std::size_t tid : unique_recent) {
                 if (tid < V) {
                     float& sc = penalized_buf[tid];
                     sc = (sc > 0.0f) ? (sc / rp) : (sc * rp);
@@ -144,7 +145,8 @@ public:
             return static_cast<std::size_t>(std::max_element(active_logits, active_logits + V) - active_logits);
         }
         const float inv_t = 1.0f / params.temperature;
-        std::vector<std::pair<float, std::size_t>> cands(V);
+        static thread_local std::vector<std::pair<float, std::size_t>> cands;
+        cands.resize(V);
         for (std::size_t i = 0; i < V; ++i) cands[i] = {active_logits[i] * inv_t, i};
 
         std::size_t k = std::min(V, params.top_k > 0 ? params.top_k : V);

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 
 #if defined(_WIN32)
@@ -42,6 +43,7 @@ namespace drex::numa {
 inline void* alloc_on_node(std::size_t bytes, std::size_t alignment, int numa_node) {
     if (bytes == 0) return nullptr;
     const std::size_t align = std::max<std::size_t>(64, alignment);
+    if (bytes > std::numeric_limits<std::size_t>::max() - align - 4096) throw std::bad_alloc();
     const std::size_t aligned_bytes = (bytes + align - 1) & ~(align - 1);
 
 #if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
@@ -87,7 +89,12 @@ inline void free_on_node(void* p, std::size_t bytes, std::size_t alignment, int 
 #endif
 #if defined(_WIN32)
     if (numa_node >= 0) {
-        if (VirtualFree(p, 0, MEM_RELEASE)) return;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.AllocationBase == p &&
+            mbi.Type == MEM_PRIVATE && mbi.State != MEM_FREE) {
+            // Confirm it came from VirtualAllocExNuma rather than CRT _aligned_malloc before calling VirtualFree
+            if (VirtualFree(p, 0, MEM_RELEASE)) return;
+        }
     }
     _aligned_free(p);
 #else
@@ -189,6 +196,9 @@ public:
     explicit NumaBuffer(std::size_t count, bool reserve_only = false)
         : size_(count) {
         if (count == 0) return;
+        if (count > (std::numeric_limits<std::size_t>::max() - 4096) / sizeof(T)) {
+            throw std::bad_alloc();
+        }
         const std::size_t raw_bytes = count * sizeof(T);
         constexpr std::size_t kPage = 4096;
         const std::size_t page_bytes = (raw_bytes + kPage - 1) & ~(kPage - 1);
@@ -294,8 +304,10 @@ public:
                            std::size_t head_bytes,
                            Pool& pool) noexcept {
         if (!data_ || capacity_bytes_ == 0) return;
-        commit_all(); // Guarantee every boundary/unaligned page in VA is safely committed
-        if (!pool.numa_aware() || pool.num_workers() <= 1 || num_kv_heads == 0 || head_bytes == 0) return;
+        if (!pool.numa_aware() || pool.num_workers() <= 1 || num_kv_heads == 0 || head_bytes == 0) {
+            commit_all();
+            return;
+        }
 
         const std::size_t active = pool.num_workers();
         std::uint8_t* base = reinterpret_cast<std::uint8_t*>(data_);
@@ -316,8 +328,10 @@ public:
                         if (pg_end > pg_beg) {
 #if defined(_WIN32)
                             if (os_vm_) {
-                                (void)VirtualAllocExNuma(GetCurrentProcess(), base + pg_beg, pg_end - pg_beg,
-                                                         MEM_COMMIT, PAGE_READWRITE, static_cast<DWORD>(node));
+                                if (!VirtualAllocExNuma(GetCurrentProcess(), base + pg_beg, pg_end - pg_beg,
+                                                        MEM_COMMIT, PAGE_READWRITE, static_cast<DWORD>(node))) {
+                                    (void)VirtualAlloc(base + pg_beg, pg_end - pg_beg, MEM_COMMIT, PAGE_READWRITE);
+                                }
                             }
 #else
                             bind_range_to_node(base + pg_beg, pg_end - pg_beg, node);
@@ -331,6 +345,8 @@ public:
                 }
             }
         });
+        // Commit any sub-page straddling boundaries cleanly after node-local commits
+        commit_all();
     }
 
     void resize(std::size_t new_count) {

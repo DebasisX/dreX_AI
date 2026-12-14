@@ -2,12 +2,11 @@
 
 #include "drex/core/types.hpp"
 
-#include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
@@ -25,7 +24,7 @@ namespace drex::simd {
 // ============================================================================
 inline float fast_exp_scalar(float x) noexcept {
     if (x < -87.3f) return 0.0f;
-    if (x > 88.7f)  return 3.4028234e38f;
+    if (x > 88.37626f) return 3.4028234e38f;
     constexpr float INV_LN2 = 1.4426950408889634f;
     constexpr float LN2_HI  = 0.693359375f;
     constexpr float LN2_LO  = -2.12194440e-4f;
@@ -46,7 +45,7 @@ inline __m512 widen_bf16_16(const bf16* ptr) noexcept {
 
 inline __m256i f32_to_bf16_16(__m512 v) noexcept {
 #if defined(__AVX512BF16__)
-    return reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(v));
+    return (__m256i)(_mm512_cvtneps_pbh(v));
 #else
     __m512i bits = _mm512_castps_si512(v);
     __m512i lsb  = _mm512_and_si512(_mm512_srli_epi32(bits, 16), _mm512_set1_epi32(1));
@@ -93,6 +92,8 @@ inline __m128i f32_to_bf16_8(__m256 v) noexcept {
     __m256i lsb  = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
     __m256i rnd  = _mm256_add_epi32(_mm256_add_epi32(bits, lsb), _mm256_set1_epi32(0x7FFF));
     __m256i bf32 = _mm256_srli_epi32(rnd, 16);
+    __m256  nanm = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+    bf32         = _mm256_blendv_epi8(bf32, _mm256_set1_epi32(0x7FC0), _mm256_castps_si256(nanm));
     __m128i lo   = _mm256_castsi256_si128(bf32);
     __m128i hi   = _mm256_extracti128_si256(bf32, 1);
     return _mm_packus_epi32(lo, hi);
@@ -100,7 +101,7 @@ inline __m128i f32_to_bf16_8(__m256 v) noexcept {
 
 inline __m256 fast_exp_avx2(__m256 x) noexcept {
     x = _mm256_max_ps(x, _mm256_set1_ps(-87.3f));
-    x = _mm256_min_ps(x, _mm256_set1_ps(88.7f));
+    x = _mm256_min_ps(x, _mm256_set1_ps(88.37626f));
     const __m256 inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
     const __m256 ln2_hi  = _mm256_set1_ps(0.693359375f);
     const __m256 ln2_lo  = _mm256_set1_ps(-2.12194440e-4f);
@@ -152,7 +153,7 @@ inline uint16x4_t f32_to_bf16_4(float32x4_t v) noexcept {
 
 inline float32x4_t fast_exp_neon(float32x4_t x) noexcept {
     x = vmaxq_f32(x, vdupq_n_f32(-87.3f));
-    x = vminq_f32(x, vdupq_n_f32(88.7f));
+    x = vminq_f32(x, vdupq_n_f32(88.37626f));
     const float32x4_t inv_ln2 = vdupq_n_f32(1.4426950408889634f);
     const float32x4_t ln2_hi  = vdupq_n_f32(0.693359375f);
     const float32x4_t ln2_lo  = vdupq_n_f32(-2.12194440e-4f);
@@ -259,6 +260,34 @@ inline void prefetch_t0(const void* p) noexcept {
 #else
     (void)p;
 #endif
+}
+
+// Lookup table for all 256 FP8 E4M3FN values -> exact FP32 (fits in 1 KB L1)
+inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
+    static const std::array<float, 256> lut = []() {
+        std::array<float, 256> t{};
+        for (int b = 0; b < 256; ++b) {
+            const std::uint32_t sign = (b & 0x80) ? 0x80000000u : 0u;
+            const int exp  = (b >> 3) & 0x0F;
+            const int mant = b & 0x07;
+            float val = 0.0f;
+            if (exp == 0) {
+                val = std::ldexp(static_cast<float>(mant) / 8.0f, -6);
+            } else if (exp == 15 && mant == 7) {
+                val = 0.0f; // E4M3FN NaN -> clamp to 0 for safe FMA
+            } else {
+                val = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
+            }
+            if (sign) val = -val;
+            t[static_cast<std::size_t>(b)] = val;
+        }
+        return t;
+    }();
+    return lut;
+}
+
+inline float fp8_e4m3_to_f32(std::uint8_t b) noexcept {
+    return fp8_e4m3_lut()[b];
 }
 
 } // namespace drex::simd

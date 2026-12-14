@@ -1,10 +1,10 @@
 #pragma once
 
 #include "drex/components/swiglu_ffn.hpp"
-#include "drex/core/gemm.hpp"
 #include "drex/core/kernels.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
+#include "drex/core/quant_weights.hpp"
 #include "drex/core/types.hpp"
 
 #include <cstddef>
@@ -32,7 +32,7 @@ public:
         mdspan2d<bf16> out,
         FfnScratch& scratch,
         const RuntimePlanner& planner,
-        ThreadPool& pool) const noexcept
+        ThreadPool& pool) const
     {
         const std::size_t M     = x.extent(0);
         const std::size_t inter = w_.fc1_w.extent(0);
@@ -40,17 +40,28 @@ public:
 
         mdspan2d<bf16> mid(scratch.mid.data(), M, inter);
 
-        // 1. Up projection + optional bias
-        ops::linear_bf16_out(mid, x, w_.fc1_w, w_.fc1_b, planner, pool);
+        // 1. Up projection + optional bias (routes through MultiDeviceDispatcher when GPU/NPU active)
+        if (planner.hetero_fn() != nullptr) {
+            ops::linear_quant_bf16_out(mid, x, QuantLinearWeight::from_bf16(w_.fc1_w), w_.fc1_b, planner, pool);
+        } else {
+            ops::linear_bf16_out(mid, x, w_.fc1_w, w_.fc1_b, planner, pool);
+        }
 
         // 2. Vectorized SIMD GELU (PyTorch tanh approximation) in-place
         ops::gelu_tanh_bf16(mid, planner, pool);
 
         // 3. Down projection + optional bias
-        ops::linear_bf16_out(
-            out,
-            mdspan2d<const bf16>(mid.data_handle(), M, inter),
-            w_.fc2_w, w_.fc2_b, planner, pool);
+        if (planner.hetero_fn() != nullptr) {
+            ops::linear_quant_bf16_out(
+                out,
+                mdspan2d<const bf16>(mid.data_handle(), M, inter),
+                QuantLinearWeight::from_bf16(w_.fc2_w), w_.fc2_b, planner, pool);
+        } else {
+            ops::linear_bf16_out(
+                out,
+                mdspan2d<const bf16>(mid.data_handle(), M, inter),
+                w_.fc2_w, w_.fc2_b, planner, pool);
+        }
     }
 
 private:

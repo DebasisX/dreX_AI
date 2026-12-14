@@ -56,9 +56,26 @@ void probe_x86_isa(HardwareProfile& p) noexcept {
     std::memcpy(vendor + 8, &r[2], 4);
     p.cpu_vendor = vendor;
 
+    bool has_osxsave = false;
+    bool os_avx_ok   = false;
+    bool os_avx512_ok = false;
+    bool os_amx_ok   = false;
     if (max_leaf >= 1) {
         cpuid_ex(1, 0, r);
-        p.has_fma = (r[2] & (1u << 12)) != 0;
+        p.has_fma   = (r[2] & (1u << 12)) != 0;
+        has_osxsave = (r[2] & (1u << 27)) != 0;
+        if (has_osxsave) {
+#if defined(_MSC_VER)
+            const std::uint64_t xcr0 = _xgetbv(0);
+#else
+            std::uint32_t xlo = 0, xhi = 0;
+            __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+            const std::uint64_t xcr0 = (static_cast<std::uint64_t>(xhi) << 32) | xlo;
+#endif
+            os_avx_ok    = (xcr0 & 0x6ULL) == 0x6ULL;
+            os_avx512_ok = os_avx_ok && ((xcr0 & 0xE0ULL) == 0xE0ULL);
+            os_amx_ok    = os_avx512_ok && ((xcr0 & ((1ULL << 17) | (1ULL << 18))) == ((1ULL << 17) | (1ULL << 18)));
+        }
         // Extract CPU family + model for AMD Zen detection
         if (p.cpu_vendor == "AuthenticAMD") {
             p.is_amd = true;
@@ -75,16 +92,19 @@ void probe_x86_isa(HardwareProfile& p) noexcept {
     }
     if (max_leaf >= 7) {
         cpuid_ex(7, 0, r);
-        p.has_avx2        = (r[1] & (1u << 5)) != 0;
-        p.has_avx512f     = (r[1] & (1u << 16)) != 0;
-        p.has_avx512_vnni = (r[2] & (1u << 11)) != 0;
-        p.has_amx_bf16    = (r[3] & (1u << 22)) != 0;
-        p.has_amx_tile    = (r[3] & (1u << 24)) != 0;
-        p.has_amx_int8    = (r[3] & (1u << 25)) != 0;
+        const std::uint32_t max_subleaf = r[0];
+        p.has_avx2        = os_avx_ok    && ((r[1] & (1u << 5)) != 0);
+        p.has_avx512f     = os_avx512_ok && ((r[1] & (1u << 16)) != 0);
+        p.has_avx512_vnni = os_avx512_ok && ((r[2] & (1u << 11)) != 0);
+        p.has_amx_bf16    = os_amx_ok    && ((r[3] & (1u << 22)) != 0);
+        p.has_amx_tile    = os_amx_ok    && ((r[3] & (1u << 24)) != 0);
+        p.has_amx_int8    = os_amx_ok    && ((r[3] & (1u << 25)) != 0);
 
-        cpuid_ex(7, 1, r);
-        p.has_avx_vnni    = (r[0] & (1u << 4)) != 0;
-        p.has_avx512_bf16 = (r[0] & (1u << 5)) != 0;
+        if (max_subleaf >= 1) {
+            cpuid_ex(7, 1, r);
+            p.has_avx_vnni    = os_avx_ok    && ((r[0] & (1u << 4)) != 0);
+            p.has_avx512_bf16 = os_avx512_ok && ((r[0] & (1u << 5)) != 0);
+        }
     }
 
     // Brand string
@@ -459,14 +479,22 @@ HardwareProfile HardwareProfile::probe_live() {
             std::stringstream ss(range_str);
             std::string tok;
             while (std::getline(ss, tok, ',')) {
-                auto dash = tok.find('-');
-                if (dash != std::string::npos) {
-                    std::uint32_t a = static_cast<std::uint32_t>(std::stoul(tok.substr(0, dash)));
-                    std::uint32_t b = static_cast<std::uint32_t>(std::stoul(tok.substr(dash + 1)));
-                    for (std::uint32_t c = a; c <= b; ++c) atom_cpus.insert(c);
-                } else if (!tok.empty()) {
-                    atom_cpus.insert(static_cast<std::uint32_t>(std::stoul(tok)));
-                }
+                auto trim_ws = [](std::string& s) {
+                    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+                    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+                };
+                trim_ws(tok);
+                if (tok.empty()) continue;
+                try {
+                    auto dash = tok.find('-');
+                    if (dash != std::string::npos) {
+                        std::uint32_t a = static_cast<std::uint32_t>(std::stoul(tok.substr(0, dash)));
+                        std::uint32_t b = static_cast<std::uint32_t>(std::stoul(tok.substr(dash + 1)));
+                        for (std::uint32_t c = a; c <= b; ++c) atom_cpus.insert(c);
+                    } else {
+                        atom_cpus.insert(static_cast<std::uint32_t>(std::stoul(tok)));
+                    }
+                } catch (...) {}
             }
         }
     }
@@ -543,8 +571,10 @@ HardwareProfile HardwareProfile::probe_live() {
         std::vector<NumaMask> numa_masks;
         std::set<std::uint32_t> numa_nodes_set;
 
+        std::size_t max_l1 = 0, max_l2 = 0, max_l3 = 0;
         while (offset < len) {
             auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + offset);
+            if (info->Size == 0) break;
             if (info->Relationship == RelationProcessorCore) {
                 const std::uint16_t grp = info->Processor.GroupMask[0].Group;
                 const KAFFINITY mask = info->Processor.GroupMask[0].Mask;
@@ -556,9 +586,9 @@ HardwareProfile HardwareProfile::probe_live() {
                 }
             } else if (info->Relationship == RelationCache) {
                 const auto& c = info->Cache;
-                if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified)) p.l1d_bytes = c.CacheSize;
-                else if (c.Level == 2) p.l2_bytes = c.CacheSize;
-                else if (c.Level == 3) p.l3_bytes = c.CacheSize;
+                if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified)) max_l1 = std::max<std::size_t>(max_l1, c.CacheSize);
+                else if (c.Level == 2) max_l2 = std::max<std::size_t>(max_l2, c.CacheSize);
+                else if (c.Level == 3) max_l3 = std::max<std::size_t>(max_l3, c.CacheSize);
             } else if (info->Relationship == RelationNumaNode) {
                 numa_nodes_set.insert(info->NumaNode.NodeNumber);
                 numa_masks.push_back({info->NumaNode.GroupMask.Group,
@@ -567,6 +597,9 @@ HardwareProfile HardwareProfile::probe_live() {
             }
             offset += info->Size;
         }
+        if (max_l1 > 0) p.l1d_bytes = max_l1;
+        if (max_l2 > 0) p.l2_bytes  = max_l2;
+        if (max_l3 > 0) p.l3_bytes  = max_l3;
         p.numa_nodes = std::max<std::size_t>(1, numa_nodes_set.size());
         p.cores.clear();
         p.p_core_count = 0;
@@ -688,17 +721,18 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
     if (auto* v = root.get("numa_nodes"))     p.numa_nodes     = v->as_size(p.numa_nodes);
     if (auto* v = root.get("ram_mb"))         p.ram_mb         = v->as_size(p.ram_mb);
 
-    if (auto* v = root.get("l1d_bytes")) p.l1d_bytes = v->as_size(p.l1d_bytes);
-    if (auto* v = root.get("l2_bytes"))  p.l2_bytes  = v->as_size(p.l2_bytes);
-    if (auto* v = root.get("l3_bytes"))  p.l3_bytes  = v->as_size(p.l3_bytes);
+    if (auto* v = root.get("l1d_bytes"))        p.l1d_bytes        = std::max<std::size_t>(1024, v->as_size(p.l1d_bytes));
+    if (auto* v = root.get("l2_bytes"))         p.l2_bytes         = std::max<std::size_t>(4096, v->as_size(p.l2_bytes));
+    if (auto* v = root.get("l3_bytes"))         p.l3_bytes         = v->as_size(p.l3_bytes);
+    if (auto* v = root.get("cache_line_bytes")) p.cache_line_bytes = std::max<std::size_t>(32, v->as_size(p.cache_line_bytes));
 
-    if (auto* v = root.get("gemm_mr"))  p.gemm_mr  = v->as_size(p.gemm_mr);
-    if (auto* v = root.get("gemm_nr"))  p.gemm_nr  = v->as_size(p.gemm_nr);
-    if (auto* v = root.get("gemv_nr"))  p.gemv_nr  = v->as_size(p.gemv_nr);
-    if (auto* v = root.get("k_unroll")) p.k_unroll = v->as_size(p.k_unroll);
-    if (auto* v = root.get("tile_mc"))  p.tile_mc  = v->as_size(p.tile_mc);
-    if (auto* v = root.get("tile_nc"))  p.tile_nc  = v->as_size(p.tile_nc);
-    if (auto* v = root.get("tile_kc"))  p.tile_kc  = v->as_size(p.tile_kc);
+    if (auto* v = root.get("gemm_mr"))  p.gemm_mr  = std::max<std::size_t>(1, v->as_size(p.gemm_mr));
+    if (auto* v = root.get("gemm_nr"))  p.gemm_nr  = std::max<std::size_t>(1, v->as_size(p.gemm_nr));
+    if (auto* v = root.get("gemv_nr"))  p.gemv_nr  = std::max<std::size_t>(1, v->as_size(p.gemv_nr));
+    if (auto* v = root.get("k_unroll")) p.k_unroll = std::max<std::size_t>(1, v->as_size(p.k_unroll));
+    if (auto* v = root.get("tile_mc"))  p.tile_mc  = std::max<std::size_t>(1, v->as_size(p.tile_mc));
+    if (auto* v = root.get("tile_nc"))  p.tile_nc  = std::max<std::size_t>(1, v->as_size(p.tile_nc));
+    if (auto* v = root.get("tile_kc"))  p.tile_kc  = std::max<std::size_t>(1, v->as_size(p.tile_kc));
     if (auto* v = root.get("prefetch_distance_bytes")) p.prefetch_distance_bytes = v->as_size(p.prefetch_distance_bytes);
     if (auto* v = root.get("pack_b"))       p.pack_b       = v->as_bool(p.pack_b);
     if (auto* v = root.get("pack_vnni"))    p.pack_vnni    = v->as_bool(p.pack_vnni);
@@ -869,9 +903,13 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
 
     auto esc = [](const std::string& s) {
         std::string o;
-        for (char c : s) {
-            if (c == '"' || c == '\\') o.push_back('\\');
-            o.push_back(c);
+        o.reserve(s.size() + 8);
+        for (unsigned char c : s) {
+            if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(static_cast<char>(c)); }
+            else if (c == '\n') o += "\\n";
+            else if (c == '\r') o += "\\r";
+            else if (c == '\t') o += "\\t";
+            else if (c >= 0x20) o.push_back(static_cast<char>(c));
         }
         return o;
     };
@@ -1070,6 +1108,9 @@ Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header
         dt_enum = "CompiledDtype::Q8_VNNI4"; dt_str = "q8_vnni4";
     }
     else if (dt_str == "q4_0") dt_enum = "CompiledDtype::Q4_0";
+    else if (dt_str == "q4_vnni4" || dt_str == "q4_vnni" || dt_str == "q4_packed") {
+        dt_enum = "CompiledDtype::Q4_VNNI4"; dt_str = "q4_vnni4";
+    }
     else { dt_enum = "CompiledDtype::Auto"; dt_str = "auto"; }
 
     const std::size_t pe_pct = static_cast<std::size_t>(std::clamp(e_to_p_ratio, 0.05, 2.0) * 100.0 + 0.5);
@@ -1098,7 +1139,7 @@ Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header
     f << "#endif\n\n";
     f << "namespace drex::cfg {\n\n";
     f << "enum class CompiledDtype : int {\n";
-    f << "    Auto = 0,\n    BF16 = 1,\n    F32  = 2,\n    F16  = 3,\n    Q8_0 = 4,\n    Q4_0 = 5,\n    BF16_VNNI2 = 6,\n    Q8_VNNI4   = 7,\n";
+    f << "    Auto = 0,\n    BF16 = 1,\n    F32  = 2,\n    F16  = 3,\n    Q8_0 = 4,\n    Q4_0 = 5,\n    BF16_VNNI2 = 6,\n    Q8_VNNI4   = 7,\n    Q4_VNNI4   = 8,\n";
     f << "};\n\n";
     f << "enum class MachineTier : int {\n";
     f << "    LowEnd        = 0,\n    MidRange      = 1,\n    HighEndServer = 2,\n";

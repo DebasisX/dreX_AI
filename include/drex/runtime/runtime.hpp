@@ -25,6 +25,7 @@ struct RuntimeOptions {
     std::size_t max_seq_len    = 2048;     // KV cache capacity per sequence
     bool prefetch_mmap         = true;     // Advise OS to prefetch mmap pages
     WeightFormat runtime_quant = WeightFormat::Empty; // Empty -> resolved from compiled/env DREX_DTYPE
+    KvCacheDtype kv_dtype      = KvCacheDtype::BF16;  // KV cache precision (bf16, int8, fp8_e4m3, q4_0)
     std::size_t max_batch_size = cfg::kDefaultBatchSize; // Batched inference slot capacity
     bool pack_b                = cfg::kPackB; // Optional NR-interleaved Pack-B weights
     bool enable_hetero         = true;        // Enable dynamic CPU + GPU + NPU co-execution when profiled
@@ -99,6 +100,16 @@ public:
     Result<std::vector<std::size_t>> decode_batch(std::span<const std::size_t> tokens,
                                                   const SamplingParams& sampling = {});
 
+    // Mixed Prefill + Decode PagedAttention forward (used by ContinuousBatchScheduler)
+    Result<std::vector<std::size_t>> forward_paged_batch(
+        std::span<const std::size_t> tokens_packed,
+        std::span<const std::size_t> seq_lens,
+        std::span<const std::size_t> past_lens,
+        std::span<const std::uint32_t> block_tables,
+        std::size_t max_blocks_per_seq,
+        PagedKVCache& paged_kv,
+        const SamplingParams& sampling = {});
+
     // Standard generation loop (automatically uses draft_model_ if loaded!)
     Result<std::vector<std::size_t>> generate(
         std::span<const std::size_t> prompt_tokens,
@@ -129,6 +140,7 @@ public:
     void reset() noexcept;
 
     const HardwareProfile& hw_profile() const noexcept { return planner_->hw(); }
+    const RuntimeOptions&  options() const noexcept    { return opts_; }
     const RuntimePlanner&  planner() const noexcept    { return *planner_; }
     ThreadPool&            pool() noexcept             { return *pool_; }
     const IModel*          model() const noexcept      { return model_.get(); }

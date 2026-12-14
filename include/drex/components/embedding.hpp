@@ -4,7 +4,6 @@
 #include "drex/core/types.hpp"
 
 #include <cstddef>
-#include <cstring>
 #include <span>
 
 namespace drex {
@@ -19,6 +18,7 @@ public:
         : quant_(quant) {}
 
     void lookup(std::span<const std::size_t> token_ids, mdspan2d<bf16> out) const noexcept {
+        if (!quant_.valid() || quant_.rows == 0 || quant_.cols == 0) return;
         const std::size_t hidden = quant_.cols;
         const std::size_t vocab  = quant_.rows;
         for (std::size_t i = 0; i < token_ids.size(); ++i) {
@@ -28,6 +28,7 @@ public:
     }
 
     void lookup_single(std::size_t token_id, std::span<bf16> out) const noexcept {
+        if (!quant_.valid() || quant_.rows == 0 || quant_.cols == 0) return;
         const std::size_t tid = token_id < quant_.rows ? token_id : 0;
         ops::dequantize_row_to_bf16(quant_, tid, out.data());
     }

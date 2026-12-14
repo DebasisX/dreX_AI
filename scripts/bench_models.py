@@ -88,7 +88,7 @@ def bench_llm(
         pb = dt.endswith("+packb")
         base_dt = dt.replace("+packb", "")
         try:
-            rt = DrexRuntime(
+            with DrexRuntime(
                 hw_profile_json=profile if profile and Path(profile).exists() else None,
                 max_seq_len=max(128, seq_len + gen_toks + 16),
                 max_batch_size=max(batches),
@@ -96,30 +96,27 @@ def bench_llm(
                 pack_b=pb,
                 hw_mask=hw_mask,
                 lib_path=lib_path,
-            )
-            rt.load_model(model_path)
+            ) as rt:
+                rt.load_model(model_path)
+                # Warmup (excluded from timed numbers)
+                rt.generate_batch([prompt_base[:8]], max_new_tokens=4, sampling=sampling)
+                placement = rt.placement_summary()
+                for B in batches:
+                    prompts = [prompt_base[:] for _ in range(B)]
+                    t0 = time.perf_counter()
+                    rt.generate_batch(prompts, max_new_tokens=gen_toks, sampling=sampling)
+                    wall_s = time.perf_counter() - t0
+                    st = rt.stats()
+                    itl_ms = (1000.0 * B / st.decode_tok_s) if st.decode_tok_s > 0.0 else 0.0
+                    gpu_str = f" | GPU: {st.gpu_row_pct:5.1f}% ({st.gpu_ops}/{st.total_ops} ops)" if st.total_ops > 0 else ""
+                    print(
+                        f"  {name:<20} | {dt:<12} | B={B:<2} | "
+                        f"Prefill: {st.prefill_tok_s:8.1f} tok/s | "
+                        f"Decode: {st.decode_tok_s:7.2f} tok/s ({itl_ms:5.2f} ms/tok) | "
+                        f"Wall: {wall_s*1000:6.1f} ms{gpu_str} | {placement}"
+                    )
         except Exception as exc:
             print(f"  {name:<20} | {dt:<12} | SKIP ({exc})")
-            continue
-
-        with rt:
-            # Warmup (excluded from timed numbers)
-            rt.generate_batch([prompt_base[:8]], max_new_tokens=4, sampling=sampling)
-            placement = rt.placement_summary()
-            for B in batches:
-                prompts = [prompt_base[:] for _ in range(B)]
-                t0 = time.perf_counter()
-                rt.generate_batch(prompts, max_new_tokens=gen_toks, sampling=sampling)
-                wall_s = time.perf_counter() - t0
-                st = rt.stats()
-                itl_ms = (1000.0 * B / st.decode_tok_s) if st.decode_tok_s > 0.0 else 0.0
-                gpu_str = f" | GPU: {st.gpu_row_pct:5.1f}% ({st.gpu_ops}/{st.total_ops} ops)" if st.total_ops > 0 else ""
-                print(
-                    f"  {name:<20} | {dt:<12} | B={B:<2} | "
-                    f"Prefill: {st.prefill_tok_s:8.1f} tok/s | "
-                    f"Decode: {st.decode_tok_s:7.2f} tok/s ({itl_ms:5.2f} ms/tok) | "
-                    f"Wall: {wall_s*1000:6.1f} ms{gpu_str} | {placement}"
-                )
 
 
 def bench_image(

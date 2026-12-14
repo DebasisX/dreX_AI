@@ -28,8 +28,9 @@ enum class BackendKind : std::uint8_t {
     Metal      = 4, // Apple Silicon
     QnnHtp     = 5, // Qualcomm Hexagon HTP NPU (Snapdragon 8 Elite v79 / 8 Gen3 v75)
     DirectML   = 6, // Windows Copilot+ NPU / GPU
-    OpenVino   = 7, // Intel Core Ultra NPU / GPU
+    OpenVino   = 7, // Intel Core Ultra NPU / Data Center GPU Max
     Hailo      = 8, // Hailo-8 / Hailo-8L / Hailo-10H NPU (Raspberry Pi AI HAT+ & PCIe)
+    ROCm       = 9, // AMD HIP + hipRTC + rocBLAS (MI250X / MI300X / MI325X / RDNA3-4)
 };
 
 enum class MemoryDomain : std::uint8_t {
@@ -59,6 +60,7 @@ inline const char* backend_kind_name(BackendKind k) noexcept {
         case BackendKind::DirectML: return "directml";
         case BackendKind::OpenVino: return "openvino";
         case BackendKind::Hailo:    return "hailo";
+        case BackendKind::ROCm:     return "rocm";
         default:                    return "unknown";
     }
 }
@@ -72,6 +74,7 @@ inline BackendKind parse_backend_kind(const std::string& s) noexcept {
     if (s == "directml") return BackendKind::DirectML;
     if (s == "openvino") return BackendKind::OpenVino;
     if (s == "hailo")    return BackendKind::Hailo;
+    if (s == "rocm" || s == "hip") return BackendKind::ROCm;
     return BackendKind::CPU;
 }
 
@@ -121,8 +124,8 @@ inline std::uint8_t parse_hw_mask(const std::string& spec) {
         if (tok.empty()) continue;
         if (tok == "all" || tok == "auto") return kMaskAll;
         if (tok == "cpu") mask |= kMaskCPU;
-        else if (tok == "gpu" || tok == "cuda" || tok == "vulkan" || tok == "opencl" || tok == "metal") mask |= kMaskGPU;
-        else if (tok == "npu" || tok == "qnn" || tok == "hailo" || tok == "directml") mask |= kMaskNPU;
+        else if (tok == "gpu" || tok == "cuda" || tok == "rocm" || tok == "hip" || tok == "vulkan" || tok == "opencl" || tok == "metal") mask |= kMaskGPU;
+        else if (tok == "npu" || tok == "qnn" || tok == "hailo" || tok == "directml" || tok == "openvino") mask |= kMaskNPU;
     }
     return mask != 0 ? mask : kMaskCPU;
 }
@@ -148,6 +151,7 @@ struct AcceleratorCaps {
     bool supports_subgroups    = false;
     bool supports_tensor_cores = false;
     bool supports_graph_exec   = false; // CUDA Graphs / QNN Context Binary
+    bool supports_p2p          = false; // NVLink / XGMI peer-to-peer memory access
 
     std::uint32_t compute_units       = 0;
     std::uint32_t max_clock_mhz       = 0;

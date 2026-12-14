@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -135,10 +136,7 @@ public:
 
     void register_backend(std::unique_ptr<IComputeBackend> backend) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!backend) return;
-        for (const auto& existing : backends_) {
-            if (existing->kind() == backend->kind()) return;
-        }
+        if (!backend || has_backend_locked(backend->kind(), backend->caps().device_index)) return;
         backends_.push_back(std::move(backend));
     }
 
@@ -153,11 +151,23 @@ public:
         return nullptr;
     }
 
+    IComputeBackend* get(BackendKind kind, std::uint32_t device_index) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& b : backends_) {
+            if (b->kind() == kind && b->caps().device_index == device_index && b->is_available()) {
+                return b.get();
+            }
+        }
+        return nullptr;
+    }
+
     // Select the empirically fastest backend for a device class (e.g. OpenCL vs Vulkan on Adreno)
     void set_preferred_backend(DeviceClass cls, BackendKind preferred) {
+        const std::size_t idx = static_cast<std::size_t>(cls);
+        if (idx >= 3) return;
         std::lock_guard<std::mutex> lk(mu_);
-        preferred_[static_cast<std::size_t>(cls)] = preferred;
-        has_preferred_[static_cast<std::size_t>(cls)] = true;
+        preferred_[idx] = preferred;
+        has_preferred_[idx] = true;
     }
 
     IComputeBackend* best_for_class(DeviceClass cls) const {
@@ -174,6 +184,39 @@ public:
             if (b->device_class() == cls && b->is_available()) return b.get();
         }
         return nullptr;
+    }
+
+    std::vector<IComputeBackend*> all_for_class(DeviceClass cls) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::size_t idx = static_cast<std::size_t>(cls);
+        BackendKind target_kind = BackendKind::CPU;
+        bool have_target = false;
+        if (idx < 3 && has_preferred_[idx]) {
+            for (const auto& b : backends_) {
+                if (b->device_class() == cls && b->kind() == preferred_[idx] && b->is_available()) {
+                    target_kind = preferred_[idx];
+                    have_target = true;
+                    break;
+                }
+            }
+        }
+        if (!have_target) {
+            for (const auto& b : backends_) {
+                if (b->device_class() == cls && b->is_available()) {
+                    target_kind = b->kind();
+                    have_target = true;
+                    break;
+                }
+            }
+        }
+        std::vector<IComputeBackend*> out;
+        if (!have_target) return out;
+        for (const auto& b : backends_) {
+            if (b->device_class() == cls && b->kind() == target_kind && b->is_available()) {
+                out.push_back(b.get());
+            }
+        }
+        return out;
     }
 
     std::vector<IComputeBackend*> available_backends() const {
@@ -195,6 +238,15 @@ public:
     }
 
 private:
+    bool has_backend_locked(BackendKind kind, std::uint32_t device_index) const noexcept {
+        for (const auto& existing : backends_) {
+            if (existing->kind() == kind && existing->caps().device_index == device_index) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     mutable std::mutex mu_;
     std::vector<std::unique_ptr<IComputeBackend>> backends_;
     bool discovered_ = false;
@@ -204,7 +256,12 @@ private:
 
 // Factory declarations (defined in src/backends/*)
 std::unique_ptr<IComputeBackend> create_opencl_backend();
-std::unique_ptr<IComputeBackend> create_cuda_backend();
+std::vector<std::unique_ptr<IComputeBackend>> create_all_cuda_backends();
+Result<std::unique_ptr<IResidentTransformer>> create_multi_gpu_resident_transformer(
+    std::span<IComputeBackend* const> gpus,
+    const ResidentModelDesc& desc);
+std::vector<std::unique_ptr<IComputeBackend>> create_all_rocm_backends();
+std::unique_ptr<IComputeBackend> create_openvino_backend();
 std::unique_ptr<IComputeBackend> create_vulkan_backend();
 std::unique_ptr<IComputeBackend> create_qnn_htp_backend();
 std::unique_ptr<IComputeBackend> create_directml_backend();

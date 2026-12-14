@@ -33,10 +33,10 @@ Because the NDK path is explicit, `ndkVersion` must match the folder's `source.p
 
 | Kotlin `external fun` | Purpose | Returns (JSON string) |
 |---|---|---|
-| `nativeGetDeviceInfo()` | Live probe of CPU/ISA/cores/caches | `{cpuModel,bestIsa,physicalCores,pCores,eCores,ramMb,hasI8mm,...}` |
-| `nativeRunProfiler(path, ProfilerCallback)` | Run in-app autotuner, save `kai/drex_hw_profile.json` | profile JSON; callback `(percent, stage)` |
+| `nativeGetDeviceInfo()` | Live probe of CPU/ISA/cores/caches + GPU (`OpenCL`/`Vulkan`) + NPU (`QnnHtp`) | `{cpuModel,bestIsa,physicalCores,pCores,eCores,ramMb,hasI8mm,gpuName,gpuBackend,gpuAvailable,npuName,npuStatus,npuAvailable,npuVtcmKb,...}` |
+| `nativeRunProfiler(path, ProfilerCallback)` | Run in-app autotuner (CPU + GPU + NPU + contention + dtype/subset rooflines), save `drex_hw_profile.json` | profile JSON; callback `(percent, stage)` |
 | `nativeReadProfile(path)` | Read saved profile | JSON or `""` |
-| `nativeLoadModel(path, profilePath, peakMode, maxSeq)` | Load GGUF + tokenizer | `{ok, modelName, arch, vocabSize, isa, threads, packB, peakMode}` |
+| `nativeLoadModel(path, profilePath, peakMode, maxSeq)` | Load GGUF + tokenizer with `enable_hetero = true, hw_mask = kMaskAll` | `{ok, modelName, arch, vocabSize, isa, threads, gemvThreads, packB, peakMode, placement}` |
 | `nativeUnloadModel()` | Free runtime | — |
 | `nativeGenerateChat(prompt, maxNew, temp, TokenCallback)` | Stream a reply | `{ok, ttftMs, itlMs, prefillTokSec, decodeTokSec, promptTokens, generatedTokens}` |
 | `nativeStopGeneration()` | Set atomic stop flag | — |
@@ -50,8 +50,8 @@ JNI "modified UTF-8" cannot encode 4-byte characters (emoji) and would abort. Th
 
 ### Load flow (`nativeLoadModel`)
 1. Open the GGUF with `GgufArchive`, build the tokenizer from `tokenizer.ggml.tokens` / `merges` (support added in `loader/gguf.hpp`: `has_str_array/get_str_array`, stored in `kv_str_arr_`).
-2. `RuntimeOptions{max_seq_len, prefetch_mmap=true, pack_b = peakMode}`; if peak mode and a profile exists, `hw_profile_path` is set so the runtime uses the tuned profile.
-3. `DrexRuntime::load_model(path)`, return summary JSON.
+2. `RuntimeOptions{max_seq_len, prefetch_mmap=true, max_batch_size=1, enable_hetero=true, hw_mask=kMaskAll, pack_b = peakMode}`; if peak mode and a profile exists, `hw_profile_path` is set so the runtime uses the full tuned profile (`accelerators`, `contention_matrix`, `dtype_rooflines`, `subset_rooflines`) to pick CPU-only, Full GPU, Full NPU, Tiered, or Combined.
+3. `DrexRuntime::load_model(path)`, return summary JSON including `"placement"`.
 
 ### Generate flow (`nativeGenerateChat`)
 1. `tokenizer.encode(prompt)`; trim oldest tokens if `tokens+8 >= max_seq`.
@@ -73,7 +73,11 @@ Builds a prompt of **exactly `inputTokens`** by cycling a base ChatML prompt, ru
 Known limitation: letters are approximated as ASCII letters or any byte ≥0x80 (Unicode `\p{L}` approximation). Fine for English/most scripts; exotic Unicode categories (e.g. non-letter symbols ≥ U+0080) may split differently from the reference.
 
 ## 6.5 In-app profiler (`hw_profiler_bridge.hpp`)
-`run_device_profiler(out_json, on_progress)` mirrors `drex_probe` but smaller: stages at 5/18/32/46/58/72/84/95/100 %. It benchmarks GEMM tiles, K-unroll, cache blocks, P/E ratio, DRAM GEMV (threads/NR/prefetch), Pack-B, VNNI, then `compute_roofline_metrics()` and `save_json`. The result file lives in the app's private `filesDir`.
+`run_device_profiler(out_json, on_progress)` mirrors `tools/drex_probe.cpp` for mobile:
+- **CPU Sweep (5%–84%):** GEMM tiles, K-unroll, cache blocks (`MC x KC`), P/E speed ratio, cold-DRAM GEMV (`threads`/`NR`/`prefetch`), Pack-B, and VNNI-2/4 microkernels.
+- **Accelerator Discovery & Empirical Quant Benchmarks (86%):** Profiles `OpenCL`, `Vulkan`, and Qualcomm `QnnHtp` (`QnnGraph` live latency, compute `GF/s`, and decode `GB/s`), plus empirical GPU `Q8_0`/`Q4_0` compute, locking in the fastest GPU & NPU via `BackendRegistry::set_preferred_backend()`.
+- **4-Way Concurrent UMA Contention (90%):** Measures simultaneous `CPU+GPU`, `CPU+NPU`, `GPU+NPU`, and `CPU+GPU+NPU` compute & bandwidth.
+- **Per-Dtype & HW-Subset Rooflines (93%):** Sweeps `f32`, `bf16`, `bf16_vnni2`, `q8_0`, `q8_vnni4`, `q5_0`, `q4_0`, `q4_k`, `q5_k`, `q6_k` into `dtype_rooflines` and populates `subset_rooflines` across all available hardware masks (`1..7`), saving `drex_hw_profile.json` in `filesDir`.
 
 ## 6.6 Kotlin app architecture (MVVM)
 
@@ -101,18 +105,17 @@ Pick **Q8_0** for best quality on 0.5B, **Q4_K_M/Q4_0** for smallest/fastest.
 Pure numbers: 2×2 grid (TTFT, ITL, Prefill tok/s, Decode tok/s), parameter card (input size + presets 32/128/256/512/1024, output tokens), latest-run table (p50, p95, min/max ITL, total, engine), history.
 
 ### Peak Mode / Auto Tune
-`Auto Tune` runs the profiler and enables Peak Mode; the toggle reloads the active model with `peakMode` (Pack-B + tuned profile). Telemetry shows detected silicon and the tuned parameters.
+`Auto Tune` runs the profiler and enables Peak Mode; the toggle reloads the active model with `peakMode` (`Pack-B` + full `drex_hw_profile.json` rooflines). Telemetry shows detected silicon (CPU cores/ISA, dynamic OpenCL/Vulkan GPU badge, and `Active` vs `Detected` Hexagon HTP NPU status with VTCM) alongside cleanly spaced hardware profile key/value rows.
 
 ## 6.7 Build & install
 
 ```powershell
-$env:JAVA_HOME="C:\jdk-17"; $env:ANDROID_HOME="C:\Android\Sdk"; $env:ANDROID_NDK_HOME="C:\android-ndk-r27c"
 cd android
-C:\gradle\gradle-8.10.2\bin\gradle.bat assembleDebug --no-daemon
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
+adb install -r ..\dreX_AI.apk
 adb logcat -s dreX_AI          # native logs (LOGI/LOGE)
 ```
-APK ≈ 59 MB (native libs + Compose). It installs as a normal sandboxed app; uninstalling removes all data.
+When `QNN_SDK_ROOT` (or the default local QAIRT SDK path) is present, `build.gradle.kts` + `CMakeLists.txt` automatically compile with `-DDREX_HAS_QNN_SDK=1` alongside `com.qualcomm.qti:qnn-runtime:2.53.0` (`useLegacyPackaging = true`, APK ≈ 121 MB). It installs as a normal sandboxed app; uninstalling removes all data.
 
 ## 6.8 Release hardening (not yet done)
 * Build `assembleRelease` with a signing key; enable R8 (`isMinifyEnabled`) once ProGuard keep rules for JNI classes (`DrexNativeEngine`, callbacks) are added.

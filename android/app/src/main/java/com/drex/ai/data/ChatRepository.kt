@@ -9,6 +9,16 @@ class ChatRepository(private val rootDir: File) {
     private val benchFile = File(rootDir, "benchmarks.json")
     private val prefsFile = File(rootDir, "prefs.json")
 
+    private fun atomicWriteText(target: File, text: String) {
+        val tmp = File(target.parentFile, "${target.name}.tmp")
+        tmp.writeText(text)
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            target.writeText(text)
+            tmp.delete()
+        }
+    }
+
     fun loadSessions(): List<ChatSession> {
         val files = chatsDir.listFiles { f -> f.isFile && f.extension == "json" } ?: return emptyList()
         return files.mapNotNull { runCatching { parseSession(it.readText()) }.getOrNull() }
@@ -17,7 +27,7 @@ class ChatRepository(private val rootDir: File) {
 
     fun saveSession(session: ChatSession) {
         val file = File(chatsDir, "${session.id}.json")
-        file.writeText(serializeSession(session).toString(2))
+        atomicWriteText(file, serializeSession(session).toString(2))
     }
 
     fun deleteSession(sessionId: String) {
@@ -108,7 +118,7 @@ class ChatRepository(private val rootDir: File) {
                 put("timestampMs", b.timestampMs)
             })
         }
-        benchFile.writeText(arr.toString(2))
+        atomicWriteText(benchFile, arr.toString(2))
     }
 
     fun loadPeakMode(): Boolean {
@@ -121,7 +131,7 @@ class ChatRepository(private val rootDir: File) {
             runCatching { JSONObject(prefsFile.readText()) }.getOrElse { JSONObject() }
         } else JSONObject()
         obj.put("peakMode", enabled)
-        prefsFile.writeText(obj.toString(2))
+        atomicWriteText(prefsFile, obj.toString(2))
     }
 
     fun loadLastModelPath(): String {
@@ -134,7 +144,7 @@ class ChatRepository(private val rootDir: File) {
             runCatching { JSONObject(prefsFile.readText()) }.getOrElse { JSONObject() }
         } else JSONObject()
         obj.put("lastModelPath", path)
-        prefsFile.writeText(obj.toString(2))
+        atomicWriteText(prefsFile, obj.toString(2))
     }
 
     private fun serializeSession(s: ChatSession): JSONObject = JSONObject().apply {

@@ -79,7 +79,7 @@ public:
 
     Result<Value> parse() {
         skip_ws();
-        auto val = parse_value();
+        auto val = parse_value(0);
         if (!val) return val;
         skip_ws();
         return val;
@@ -88,6 +88,38 @@ public:
 private:
     std::string_view src_;
     std::size_t pos_ = 0;
+
+    static void append_utf8(std::string& out, unsigned cp) {
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    Result<unsigned> parse_hex4() {
+        if (pos_ + 4 > src_.size()) return fail(ErrorCode::ParseError, "Bad \\u escape");
+        unsigned cp = 0;
+        for (int i = 0; i < 4; ++i) {
+            char h = src_[pos_++];
+            cp <<= 4;
+            if (h >= '0' && h <= '9') cp |= static_cast<unsigned>(h - '0');
+            else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned>(h - 'a' + 10);
+            else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned>(h - 'A' + 10);
+            else return fail(ErrorCode::ParseError, "Invalid hex in \\u");
+        }
+        return cp;
+    }
 
     void skip_ws() noexcept {
         while (pos_ < src_.size()) {
@@ -100,12 +132,13 @@ private:
     bool eof() const noexcept { return pos_ >= src_.size(); }
     char peek() const noexcept { return eof() ? '\0' : src_[pos_]; }
 
-    Result<Value> parse_value() {
+    Result<Value> parse_value(int depth) {
+        if (depth > 256) return fail(ErrorCode::ParseError, "JSON nesting too deep");
         skip_ws();
         if (eof()) return fail(ErrorCode::ParseError, "Unexpected end of JSON");
         char c = peek();
-        if (c == '{') return parse_object();
-        if (c == '[') return parse_array();
+        if (c == '{') return parse_object(depth + 1);
+        if (c == '[') return parse_array(depth + 1);
         if (c == '"') {
             auto s = parse_string();
             if (!s) return std::unexpected(s.error());
@@ -146,26 +179,22 @@ private:
                     case 'r':  out.push_back('\r'); break;
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
-                        if (pos_ + 4 > src_.size()) return fail(ErrorCode::ParseError, "Bad \\u escape");
-                        unsigned cp = 0;
-                        for (int i = 0; i < 4; ++i) {
-                            char h = src_[pos_++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                            else return fail(ErrorCode::ParseError, "Invalid hex in \\u");
+                        auto cp_res = parse_hex4();
+                        if (!cp_res) return std::unexpected(cp_res.error());
+                        unsigned cp = *cp_res;
+                        // Handle UTF-16 surrogate pairs (\uD800..\uDBFF followed by \uDC00..\uDFFF)
+                        if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                            pos_ + 2 <= src_.size() && src_[pos_] == '\\' && src_[pos_ + 1] == 'u') {
+                            std::size_t saved = pos_;
+                            pos_ += 2;
+                            auto low_res = parse_hex4();
+                            if (low_res && *low_res >= 0xDC00u && *low_res <= 0xDFFFu) {
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (*low_res - 0xDC00u));
+                            } else {
+                                pos_ = saved;
+                            }
                         }
-                        if (cp < 0x80) {
-                            out.push_back(static_cast<char>(cp));
-                        } else if (cp < 0x800) {
-                            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
-                            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        }
+                        append_utf8(out, cp);
                         break;
                     }
                     default: out.push_back(e); break;
@@ -202,17 +231,19 @@ private:
         std::string tmp(tok);
         char* end = nullptr;
         double d = std::strtod(tmp.c_str(), &end);
-        if (end == tmp.c_str()) return fail(ErrorCode::ParseError, "Invalid JSON number");
+        if (end == tmp.c_str() || end != tmp.c_str() + tmp.size()) {
+            return fail(ErrorCode::ParseError, "Invalid JSON number");
+        }
         return Value{d};
     }
 
-    Result<Value> parse_array() {
+    Result<Value> parse_array(int depth) {
         ++pos_; // '['
         Array arr;
         skip_ws();
         if (peek() == ']') { ++pos_; return Value{std::move(arr)}; }
         while (true) {
-            auto v = parse_value();
+            auto v = parse_value(depth);
             if (!v) return v;
             arr.push_back(std::move(*v));
             skip_ws();
@@ -223,7 +254,7 @@ private:
         return Value{std::move(arr)};
     }
 
-    Result<Value> parse_object() {
+    Result<Value> parse_object(int depth) {
         ++pos_; // '{'
         Object obj;
         skip_ws();
@@ -235,7 +266,7 @@ private:
             skip_ws();
             if (peek() != ':') return fail(ErrorCode::ParseError, "Expected ':' in JSON object");
             ++pos_;
-            auto val = parse_value();
+            auto val = parse_value(depth);
             if (!val) return val;
             obj.emplace(std::move(*key), std::move(*val));
             skip_ws();

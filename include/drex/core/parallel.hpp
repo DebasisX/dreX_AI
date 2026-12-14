@@ -7,7 +7,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
-#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -240,15 +239,20 @@ private:
     std::size_t numa_nodes_ = 1;
     std::uint64_t pool_id_ = 0;
 
-    // Lock-free generation barrier with always-active spin (no_sleep) or spin-then-park
+    // Ring-buffered per-generation slots eliminate partial-team data races between consecutive dispatches
+    static constexpr std::size_t kDispatchSlots = 16;
+    struct alignas(64) DispatchSlot {
+        TaskFn fn = nullptr;
+        void*  ctx = nullptr;
+        std::size_t active_threads = 0;
+        std::atomic<std::size_t> completed{0};
+        std::atomic<std::uint64_t> gen{0};
+    };
+
     alignas(64) std::atomic<std::uint64_t> generation_{0};
-    alignas(64) std::atomic<std::size_t> active_count_{0};
-    alignas(64) std::atomic<std::size_t> completed_{0};
     alignas(64) std::atomic<std::size_t> parked_count_{0};
     alignas(64) std::atomic<bool> stop_{false};
-
-    TaskFn current_fn_  = nullptr;
-    void*  current_ctx_ = nullptr;
+    DispatchSlot slots_[kDispatchSlots];
 
     std::mutex sleep_mtx_;
     std::condition_variable sleep_cv_;

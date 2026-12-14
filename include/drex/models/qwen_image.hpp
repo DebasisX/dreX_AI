@@ -2,7 +2,7 @@
 
 #include "drex/components/adaln_norm.hpp"
 #include "drex/components/flow_euler_scheduler.hpp"
-#include "drex/components/image_io.hpp"
+#include "drex/loader/image_io.hpp"
 #include "drex/components/nd_rope.hpp"
 #include "drex/components/rms_norm.hpp"
 #include "drex/components/timestep_embed.hpp"
@@ -45,7 +45,6 @@ struct QwenImageDiTConfig {
     float       mlp_ratio           = 3.0f;
     std::array<std::size_t, 3> axes_dims_rope = {16, 56, 56};
     float       eps                 = 1e-6f;
-    bool        causal_condition    = true; // Enables t=0 Prefix KV-Cache across all denoising steps!
 
     std::size_t inner_dim() const noexcept { return num_attention_heads * attention_head_dim; }
     std::size_t mlp_dim() const noexcept {
@@ -87,11 +86,6 @@ struct QwenImageDiTBlock {
     const bf16*       img_norm1_w = nullptr;
     const bf16*       img_norm2_w = nullptr;
 
-    // Optional Dual-Stream Text Modulation (for QwenImage 1.0 dual-stream checkpoints)
-    bool              dual_stream = false;
-    QuantLinearWeight txt_mod_w;
-    const float*      txt_mod_b = nullptr;
-
     // Attention (`to_q`, `to_k`, `to_v`, `to_out.0`, optional `norm_q`, `norm_k`)
     QuantLinearWeight to_q_w;
     const float*      to_q_b = nullptr;
@@ -104,14 +98,6 @@ struct QwenImageDiTBlock {
     RMSNorm           norm_q;
     RMSNorm           norm_k;
 
-    // Dual-stream text attention projections (only if dual_stream == true)
-    QuantLinearWeight add_q_w, add_k_w, add_v_w, to_add_out_w;
-    const float*      add_q_b = nullptr;
-    const float*      add_k_b = nullptr;
-    const float*      add_v_b = nullptr;
-    const float*      to_add_out_b = nullptr;
-    RMSNorm           norm_added_q, norm_added_k;
-
     // MLP (`img_mlp`: supports split SwiGLU `gate_layer + proj + out`, fused `gate_up + out`, or GELU `fc1 + fc2`)
     enum class MlpKind : std::uint8_t { SplitSwiGLU, FusedSwiGLU, GELU };
     MlpKind           mlp_kind = MlpKind::SplitSwiGLU;
@@ -121,12 +107,6 @@ struct QwenImageDiTBlock {
     const float*      mlp_up_b = nullptr;
     QuantLinearWeight mlp_down_w; // out.weight
     const float*      mlp_down_b = nullptr;
-
-    // Optional Dual-Stream Text MLP
-    MlpKind           txt_mlp_kind = MlpKind::GELU;
-    QuantLinearWeight txt_mlp_fc1_w, txt_mlp_fc2_w;
-    const float*      txt_mlp_fc1_b = nullptr;
-    const float*      txt_mlp_fc2_b = nullptr;
 };
 
 // ============================================================================

@@ -26,6 +26,7 @@ public:
     bool is_loaded() const noexcept { return !id_to_token_.empty(); }
     std::size_t vocab_size() const noexcept { return id_to_token_.size(); }
     std::size_t eos_id() const noexcept { return eos_id_; }
+    std::size_t bos_id() const noexcept { return bos_id_; }
     std::size_t im_end_id() const noexcept { return im_end_id_; }
     std::size_t im_start_id() const noexcept { return im_start_id_; }
 
@@ -46,7 +47,8 @@ public:
             register_if_special(tokens[i], i);
         }
 
-        if (arch.has_u64("tokenizer.ggml.eos_token_id")) {
+        bool has_explicit_eos = arch.has_u64("tokenizer.ggml.eos_token_id");
+        if (has_explicit_eos) {
             eos_id_ = arch.get_u64("tokenizer.ggml.eos_token_id", eos_id_);
         }
         if (arch.has_u64("tokenizer.ggml.bos_token_id")) {
@@ -64,7 +66,7 @@ public:
                 }
             }
         }
-        finalize_specials();
+        finalize_specials(has_explicit_eos);
         return true;
     }
 
@@ -84,14 +86,20 @@ public:
         if (!vocab || !vocab->is_object()) return false;
 
         std::size_t max_id = 0;
+        bool has_entries = false;
         for (const auto& [k, v] : vocab->as_object()) {
             max_id = std::max(max_id, v.as_size());
+            has_entries = true;
         }
         if (const auto* added = parsed->get("added_tokens"); added && added->is_array()) {
             for (const auto& item : added->as_array()) {
-                if (auto* id_v = item.get("id")) max_id = std::max(max_id, id_v->as_size());
+                if (auto* id_v = item.get("id")) {
+                    max_id = std::max(max_id, id_v->as_size());
+                    has_entries = true;
+                }
             }
         }
+        if (!has_entries) return false;
         id_to_token_.resize(max_id + 1);
         token_to_id_.reserve((max_id + 1) * 2);
 
@@ -132,7 +140,7 @@ public:
                 }
             }
         }
-        finalize_specials();
+        finalize_specials(false);
         return !id_to_token_.empty();
     }
 
@@ -145,7 +153,7 @@ public:
             // Check for special token match at current offset
             std::size_t matched_len = 0;
             std::size_t matched_id  = 0;
-            if (text[pos] == '<') {
+            if (special_first_char_[static_cast<unsigned char>(text[pos])]) {
                 for (const auto& [sp_str, sp_id] : special_tokens_) {
                     if (sp_str.size() > matched_len &&
                         pos + sp_str.size() <= text.size() &&
@@ -161,11 +169,11 @@ public:
                 continue;
             }
 
-            // Find next '<' that could start a special token
+            // Find next byte that could start a special token
             std::size_t next_sp = text.size();
             if (!special_tokens_.empty()) {
                 for (std::size_t scan = pos + 1; scan < text.size(); ++scan) {
-                    if (text[scan] == '<') {
+                    if (special_first_char_[static_cast<unsigned char>(text[scan])]) {
                         bool hit = false;
                         for (const auto& [sp_str, _] : special_tokens_) {
                             if (scan + sp_str.size() <= text.size() &&
@@ -245,6 +253,7 @@ private:
     std::unordered_map<std::string, std::size_t> token_to_id_;
     std::unordered_map<std::string, std::size_t> merges_;
     std::vector<std::pair<std::string, std::size_t>> special_tokens_;
+    std::array<bool, 256> special_first_char_{};
     std::unordered_map<std::size_t, bool> special_id_set_;
     std::array<std::string, 256> byte_to_gpt2_;
     std::unordered_map<std::uint32_t, std::uint8_t> gpt2_cp_to_byte_;
@@ -289,6 +298,7 @@ private:
         token_to_id_.clear();
         merges_.clear();
         special_tokens_.clear();
+        special_first_char_.fill(false);
         special_id_set_.clear();
         eos_id_ = 151645;
         im_end_id_ = 151645;
@@ -297,7 +307,7 @@ private:
     }
 
     void register_special(const std::string& tok, std::size_t id) {
-        if (special_id_set_.count(id) == 0) {
+        if (!tok.empty() && special_id_set_.count(id) == 0) {
             special_tokens_.emplace_back(tok, id);
             special_id_set_[id] = true;
         }
@@ -311,14 +321,18 @@ private:
         }
     }
 
-    void finalize_specials() {
+    void finalize_specials(bool preserve_eos = false) {
         std::sort(special_tokens_.begin(), special_tokens_.end(),
                   [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        special_first_char_.fill(false);
+        for (const auto& [sp, _] : special_tokens_) {
+            if (!sp.empty()) special_first_char_[static_cast<unsigned char>(sp[0])] = true;
+        }
         if (auto it = token_to_id_.find("<|im_end|>"); it != token_to_id_.end()) {
             im_end_id_ = it->second;
-            eos_id_ = it->second;
+            if (!preserve_eos) eos_id_ = it->second;
         } else if (auto it2 = token_to_id_.find("<|endoftext|>"); it2 != token_to_id_.end()) {
-            eos_id_ = it2->second;
+            if (!preserve_eos) eos_id_ = it2->second;
             im_end_id_ = it2->second;
         }
         if (auto it = token_to_id_.find("<|im_start|>"); it != token_to_id_.end()) {
@@ -494,12 +508,13 @@ private:
         }
 
         if (!merges_.empty() && word.size() > 1) {
+            std::string key;
             while (word.size() > 1) {
                 std::size_t best_rank = std::numeric_limits<std::size_t>::max();
                 std::size_t best_idx  = std::numeric_limits<std::size_t>::max();
 
                 for (std::size_t idx = 0; idx + 1 < word.size(); ++idx) {
-                    std::string key;
+                    key.clear();
                     key.reserve(word[idx].size() + 1 + word[idx + 1].size());
                     key.append(word[idx]);
                     key.push_back(' ');

@@ -38,6 +38,7 @@ enum class CompiledDtype : int {
     Q4_0       = 5,
     BF16_VNNI2 = 6,
     Q8_VNNI4   = 7,
+    Q4_VNNI4   = 8,
 };
 
 inline constexpr bool        kHasCompiledProfile = false;

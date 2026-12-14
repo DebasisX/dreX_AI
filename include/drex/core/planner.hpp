@@ -8,14 +8,6 @@
 
 namespace drex {
 
-enum class OpKind {
-    PrefillGemm,
-    DecodeGemv,
-    Attention,
-    LmHead,
-    Elementwise,
-};
-
 struct OpPlan {
     std::size_t num_threads = 1;
     std::size_t mc = 64;
@@ -105,11 +97,11 @@ public:
         std::size_t max_t = p.compute_bound
             ? (hw_.optimal_gemm_threads > 0 ? hw_.optimal_gemm_threads : hw_.physical_cores)
             : (hw_.optimal_gemv_threads > 0 ? hw_.optimal_gemv_threads : hw_.physical_cores);
-        if (p.compute_bound && hw_.physical_cores > max_t) {
+        if (p.compute_bound && hw_.optimal_gemm_threads == 0 && hw_.physical_cores > max_t) {
             max_t = hw_.physical_cores;
         }
-        // On HighEndServer / multi-socket systems, large GEMMs need all sockets for both BW & FLOPs
-        if (hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * K * 2 > hw_.l3_bytes)) {
+        // On HighEndServer / multi-socket systems, large GEMMs need all sockets for both BW & FLOPs unless user pinned DREX_THREADS
+        if (hw_.optimal_gemm_threads == 0 && hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * K * 2 > hw_.l3_bytes)) {
             max_t = std::max(max_t, hw_.physical_cores);
         }
         if (flops < 2e5) {
@@ -153,7 +145,7 @@ public:
         p.mc = 1;
 
         std::size_t max_t = hw_.optimal_gemv_threads > 0 ? hw_.optimal_gemv_threads : hw_.physical_cores;
-        if (hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * row_bytes > hw_.l3_bytes)) {
+        if (hw_.optimal_gemv_threads == 0 && hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * row_bytes > hw_.l3_bytes)) {
             max_t = std::max(max_t, hw_.physical_cores);
         }
         std::size_t bytes = N * row_bytes;

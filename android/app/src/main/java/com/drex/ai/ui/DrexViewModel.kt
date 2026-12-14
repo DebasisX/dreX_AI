@@ -88,27 +88,28 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun loadInitialState() {
-        val loadedSessions = repo.loadSessions().ifEmpty {
-            val initial = ChatSession()
-            repo.saveSession(initial)
-            listOf(initial)
-        }
-        val peak = repo.loadPeakMode()
-        val downloaded = hfClient.listDownloadedModels()
-        val benches = repo.loadBenchmarks()
-
-        _ui.update {
-            it.copy(
-                sessions = loadedSessions,
-                currentSessionId = loadedSessions.first().id,
-                catalogModels = hfClient.curatedCatalog,
-                downloadedModels = downloaded,
-                peakModeEnabled = peak,
-                benchmarks = benches
-            )
-        }
+        _ui.update { it.copy(catalogModels = hfClient.curatedCatalog) }
 
         viewModelScope.launch(Dispatchers.IO) {
+            val loadedSessions = repo.loadSessions().ifEmpty {
+                val initial = ChatSession()
+                repo.saveSession(initial)
+                listOf(initial)
+            }
+            val peak = repo.loadPeakMode()
+            val downloaded = hfClient.listDownloadedModels()
+            val benches = repo.loadBenchmarks()
+
+            _ui.update {
+                it.copy(
+                    sessions = loadedSessions,
+                    currentSessionId = loadedSessions.first().id,
+                    downloadedModels = downloaded,
+                    peakModeEnabled = peak,
+                    benchmarks = benches
+                )
+            }
+
             val devJson = runCatching { DrexNativeEngine.nativeGetDeviceInfo() }.getOrDefault("{}")
             val devInfo = parseDeviceInfo(devJson)
             val profJson = runCatching { DrexNativeEngine.nativeReadProfile(profileFile.absolutePath) }.getOrDefault("")
@@ -144,13 +145,13 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     fun createNewChat() {
         if (_ui.value.isGenerating) return
         val session = ChatSession()
-        repo.saveSession(session)
         _ui.update {
             it.copy(
                 sessions = listOf(session) + it.sessions,
                 currentSessionId = session.id
             )
         }
+        viewModelScope.launch(Dispatchers.IO) { repo.saveSession(session) }
     }
 
     fun clearCurrentChatContext() {
@@ -161,21 +162,22 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             messages = emptyList(),
             updatedAtMs = System.currentTimeMillis()
         )
-        repo.saveSession(updated)
         replaceSession(updated)
         showSnackbar("Conversation context cleared")
+        viewModelScope.launch(Dispatchers.IO) { repo.saveSession(updated) }
     }
 
     fun deleteSession(sessionId: String) {
         if (_ui.value.isGenerating) return
-        repo.deleteSession(sessionId)
-        val remaining = _ui.value.sessions.filterNot { it.id == sessionId }.ifEmpty {
-            val fresh = ChatSession()
-            repo.saveSession(fresh)
-            listOf(fresh)
-        }
+        val filtered = _ui.value.sessions.filterNot { it.id == sessionId }
+        val fresh = if (filtered.isEmpty()) ChatSession() else null
+        val remaining = fresh?.let { listOf(it) } ?: filtered
         val nextId = if (_ui.value.currentSessionId == sessionId) remaining.first().id else _ui.value.currentSessionId
         _ui.update { it.copy(sessions = remaining, currentSessionId = nextId) }
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.deleteSession(sessionId)
+            if (fresh != null) repo.saveSession(fresh)
+        }
     }
 
     fun setTemperature(temp: Float) {
@@ -198,7 +200,6 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             messages = cur.messages + userMsg,
             updatedAtMs = System.currentTimeMillis()
         )
-        repo.saveSession(withUser)
         replaceSession(withUser)
 
         val prompt = repo.buildChatMlPrompt(withUser)
@@ -208,6 +209,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(isGenerating = true, streamingText = "") }
 
         generationJob = viewModelScope.launch(Dispatchers.IO) {
+            repo.saveSession(withUser)
             refreshThermalHeadroom()
             val acc = StringBuilder()
             val resJson = DrexNativeEngine.nativeGenerateChat(
@@ -364,26 +366,38 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteModel(model: DownloadedModel) {
-        if (_ui.value.activeModel.filePath == model.filePath) {
-            viewModelScope.launch(Dispatchers.IO) {
+        val st = _ui.value
+        if (st.activeModel.loading || ((st.isGenerating || st.benchmarkRunning) && st.activeModel.filePath == model.filePath)) {
+            showSnackbar("Stop active inference before deleting the active model")
+            return
+        }
+        val wasActive = st.activeModel.filePath == model.filePath
+        viewModelScope.launch(Dispatchers.IO) {
+            if (wasActive) {
                 DrexNativeEngine.nativeUnloadModel()
-                withContext(Dispatchers.Main) {
-                    _ui.update { it.copy(activeModel = ActiveModelState()) }
+            }
+            hfClient.deleteDownloadedModel(model)
+            val remaining = hfClient.listDownloadedModels()
+            withContext(Dispatchers.Main) {
+                _ui.update {
+                    it.copy(
+                        activeModel = if (wasActive) ActiveModelState() else it.activeModel,
+                        downloadedModels = remaining
+                    )
                 }
+                showSnackbar("Deleted ${model.name}")
             }
         }
-        hfClient.deleteDownloadedModel(model)
-        _ui.update { it.copy(downloadedModels = hfClient.listDownloadedModels()) }
-        showSnackbar("Deleted ${model.name}")
     }
 
     fun loadModel(filePath: String) {
-        if (_ui.value.isGenerating || _ui.value.benchmarkRunning) {
-            showSnackbar("Stop active inference before switching models")
+        val st = _ui.value
+        if (st.isGenerating || st.benchmarkRunning || st.activeModel.loading || st.isProfiling) {
+            showSnackbar("Wait for current inference/loading to finish before switching models")
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
-            loadModelInternal(filePath, _ui.value.peakModeEnabled)
+            loadModelInternal(filePath, st.peakModeEnabled)
         }
     }
 
@@ -397,9 +411,11 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
         )
         val obj = runCatching { JSONObject(resJson) }.getOrNull()
         val ok = obj?.optBoolean("ok", false) ?: false
+        if (ok && obj != null) {
+            repo.saveLastModelPath(filePath)
+        }
         withContext(Dispatchers.Main) {
             if (ok && obj != null) {
-                repo.saveLastModelPath(filePath)
                 _ui.update {
                     it.copy(
                         activeModel = ActiveModelState(
@@ -432,26 +448,27 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     // =========================================================================
 
     fun togglePeakMode(enabled: Boolean) {
-        repo.savePeakMode(enabled)
         _ui.update { it.copy(peakModeEnabled = enabled) }
         if (enabled && !_ui.value.tunedProfile.exists) {
             showSnackbar("Peak Mode enabled — run the Hardware Profiler below for maximum tuning!")
         }
         val activePath = _ui.value.activeModel.filePath
-        if (_ui.value.activeModel.loaded && activePath.isNotEmpty() && !_ui.value.isGenerating) {
-            viewModelScope.launch(Dispatchers.IO) {
+        val shouldReload = _ui.value.activeModel.loaded && activePath.isNotEmpty() && !_ui.value.isGenerating
+        viewModelScope.launch(Dispatchers.IO) {
+            repo.savePeakMode(enabled)
+            if (shouldReload) {
                 loadModelInternal(activePath, enabled)
             }
         }
     }
 
     fun runHardwareProfiler() {
-        if (_ui.value.isProfiling || _ui.value.isGenerating || _ui.value.benchmarkRunning) return
+        if (_ui.value.isProfiling || _ui.value.isGenerating || _ui.value.benchmarkRunning || _ui.value.activeModel.loading) return
         _ui.update {
             it.copy(
                 isProfiling = true,
                 profilerPercent = 0,
-                profilerStage = "Starting DREX v3 device profiler..."
+                profilerStage = "Starting DREX v4 device profiler..."
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -462,6 +479,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
                 }
             )
             val parsed = parseProfileInfo(json)
+            repo.savePeakMode(true)
             withContext(Dispatchers.Main) {
                 _ui.update {
                     it.copy(
@@ -471,7 +489,6 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
                         peakModeEnabled = true
                     )
                 }
-                repo.savePeakMode(true)
                 showSnackbar("Hardware profile tuned & Peak Mode activated!")
             }
             val activePath = _ui.value.activeModel.filePath
@@ -537,7 +554,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
                         threads = obj.optInt("threads")
                     )
                     val updatedList = listOf(result) + _ui.value.benchmarks
-                    repo.saveBenchmarks(updatedList)
+                    withContext(Dispatchers.IO) { repo.saveBenchmarks(updatedList) }
                     _ui.update { it.copy(benchmarkRunning = false, benchmarks = updatedList) }
                 } else {
                     _ui.update { it.copy(benchmarkRunning = false) }

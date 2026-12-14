@@ -7,11 +7,20 @@
 #include <cmath>
 #include <cstddef>
 #include <span>
+#include <string>
 
 namespace drex {
 
+struct RopeScalingConfig {
+    std::string type;
+    float       factor          = 1.0f;
+    float       low_freq_factor  = 1.0f;
+    float       high_freq_factor = 4.0f;
+    std::size_t orig_max_pos    = 8192;
+};
+
 // ============================================================================
-// Unified RoPE + Partial RoPE + 3D Multimodal M-RoPE (Qwen2 / 2-VL / 3 / 3.5 / 3.6)
+// Unified RoPE + Partial RoPE + Llama-3/YaRN/Linear Scaling + 3D M-RoPE
 // ============================================================================
 class RotaryEmbedding {
 public:
@@ -19,7 +28,8 @@ public:
 
     RotaryEmbedding(std::size_t max_seq_len, std::size_t rotary_dim, float theta,
                     bool has_mrope = false,
-                    std::array<std::size_t, 3> mrope_section = {16, 24, 24})
+                    std::array<std::size_t, 3> mrope_section = {16, 24, 24},
+                    RopeScalingConfig scaling = {})
         : max_seq_len_(max_seq_len),
           rotary_dim_(rotary_dim),
           half_dim_(rotary_dim / 2),
@@ -28,9 +38,31 @@ public:
           cos_table_(max_seq_len * (rotary_dim / 2)),
           sin_table_(max_seq_len * (rotary_dim / 2))
     {
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
         for (std::size_t j = 0; j < half_dim_; ++j) {
             double inv_freq = 1.0 / std::pow(static_cast<double>(theta),
                                              (2.0 * static_cast<double>(j)) / static_cast<double>(rotary_dim));
+            if (scaling.factor > 1.0f && !scaling.type.empty()) {
+                if (scaling.type == "llama3") {
+                    double wavelen = kTwoPi / inv_freq;
+                    const double low_f  = std::max(1e-6, static_cast<double>(scaling.low_freq_factor));
+                    const double high_f = std::max(low_f + 1e-6, static_cast<double>(scaling.high_freq_factor));
+                    double low_w   = static_cast<double>(scaling.orig_max_pos) / low_f;
+                    double high_w  = static_cast<double>(scaling.orig_max_pos) / high_f;
+                    if (wavelen > low_w) {
+                        inv_freq /= static_cast<double>(scaling.factor);
+                    } else if (wavelen >= high_w) {
+                        double smooth = (static_cast<double>(scaling.orig_max_pos) / wavelen - low_f) / (high_f - low_f);
+                        inv_freq = (1.0 - smooth) * (inv_freq / static_cast<double>(scaling.factor)) + smooth * inv_freq;
+                    }
+                } else if (scaling.type == "linear") {
+                    inv_freq /= static_cast<double>(scaling.factor);
+                } else if (scaling.type == "yarn" || scaling.type == "dynamic" || scaling.type == "longrope") {
+                    double ratio = static_cast<double>(j) / std::max<double>(1.0, static_cast<double>(half_dim_));
+                    double scaled = inv_freq / static_cast<double>(scaling.factor);
+                    inv_freq = scaled * ratio + inv_freq * (1.0 - ratio);
+                }
+            }
             for (std::size_t pos = 0; pos < max_seq_len_; ++pos) {
                 double angle = static_cast<double>(pos) * inv_freq;
                 cos_table_[pos * half_dim_ + j] = static_cast<float>(std::cos(angle));
@@ -41,6 +73,7 @@ public:
 
     // Standard 1D RoPE (also exact for text tokens in M-RoPE since t == h == w == pos!)
     void apply_head(std::span<bf16> head, std::size_t pos) const noexcept {
+        if (max_seq_len_ == 0 || half_dim_ == 0 || cos_table_.empty()) return;
         std::size_t p = pos < max_seq_len_ ? pos : (max_seq_len_ - 1);
         std::span<bf16> rot_slice(head.data(), std::min(rotary_dim_, head.size()));
         std::span<const float> c(cos_table_.data() + p * half_dim_, half_dim_);
@@ -50,6 +83,7 @@ public:
 
     // 3D M-RoPE for multimodal tokens (t, h, w) split across mrope_section[3]
     void apply_head_3d(std::span<bf16> head, std::array<std::size_t, 3> pos3d) const noexcept {
+        if (max_seq_len_ == 0 || half_dim_ == 0 || cos_table_.empty()) return;
         if (!has_mrope_ || (pos3d[0] == pos3d[1] && pos3d[1] == pos3d[2])) {
             apply_head(head, pos3d[0]);
             return;

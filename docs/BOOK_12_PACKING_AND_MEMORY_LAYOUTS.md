@@ -21,17 +21,18 @@ DREX v4.0 solves this cleanly with **per-device, per-shard lazy packing and cach
 
 | Hardware / Backend | Needs Separate Packing? | Packed Format / Layout | Where Packing Happens | Zero-Copy Possible? |
 |---|---|---|---|---|
-| **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` | None (direct mmap read) | Yes (100% mmap) |
+| **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `F16`, `F32`, `GGUF_*`, `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4` | None (direct mmap read) | Yes (100% mmap) |
 | **CPU — `Pack-B` (`BF16`/`FP32`)** | **Yes** | `NR`-wide contiguous row panels (`[N/NR, K, NR]`) | `pack_b.hpp` (`convert_and_pack_weight`) & `WeightShardCache::get_or_pack_cpu_shard` | No (1× load-time reorder) |
 | **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` / `vbfmmlaq_f32` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
-| **CPU — `Q8_VNNI4`** | **Yes** | 4 `int8` quads along `K` (`[N/NR, K/4, NR, 4]`) + per-row/block scales (+ `XOR 0x80` on x86 `vpdpbusd`) | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
-| **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q*_K`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel = 8B/pixel, width `K/4`, height `N_slice`) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
-| **Vulkan Compute GPU** | No | Raw row-sliced `BF16` / `Q8_0` / `Q4_0` / `Q4_K` / `Q5_K` / `Q6_K` in 16-byte aligned `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`; 16×16 `shared` tiling happens on-chip inside the shader | `VulkanBackend::upload_weight_shard` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
-| **Apple Metal GPU (M1–M4)** | No | Raw row-sliced `BF16` / `Q8_0` / `Q4_0` in `MTLResourceStorageModeShared` | `MetalBackend::upload_weight_shard` | **Yes** (100% UMA shared pages) |
-| **NVIDIA CUDA GPU** | No (VRAM copy) | Contiguous row-sliced `BF16` / `Q8_0` / `Q4_0` uploaded once to device VRAM via `cuMemcpyHtoD` | `CudaBackend::upload_weight_shard` | No (discrete PCIe VRAM; cached once) |
+| **CPU — `Q8_VNNI4` & `Q4_VNNI4`** | **Yes** | 4-elem interleaved quads along `K` (`Q8_VNNI4`: `int8` + scales; `Q4_VNNI4`: 24B/32-elem packed 4-bit `(d, m, quad nibbles)` from `Q4_0`/`Q4_K`) | `pack_b.hpp` (`pack_b_q4_vnni4_from_q4_0`) & `WeightShardCache` | No (1× load-time reorder) |
+| **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q5_0`/`Q*_K`/`F16`/`FP8`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` & `OpenCLResidentTransformer` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
+| **Vulkan Compute GPU** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in 16B-aligned `STORAGE_BUFFER`; 16×16 `shared` tiling runs on-chip inside the shader | `VulkanBackend::upload_weight_shard` & `VulkanResidentTransformer` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
+| **Apple Metal GPU (M1–M4)** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in `MTLResourceStorageModeShared` | `MetalBackend::upload_weight_shard` & `MetalResidentTransformer` | **Yes** (100% UMA shared pages) |
+| **NVIDIA CUDA GPU** | No (VRAM copy) | Contiguous row-sliced `BF16`/`F16`/`FP8`/`INT8`/`GGUF_*`/`IQ*` uploaded once to device VRAM via `cuMemcpyHtoD` | `CudaBackend::upload_weight_shard` & `(MultiGpu)CudaResidentTransformer` | No (discrete PCIe VRAM / P2P NVLink; cached once) |
+| **AMD ROCm GPU** | No (VRAM copy) | Contiguous row-sliced `BF16`/`F16`/`FP8`/`INT8`/`GGUF_*`/`IQ*` uploaded once to HBM via `hipMemcpyHtoDAsync` | `RocmBackend::upload_weight_shard` & `RocmResidentTransformer` | No (discrete VRAM; cached once) |
 | **Windows DirectML (NPU / GPU)** | **Yes** | Converted once from `BF16` (or dequantized) to **IEEE `FP16`** (`uint16_t`, `DML_TENSOR_DATA_TYPE_FLOAT16`) for `DML_OPERATOR_GEMM` | `DirectMLBackend::upload_weight_shard` (`db.is_fp16 = true`) | Upload heap once, stays resident |
 | **Qualcomm Hexagon HTP NPU** | **Yes** | Per-tensor symmetric **`INT8` static weight tensor** (`QNN_DATATYPE_SFIXED_POINT_8`) + scale baked into finalized `QnnGraph` | `QnnHtpBackend::upload_weight_shard` (under `DREX_HAS_QNN_SDK`) | UMA `AHardwareBuffer` for activations |
-| **Hailo-8 / 8L / 10H NPU** | **Yes (Offline AOT)** | Pre-compiled **`.hef` (Hailo Executable Format)** binary dataflow tiles in `DREX_HAILO_HEF_DIR` | Offline via `tools/hailo_export_linear_hef.py` + Hailo DFC; loaded once by `HailoBackend` | No (PCIe DMA host buffers) |
+| **Hailo-8 / 8L / 10H NPU** | **Yes (Offline AOT)** | Pre-compiled **`.hef` (Hailo Executable Format)** binary dataflow tiles in `DREX_HAILO_HEF_DIR` | Offline via `scripts/hailo_export_linear_hef.py` + Hailo DFC; loaded once by `HailoBackend` | No (PCIe DMA host buffers) |
 
 ---
 
@@ -56,13 +57,15 @@ Pack-B (NR = 4):
    ^-- single sequential cache-line stream for the hardware prefetcher!
 ```
 
-### 2.3 How `BF16_VNNI2` & `Q8_VNNI4` Unlock Single-Instruction Dot Products
+### 2.3 How `BF16_VNNI2`, `Q8_VNNI4` & `Q4_VNNI4` Unlock Single-Instruction Dot Products
 Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps` on AVX-512 BF16, `vbfmmlaq_f32` on ARM64) or **4 `int8` elements** (`vpdpbusd` on x86 VNNI, `vdotq_s32` / `vmmlaq_s32` on ARM64 DotProd/I8MM) per lane in a single instruction:
 - **`BF16_VNNI2` Layout:** Interleaves pairs `(k, k+1)` across `NR` rows so one 512-bit load fills 16 lanes of `[bf16_a, bf16_b]` pairs ready for `_mm512_dpbf16_ps`.
 - **`Q8_VNNI4` Layout & The `XOR 0x80` Trick:**
   - On x86, `vpdpbusd` multiplies **unsigned `uint8` activations** by **signed `int8` weights** (`u8 × s8 → s32`).
   - Rather than forcing unsigned quantization on activations (which hurts accuracy), DREX dynamically quantizes activations to signed `int8` (`VnniActBlockQ8`), flips bit 7 (`x ^ 0x80` = `x + 128`, converting `[-128, 127]` → `[0, 255]`), runs `vpdpbusd`, and subtracts the precomputed `128 * sum(w_row)` bias stored inside each packed weight block!
   - On ARM64 (`sdot` / `smmla`), hardware supports native `s8 × s8 → s32`, so no `XOR 0x80` bias correction is required.
+- **`Q4_VNNI4` (`[ceil(N/NR), K/32, NR*24B]`):** Packs `GGUF_Q4_0` weights online (`pack_b_q4_vnni4_from_q4_0`) into interleaved `(d, m, quad nibbles)` `NR`-wide panels (`WeightFormat::Q4_VNNI4`), eliminating runtime nibble-unpack shuffles during prefill and GEMV.
+- **Stage 8 Roofline Coverage (`drex_probe`):** Benchmarks all CPU packed/quantized formats alongside all GPU resident formats **including `GGUF_Q5_K`** so hardware subset rooflines accurately capture every dtype.
 
 ### 2.4 Per-Shard CPU Packing in Heterogeneous Mode (`WeightShardCache`)
 When DREX splits a `4096`-row weight matrix across NPU (`[0..2048)`), GPU (`[2048..3584)`), and CPU (`[3584..4096)`), the CPU only ever touches rows `[3584..4096)`.

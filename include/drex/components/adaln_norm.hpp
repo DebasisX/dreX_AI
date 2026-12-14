@@ -72,7 +72,7 @@ inline void modulate_norm_bf16(
 {
     const std::size_t M = x.extent(0);
     const std::size_t D = x.extent(1);
-    if (M == 0) return;
+    if (M == 0 || D == 0) return;
     const OpPlan plan = planner.plan_elementwise(M, D);
 
     pool.parallel_for(M, 1, plan.num_threads, [&](std::size_t r0, std::size_t r1, std::size_t) {
@@ -90,15 +90,16 @@ inline void modulate_norm_bf16(
                 }
                 inv_std = 1.0f / std::sqrt(sq / static_cast<float>(D) + eps);
             } else {
-                float sum = 0.0f, sq = 0.0f;
-                for (std::size_t i = 0; i < D; ++i) {
-                    float v = xr[i].to_float();
-                    sum += v;
-                    sq  += v * v;
-                }
+                // Two-pass LayerNorm prevents catastrophic cancellation for shifted activations
+                float sum = 0.0f;
+                for (std::size_t i = 0; i < D; ++i) sum += xr[i].to_float();
                 mean = sum / static_cast<float>(D);
-                float var = std::max(0.0f, sq / static_cast<float>(D) - mean * mean);
-                inv_std = 1.0f / std::sqrt(var + eps);
+                float sq = 0.0f;
+                for (std::size_t i = 0; i < D; ++i) {
+                    float d = xr[i].to_float() - mean;
+                    sq += d * d;
+                }
+                inv_std = 1.0f / std::sqrt(sq / static_cast<float>(D) + eps);
             }
 
             std::size_t i = 0;

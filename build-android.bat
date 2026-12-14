@@ -39,11 +39,12 @@ echo [DREX v3 Android] NDK: "%NDK_HOME%" ^| ABI: %ANDROID_ABI% ^| API: %ANDROID_
     -DCMAKE_BUILD_TYPE=Release ^
     -DDREX_BUILD_SHARED=ON ^
     -DDREX_NATIVE_ARCH=OFF ^
+    -DDREX_LIB_DIR="%DREX_BUILD_DIR%\lib" ^
     -DDREX_ISA=%DREX_ISA%
 if errorlevel 1 exit /b !errorlevel!
 
 if /I "%ACTION%"=="shared" (
-    "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --target drex_v3_shared
+    "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --target drex_lib
 ) else (
     "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%"
 )

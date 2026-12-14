@@ -842,8 +842,7 @@ int main() {
                << "  \"num_attention_heads\": 4,\n"
                << "  \"context_in_dim\": 32,\n"
                << "  \"mlp_ratio\": 2.0,\n"
-               << "  \"axes_dims_rope\": [4, 6, 6],\n"
-               << "  \"causal_condition\": true\n"
+               << "  \"axes_dims_rope\": [4, 6, 6]\n"
                << "}\n";
 
             const std::size_t D = 64, C_IN = 16, CTX = 32, MLP = 128, FREQ = 32;
@@ -1544,7 +1543,7 @@ int main() {
             std::cout << "[PASS] 18. Full Batching (B=3) Bit-Exact Match vs B=1 (FP32->BF16 + Pack-B + Hybrid DeltaNet)\n";
         }
 
-        // Test 20: Expanded C ABI (`drex_create_ex`, `drex_generate_batch`, `drex_get_stats`, `drex_get_compiled_config`)
+        // Test 19: Expanded C ABI (`drex_create_ex`, `drex_generate_batch`, `drex_get_stats`, `drex_get_compiled_config`)
         {
             char cfg_json[1024]{};
             int jlen = drex_get_compiled_config(cfg_json, sizeof(cfg_json));
@@ -1566,14 +1565,14 @@ int main() {
             CHECK(drex_get_stats(ch, &cst) == 0 && cst.prompt_tokens == 5 && cst.generated_tokens == 8,
                   "drex_get_stats mismatch");
             drex_destroy(ch);
-            std::cout << "[PASS] 20. Expanded C ABI Shared-Lib Interface (drex_create_ex / generate_batch / compiled_config)\n";
+            std::cout << "[PASS] 19. Expanded C ABI Shared-Lib Interface (drex_create_ex / generate_batch / compiled_config)\n";
         }
 
         std::filesystem::remove_all(tmp_dir);
     }
 
     // ------------------------------------------------------------------
-    // 19. Batched (B=2) Qwen-Image-2.1 T2I Pipeline Verification
+    // 20. Batched (B=2) Qwen-Image-2.1 T2I Pipeline Verification
     // ------------------------------------------------------------------
     {
         auto tmp_dir = std::filesystem::temp_directory_path() / "drex_v3_test_image_batch";
@@ -1650,7 +1649,7 @@ int main() {
         }
 
         std::filesystem::remove_all(tmp_dir);
-        std::cout << "[PASS] 19. Batched (B=2) Qwen-Image-2.1 T2I Pipeline + Pack-B\n";
+        std::cout << "[PASS] 20. Batched (B=2) Qwen-Image-2.1 T2I Pipeline + Pack-B\n";
     }
 
     // ------------------------------------------------------------------
@@ -1910,6 +1909,211 @@ int main() {
         std::cout << "[PASS] 23. ARM64 NEON / DotProd / I8MM / SVE / SVE2 ISA, VNNI XOR-0x80 & Roofline\n";
     }
 
-    std::cout << "\nALL 23 DREX v3 TESTS PASSED!\n";
+    // ------------------------------------------------------------------
+    // 24. Section 1 Kernel Squeeze: Q4_VNNI4 Pack-B, Q5_K VNNI, Extended GGUF & Safetensors 4-bit
+    // ------------------------------------------------------------------
+    {
+        // A) Q4_VNNI4 Pack-B from GGUF_Q4_0 and GGUF_Q4_K (NR=8 & NR=16, M=1 & M=7)
+        {
+            const std::size_t M = 7, N = 77, K = 256;
+            aligned_vector<bf16> A(M * K);
+            std::vector<float> W_f32(N * K);
+            for (auto& x : A)     x = bf16::from_float(dist(rng) * 0.35f);
+            for (auto& x : W_f32) x = dist(rng) * 0.35f;
+
+            QuantLinearWeight raw_f32 = QuantLinearWeight::from_f32(W_f32.data(), N, K);
+            std::vector<aligned_vector<std::uint8_t>> arena;
+            std::vector<std::uint8_t> raw_q4k(N * (K / 256) * 144);
+            for (std::size_t r = 0; r < N; ++r) {
+                std::uint8_t* blk = raw_q4k.data() + r * 144;
+                for (std::size_t j = 0; j < 144; ++j) blk[j] = static_cast<std::uint8_t>((r * 37 + j * 13 + 5) & 0xFFu);
+                blk[0] = 0x1Fu; blk[1] = 0x15u; // d ~= 0.001 (normalized weights ~0.1..0.9, matching Q4_0 scale)
+                blk[2] = 0x1Fu; blk[3] = 0x11u; // dmin ~= 0.00025
+            }
+
+            QuantLinearWeight rm_q40 = convert_and_pack_weight(raw_f32, WeightFormat::GGUF_Q4_0, false, arena, &pool);
+            CHECK(rm_q40.format == WeightFormat::GGUF_Q4_0, "GGUF_Q4_0 conversion mismatch");
+            QuantLinearWeight rm_q4k(WeightFormat::GGUF_Q4_K, raw_q4k.data(), N, K);
+
+            for (const QuantLinearWeight* rm_ptr : {&rm_q40, &rm_q4k}) {
+                const QuantLinearWeight& rm = *rm_ptr;
+                QuantLinearWeight p8  = convert_and_pack_weight(rm, WeightFormat::Q4_VNNI4, true, arena, &pool, 8);
+                QuantLinearWeight p16 = convert_and_pack_weight(rm, WeightFormat::Q4_VNNI4, true, arena, &pool, 16);
+                CHECK(p8.format == WeightFormat::Q4_VNNI4 && p16.format == WeightFormat::Q4_VNNI4,
+                      "Q4_VNNI4 packing format mismatch");
+
+                aligned_vector<float> C_rm(M * N), C_8(M * N), C_16(M * N), C1_8(N), C1_16(N);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_rm.data(), M, N),  mdspan2d<const bf16>(A.data(), M, K), rm,  nullptr, planner, pool);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_8.data(), M, N),   mdspan2d<const bf16>(A.data(), M, K), p8,  nullptr, planner, pool);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_16.data(), M, N),  mdspan2d<const bf16>(A.data(), M, K), p16, nullptr, planner, pool);
+                ops::linear_quant_f32_out(mdspan2d<float>(C1_8.data(), 1, N),  mdspan2d<const bf16>(A.data(), 1, K), p8,  nullptr, planner, pool);
+                ops::linear_quant_f32_out(mdspan2d<float>(C1_16.data(), 1, N), mdspan2d<const bf16>(A.data(), 1, K), p16, nullptr, planner, pool);
+
+                double e8 = 0.0, e16 = 0.0, e1_8 = 0.0, e1_16 = 0.0, simd_vs_scalar = 0.0;
+                for (std::size_t m = 0; m < M; ++m) {
+                    for (std::size_t n = 0; n < N; ++n) {
+                        double ref = C_rm[m * N + n];
+                        e8  = std::max(e8,  std::abs(ref - static_cast<double>(C_8[m * N + n])));
+                        e16 = std::max(e16, std::abs(ref - static_cast<double>(C_16[m * N + n])));
+                        simd_vs_scalar = std::max(simd_vs_scalar, static_cast<double>(std::abs(C_8[m * N + n] - C_16[m * N + n])));
+                        if (m == 0) {
+                            e1_8  = std::max(e1_8,  std::abs(ref - static_cast<double>(C1_8[n])));
+                            e1_16 = std::max(e1_16, std::abs(ref - static_cast<double>(C1_16[n])));
+                            simd_vs_scalar = std::max(simd_vs_scalar, static_cast<double>(std::abs(C1_8[n] - C1_16[n])));
+                        }
+                    }
+                }
+                double max_diff = std::max({e8, e16, e1_8, e1_16});
+                CHECK(simd_vs_scalar < 1e-4 && max_diff < 8e-2,
+                      "Q4_VNNI4 parity error exceeded tolerance: fmt=" +
+                      std::to_string(static_cast<int>(rm.format)) + " s_diff=" + std::to_string(simd_vs_scalar) +
+                      " e8=" + std::to_string(e8) + " e16=" + std::to_string(e16) +
+                      " e1_8=" + std::to_string(e1_8) + " e1_16=" + std::to_string(e1_16));
+            }
+        }
+
+        // B) GGUF_Q5_K CPU VNNI/DotProd fast path & Extended GGUF formats
+        {
+            struct GgufExtCase { GgmlType gtype; WeightFormat fmt; std::size_t d_off; const char* name; };
+            const GgufExtCase gcases[] = {
+                {GgmlType::Q4_1,    WeightFormat::GGUF_Q4_1,    0,   "Q4_1"},
+                {GgmlType::Q5_1,    WeightFormat::GGUF_Q5_1,    0,   "Q5_1"},
+                {GgmlType::Q5_K,    WeightFormat::GGUF_Q5_K,    0,   "Q5_K"},
+                {GgmlType::Q2_K,    WeightFormat::GGUF_Q2_K,    80,  "Q2_K"},
+                {GgmlType::Q3_K,    WeightFormat::GGUF_Q3_K,    108, "Q3_K"},
+                {GgmlType::IQ4_NL,  WeightFormat::GGUF_IQ4_NL,  0,   "IQ4_NL"},
+                {GgmlType::IQ4_XS,  WeightFormat::GGUF_IQ4_XS,  0,   "IQ4_XS"},
+                {GgmlType::IQ3_XXS, WeightFormat::GGUF_IQ3_XXS, 0,   "IQ3_XXS"},
+                {GgmlType::IQ2_XXS, WeightFormat::GGUF_IQ2_XXS, 0,   "IQ2_XXS"},
+            };
+            const std::size_t M = 5, N = 35, K = 256;
+            aligned_vector<bf16> A(M * K);
+            for (auto& x : A) x = bf16::from_float(dist(rng) * 0.5f);
+
+            for (const auto& gc : gcases) {
+                std::size_t be = ggml_block_elements(gc.gtype);
+                std::size_t bb = ggml_block_bytes(gc.gtype);
+                CHECK(be > 0 && bb > 0 && (K % be) == 0, std::string("Invalid GGUF geometry for ") + gc.name);
+                std::size_t nb = K / be;
+                std::vector<std::uint8_t> raw(N * nb * bb);
+                for (std::size_t r = 0; r < N; ++r) {
+                    for (std::size_t bi = 0; bi < nb; ++bi) {
+                        std::uint8_t* blk = raw.data() + (r * nb + bi) * bb;
+                        for (std::size_t j = 0; j < bb; ++j) {
+                            blk[j] = static_cast<std::uint8_t>((r * 41 + bi * 17 + j * 13 + 3) & 0xFFu);
+                        }
+                        blk[gc.d_off] = 0x1Fu; blk[gc.d_off + 1] = 0x21u; // d ~= 0.01
+                        if (gc.fmt == WeightFormat::GGUF_Q4_1 || gc.fmt == WeightFormat::GGUF_Q5_1 ||
+                            gc.fmt == WeightFormat::GGUF_Q5_K || gc.fmt == WeightFormat::GGUF_Q2_K) {
+                            blk[gc.d_off + 2] = 0x1Fu; blk[gc.d_off + 3] = 0x19u; // dmin/m ~= 0.0025
+                        }
+                    }
+                }
+                GgufTensorView gtv{};
+                gtv.type      = gc.gtype;
+                gtv.shape     = {N, K};
+                gtv.ptr       = raw.data();
+                gtv.byte_size = raw.size();
+                auto qw_res = QuantLinearWeight::from_gguf(gtv);
+                CHECK(qw_res.has_value() && qw_res->format == gc.fmt, std::string("from_gguf failed for ") + gc.name);
+                QuantLinearWeight qw = *qw_res;
+
+                aligned_vector<float> C_gemm(M * N), C_gemv(N);
+                aligned_vector<bf16> B_gemm(M * N), B_gemv(N);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_gemm.data(), M, N), mdspan2d<const bf16>(A.data(), M, K), qw, nullptr, planner, pool);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_gemv.data(), 1, N), mdspan2d<const bf16>(A.data(), 1, K), qw, nullptr, planner, pool);
+                ops::linear_quant_bf16_out(mdspan2d<bf16>(B_gemm.data(), M, N), mdspan2d<const bf16>(A.data(), M, K), qw, nullptr, planner, pool);
+                ops::linear_quant_bf16_out(mdspan2d<bf16>(B_gemv.data(), 1, N), mdspan2d<const bf16>(A.data(), 1, K), qw, nullptr, planner, pool);
+
+                aligned_vector<bf16> row_deq(K);
+                std::vector<float> a_f32(K);
+                double max_rel = 0.0;
+                for (std::size_t r = 0; r < N; ++r) {
+                    ops::dequantize_row_to_bf16(qw, r, row_deq.data());
+                    double w_sq = 0.0;
+                    for (std::size_t k = 0; k < K; ++k) {
+                        double w = row_deq[k].to_float();
+                        w_sq += w * w;
+                    }
+                    double w_norm = std::sqrt(w_sq);
+                    for (std::size_t m = 0; m < M; ++m) {
+                        double x_sq = 0.0, deq_ref = 0.0;
+                        for (std::size_t k = 0; k < K; ++k) {
+                            a_f32[k] = A[m * K + k].to_float();
+                            x_sq += static_cast<double>(a_f32[k]) * static_cast<double>(a_f32[k]);
+                            deq_ref += static_cast<double>(a_f32[k]) * row_deq[k].to_float();
+                        }
+                        double ref = static_cast<double>(ops::dot_f32_quant_row(a_f32.data(), qw, r));
+                        double rms_scale = (std::sqrt(x_sq) * w_norm) / std::sqrt(static_cast<double>(K));
+                        double denom = std::max({1.0, std::abs(ref), rms_scale});
+                        max_rel = std::max(max_rel, std::abs(ref - deq_ref) / denom);
+                        max_rel = std::max(max_rel, std::abs(ref - static_cast<double>(C_gemm[m * N + r])) / denom);
+                        max_rel = std::max(max_rel, std::abs(ref - static_cast<double>(B_gemm[m * N + r].to_float())) / denom);
+                        if (m == 0) {
+                            max_rel = std::max(max_rel, std::abs(ref - static_cast<double>(C_gemv[r])) / denom);
+                            max_rel = std::max(max_rel, std::abs(ref - static_cast<double>(B_gemv[r].to_float())) / denom);
+                        }
+                    }
+                }
+                CHECK(max_rel < 2e-2, std::string("Parity mismatch for ") + gc.name + " max_rel=" + std::to_string(max_rel));
+            }
+        }
+
+        // C) Safetensors 4-bit formats: ST_AWQ_INT4, ST_GPTQ_INT4, ST_MXFP4
+        {
+            const std::size_t M = 4, N = 32, K = 128, G = 64;
+            aligned_vector<bf16> A(M * K);
+            for (auto& x : A) x = bf16::from_float(dist(rng) * 0.4f);
+
+            std::vector<std::uint32_t> qweight(N * (K / 8));
+            std::vector<std::uint32_t> qzeros(N * (K / G / 8));
+            std::vector<bf16> scales_bf16(N * (K / G));
+            for (std::size_t i = 0; i < qweight.size(); ++i) qweight[i] = 0x76543210u ^ static_cast<std::uint32_t>(i * 0x11111111u);
+            for (std::size_t i = 0; i < qzeros.size(); ++i)  qzeros[i]  = 0x88888888u;
+            for (std::size_t i = 0; i < scales_bf16.size(); ++i) scales_bf16[i] = bf16::from_float(0.02f + 0.005f * (i % 5));
+
+            // 1: BF16 scales
+            QuantLinearWeight awq  = QuantLinearWeight::from_awq_int4(qweight.data(), reinterpret_cast<const std::uint8_t*>(scales_bf16.data()), qzeros.data(), N, K, G, 1);
+            QuantLinearWeight gptq = QuantLinearWeight::from_gptq_int4(qweight.data(), reinterpret_cast<const std::uint8_t*>(scales_bf16.data()), qzeros.data(), N, K, G, 1);
+
+            for (const QuantLinearWeight* qw : {&awq, &gptq}) {
+                aligned_vector<float> C_gemm(M * N), C_gemv(N);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_gemm.data(), M, N), mdspan2d<const bf16>(A.data(), M, K), *qw, nullptr, planner, pool);
+                ops::linear_quant_f32_out(mdspan2d<float>(C_gemv.data(), 1, N), mdspan2d<const bf16>(A.data(), 1, K), *qw, nullptr, planner, pool);
+                aligned_vector<bf16> row_deq(K);
+                double max_err = 0.0;
+                for (std::size_t r = 0; r < N; ++r) {
+                    ops::dequantize_row_to_bf16(*qw, r, row_deq.data());
+                    for (std::size_t m = 0; m < M; ++m) {
+                        double ref = 0.0;
+                        for (std::size_t k = 0; k < K; ++k) ref += A[m * K + k].to_float() * row_deq[k].to_float();
+                        max_err = std::max(max_err, std::abs(ref - C_gemm[m * N + r]));
+                        if (m == 0) max_err = std::max(max_err, std::abs(ref - C_gemv[r]));
+                    }
+                }
+                CHECK(max_err < 1e-2, "AWQ/GPTQ linear_quant_f32_out parity failed");
+            }
+
+            // MXFP4 (group size 32, E8M0 scale = 124 -> 2^-3 = 0.125)
+            std::vector<std::uint8_t> mx_blocks(N * (K / 2), 0x24u); // lo=4 (2.0), hi=2 (1.0)
+            std::vector<std::uint8_t> mx_scales(N * (K / 32), 124u);
+            QuantLinearWeight mxfp4 = QuantLinearWeight::from_mxfp4(mx_blocks.data(), mx_scales.data(), N, K, 32);
+            aligned_vector<bf16> mx_row(K);
+            ops::dequantize_row_to_bf16(mxfp4, 0, mx_row.data());
+            CHECK(std::abs(mx_row[0].to_float() - 0.25f) < 1e-3f && std::abs(mx_row[1].to_float() - 0.125f) < 1e-3f,
+                  "MXFP4 E2M1*E8M0 dequant value mismatch");
+            aligned_vector<float> C_mx(M * N);
+            ops::linear_quant_f32_out(mdspan2d<float>(C_mx.data(), M, N), mdspan2d<const bf16>(A.data(), M, K), mxfp4, nullptr, planner, pool);
+            for (std::size_t m = 0; m < M; ++m) {
+                double ref = 0.0;
+                for (std::size_t k = 0; k < K; ++k) ref += A[m * K + k].to_float() * mx_row[k].to_float();
+                CHECK(std::abs(ref - C_mx[m * N]) < 1e-2, "MXFP4 linear output mismatch");
+            }
+        }
+
+        std::cout << "[PASS] 24. Q4_VNNI4 Pack-B, Q5_K VNNI, Q4_1/Q5_1/Q2_K/Q3_K/IQ*, & AWQ/GPTQ/MXFP4\n";
+    }
+
+    std::cout << "\nALL 24 DREX v3 TESTS PASSED!\n";
     return 0;
 }

@@ -74,11 +74,12 @@ def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
     repo_root = Path(__file__).resolve().parent.parent
     names = ["drex_lib.dll", "libdrex_lib.dll"] if is_win else ["libdrex_lib.so", "libdrex_lib.dylib"]
 
+    env_build = os.environ.get("DREX_BUILD_DIR")
     search_dirs = [
         repo_root / "lib",
         Path.cwd() / "lib",
+        *( [Path(env_build)] if env_build else [] ),
         repo_root / "build",
-        repo_root / "build-linux",
         repo_root / "build" / "Release",
         Path.cwd() / "build",
     ]
@@ -611,6 +612,12 @@ class DrexImagePipeline:
                 self.close()
                 raise RuntimeError(f"drex_image_create_ex failed: {msg}")
 
+    def __enter__(self) -> "DrexImagePipeline":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
     def __del__(self) -> None:
         self.close()
 
@@ -639,6 +646,7 @@ class DrexImagePipeline:
             self._handle, c_emb, text_len, text_dim, width, height, steps, batch_size, seed, c_out
         )
         if rc != 0:
-            err = self._clib.lib.drex_image_last_error(self._handle).decode("utf-8", errors="replace")
+            raw = self._clib.lib.drex_image_last_error(self._handle)
+            err = raw.decode("utf-8", errors="replace") if raw else f"rc={rc}"
             raise RuntimeError(f"drex_image_t2i_batch failed: {err}")
         return bytes(c_out)

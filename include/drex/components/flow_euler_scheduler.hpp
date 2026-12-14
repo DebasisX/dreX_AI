@@ -53,7 +53,7 @@ public:
             float raw_sigma = 1.0f - static_cast<float>(i) / static_cast<float>(steps);
             if (cfg_.use_dynamic_shifting && raw_sigma > 0.0f && raw_sigma < 1.0f) {
                 float emu = std::exp(mu);
-                full_sigmas[i] = emu / (emu + std::pow(1.0f / raw_sigma - 1.0f, 1.0f));
+                full_sigmas[i] = emu / (emu + (1.0f / raw_sigma - 1.0f));
             } else {
                 full_sigmas[i] = raw_sigma;
             }

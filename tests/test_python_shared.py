@@ -21,12 +21,10 @@ from python.drex import (
     hw_mask_name,
     parse_hw_mask,
 )
-from python.drex_v3 import DrexRuntime as LegacyDrexRuntime
 from scripts.synth_models import generate_model
 
 
 def main() -> int:
-    assert LegacyDrexRuntime is DrexRuntime
     assert parse_hw_mask("cpu+gpu") == (HW_CPU | HW_GPU)
     assert hw_mask_name(HW_ALL) == "all"
 

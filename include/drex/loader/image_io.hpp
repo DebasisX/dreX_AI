@@ -4,15 +4,21 @@
 #include "drex/core/types.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace drex {
 
@@ -31,10 +37,10 @@ struct ImageBuffer {
     bool valid() const noexcept { return height > 0 && width > 0 && data.size() == channels * height * width; }
 
     mdspan3d<float> view() noexcept { return mdspan3d<float>(data.data(), channels, height, width); }
-    mdspan3d<const float> view_const() const noexcept { return mdspan3d<const float>(data.data(), channels, height, width); }
 
     // Nearest/Bilinear resize to target (target_h, target_w)
     ImageBuffer resize(std::size_t target_h, std::size_t target_w) const {
+        if (height == 0 || width == 0 || target_h == 0 || target_w == 0 || data.empty()) return {};
         if (height == target_h && width == target_w) return *this;
         ImageBuffer out;
         out.channels = channels;
@@ -143,6 +149,7 @@ struct ImageBuffer {
                 }
             }
             f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+            if (!f) return fail(ErrorCode::IoError, "Failed writing PAM image: " + path.string());
             return {};
         }
         f << "P6\n" << width << " " << height << "\n255\n";
@@ -155,7 +162,16 @@ struct ImageBuffer {
             }
         }
         f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        if (!f) return fail(ErrorCode::IoError, "Failed writing PPM image: " + path.string());
         return {};
+    }
+
+    static std::string pid_suffix() {
+#if defined(_WIN32)
+        return std::to_string(::_getpid());
+#else
+        return std::to_string(::getpid());
+#endif
     }
 
     // Load ANY image (.png, .jpg, .webp, .ppm, .pam) via native reader or Python Pillow fallback
@@ -163,11 +179,12 @@ struct ImageBuffer {
                                         std::size_t want_channels = 4,
                                         const std::string& python_exe = "python3") {
         auto ext = path.extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         if (ext == ".ppm" || ext == ".pam") {
             return load_ppm_or_pam(path, want_channels);
         }
-        auto tmp_pam = std::filesystem::temp_directory_path() / "drex_v3_tmp_in.pam";
+        auto tmp_pam = std::filesystem::temp_directory_path() / ("drex_tmp_in_" + pid_suffix() + ".pam");
         std::ostringstream cmd;
         cmd << python_exe << " -c \""
             << "from PIL import Image; import sys; "
@@ -185,25 +202,28 @@ struct ImageBuffer {
     // Save to ANY image (.png, .jpg, .webp, .ppm, .pam)
     Status save_any(const std::filesystem::path& path, const std::string& python_exe = "python3") const {
         auto ext = path.extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         if (ext == ".ppm" || ext == ".pam") {
             return save_ppm_or_pam(path);
         }
-        auto tmp_pam = std::filesystem::temp_directory_path() / "drex_v3_tmp_out.pam";
-        auto st = save_ppm_or_pam(tmp_pam);
+        const bool is_rgba = (channels == 4);
+        auto tmp_file = std::filesystem::temp_directory_path() /
+            ("drex_tmp_out_" + pid_suffix() + (is_rgba ? ".pam" : ".ppm"));
+        auto st = save_ppm_or_pam(tmp_file);
         if (!st) return st;
 
         std::ostringstream cmd;
         cmd << python_exe << " -c \""
             << "from PIL import Image; import sys; "
-            << "raw = open(sys.argv[1],'rb').read(); hdr, body = raw.split(b'ENDHDR\\n', 1); "
-            << "lines = {k:v for l in hdr.decode().splitlines()[1:] for k,v in [l.split()]}; "
-            << "w, h = int(lines['WIDTH']), int(lines['HEIGHT']); "
-            << "im = Image.frombytes('RGBA', (w, h), body); "
-            << "(im if sys.argv[2].lower().endswith(('.png','.webp')) else im.convert('RGB')).save(sys.argv[2])"
-            << "\" \"" << tmp_pam.string() << "\" \"" << path.string() << "\"";
+            << "raw = open(sys.argv[1],'rb').read(); "
+            << "im = (lambda h, b: Image.frombytes('RGBA', (int(h['WIDTH']), int(h['HEIGHT'])), b))"
+               "({k:v for l in raw.split(b'ENDHDR\\n',1)[0].decode().splitlines()[1:] for k,v in [l.split()]}, raw.split(b'ENDHDR\\n',1)[1]) "
+               "if raw.startswith(b'P7') else Image.open(sys.argv[1]); "
+            << "(im if (im.mode == 'RGBA' and sys.argv[2].lower().endswith(('.png','.webp'))) else im.convert('RGB')).save(sys.argv[2])"
+            << "\" \"" << tmp_file.string() << "\" \"" << path.string() << "\"";
         int rc = std::system(cmd.str().c_str());
-        std::filesystem::remove(tmp_pam);
+        std::filesystem::remove(tmp_file);
         if (rc != 0) {
             // Fallback: write lossless .ppm next to requested path so output is never lost!
             auto ppm_fallback = path;

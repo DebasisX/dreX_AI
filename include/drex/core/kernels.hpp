@@ -6,10 +6,13 @@
 #include "drex/core/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <span>
+#include <vector>
 
 namespace drex::ops {
 
@@ -44,12 +47,20 @@ inline void rms_norm_row_bf16(
         acc = _mm256_fmadd_ps(v, v, acc);
     }
     sum_sq = simd::hsum_avx2(acc);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t v = simd::widen_bf16_4(xp + i);
+        acc = vfmaq_f32(acc, v, v);
+    }
+    sum_sq = simd::hsum_neon(acc);
 #endif
     for (; i < n; ++i) {
         float v = xp[i].to_float();
         sum_sq += v * v;
     }
 
+    if (n == 0) return;
     const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(n) + eps);
     const float g_bias  = zero_centered ? 1.0f : 0.0f;
 
@@ -71,6 +82,15 @@ inline void rms_norm_row_bf16(
         __m256 gv = _mm256_add_ps(simd::widen_bf16_8(gp + i), bias);
         __m256 rv = _mm256_mul_ps(_mm256_mul_ps(xv, scale), gv);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(op + i), simd::f32_to_bf16_8(rv));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t scale = vdupq_n_f32(inv_rms);
+    float32x4_t bias  = vdupq_n_f32(g_bias);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t xv = simd::widen_bf16_4(xp + i);
+        float32x4_t gv = vaddq_f32(simd::widen_bf16_4(gp + i), bias);
+        float32x4_t rv = vmulq_f32(vmulq_f32(xv, scale), gv);
+        vst1_u16(reinterpret_cast<std::uint16_t*>(op + i), simd::f32_to_bf16_4(rv));
     }
 #endif
     for (; i < n; ++i) {
@@ -115,6 +135,14 @@ inline void fused_residual_rms_norm_row_bf16(
         acc = _mm256_fmadd_ps(sum, sum, acc);
     }
     sum_sq = simd::hsum_avx2(acc);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t sum = vaddq_f32(simd::widen_bf16_4(rp + i), simd::widen_bf16_4(dp + i));
+        vst1_u16(reinterpret_cast<std::uint16_t*>(rp + i), simd::f32_to_bf16_4(sum));
+        acc = vfmaq_f32(acc, sum, sum);
+    }
+    sum_sq = simd::hsum_neon(acc);
 #endif
     for (; i < n; ++i) {
         float s = rp[i].to_float() + dp[i].to_float();
@@ -122,6 +150,7 @@ inline void fused_residual_rms_norm_row_bf16(
         sum_sq += s * s;
     }
 
+    if (n == 0) return;
     const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(n) + eps);
     const float g_bias  = zero_centered ? 1.0f : 0.0f;
 
@@ -141,6 +170,14 @@ inline void fused_residual_rms_norm_row_bf16(
         __m256 gv = _mm256_add_ps(simd::widen_bf16_8(gp + i), bias);
         __m256 rv = _mm256_mul_ps(_mm256_mul_ps(simd::widen_bf16_8(rp + i), scale), gv);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(op + i), simd::f32_to_bf16_8(rv));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t scale = vdupq_n_f32(inv_rms);
+    float32x4_t bias  = vdupq_n_f32(g_bias);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t gv = vaddq_f32(simd::widen_bf16_4(gp + i), bias);
+        float32x4_t rv = vmulq_f32(vmulq_f32(simd::widen_bf16_4(rp + i), scale), gv);
+        vst1_u16(reinterpret_cast<std::uint16_t*>(op + i), simd::f32_to_bf16_4(rv));
     }
 #endif
     for (; i < n; ++i) {
@@ -195,9 +232,7 @@ inline void gelu_tanh_inplace_bf16(std::span<bf16> data) noexcept {
     std::size_t i = 0;
 
 #if defined(__AVX512F__)
-    const __m512 c_half  = _mm512_set1_ps(0.5f);
     const __m512 c_one   = _mm512_set1_ps(1.0f);
-    const __m512 c_two   = _mm512_set1_ps(2.0f);
     const __m512 c_s2pi  = _mm512_set1_ps(kSqrt2OverPi);
     const __m512 c_coeff = _mm512_set1_ps(kCoeff);
     const __m512 c_min   = _mm512_set1_ps(-10.0f);
@@ -211,7 +246,6 @@ inline void gelu_tanh_inplace_bf16(std::span<bf16> data) noexcept {
         __m512 neg2u = _mm512_mul_ps(_mm512_set1_ps(-2.0f), u);
         __m512 den   = _mm512_add_ps(c_one, simd::fast_exp_avx512(neg2u));
         __m512 out   = _mm512_div_ps(x, den);
-        (void)c_half; (void)c_two;
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), simd::f32_to_bf16_16(out));
     }
 #elif defined(__AVX2__)
@@ -446,6 +480,86 @@ inline void axpy_rescale_f32_bf16(float* __restrict acc, float rescale,
 //   V_cache : [num_kv_heads, max_seq, head_dim] BF16
 //   Out     : [seq_q, num_heads * head_dim] BF16
 // ============================================================================
+namespace kv_detail {
+
+inline float exp_tile_probs(const float* scores, float* probs, std::size_t tile_len, float m_new) noexcept {
+    float l_tile = 0.0f;
+    std::size_t j = 0;
+#if defined(__AVX512F__)
+    __m512 vm = _mm512_set1_ps(m_new);
+    for (; j + 16 <= tile_len; j += 16) {
+        __m512 p = simd::fast_exp_avx512(_mm512_sub_ps(_mm512_loadu_ps(scores + j), vm));
+        _mm512_storeu_ps(probs + j, p);
+        l_tile += simd::hsum_avx512(p);
+    }
+#elif defined(__AVX2__)
+    __m256 vm = _mm256_set1_ps(m_new);
+    for (; j + 8 <= tile_len; j += 8) {
+        __m256 p = simd::fast_exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + j), vm));
+        _mm256_storeu_ps(probs + j, p);
+        l_tile += simd::hsum_avx2(p);
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t vm = vdupq_n_f32(m_new);
+    for (; j + 4 <= tile_len; j += 4) {
+        float32x4_t p = simd::fast_exp_neon(vsubq_f32(vld1q_f32(scores + j), vm));
+        vst1q_f32(probs + j, p);
+        l_tile += simd::hsum_neon(p);
+    }
+#endif
+    for (; j < tile_len; ++j) {
+        float p = simd::fast_exp_scalar(scores[j] - m_new);
+        probs[j] = p;
+        l_tile += p;
+    }
+    return l_tile;
+}
+
+inline float dot_f32_quant_kv(const float* __restrict q, const std::uint8_t* __restrict k_row,
+                              float k_scale, std::size_t head_dim, int kv_mode) noexcept
+{
+    if (k_scale == 0.0f) return 0.0f;
+    float s = 0.0f;
+    if (kv_mode == 1) { // INT8
+        const auto* kp = reinterpret_cast<const std::int8_t*>(k_row);
+        for (std::size_t d = 0; d < head_dim; ++d) s += q[d] * static_cast<float>(kp[d]);
+    } else if (kv_mode == 2) { // FP8_E4M3
+        for (std::size_t d = 0; d < head_dim; ++d) s += q[d] * simd::fp8_e4m3_to_f32(k_row[d]);
+    } else { // Q4_0
+        for (std::size_t d = 0; d < head_dim; d += 2) {
+            std::uint8_t b = k_row[d / 2];
+            s += q[d] * static_cast<float>(static_cast<int>(b & 0x0Fu) - 8);
+            if (d + 1 < head_dim) {
+                s += q[d + 1] * static_cast<float>(static_cast<int>(b >> 4) - 8);
+            }
+        }
+    }
+    return s * k_scale;
+}
+
+inline void axpy_f32_quant_kv(float* __restrict acc, float weight, const std::uint8_t* __restrict v_row,
+                              float v_scale, std::size_t head_dim, int kv_mode) noexcept
+{
+    const float ws = weight * v_scale;
+    if (ws == 0.0f) return;
+    if (kv_mode == 1) { // INT8
+        const auto* vp = reinterpret_cast<const std::int8_t*>(v_row);
+        for (std::size_t d = 0; d < head_dim; ++d) acc[d] += ws * static_cast<float>(vp[d]);
+    } else if (kv_mode == 2) { // FP8_E4M3
+        for (std::size_t d = 0; d < head_dim; ++d) acc[d] += ws * simd::fp8_e4m3_to_f32(v_row[d]);
+    } else { // Q4_0
+        for (std::size_t d = 0; d < head_dim; d += 2) {
+            std::uint8_t b = v_row[d / 2];
+            acc[d] += ws * static_cast<float>(static_cast<int>(b & 0x0Fu) - 8);
+            if (d + 1 < head_dim) {
+                acc[d + 1] += ws * static_cast<float>(static_cast<int>(b >> 4) - 8);
+            }
+        }
+    }
+}
+
+} // namespace kv_detail
+
 inline void flash_gqa_bf16(
     mdspan2d<bf16> Out,
     mdspan2d<const bf16> Q,
@@ -456,30 +570,136 @@ inline void flash_gqa_bf16(
     std::size_t num_kv_heads,
     std::size_t head_dim,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool,
+    std::size_t sliding_window = 0,
+    float logit_softcap = 0.0f,
+    float scale_override = 0.0f)
 {
     constexpr std::size_t kTileBc = 32;
     const std::size_t seq_q = Q.extent(0);
     const std::size_t max_seq = K_cache.extent(1);
+    if (seq_q == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_seq == 0) return;
 
-    // Optional GPU FlashAttention-2 offload for long-context / compute-heavy attention
-    if (auto fn = planner.flash_gqa_fn(); fn != nullptr && head_dim <= 256) {
-        if (fn(planner.flash_gqa_ctx(),
-               Out.data_handle(), Q.data_handle(), K_cache.data_handle(), V_cache.data_handle(),
-               seq_q, past_len, max_seq, num_heads, num_kv_heads, head_dim)) {
-            return;
+    // Optional GPU FlashAttention-2 offload for standard dense attention
+    if (sliding_window == 0 && logit_softcap <= 0.0f && scale_override <= 0.0f) {
+        if (auto fn = planner.flash_gqa_fn(); fn != nullptr && head_dim <= 256) {
+            if (fn(planner.flash_gqa_ctx(),
+                   Out.data_handle(), Q.data_handle(), K_cache.data_handle(), V_cache.data_handle(),
+                   seq_q, past_len, max_seq, num_heads, num_kv_heads, head_dim)) {
+                return;
+            }
         }
     }
 
     const std::size_t kv_group = num_heads / num_kv_heads;
-    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    const std::size_t total_work = num_heads * seq_q;
-    const OpPlan plan = planner.plan_attention(total_work, past_len + seq_q);
-
+    const float scale = (scale_override > 0.0f) ? scale_override : (1.0f / std::sqrt(static_cast<float>(head_dim)));
     const bf16* q_base = Q.data_handle();
     const bf16* k_base = K_cache.data_handle();
     const bf16* v_base = V_cache.data_handle();
     bf16* o_base = Out.data_handle();
+
+    // CPU Split-KV FlashDecoding: partition active KV window across threads when single-token decode has spare cores!
+    const std::size_t kv_len_dec = std::min(past_len + 1, max_seq);
+    const std::size_t win_start_dec = (sliding_window > 0 && kv_len_dec > sliding_window) ? (kv_len_dec - sliding_window) : 0;
+    const std::size_t win_len_dec = kv_len_dec - win_start_dec;
+    const std::size_t nthr = std::max<std::size_t>(1, pool.num_workers());
+    if (seq_q == 1 && win_len_dec >= 256 && nthr > 1 && num_heads <= nthr) {
+        const std::size_t n_splits = std::min<std::size_t>(
+            std::max<std::size_t>(2, (nthr + num_heads - 1) / std::max<std::size_t>(1, num_heads) * 2),
+            std::min<std::size_t>(16, win_len_dec / 64));
+        if (n_splits >= 2) {
+            static thread_local std::vector<float> split_o, split_m, split_l;
+            if (split_o.size() < num_heads * n_splits * head_dim) split_o.resize(num_heads * n_splits * head_dim);
+            if (split_m.size() < num_heads * n_splits)            split_m.resize(num_heads * n_splits);
+            if (split_l.size() < num_heads * n_splits)            split_l.resize(num_heads * n_splits);
+
+            const std::size_t total_splits = num_heads * n_splits;
+            const std::size_t chunk_sz = (win_len_dec + n_splits - 1) / n_splits;
+            float* sp_o = split_o.data();
+            float* sp_m = split_m.data();
+            float* sp_l = split_l.data();
+
+            pool.parallel_for(total_splits, 1, std::min(nthr, total_splits),
+                [=](std::size_t w0, std::size_t w1, std::size_t) {
+                    static thread_local aligned_vector<float> q_f32;
+                    if (q_f32.size() < head_dim) q_f32.resize(head_dim);
+                    alignas(64) float scores[kTileBc];
+                    alignas(64) float probs[kTileBc];
+                    for (std::size_t wi = w0; wi < w1; ++wi) {
+                        const std::size_t h   = wi / n_splits;
+                        const std::size_t si  = wi % n_splits;
+                        const std::size_t kvh = h / kv_group;
+                        const std::size_t t_beg = win_start_dec + si * chunk_sz;
+                        const std::size_t t_end = std::min(kv_len_dec, t_beg + chunk_sz);
+                        float* out_acc = sp_o + wi * head_dim;
+                        std::fill(out_acc, out_acc + head_dim, 0.0f);
+                        if (t_beg >= t_end) {
+                            sp_m[wi] = -std::numeric_limits<float>::max();
+                            sp_l[wi] = 0.0f;
+                            continue;
+                        }
+                        simd::bf16_to_f32_row(q_base + h * head_dim, q_f32.data(), head_dim);
+                        const bf16* kh_base = k_base + kvh * max_seq * head_dim;
+                        const bf16* vh_base = v_base + kvh * max_seq * head_dim;
+                        float m_max = -std::numeric_limits<float>::max();
+                        float l_sum = 0.0f;
+                        for (std::size_t t0 = t_beg; t0 < t_end; t0 += kTileBc) {
+                            const std::size_t tile_len = std::min(kTileBc, t_end - t0);
+                            float m_tile = -std::numeric_limits<float>::max();
+                            for (std::size_t j = 0; j < tile_len; ++j) {
+                                float s = dot_f32_bf16(q_f32.data(), kh_base + (t0 + j) * head_dim, head_dim) * scale;
+                                if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);
+                                scores[j] = s;
+                                if (s > m_tile) m_tile = s;
+                            }
+                            const float m_new = std::max(m_max, m_tile);
+                            if (l_sum > 0.0f) {
+                                const float rescale = simd::fast_exp_scalar(m_max - m_new);
+                                l_sum *= rescale;
+                                scale_f32(out_acc, rescale, head_dim);
+                            }
+                            m_max = m_new;
+                            l_sum += kv_detail::exp_tile_probs(scores, probs, tile_len, m_new);
+                            for (std::size_t jj = 0; jj < tile_len; ++jj) {
+                                axpy_f32_bf16(out_acc, probs[jj], vh_base + (t0 + jj) * head_dim, head_dim);
+                            }
+                        }
+                        sp_m[wi] = m_max;
+                        sp_l[wi] = l_sum;
+                    }
+                });
+
+            pool.parallel_for(num_heads, 1, std::min(nthr, num_heads),
+                [=](std::size_t h0, std::size_t h1, std::size_t) {
+                    static thread_local aligned_vector<float> acc;
+                    if (acc.size() < head_dim) acc.resize(head_dim);
+                    for (std::size_t h = h0; h < h1; ++h) {
+                        const std::size_t base_s = h * n_splits;
+                        float m_glob = -std::numeric_limits<float>::max();
+                        for (std::size_t si = 0; si < n_splits; ++si) {
+                            if (sp_l[base_s + si] > 0.0f) m_glob = std::max(m_glob, sp_m[base_s + si]);
+                        }
+                        std::fill(acc.begin(), acc.begin() + head_dim, 0.0f);
+                        float l_glob = 0.0f;
+                        for (std::size_t si = 0; si < n_splits; ++si) {
+                            const float l_s = sp_l[base_s + si];
+                            if (l_s <= 0.0f) continue;
+                            const float w = simd::fast_exp_scalar(sp_m[base_s + si] - m_glob);
+                            l_glob += w * l_s;
+                            const float* src = sp_o + (base_s + si) * head_dim;
+                            for (std::size_t d = 0; d < head_dim; ++d) acc[d] += w * src[d];
+                        }
+                        const float inv_l = (l_glob > 0.0f) ? (1.0f / l_glob) : 0.0f;
+                        scale_f32(acc.data(), inv_l, head_dim);
+                        simd::f32_to_bf16_row(acc.data(), o_base + h * head_dim, head_dim);
+                    }
+                });
+            return;
+        }
+    }
+
+    const std::size_t total_work = num_heads * seq_q;
+    const OpPlan plan = planner.plan_attention(total_work, past_len + seq_q);
 
     pool.parallel_for(total_work, 1, plan.num_threads,
         [=](std::size_t w0, std::size_t w1, std::size_t) {
@@ -495,7 +715,8 @@ inline void flash_gqa_bf16(
                 const std::size_t h   = wi / seq_q;
                 const std::size_t qi  = wi % seq_q;
                 const std::size_t kvh = h / kv_group;
-                const std::size_t kv_len = past_len + qi + 1; // causal mask!
+                const std::size_t kv_len = std::min(past_len + qi + 1, max_seq); // causal mask clamped to max_seq!
+                const std::size_t t_start = (sliding_window > 0 && kv_len > sliding_window) ? (kv_len - sliding_window) : 0;
 
                 const bf16* q_row = q_base + qi * (num_heads * head_dim) + h * head_dim;
                 simd::bf16_to_f32_row(q_row, q_f32.data(), head_dim);
@@ -507,22 +728,19 @@ inline void flash_gqa_bf16(
                 const bf16* kh_base = k_base + kvh * max_seq * head_dim;
                 const bf16* vh_base = v_base + kvh * max_seq * head_dim;
 
-                for (std::size_t t0 = 0; t0 < kv_len; t0 += kTileBc) {
+                for (std::size_t t0 = t_start; t0 < kv_len; t0 += kTileBc) {
                     const std::size_t tile_len = std::min(kTileBc, kv_len - t0);
 
-                    // 1. Compute Q * K^T scores for the B_c=32 tile & track tile max
                     float m_tile = -std::numeric_limits<float>::max();
                     for (std::size_t j = 0; j < tile_len; ++j) {
                         const std::size_t t = t0 + j;
-                        if (t + 2 < kv_len) {
-                            simd::prefetch_t0(kh_base + (t + 2) * head_dim);
-                        }
+                        if (t + 2 < kv_len) simd::prefetch_t0(kh_base + (t + 2) * head_dim);
                         float s = dot_f32_bf16(q_f32.data(), kh_base + t * head_dim, head_dim) * scale;
+                        if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);
                         scores[j] = s;
                         if (s > m_tile) m_tile = s;
                     }
 
-                    // 2. Single online-softmax rescale for the ENTIRE 32-token tile!
                     const float m_new = std::max(m_max, m_tile);
                     if (l_sum > 0.0f) {
                         const float rescale = simd::fast_exp_scalar(m_max - m_new);
@@ -530,43 +748,11 @@ inline void flash_gqa_bf16(
                         scale_f32(acc.data(), rescale, head_dim);
                     }
                     m_max = m_new;
+                    l_sum += kv_detail::exp_tile_probs(scores, probs, tile_len, m_new);
 
-                    // 3. Vectorized exp(scores - m_new) across the tile
-                    std::size_t j = 0;
-#if defined(__AVX512F__)
-                    __m512 vm = _mm512_set1_ps(m_new);
-                    for (; j + 16 <= tile_len; j += 16) {
-                        __m512 p = simd::fast_exp_avx512(_mm512_sub_ps(_mm512_load_ps(scores + j), vm));
-                        _mm512_store_ps(probs + j, p);
-                        l_sum += simd::hsum_avx512(p);
-                    }
-#elif defined(__AVX2__)
-                    __m256 vm = _mm256_set1_ps(m_new);
-                    for (; j + 8 <= tile_len; j += 8) {
-                        __m256 p = simd::fast_exp_avx2(_mm256_sub_ps(_mm256_load_ps(scores + j), vm));
-                        _mm256_store_ps(probs + j, p);
-                        l_sum += simd::hsum_avx2(p);
-                    }
-#elif defined(__ARM_NEON) || defined(__aarch64__)
-                    float32x4_t vm = vdupq_n_f32(m_new);
-                    for (; j + 4 <= tile_len; j += 4) {
-                        float32x4_t p = simd::fast_exp_neon(vsubq_f32(vld1q_f32(scores + j), vm));
-                        vst1q_f32(probs + j, p);
-                        l_sum += simd::hsum_neon(p);
-                    }
-#endif
-                    for (; j < tile_len; ++j) {
-                        float p = simd::fast_exp_scalar(scores[j] - m_new);
-                        probs[j] = p;
-                        l_sum += p;
-                    }
-
-                    // 4. Accumulate weighted V rows with pure FMA (no per-token rescale!)
                     for (std::size_t jj = 0; jj < tile_len; ++jj) {
                         const std::size_t t = t0 + jj;
-                        if (t + 2 < kv_len) {
-                            simd::prefetch_t0(vh_base + (t + 2) * head_dim);
-                        }
+                        if (t + 2 < kv_len) simd::prefetch_t0(vh_base + (t + 2) * head_dim);
                         axpy_f32_bf16(acc.data(), probs[jj], vh_base + t * head_dim, head_dim);
                     }
                 }
@@ -576,6 +762,209 @@ inline void flash_gqa_bf16(
 
                 bf16* o_row = o_base + qi * (num_heads * head_dim) + h * head_dim;
                 simd::f32_to_bf16_row(acc.data(), o_row, head_dim);
+            }
+        });
+}
+
+// Quantized KV-Cache FlashAttention-2 (`kv_mode`: 1 = INT8, 2 = FP8_E4M3, 3 = Q4_0)
+inline void flash_gqa_quant_kv(
+    mdspan2d<bf16> Out,
+    mdspan2d<const bf16> Q,
+    const std::uint8_t* k_q_layer,
+    const std::uint8_t* v_q_layer,
+    const float* k_scales,
+    const float* v_scales,
+    std::size_t q_row_bytes,
+    int kv_mode,
+    std::size_t max_seq,
+    std::size_t past_len,
+    std::size_t num_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    const RuntimePlanner& planner,
+    ThreadPool& pool,
+    std::size_t sliding_window = 0,
+    float logit_softcap = 0.0f,
+    float scale_override = 0.0f)
+{
+    constexpr std::size_t kTileBc = 32;
+    const std::size_t seq_q = Q.extent(0);
+    if (seq_q == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_seq == 0) return;
+    const std::size_t kv_group = num_heads / num_kv_heads;
+    const float scale = (scale_override > 0.0f) ? scale_override : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const std::size_t total_work = num_heads * seq_q;
+    const OpPlan plan = planner.plan_attention(total_work, past_len + seq_q);
+
+    const bf16* q_base = Q.data_handle();
+    bf16* o_base = Out.data_handle();
+
+    pool.parallel_for(total_work, 1, plan.num_threads,
+        [=](std::size_t w0, std::size_t w1, std::size_t) {
+            static thread_local aligned_vector<float> q_f32;
+            static thread_local aligned_vector<float> acc;
+            if (q_f32.size() < head_dim) q_f32.resize(head_dim);
+            if (acc.size()   < head_dim) acc.resize(head_dim);
+            alignas(64) float scores[kTileBc];
+            alignas(64) float probs[kTileBc];
+
+            for (std::size_t wi = w0; wi < w1; ++wi) {
+                const std::size_t h   = wi / seq_q;
+                const std::size_t qi  = wi % seq_q;
+                const std::size_t kvh = h / kv_group;
+                const std::size_t kv_len = std::min(past_len + qi + 1, max_seq);
+                const std::size_t t_start = (sliding_window > 0 && kv_len > sliding_window) ? (kv_len - sliding_window) : 0;
+
+                simd::bf16_to_f32_row(q_base + qi * (num_heads * head_dim) + h * head_dim, q_f32.data(), head_dim);
+                std::fill(acc.begin(), acc.begin() + head_dim, 0.0f);
+                float m_max = -std::numeric_limits<float>::max();
+                float l_sum = 0.0f;
+
+                const std::uint8_t* kh_q = k_q_layer + kvh * max_seq * q_row_bytes;
+                const std::uint8_t* vh_q = v_q_layer + kvh * max_seq * q_row_bytes;
+                const float* kh_s = k_scales + kvh * max_seq;
+                const float* vh_s = v_scales + kvh * max_seq;
+
+                for (std::size_t t0 = t_start; t0 < kv_len; t0 += kTileBc) {
+                    const std::size_t tile_len = std::min(kTileBc, kv_len - t0);
+                    float m_tile = -std::numeric_limits<float>::max();
+                    for (std::size_t j = 0; j < tile_len; ++j) {
+                        const std::size_t t = t0 + j;
+                        float s = kv_detail::dot_f32_quant_kv(
+                            q_f32.data(), kh_q + t * q_row_bytes, kh_s[t], head_dim, kv_mode) * scale;
+                        if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);
+                        scores[j] = s;
+                        if (s > m_tile) m_tile = s;
+                    }
+                    const float m_new = std::max(m_max, m_tile);
+                    if (l_sum > 0.0f) {
+                        const float rescale = simd::fast_exp_scalar(m_max - m_new);
+                        l_sum *= rescale;
+                        scale_f32(acc.data(), rescale, head_dim);
+                    }
+                    m_max = m_new;
+                    l_sum += kv_detail::exp_tile_probs(scores, probs, tile_len, m_new);
+                    for (std::size_t jj = 0; jj < tile_len; ++jj) {
+                        const std::size_t t = t0 + jj;
+                        kv_detail::axpy_f32_quant_kv(
+                            acc.data(), probs[jj], vh_q + t * q_row_bytes, vh_s[t], head_dim, kv_mode);
+                    }
+                }
+                const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+                scale_f32(acc.data(), inv_l, head_dim);
+                simd::f32_to_bf16_row(acc.data(), o_base + qi * (num_heads * head_dim) + h * head_dim, head_dim);
+            }
+        });
+}
+
+// True PagedAttention Flash-GQA reading disjoint physical KV blocks via block_tables
+inline void flash_gqa_paged_bf16(
+    mdspan2d<bf16> Out,
+    mdspan2d<const bf16> Q,
+    const bf16* k_pool,
+    const bf16* v_pool,
+    std::size_t layer_idx,
+    std::size_t num_layers,
+    std::size_t block_size,
+    std::span<const std::size_t> seq_lens,
+    std::span<const std::size_t> past_lens,
+    std::span<const std::uint32_t> block_tables,
+    std::size_t max_blocks_per_seq,
+    std::size_t num_heads,
+    std::size_t num_kv_heads,
+    std::size_t head_dim,
+    const RuntimePlanner& planner,
+    ThreadPool& pool,
+    std::size_t sliding_window = 0,
+    float logit_softcap = 0.0f,
+    float scale_override = 0.0f)
+{
+    constexpr std::size_t kTileBc = 32;
+    const std::size_t B = seq_lens.size();
+    const std::size_t total_tok = Q.extent(0);
+    if (B == 0 || total_tok == 0 || block_size == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_blocks_per_seq == 0) return;
+
+    std::vector<std::size_t> tok_b(total_tok), tok_qi(total_tok);
+    std::size_t off = 0;
+    std::size_t max_kv_len = 1;
+    for (std::size_t b = 0; b < B; ++b) {
+        if (seq_lens[b] > 0) {
+            max_kv_len = std::max(max_kv_len, past_lens[b] + seq_lens[b]);
+        }
+        for (std::size_t q = 0; q < seq_lens[b] && off < total_tok; ++q, ++off) {
+            tok_b[off]  = b;
+            tok_qi[off] = q;
+        }
+    }
+
+    const std::size_t kv_group = num_heads / num_kv_heads;
+    const float scale = (scale_override > 0.0f) ? scale_override : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const std::size_t total_work = num_heads * total_tok;
+    const std::size_t* tb_ptr  = tok_b.data();
+    const std::size_t* tqi_ptr = tok_qi.data();
+    const std::size_t* pl_ptr  = past_lens.data();
+    const std::uint32_t* bt_ptr = block_tables.data();
+    const bf16* q_base = Q.data_handle();
+    bf16* o_base = Out.data_handle();
+    const std::size_t head_block_stride = block_size * head_dim;
+
+    pool.parallel_for(total_work, 1, planner.plan_attention(total_work, max_kv_len).num_threads,
+        [=](std::size_t w0, std::size_t w1, std::size_t) {
+            static thread_local aligned_vector<float> q_f32;
+            static thread_local aligned_vector<float> acc;
+            if (q_f32.size() < head_dim) q_f32.resize(head_dim);
+            if (acc.size()   < head_dim) acc.resize(head_dim);
+            alignas(64) float scores[kTileBc];
+            alignas(64) float probs[kTileBc];
+
+            for (std::size_t wi = w0; wi < w1; ++wi) {
+                const std::size_t h   = wi / total_tok;
+                const std::size_t gt  = wi % total_tok;
+                const std::size_t b   = tb_ptr[gt];
+                const std::size_t qi  = tqi_ptr[gt];
+                const std::size_t kvh = h / kv_group;
+                const std::size_t max_blk_kv = max_blocks_per_seq * block_size;
+                const std::size_t kv_len = std::min(pl_ptr[b] + qi + 1, max_blk_kv);
+                const std::size_t t_start = (sliding_window > 0 && kv_len > sliding_window) ? (kv_len - sliding_window) : 0;
+                const std::uint32_t* seq_bt = bt_ptr + b * max_blocks_per_seq;
+
+                simd::bf16_to_f32_row(q_base + gt * (num_heads * head_dim) + h * head_dim, q_f32.data(), head_dim);
+                std::fill(acc.begin(), acc.begin() + head_dim, 0.0f);
+                float m_max = -std::numeric_limits<float>::max();
+                float l_sum = 0.0f;
+
+                auto slot_ptr = [&](const bf16* pool_p, std::size_t pos) -> const bf16* {
+                    const std::uint32_t blk = seq_bt[pos / block_size];
+                    const std::size_t boff  = pos % block_size;
+                    const std::size_t idx   = ((static_cast<std::size_t>(blk) * num_layers + layer_idx) * num_kv_heads + kvh)
+                                              * head_block_stride + boff * head_dim;
+                    return pool_p + idx;
+                };
+
+                for (std::size_t t0 = t_start; t0 < kv_len; t0 += kTileBc) {
+                    const std::size_t tile_len = std::min(kTileBc, kv_len - t0);
+                    float m_tile = -std::numeric_limits<float>::max();
+                    for (std::size_t j = 0; j < tile_len; ++j) {
+                        const bf16* k_row = slot_ptr(k_pool, t0 + j);
+                        float s = dot_f32_bf16(q_f32.data(), k_row, head_dim) * scale;
+                        if (logit_softcap > 0.0f) s = logit_softcap * std::tanh(s / logit_softcap);
+                        scores[j] = s;
+                        if (s > m_tile) m_tile = s;
+                    }
+                    const float m_new = std::max(m_max, m_tile);
+                    if (l_sum > 0.0f) {
+                        const float rescale = simd::fast_exp_scalar(m_max - m_new);
+                        l_sum *= rescale;
+                        scale_f32(acc.data(), rescale, head_dim);
+                    }
+                    m_max = m_new;
+                    l_sum += kv_detail::exp_tile_probs(scores, probs, tile_len, m_new);
+                    for (std::size_t jj = 0; jj < tile_len; ++jj) {
+                        axpy_f32_bf16(acc.data(), probs[jj], slot_ptr(v_pool, t0 + jj), head_dim);
+                    }
+                }
+                const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+                scale_f32(acc.data(), inv_l, head_dim);
+                simd::f32_to_bf16_row(acc.data(), o_base + gt * (num_heads * head_dim) + h * head_dim, head_dim);
             }
         });
 }

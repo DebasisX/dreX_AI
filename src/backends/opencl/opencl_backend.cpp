@@ -583,6 +583,482 @@ __kernel void drex_flash_gqa_bf16(
 }
 )CL";
 
+static const char* kOpenClKernelsSrcPart4 = R"CL(
+inline float cl_fp8_e4m3_to_f32(uchar b) {
+    uint sign = (b & 0x80u) ? 1u : 0u;
+    int exp  = (int)((b >> 3) & 0x0Fu);
+    int mant = (int)(b & 0x07u);
+    if (exp == 15 && mant == 7) return 0.0f;
+    float v = (exp == 0)
+        ? ldexp((float)mant * 0.125f, -6)
+        : ldexp(1.0f + (float)mant * 0.125f, exp - 7);
+    return sign ? -v : v;
+}
+
+__kernel void drex_gemm_q5_0(
+    __global const ushort* X,
+    __global const uchar*  W_q5,
+    __global const float*  bias,
+    __global ushort*       Y,
+    uint M, uint N_slice, uint K, uint N_total, uint row_begin, int has_bias)
+{
+    uint n = get_global_id(0);
+    uint m = get_global_id(1);
+    if (n >= N_slice || m >= M) return;
+
+    const uint nb = (K + 31u) / 32u;
+    const __global ushort* x_row = X + (ulong)m * K;
+    const __global uchar*  w_row = W_q5 + (ulong)n * nb * 22ul;
+    float acc = has_bias ? bias[row_begin + n] : 0.0f;
+
+    for (uint b = 0; b < nb; ++b) {
+        const __global uchar* blk = w_row + (ulong)b * 22ul;
+        ushort d_bits = (ushort)blk[0] | ((ushort)blk[1] << 8);
+        float scale = fp16_to_f32(d_bits);
+        uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);
+        const __global uchar* qs = blk + 6;
+        uint base = b * 32u;
+        float sub = 0.0f;
+        for (uint j = 0; j < 16u; ++j) {
+            uchar bv = qs[j];
+            uint xh0 = ((qh >> j) & 1u) << 4;
+            uint xh1 = ((qh >> (j + 16u)) & 1u) << 4;
+            int q0 = (int)((bv & 0x0Fu) | xh0) - 16;
+            int q1 = (int)(((bv >> 4) & 0x0Fu) | xh1) - 16;
+            if (base + j < K)        sub = fma(bf16_to_f32(x_row[base + j]), (float)q0, sub);
+            if (base + j + 16u < K)  sub = fma(bf16_to_f32(x_row[base + j + 16u]), (float)q1, sub);
+        }
+        acc = fma(scale, sub, acc);
+    }
+    Y[(ulong)m * N_total + (row_begin + n)] = f32_to_bf16(acc);
+}
+
+__kernel void drex_gemm_f16(
+    __global const ushort* X,
+    __global const ushort* W_f16,
+    __global const float*  bias,
+    __global ushort*       Y,
+    uint M, uint N_slice, uint K, uint N_total, uint row_begin, int has_bias)
+{
+    uint n = get_global_id(0);
+    uint m = get_global_id(1);
+    if (n >= N_slice || m >= M) return;
+
+    const __global ushort* x_row = X + (ulong)m * K;
+    const __global ushort* w_row = W_f16 + (ulong)n * K;
+    float acc = has_bias ? bias[row_begin + n] : 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        acc = fma(bf16_to_f32(x_row[k]), fp16_to_f32(w_row[k]), acc);
+    }
+    Y[(ulong)m * N_total + (row_begin + n)] = f32_to_bf16(acc);
+}
+
+__kernel void drex_gemm_fp8_e4m3(
+    __global const ushort* X,
+    __global const uchar*  W_fp8,
+    __global const float*  bias,
+    __global ushort*       Y,
+    uint M, uint N_slice, uint K, uint N_total, uint row_begin, int has_bias, float tensor_scale)
+{
+    uint n = get_global_id(0);
+    uint m = get_global_id(1);
+    if (n >= N_slice || m >= M) return;
+
+    const __global ushort* x_row = X + (ulong)m * K;
+    const __global uchar*  w_row = W_fp8 + (ulong)n * K;
+    float acc = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        acc = fma(bf16_to_f32(x_row[k]), cl_fp8_e4m3_to_f32(w_row[k]), acc);
+    }
+    float res = acc * tensor_scale + (has_bias ? bias[row_begin + n] : 0.0f);
+    Y[(ulong)m * N_total + (row_begin + n)] = f32_to_bf16(res);
+}
+
+__kernel void drex_gemm_int8_scaled(
+    __global const ushort* X,
+    __global const char*   W_i8,
+    __global const float*  bias,
+    __global ushort*       Y,
+    uint M, uint N_slice, uint K, uint N_total, uint row_begin, int has_bias, float tensor_scale)
+{
+    uint n = get_global_id(0);
+    uint m = get_global_id(1);
+    if (n >= N_slice || m >= M) return;
+
+    const __global ushort* x_row = X + (ulong)m * K;
+    const __global char*   w_row = W_i8 + (ulong)n * K;
+    float acc = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        acc = fma(bf16_to_f32(x_row[k]), (float)w_row[k], acc);
+    }
+    float res = acc * tensor_scale + (has_bias ? bias[row_begin + n] : 0.0f);
+    Y[(ulong)m * N_total + (row_begin + n)] = f32_to_bf16(res);
+}
+)CL";
+
+static const char* kOpenClKernelsSrcPart5 = R"CL(
+__kernel void drex_rmsnorm_bf16(
+    __global const ushort* X,
+    __global const ushort* gamma,
+    __global ushort*       Y,
+    uint M, uint D, float eps, int zero_centered)
+{
+    uint m = get_group_id(0);
+    if (m >= M) return;
+    uint tid = get_local_id(0);
+    const __global ushort* xr = X + (ulong)m * D;
+    __global ushort*       yr = Y + (ulong)m * D;
+
+    float ss = 0.0f;
+    for (uint d = tid; d < D; d += 64u) {
+        float v = bf16_to_f32(xr[d]);
+        ss = fma(v, v, ss);
+    }
+    __local float smem[64];
+    smem[tid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = rsqrt(smem[0] / (float)D + eps);
+    for (uint d = tid; d < D; d += 64u) {
+        float gv = bf16_to_f32(gamma[d]);
+        float sc = zero_centered ? (1.0f + gv) : gv;
+        yr[d] = f32_to_bf16(bf16_to_f32(xr[d]) * inv * sc);
+    }
+}
+
+__kernel void drex_fused_res_rmsnorm_bf16(
+    __global ushort*       residual,
+    __global const ushort* delta,
+    __global const ushort* gamma,
+    __global ushort*       norm_out,
+    uint M, uint D, float eps, int zero_centered)
+{
+    uint m = get_group_id(0);
+    if (m >= M) return;
+    uint tid = get_local_id(0);
+    __global ushort*       rr = residual + (ulong)m * D;
+    const __global ushort* dr = delta    + (ulong)m * D;
+    __global ushort*       nr = norm_out + (ulong)m * D;
+
+    float ss = 0.0f;
+    for (uint d = tid; d < D; d += 64u) {
+        ushort rv_b = f32_to_bf16(bf16_to_f32(rr[d]) + bf16_to_f32(dr[d]));
+        rr[d] = rv_b;
+        float rv_q = bf16_to_f32(rv_b);
+        ss = fma(rv_q, rv_q, ss);
+    }
+    __local float smem[64];
+    smem[tid] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) smem[tid] += smem[tid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv = rsqrt(smem[0] / (float)D + eps);
+    for (uint d = tid; d < D; d += 64u) {
+        float gv = bf16_to_f32(gamma[d]);
+        float sc = zero_centered ? (1.0f + gv) : gv;
+        nr[d] = f32_to_bf16(bf16_to_f32(rr[d]) * inv * sc);
+    }
+}
+
+__kernel void drex_residual_add_bf16(
+    __global ushort*       residual,
+    __global const ushort* delta,
+    uint total_elems)
+{
+    uint i = get_global_id(0);
+    if (i < total_elems) {
+        residual[i] = f32_to_bf16(bf16_to_f32(residual[i]) + bf16_to_f32(delta[i]));
+    }
+}
+
+__kernel void drex_swiglu_inplace_bf16(
+    __global ushort*       gate,
+    __global const ushort* up,
+    uint total_elems)
+{
+    uint i = get_global_id(0);
+    if (i < total_elems) {
+        float g = bf16_to_f32(gate[i]);
+        float u = bf16_to_f32(up[i]);
+        float s = g / (1.0f + exp(-g));
+        gate[i] = f32_to_bf16(s * u);
+    }
+}
+
+__kernel void drex_rope_kv_scatter_bf16(
+    __global ushort*       Q,
+    __global ushort*       K,
+    __global const ushort* V,
+    __global ushort*       K_cache,
+    __global ushort*       V_cache,
+    __global const ushort* q_norm_w,
+    __global const ushort* k_norm_w,
+    __global const float*  cos_tbl,
+    __global const float*  sin_tbl,
+    __global const uint*   d_pos_arr,
+    __global const uint*   d_seq_offs,
+    __global const uint*   d_seq_lens,
+    uint B, uint total_tok, uint num_heads, uint num_kv_heads, uint head_dim,
+    uint rotary_dim, uint max_seq, uint layer_idx, uint num_layers,
+    float eps, int zero_centered, int has_qn, int has_kn)
+{
+    uint h   = get_group_id(0);
+    uint gt  = get_group_id(1);
+    uint tid = get_local_id(0);
+    if (h >= num_heads || gt >= total_tok) return;
+
+    uint b = 0u, pos = 0u;
+    if (B == 1u) {
+        b = 0u; pos = d_pos_arr[0] + gt;
+    } else {
+        for (uint bi = 0u; bi < B; ++bi) {
+            uint off = d_seq_offs[bi], sl = d_seq_lens[bi];
+            if (gt >= off && gt < off + sl) { b = bi; pos = d_pos_arr[bi] + (gt - off); break; }
+        }
+    }
+    if (pos >= max_seq) pos = max_seq - 1u;
+
+    uint half_rd = rotary_dim >> 1;
+    uint q_dim   = num_heads * head_dim;
+    uint kv_dim  = num_kv_heads * head_dim;
+    __global ushort* qh     = Q + (ulong)gt * q_dim + (ulong)h * head_dim;
+    const __global float* cs = cos_tbl + (ulong)pos * half_rd;
+    const __global float* sn = sin_tbl + (ulong)pos * half_rd;
+    __local float smem[64];
+
+    if (has_qn) {
+        float ss = 0.0f;
+        for (uint d = tid; d < head_dim; d += 64u) { float v = bf16_to_f32(qh[d]); ss = fma(v, v, ss); }
+        smem[tid] = ss;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) smem[tid] += smem[tid + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+        float inv = rsqrt(smem[0] / (float)head_dim + eps);
+        for (uint d = tid; d < head_dim; d += 64u) {
+            float gv = bf16_to_f32(q_norm_w[d]);
+            float sc = zero_centered ? (1.0f + gv) : gv;
+            qh[d] = f32_to_bf16(bf16_to_f32(qh[d]) * inv * sc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    for (uint d = tid; d < half_rd; d += 64u) {
+        float x0 = bf16_to_f32(qh[d]), x1 = bf16_to_f32(qh[d + half_rd]);
+        float c = cs[d], s = sn[d];
+        qh[d] = f32_to_bf16(x0 * c - x1 * s);
+        qh[d + half_rd] = f32_to_bf16(x1 * c + x0 * s);
+    }
+
+    if (h < num_kv_heads) {
+        __global ushort* kh       = K + (ulong)gt * kv_dim + (ulong)h * head_dim;
+        const __global ushort* vh = V + (ulong)gt * kv_dim + (ulong)h * head_dim;
+        if (has_kn) {
+            float ss = 0.0f;
+            for (uint d = tid; d < head_dim; d += 64u) { float v = bf16_to_f32(kh[d]); ss = fma(v, v, ss); }
+            smem[tid] = ss;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint s = 32u; s > 0u; s >>= 1u) { if (tid < s) smem[tid] += smem[tid + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+            float inv = rsqrt(smem[0] / (float)head_dim + eps);
+            for (uint d = tid; d < head_dim; d += 64u) {
+                float gv = bf16_to_f32(k_norm_w[d]);
+                float sc = zero_centered ? (1.0f + gv) : gv;
+                kh[d] = f32_to_bf16(bf16_to_f32(kh[d]) * inv * sc);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        ulong l_stride = (ulong)num_kv_heads * max_seq * head_dim;
+        ulong b_stride = (ulong)num_layers * l_stride;
+        ulong dst_off  = (ulong)b * b_stride + (ulong)layer_idx * l_stride + ((ulong)h * max_seq + pos) * head_dim;
+        for (uint d = tid; d < half_rd; d += 64u) {
+            float x0 = bf16_to_f32(kh[d]), x1 = bf16_to_f32(kh[d + half_rd]);
+            float c = cs[d], s = sn[d];
+            K_cache[dst_off + d]           = f32_to_bf16(x0 * c - x1 * s);
+            K_cache[dst_off + d + half_rd] = f32_to_bf16(x1 * c + x0 * s);
+        }
+        for (uint d = tid + rotary_dim; d < head_dim; d += 64u) K_cache[dst_off + d] = kh[d];
+        for (uint d = tid; d < head_dim; d += 64u)              V_cache[dst_off + d] = vh[d];
+    }
+}
+
+__kernel void drex_flash_gqa_resident_bf16(
+    __global const ushort* Q,
+    __global const ushort* K_cache,
+    __global const ushort* V_cache,
+    __global ushort*       Out,
+    __global const uint*   d_pos_arr,
+    __global const uint*   d_seq_offs,
+    __global const uint*   d_seq_lens,
+    uint B, uint total_tok, uint num_heads, uint num_kv_heads, uint head_dim,
+    uint max_seq, uint layer_idx, uint num_layers, float scale)
+{
+    uint h   = get_group_id(0);
+    uint gt  = get_group_id(1);
+    uint lid = get_local_id(0);
+    if (h >= num_heads || gt >= total_tok) return;
+
+    uint b = 0u, past = 0u, qi = gt;
+    if (B == 1u) { b = 0u; past = d_pos_arr[0]; qi = gt; }
+    else {
+        for (uint bi = 0u; bi < B; ++bi) {
+            uint off = d_seq_offs[bi], sl = d_seq_lens[bi];
+            if (gt >= off && gt < off + sl) { b = bi; past = d_pos_arr[bi]; qi = gt - off; break; }
+        }
+    }
+    uint kvh = h / (num_heads / num_kv_heads);
+    uint kv_len = past + qi + 1u;
+    if (kv_len > max_seq) kv_len = max_seq;
+
+    ulong q_off    = ((ulong)gt * num_heads + h) * head_dim;
+    ulong l_stride = (ulong)num_kv_heads * max_seq * head_dim;
+    ulong b_stride = (ulong)num_layers * l_stride;
+    ulong kv_off   = (ulong)b * b_stride + (ulong)layer_idx * l_stride + (ulong)kvh * max_seq * head_dim;
+
+    float q_reg[4], acc_reg[4];
+    for (uint r = 0u; r < 4u; ++r) {
+        uint d = lid + r * 64u;
+        q_reg[r] = (d < head_dim) ? bf16_to_f32(Q[q_off + d]) : 0.0f;
+        acc_reg[r] = 0.0f;
+    }
+    __local float smem[64];
+    __local float tile_scores[32];
+    __local float tile_meta[4];
+    if (lid == 0u) { tile_meta[0] = -3.402823466e+38f; tile_meta[1] = 0.0f; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (uint t0 = 0u; t0 < kv_len; t0 += 32u) {
+        uint tile_len = min(32u, kv_len - t0);
+        for (uint j = 0u; j < tile_len; ++j) {
+            ulong k_row = kv_off + (ulong)(t0 + j) * head_dim;
+            float psum = 0.0f;
+            for (uint r = 0u; r < 4u; ++r) {
+                uint d = lid + r * 64u;
+                if (d < head_dim) psum = fma(q_reg[r], bf16_to_f32(K_cache[k_row + d]), psum);
+            }
+            smem[lid] = psum;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            for (uint s = 32u; s > 0u; s >>= 1u) { if (lid < s) smem[lid] += smem[lid + s]; barrier(CLK_LOCAL_MEM_FENCE); }
+            if (lid == 0u) tile_scores[j] = smem[0] * scale;
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (lid == 0u) {
+            float m_tile = -3.402823466e+38f;
+            for (uint j = 0u; j < tile_len; ++j) m_tile = fmax(m_tile, tile_scores[j]);
+            float m_old = tile_meta[0], l_old = tile_meta[1];
+            float m_new = fmax(m_old, m_tile);
+            float rescale = (l_old > 0.0f) ? exp(m_old - m_new) : 0.0f;
+            float l_new = l_old * rescale;
+            for (uint j = 0u; j < tile_len; ++j) { float p = exp(tile_scores[j] - m_new); tile_scores[j] = p; l_new += p; }
+            tile_meta[0] = m_new; tile_meta[1] = l_new; tile_meta[2] = rescale;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float rescale = tile_meta[2];
+        for (uint r = 0u; r < 4u; ++r) acc_reg[r] *= rescale;
+        for (uint j = 0u; j < tile_len; ++j) {
+            float prob = tile_scores[j];
+            ulong v_row = kv_off + (ulong)(t0 + j) * head_dim;
+            for (uint r = 0u; r < 4u; ++r) {
+                uint d = lid + r * 64u;
+                if (d < head_dim) acc_reg[r] = fma(prob, bf16_to_f32(V_cache[v_row + d]), acc_reg[r]);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float inv_l = (tile_meta[1] > 0.0f) ? (1.0f / tile_meta[1]) : 0.0f;
+    for (uint r = 0u; r < 4u; ++r) {
+        uint d = lid + r * 64u;
+        if (d < head_dim) Out[q_off + d] = f32_to_bf16(acc_reg[r] * inv_l);
+    }
+}
+
+__kernel void drex_gather_last_rows_bf16(
+    __global const ushort* hidden_in,
+    __global ushort*       last_out,
+    __global const uint*   d_last_idx,
+    uint B, uint H)
+{
+    uint d = get_global_id(0);
+    uint b = get_global_id(1);
+    if (b < B && d < H) {
+        uint row = d_last_idx[b];
+        last_out[(ulong)b * H + d] = hidden_in[(ulong)row * H + d];
+    }
+}
+
+__kernel void drex_argmax_stage1_bf16(
+    __global const ushort* logits,
+    __global float*        block_vals,
+    __global uint*         block_ids,
+    uint B, uint V)
+{
+    uint gid = get_group_id(0);
+    uint b   = get_group_id(1);
+    uint tid = get_local_id(0);
+    uint n_g = get_num_groups(0);
+    if (b >= B) return;
+    const __global ushort* row = logits + (ulong)b * V;
+    float bv = -3.402823466e+38f;
+    uint  bi = 0u;
+    uint stride = n_g * 64u;
+    for (uint i = gid * 64u + tid; i < V; i += stride) {
+        float v = bf16_to_f32(row[i]);
+        if (v > bv) { bv = v; bi = i; }
+    }
+    __local float sv[64];
+    __local uint  si[64];
+    sv[tid] = bv; si[tid] = bi;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) {
+            sv[tid] = sv[tid + s]; si[tid] = si[tid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0u) { block_vals[b * n_g + gid] = sv[0]; block_ids[b * n_g + gid] = si[0]; }
+}
+
+__kernel void drex_argmax_stage2(
+    __global const float* block_vals,
+    __global const uint*  block_ids,
+    __global uint*        out_ids,
+    uint B, uint G)
+{
+    uint b   = get_group_id(0);
+    uint tid = get_local_id(0);
+    if (b >= B) return;
+    float bv = -3.402823466e+38f;
+    uint  bi = 0u;
+    uint off = b * G;
+    for (uint i = tid; i < G; i += 64u) {
+        float v = block_vals[off + i]; uint idx = block_ids[off + i];
+        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    }
+    __local float sv[64];
+    __local uint  si[64];
+    sv[tid] = bv; si[tid] = bi;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) {
+            sv[tid] = sv[tid + s]; si[tid] = si[tid + s];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (tid == 0u) out_ids[b] = si[0];
+}
+
+__kernel void drex_bf16_to_f32(
+    __global const ushort* src,
+    __global float*        dst,
+    uint total_elems)
+{
+    uint i = get_global_id(0);
+    if (i < total_elems) dst[i] = bf16_to_f32(src[i]);
+}
+)CL";
+
 struct OpenCLTicketState {
     cl_event ev = nullptr;
     cl_mem   x_buf = nullptr;
@@ -708,12 +1184,11 @@ public:
             return fail(ErrorCode::BackendUnavailable, "clCreateCommandQueue failed");
         }
 
-        const char* srcs[3] = {kOpenClKernelsSrc, kOpenClKernelsSrcPart2, kOpenClKernelsSrcPart3};
-        const std::size_t lens[3] = {std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2])};
-        const std::size_t len = lens[0] + lens[1] + lens[2];
+        const char* srcs[5] = {kOpenClKernelsSrc, kOpenClKernelsSrcPart2, kOpenClKernelsSrcPart3, kOpenClKernelsSrcPart4, kOpenClKernelsSrcPart5};
+        const std::size_t lens[5] = {std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2]), std::strlen(srcs[3]), std::strlen(srcs[4])};
 
         // Try loading cached compiled OpenCL program binary from disk for instant startup!
-        std::filesystem::path cache_path = make_binary_cache_path(caps_.name + "|" + caps_.driver_ver, len);
+        std::filesystem::path cache_path = make_binary_cache_path(caps_.name + "|" + caps_.driver_ver, srcs, lens, 5);
         bool loaded_from_cache = false;
         if (cl_.clCreateProgramWithBinary && std::filesystem::exists(cache_path)) {
             std::ifstream ifs(cache_path, std::ios::binary);
@@ -731,12 +1206,15 @@ public:
                             cl_.clReleaseProgram(prog_);
                             prog_ = nullptr;
                         }
+                    } else if (prog_) {
+                        cl_.clReleaseProgram(prog_);
+                        prog_ = nullptr;
                     }
                 }
             }
         }
         if (!loaded_from_cache) {
-            prog_ = cl_.clCreateProgramWithSource(ctx_, 3, srcs, lens, &err);
+            prog_ = cl_.clCreateProgramWithSource(ctx_, 5, srcs, lens, &err);
             if (!prog_ || err != CL_SUCCESS) {
                 shutdown_locked();
                 return fail(ErrorCode::InternalError, "clCreateProgramWithSource failed");
@@ -746,15 +1224,31 @@ public:
                 shutdown_locked();
                 return fail(ErrorCode::InternalError, "clBuildProgram failed");
             }
-            // Persist compiled OpenCL binary to disk cache
+            // Persist compiled OpenCL binary to disk cache atomically
             if (cl_.clGetProgramInfo) {
                 std::size_t bsz = 0;
                 if (cl_.clGetProgramInfo(prog_, CL_PROGRAM_BINARY_SIZES, sizeof(bsz), &bsz, nullptr) == CL_SUCCESS && bsz > 0) {
                     std::vector<unsigned char> bin(bsz);
                     unsigned char* ptrs[1] = {bin.data()};
                     if (cl_.clGetProgramInfo(prog_, CL_PROGRAM_BINARIES, sizeof(ptrs), ptrs, nullptr) == CL_SUCCESS) {
-                        std::ofstream ofs(cache_path, std::ios::binary);
-                        if (ofs) ofs.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+                        std::error_code ec;
+                        auto tmp_path = cache_path;
+                        tmp_path += ".tmp";
+                        {
+                            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                            if (ofs) {
+                                ofs.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+                                ofs.flush();
+                            }
+                        }
+                        std::filesystem::rename(tmp_path, cache_path, ec);
+                        if (ec) {
+                            std::error_code ec2;
+                            std::filesystem::remove(cache_path, ec2);
+                            ec.clear();
+                            std::filesystem::rename(tmp_path, cache_path, ec);
+                            if (ec) std::filesystem::remove(tmp_path, ec2);
+                        }
                     }
                 }
             }
@@ -770,10 +1264,24 @@ public:
         k_gemv_q4_    = cl_.clCreateKernel(prog_, "drex_gemv_q4_0_wg", &err);
         k_q8_         = cl_.clCreateKernel(prog_, "drex_gemm_q8_0", &err);
         k_q4_         = cl_.clCreateKernel(prog_, "drex_gemm_q4_0", &err);
+        k_q5_0_       = cl_.clCreateKernel(prog_, "drex_gemm_q5_0", &err);
         k_q4k_        = cl_.clCreateKernel(prog_, "drex_gemm_q4_k", &err);
         k_q5k_        = cl_.clCreateKernel(prog_, "drex_gemm_q5_k", &err);
         k_q6k_        = cl_.clCreateKernel(prog_, "drex_gemm_q6_k", &err);
+        k_f16_        = cl_.clCreateKernel(prog_, "drex_gemm_f16", &err);
+        k_fp8_        = cl_.clCreateKernel(prog_, "drex_gemm_fp8_e4m3", &err);
+        k_int8_       = cl_.clCreateKernel(prog_, "drex_gemm_int8_scaled", &err);
         k_flash_gqa_  = cl_.clCreateKernel(prog_, "drex_flash_gqa_bf16", &err);
+        k_rmsnorm_        = cl_.clCreateKernel(prog_, "drex_rmsnorm_bf16", &err);
+        k_fused_res_norm_ = cl_.clCreateKernel(prog_, "drex_fused_res_rmsnorm_bf16", &err);
+        k_res_add_        = cl_.clCreateKernel(prog_, "drex_residual_add_bf16", &err);
+        k_swiglu_         = cl_.clCreateKernel(prog_, "drex_swiglu_inplace_bf16", &err);
+        k_rope_kv_        = cl_.clCreateKernel(prog_, "drex_rope_kv_scatter_bf16", &err);
+        k_flash_gqa_res_  = cl_.clCreateKernel(prog_, "drex_flash_gqa_resident_bf16", &err);
+        k_gather_last_    = cl_.clCreateKernel(prog_, "drex_gather_last_rows_bf16", &err);
+        k_argmax_s1_      = cl_.clCreateKernel(prog_, "drex_argmax_stage1_bf16", &err);
+        k_argmax_s2_      = cl_.clCreateKernel(prog_, "drex_argmax_stage2", &err);
+        k_bf16_to_f32_    = cl_.clCreateKernel(prog_, "drex_bf16_to_f32", &err);
         if (!k_nop_ || !k_bw_ || !k_bf16_ || !k_q8_ || !k_q4_) {
             shutdown_locked();
             return fail(ErrorCode::InternalError, "clCreateKernel failed");
@@ -791,106 +1299,23 @@ public:
 
     Result<double> bench_compute_gflops(std::size_t M, std::size_t N, std::size_t K, int iters) override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "OpenCL not initialized");
-        std::vector<bf16> hX(M * K, bf16::from_float(0.01f));
-        std::vector<bf16> hW(N * K, bf16::from_float(0.02f));
-        std::vector<bf16> hY(M * N);
-
-        cl_int err = CL_SUCCESS;
-        cl_mem dX = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hX.size() * 2, hX.data(), &err);
-        cl_mem dW = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hW.size() * 2, hW.data(), &err);
-        cl_mem dB = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY, 16, nullptr, &err);
-        cl_mem dY = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, hY.size() * 2, nullptr, &err);
-        if (!dX || !dW || !dB || !dY) {
-            if (dX) cl_.clReleaseMemObject(dX);
-            if (dW) cl_.clReleaseMemObject(dW);
-            if (dB) cl_.clReleaseMemObject(dB);
-            if (dY) cl_.clReleaseMemObject(dY);
-            return fail(ErrorCode::OutOfDeviceMemory, "OpenCL buffer alloc failed");
-        }
-
-        auto run_once = [&](std::size_t wgx, std::size_t wgy) {
-            cl_uint uM = static_cast<cl_uint>(M), uN = static_cast<cl_uint>(N), uK = static_cast<cl_uint>(K);
-            cl_uint uNt = uN, uRb = 0;
-            cl_int hb = 0;
-            cl_.clSetKernelArg(k_bf16_, 0, sizeof(cl_mem), &dX);
-            cl_.clSetKernelArg(k_bf16_, 1, sizeof(cl_mem), &dW);
-            cl_.clSetKernelArg(k_bf16_, 2, sizeof(cl_mem), &dB);
-            cl_.clSetKernelArg(k_bf16_, 3, sizeof(cl_mem), &dY);
-            cl_.clSetKernelArg(k_bf16_, 4, sizeof(cl_uint), &uM);
-            cl_.clSetKernelArg(k_bf16_, 5, sizeof(cl_uint), &uN);
-            cl_.clSetKernelArg(k_bf16_, 6, sizeof(cl_uint), &uK);
-            cl_.clSetKernelArg(k_bf16_, 7, sizeof(cl_uint), &uNt);
-            cl_.clSetKernelArg(k_bf16_, 8, sizeof(cl_uint), &uRb);
-            cl_.clSetKernelArg(k_bf16_, 9, sizeof(cl_int), &hb);
-            std::size_t local[2]  = {wgx, wgy};
-            std::size_t global[2] = {((N + wgx - 1) / wgx) * wgx, ((M + wgy - 1) / wgy) * wgy};
-            cl_.clEnqueueNDRangeKernel(queue_, k_bf16_, 2, nullptr, global, local, 0, nullptr, nullptr);
-        };
-
-        // Warmup
-        run_once(wg_x_, wg_y_);
-        cl_.clFinish(queue_);
-
-        auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < std::max(1, iters); ++i) {
-            run_once(wg_x_, wg_y_);
-        }
-        cl_.clFinish(queue_);
-        auto t1 = std::chrono::steady_clock::now();
-
-        cl_.clReleaseMemObject(dX);
-        cl_.clReleaseMemObject(dW);
-        cl_.clReleaseMemObject(dB);
-        cl_.clReleaseMemObject(dY);
-
-        double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, iters));
-        double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-        return sec > 0.0 ? (flops / sec) / 1e9 : 0.0;
+        std::lock_guard<std::mutex> lk(mu_);
+        return bench_compute_gflops_locked(M, N, K, iters);
     }
 
     Result<double> bench_bandwidth_gbps(std::size_t N, std::size_t K, int iters) override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "OpenCL not initialized");
-        const std::size_t bytes = std::max<std::size_t>(16ULL * 1024 * 1024, N * K * 2);
-        const std::size_t n4    = bytes / 16;
-        cl_int err = CL_SUCCESS;
-        cl_mem dA = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY, n4 * 16, nullptr, &err);
-        cl_mem dB = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, n4 * 16, nullptr, &err);
-        if (!dA || !dB) {
-            if (dA) cl_.clReleaseMemObject(dA);
-            if (dB) cl_.clReleaseMemObject(dB);
-            return fail(ErrorCode::OutOfDeviceMemory, "OpenCL BW buffer alloc failed");
-        }
-        cl_uint uN4 = static_cast<cl_uint>(n4);
-        cl_.clSetKernelArg(k_bw_, 0, sizeof(cl_mem), &dA);
-        cl_.clSetKernelArg(k_bw_, 1, sizeof(cl_mem), &dB);
-        cl_.clSetKernelArg(k_bw_, 2, sizeof(cl_uint), &uN4);
-        std::size_t local = 256;
-        std::size_t global = ((n4 + local - 1) / local) * local;
-
-        cl_.clEnqueueNDRangeKernel(queue_, k_bw_, 1, nullptr, &global, &local, 0, nullptr, nullptr);
-        cl_.clFinish(queue_);
-
-        auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < std::max(1, iters); ++i) {
-            cl_.clEnqueueNDRangeKernel(queue_, k_bw_, 1, nullptr, &global, &local, 0, nullptr, nullptr);
-        }
-        cl_.clFinish(queue_);
-        auto t1 = std::chrono::steady_clock::now();
-
-        cl_.clReleaseMemObject(dA);
-        cl_.clReleaseMemObject(dB);
-
-        double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, iters));
-        // Read + Write = 2 * bytes moved
-        return sec > 0.0 ? (2.0 * static_cast<double>(n4 * 16) / sec) / 1e9 : 0.0;
+        std::lock_guard<std::mutex> lk(mu_);
+        return bench_bandwidth_gbps_locked(N, K, iters);
     }
 
     Result<AcceleratorProfile> profile_device() override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "OpenCL not initialized");
+        std::lock_guard<std::mutex> lk(mu_);
         AcceleratorProfile prof;
         prof.caps = caps_;
 
-        // 1. Measure launch latency (100 empty kernel round-trips)
+        // 1. Measure launch latency (50 empty kernel round-trips)
         {
             cl_int err = CL_SUCCESS;
             cl_mem dDummy = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, 16, nullptr, &err);
@@ -947,7 +1372,7 @@ public:
             if (wx * wy > caps_.max_workgroup_size) continue;
             wg_x_ = wx;
             wg_y_ = wy;
-            auto r = bench_compute_gflops(64, 896, 896, 3);
+            auto r = bench_compute_gflops_locked(64, 896, 896, 3);
             if (r && *r > best_gf) {
                 best_gf   = *r;
                 prof.wg_x = wx;
@@ -964,7 +1389,7 @@ public:
         prof.peak_int4_gops   = best_gf * 1.5;
 
         // 4. Cold-DRAM / VRAM bandwidth
-        auto bw = bench_bandwidth_gbps(4096, 2048, 3);
+        auto bw = bench_bandwidth_gbps_locked(4096, 2048, 3);
         prof.mem_bw_gbps = bw ? *bw : 25.0;
 
         // 5. Autotune Shared-Memory Tiled GEMM & Adreno image2d_t texture-cache path!
@@ -1059,7 +1484,8 @@ public:
         const DeviceBuffer* cached_weight_shard) override
     {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "OpenCL not initialized");
-        if (!desc.weight || !desc.input_x || !desc.output_y || desc.row_count == 0) {
+        if (!desc.weight || !desc.input_x || !desc.output_y ||
+            desc.M == 0 || desc.row_count == 0 || desc.K == 0) {
             return fail(ErrorCode::InvalidArgument, "Invalid LinearOpDesc");
         }
 
@@ -1084,14 +1510,22 @@ public:
         } else if (desc.weight->format == WeightFormat::GGUF_Q4_0) {
             if (desc.M == 1 && k_gemv_q4_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q4_; is_wg_gemv = true; }
             else kern = k_q4_;
+        } else if (desc.weight->format == WeightFormat::GGUF_Q5_0 && k_q5_0_) {
+            kern = k_q5_0_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q4_K && k_q4k_ && (desc.K % 256) == 0) {
             kern = k_q4k_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q5_K && k_q5k_ && (desc.K % 256) == 0) {
             kern = k_q5k_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q6_K && k_q6k_ && (desc.K % 256) == 0) {
             kern = k_q6k_;
+        } else if (desc.weight->format == WeightFormat::F16 && k_f16_) {
+            kern = k_f16_;
+        } else if (desc.weight->format == WeightFormat::FP8_E4M3 && k_fp8_ && !desc.weight->row_scales) {
+            kern = k_fp8_;
+        } else if (desc.weight->format == WeightFormat::INT8_SCALED && k_int8_ && !desc.weight->row_scales) {
+            kern = k_int8_;
         } else {
-            return fail(ErrorCode::UnsupportedDtype, "OpenCL supports BF16 / Q8_0 / Q4_0 / Q4_K / Q5_K / Q6_K shards");
+            return fail(ErrorCode::UnsupportedDtype, "OpenCL supports BF16 / F16 / FP8 / INT8 / Q8_0 / Q4_0 / Q5_0 / Q4_K / Q5_K / Q6_K shards");
         }
 
         std::lock_guard<std::mutex> lk(mu_);
@@ -1124,23 +1558,26 @@ public:
             }
         }
 
-        const int has_bias = (desc.bias_f32 != nullptr) ? 1 : 0;
-        if (has_bias) {
+        const bool has_f32_b = (desc.bias_f32 != nullptr);
+        const bool has_bf16_b = (!has_f32_b && desc.bias_bf16 != nullptr);
+        const int has_bias = (has_f32_b || has_bf16_b) ? 1 : 0;
+        if (has_f32_b) {
             st->b_buf = cl_.clCreateBuffer(ctx_, ro_flags, desc.N_total * sizeof(float),
                                            const_cast<float*>(desc.bias_f32), &err);
+        } else if (has_bf16_b) {
+            std::vector<float> tmp_b(desc.N_total);
+            for (std::size_t i = 0; i < desc.N_total; ++i) tmp_b[i] = desc.bias_bf16[i].to_float();
+            st->b_buf = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                           desc.N_total * sizeof(float), tmp_b.data(), &err);
         } else {
             st->b_buf = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY, 16, nullptr, &err);
         }
 
-        if (zero_copy) {
-            st->y_buf = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR,
-                                           desc.M * desc.N_total * sizeof(bf16), desc.output_y, &err);
-            st->needs_d2h = false;
-        } else {
-            st->y_buf = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY,
-                                           desc.M * desc.N_total * sizeof(bf16), nullptr, &err);
-            st->needs_d2h = true;
-        }
+        // Always allocate device-written Y without USE_HOST_PTR and read back explicitly
+        // (host vectors are rarely 4KB page-aligned for true Intel OpenCL SVM zero-copy).
+        st->y_buf = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY,
+                                       desc.M * desc.N_total * sizeof(bf16), nullptr, &err);
+        st->needs_d2h = true;
         if (!st->b_buf || !st->y_buf || err != CL_SUCCESS) {
             release_ticket_state(st.get());
             return fail(ErrorCode::OutOfDeviceMemory, "OpenCL Y/bias alloc failed");
@@ -1169,6 +1606,10 @@ public:
         cl_.clSetKernelArg(kern, 7, sizeof(cl_uint), &uNt);
         cl_.clSetKernelArg(kern, 8, sizeof(cl_uint), &uRb);
         cl_.clSetKernelArg(kern, 9, sizeof(cl_int), &hb);
+        if (kern == k_fp8_ || kern == k_int8_) {
+            float tscale = desc.weight->tensor_scale;
+            cl_.clSetKernelArg(kern, 10, sizeof(float), &tscale);
+        }
 
         if (is_wg_gemv) {
             std::size_t local1  = 64;
@@ -1200,6 +1641,7 @@ public:
 
     Status wait(AsyncTicket& ticket) override {
         if (!ticket.pending || !ticket.handle) return {};
+        std::lock_guard<std::mutex> lk(mu_);
         std::unique_ptr<OpenCLTicketState> st(static_cast<OpenCLTicketState*>(ticket.handle));
         ticket.handle  = nullptr;
         ticket.pending = false;
@@ -1242,15 +1684,11 @@ public:
         const cl_mem_flags ro_flags = caps_.supports_zero_copy
             ? (CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR)
             : (CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR);
-        const cl_mem_flags wo_flags = caps_.supports_zero_copy
-            ? (CL_MEM_WRITE_ONLY | CL_MEM_USE_HOST_PTR)
-            : CL_MEM_WRITE_ONLY;
-
         cl_int err = CL_SUCCESS;
         cl_mem dQ = cl_.clCreateBuffer(ctx_, ro_flags, q_bytes, const_cast<bf16*>(desc.Q), &err);
         cl_mem dK = cl_.clCreateBuffer(ctx_, ro_flags, kv_bytes, const_cast<bf16*>(desc.K_cache), &err);
         cl_mem dV = cl_.clCreateBuffer(ctx_, ro_flags, kv_bytes, const_cast<bf16*>(desc.V_cache), &err);
-        cl_mem dO = cl_.clCreateBuffer(ctx_, wo_flags, q_bytes, caps_.supports_zero_copy ? desc.Out : nullptr, &err);
+        cl_mem dO = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, q_bytes, nullptr, &err);
         if (!dQ || !dK || !dV || !dO) {
             if (dQ) cl_.clReleaseMemObject(dQ); if (dK) cl_.clReleaseMemObject(dK);
             if (dV) cl_.clReleaseMemObject(dV); if (dO) cl_.clReleaseMemObject(dO);
@@ -1281,11 +1719,7 @@ public:
         std::size_t global[1] = {desc.num_heads * desc.seq_q * 64};
         err = cl_.clEnqueueNDRangeKernel(queue_, k_flash_gqa_, 1, nullptr, global, local, 0, nullptr, nullptr);
         if (err == CL_SUCCESS) {
-            if (!caps_.supports_zero_copy) {
-                err = cl_.clEnqueueReadBuffer(queue_, dO, CL_TRUE, 0, q_bytes, desc.Out, 0, nullptr, nullptr);
-            } else {
-                err = cl_.clFinish(queue_);
-            }
+            err = cl_.clEnqueueReadBuffer(queue_, dO, CL_TRUE, 0, q_bytes, desc.Out, 0, nullptr, nullptr);
         }
         cl_.clReleaseMemObject(dQ); cl_.clReleaseMemObject(dK);
         cl_.clReleaseMemObject(dV); cl_.clReleaseMemObject(dO);
@@ -1293,6 +1727,75 @@ public:
     }
 
 private:
+    Result<double> bench_compute_gflops_locked(std::size_t M, std::size_t N, std::size_t K, int iters) {
+        std::vector<bf16> hX(M * K, bf16::from_float(0.01f));
+        std::vector<bf16> hW(N * K, bf16::from_float(0.02f));
+        std::vector<bf16> hY(M * N);
+        cl_int err = CL_SUCCESS;
+        cl_mem dX = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hX.size() * 2, hX.data(), &err);
+        cl_mem dW = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, hW.size() * 2, hW.data(), &err);
+        cl_mem dB = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY, 16, nullptr, &err);
+        cl_mem dY = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, hY.size() * 2, nullptr, &err);
+        if (!dX || !dW || !dB || !dY) {
+            if (dX) cl_.clReleaseMemObject(dX); if (dW) cl_.clReleaseMemObject(dW);
+            if (dB) cl_.clReleaseMemObject(dB); if (dY) cl_.clReleaseMemObject(dY);
+            return fail(ErrorCode::OutOfDeviceMemory, "OpenCL buffer alloc failed");
+        }
+        auto run_once = [&](std::size_t wgx, std::size_t wgy) {
+            cl_uint uM = static_cast<cl_uint>(M), uN = static_cast<cl_uint>(N), uK = static_cast<cl_uint>(K);
+            cl_uint uNt = uN, uRb = 0; cl_int hb = 0;
+            cl_.clSetKernelArg(k_bf16_, 0, sizeof(cl_mem), &dX);
+            cl_.clSetKernelArg(k_bf16_, 1, sizeof(cl_mem), &dW);
+            cl_.clSetKernelArg(k_bf16_, 2, sizeof(cl_mem), &dB);
+            cl_.clSetKernelArg(k_bf16_, 3, sizeof(cl_mem), &dY);
+            cl_.clSetKernelArg(k_bf16_, 4, sizeof(cl_uint), &uM);
+            cl_.clSetKernelArg(k_bf16_, 5, sizeof(cl_uint), &uN);
+            cl_.clSetKernelArg(k_bf16_, 6, sizeof(cl_uint), &uK);
+            cl_.clSetKernelArg(k_bf16_, 7, sizeof(cl_uint), &uNt);
+            cl_.clSetKernelArg(k_bf16_, 8, sizeof(cl_uint), &uRb);
+            cl_.clSetKernelArg(k_bf16_, 9, sizeof(cl_int), &hb);
+            std::size_t local[2] = {wgx, wgy};
+            std::size_t global[2] = {((N + wgx - 1) / wgx) * wgx, ((M + wgy - 1) / wgy) * wgy};
+            cl_.clEnqueueNDRangeKernel(queue_, k_bf16_, 2, nullptr, global, local, 0, nullptr, nullptr);
+        };
+        run_once(wg_x_, wg_y_);
+        cl_.clFinish(queue_);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < std::max(1, iters); ++i) run_once(wg_x_, wg_y_);
+        cl_.clFinish(queue_);
+        auto t1 = std::chrono::steady_clock::now();
+        cl_.clReleaseMemObject(dX); cl_.clReleaseMemObject(dW); cl_.clReleaseMemObject(dB); cl_.clReleaseMemObject(dY);
+        double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, iters));
+        return sec > 0.0 ? ((2.0 * M * N * K) / sec) / 1e9 : 0.0;
+    }
+
+    Result<double> bench_bandwidth_gbps_locked(std::size_t N, std::size_t K, int iters) {
+        const std::size_t bytes = std::max<std::size_t>(16ULL * 1024 * 1024, N * K * 2);
+        const std::size_t n4 = bytes / 16;
+        cl_int err = CL_SUCCESS;
+        cl_mem dA = cl_.clCreateBuffer(ctx_, CL_MEM_READ_ONLY, n4 * 16, nullptr, &err);
+        cl_mem dB = cl_.clCreateBuffer(ctx_, CL_MEM_WRITE_ONLY, n4 * 16, nullptr, &err);
+        if (!dA || !dB) {
+            if (dA) cl_.clReleaseMemObject(dA); if (dB) cl_.clReleaseMemObject(dB);
+            return fail(ErrorCode::OutOfDeviceMemory, "OpenCL BW buffer alloc failed");
+        }
+        cl_uint uN4 = static_cast<cl_uint>(n4);
+        cl_.clSetKernelArg(k_bw_, 0, sizeof(cl_mem), &dA);
+        cl_.clSetKernelArg(k_bw_, 1, sizeof(cl_mem), &dB);
+        cl_.clSetKernelArg(k_bw_, 2, sizeof(cl_uint), &uN4);
+        std::size_t local = 256, global = ((n4 + local - 1) / local) * local;
+        cl_.clEnqueueNDRangeKernel(queue_, k_bw_, 1, nullptr, &global, &local, 0, nullptr, nullptr);
+        cl_.clFinish(queue_);
+        auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < std::max(1, iters); ++i)
+            cl_.clEnqueueNDRangeKernel(queue_, k_bw_, 1, nullptr, &global, &local, 0, nullptr, nullptr);
+        cl_.clFinish(queue_);
+        auto t1 = std::chrono::steady_clock::now();
+        cl_.clReleaseMemObject(dA); cl_.clReleaseMemObject(dB);
+        double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, iters));
+        return sec > 0.0 ? (2.0 * static_cast<double>(n4 * 16) / sec) / 1e9 : 0.0;
+    }
+
     static bool compute_weight_slice_bytes(const QuantLinearWeight& W,
                                            std::size_t row_begin,
                                            std::size_t row_count,
@@ -1300,9 +1803,14 @@ private:
                                            std::size_t& out_len) noexcept {
         if (!W.ptr) return false;
         const std::size_t K = W.cols;
-        if (W.format == WeightFormat::BF16) {
-            out_off = row_begin * K * sizeof(bf16);
-            out_len = row_count * K * sizeof(bf16);
+        if (W.format == WeightFormat::BF16 || W.format == WeightFormat::F16) {
+            out_off = row_begin * K * 2;
+            out_len = row_count * K * 2;
+            return true;
+        }
+        if ((W.format == WeightFormat::FP8_E4M3 || W.format == WeightFormat::INT8_SCALED) && W.row_scales == nullptr) {
+            out_off = row_begin * K;
+            out_len = row_count * K;
             return true;
         }
         if (W.format == WeightFormat::GGUF_Q8_0) {
@@ -1315,6 +1823,12 @@ private:
             const std::size_t nb = (K + 31) / 32;
             out_off = row_begin * nb * 18;
             out_len = row_count * nb * 18;
+            return true;
+        }
+        if (W.format == WeightFormat::GGUF_Q5_0) {
+            const std::size_t nb = (K + 31) / 32;
+            out_off = row_begin * nb * 22;
+            out_len = row_count * nb * 22;
             return true;
         }
         if (W.format == WeightFormat::GGUF_Q4_K && (K % 256) == 0) {
@@ -1347,9 +1861,21 @@ private:
         if (st->y_buf) { cl_.clReleaseMemObject(st->y_buf); st->y_buf = nullptr; }
     }
 
-    static std::filesystem::path make_binary_cache_path(const std::string& id, std::size_t src_len) {
-        std::size_t h = 1469598103934665603ULL ^ src_len;
-        for (unsigned char c : id) { h ^= c; h *= 1099511628211ULL; }
+    static std::filesystem::path make_binary_cache_path(const std::string& id,
+                                                       const char* const* srcs,
+                                                       const std::size_t* lens,
+                                                       std::size_t n_srcs) {
+        std::uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](const char* p, std::size_t n) {
+            for (std::size_t i = 0; i < n; ++i) {
+                h ^= static_cast<unsigned char>(p[i]);
+                h *= 1099511628211ULL;
+            }
+        };
+        mix(id.data(), id.size());
+        for (std::size_t s = 0; s < n_srcs; ++s) {
+            if (srcs[s]) mix(srcs[s], lens[s]);
+        }
         std::error_code ec;
         auto dir = std::filesystem::temp_directory_path(ec);
         return dir / ("drex_cl_cache_" + std::to_string(h) + ".bin");
@@ -1454,10 +1980,24 @@ private:
         if (k_gemv_q4_)    { cl_.clReleaseKernel(k_gemv_q4_);    k_gemv_q4_    = nullptr; }
         if (k_q8_)         { cl_.clReleaseKernel(k_q8_);         k_q8_         = nullptr; }
         if (k_q4_)         { cl_.clReleaseKernel(k_q4_);         k_q4_         = nullptr; }
+        if (k_q5_0_)       { cl_.clReleaseKernel(k_q5_0_);       k_q5_0_       = nullptr; }
         if (k_q4k_)        { cl_.clReleaseKernel(k_q4k_);        k_q4k_        = nullptr; }
         if (k_q5k_)        { cl_.clReleaseKernel(k_q5k_);        k_q5k_        = nullptr; }
         if (k_q6k_)        { cl_.clReleaseKernel(k_q6k_);        k_q6k_        = nullptr; }
+        if (k_f16_)        { cl_.clReleaseKernel(k_f16_);        k_f16_        = nullptr; }
+        if (k_fp8_)        { cl_.clReleaseKernel(k_fp8_);        k_fp8_        = nullptr; }
+        if (k_int8_)       { cl_.clReleaseKernel(k_int8_);       k_int8_       = nullptr; }
         if (k_flash_gqa_)  { cl_.clReleaseKernel(k_flash_gqa_);  k_flash_gqa_  = nullptr; }
+        if (k_rmsnorm_)        { cl_.clReleaseKernel(k_rmsnorm_);        k_rmsnorm_        = nullptr; }
+        if (k_fused_res_norm_) { cl_.clReleaseKernel(k_fused_res_norm_); k_fused_res_norm_ = nullptr; }
+        if (k_res_add_)        { cl_.clReleaseKernel(k_res_add_);        k_res_add_        = nullptr; }
+        if (k_swiglu_)         { cl_.clReleaseKernel(k_swiglu_);         k_swiglu_         = nullptr; }
+        if (k_rope_kv_)        { cl_.clReleaseKernel(k_rope_kv_);        k_rope_kv_        = nullptr; }
+        if (k_flash_gqa_res_)  { cl_.clReleaseKernel(k_flash_gqa_res_);  k_flash_gqa_res_  = nullptr; }
+        if (k_gather_last_)    { cl_.clReleaseKernel(k_gather_last_);    k_gather_last_    = nullptr; }
+        if (k_argmax_s1_)      { cl_.clReleaseKernel(k_argmax_s1_);      k_argmax_s1_      = nullptr; }
+        if (k_argmax_s2_)      { cl_.clReleaseKernel(k_argmax_s2_);      k_argmax_s2_      = nullptr; }
+        if (k_bf16_to_f32_)    { cl_.clReleaseKernel(k_bf16_to_f32_);    k_bf16_to_f32_    = nullptr; }
         if (prog_)   { cl_.clReleaseProgram(prog_);  prog_   = nullptr; }
         if (queue_)  { cl_.clReleaseCommandQueue(queue_); queue_ = nullptr; }
         if (ctx_)    { cl_.clReleaseContext(ctx_);   ctx_    = nullptr; }
@@ -1483,15 +2023,653 @@ private:
     cl_kernel        k_gemv_q4_    = nullptr;
     cl_kernel        k_q8_         = nullptr;
     cl_kernel        k_q4_         = nullptr;
+    cl_kernel        k_q5_0_       = nullptr;
     cl_kernel        k_q4k_        = nullptr;
     cl_kernel        k_q5k_        = nullptr;
     cl_kernel        k_q6k_        = nullptr;
+    cl_kernel        k_f16_        = nullptr;
+    cl_kernel        k_fp8_        = nullptr;
+    cl_kernel        k_int8_       = nullptr;
+    friend class OpenCLResidentTransformer;
+    Result<std::unique_ptr<IResidentTransformer>> create_resident_transformer(const ResidentModelDesc& desc) override;
+
     cl_kernel        k_flash_gqa_  = nullptr;
+    cl_kernel        k_rmsnorm_ = nullptr, k_fused_res_norm_ = nullptr, k_res_add_ = nullptr;
+    cl_kernel        k_swiglu_ = nullptr, k_rope_kv_ = nullptr, k_flash_gqa_res_ = nullptr;
+    cl_kernel        k_gather_last_ = nullptr, k_argmax_s1_ = nullptr, k_argmax_s2_ = nullptr, k_bf16_to_f32_ = nullptr;
     std::size_t      wg_x_         = 16;
     std::size_t      wg_y_         = 16;
     bool             use_image2d_  = false;
     bool             use_tiled_    = false;
 };
+
+struct OpenCLDeviceWeight {
+    cl_mem       dW = nullptr;
+    cl_mem       dB = nullptr;
+    WeightFormat fmt = WeightFormat::BF16;
+    std::size_t  N = 0, K = 0;
+    float        tensor_scale = 1.0f;
+    bool         has_bias = false;
+};
+
+struct OpenCLResidentLayer {
+    cl_mem d_in_norm = nullptr, d_post_norm = nullptr, d_q_norm = nullptr, d_k_norm = nullptr;
+    float  norm_eps = 1e-6f;
+    int    zero_centered = 0, has_qn = 0, has_kn = 0;
+    OpenCLDeviceWeight wq, wk, wv, wo, w_gate, w_up, w_down;
+};
+
+class OpenCLResidentTransformer final : public IResidentTransformer {
+public:
+    explicit OpenCLResidentTransformer(OpenCLBackend& backend) : parent_(backend) {}
+    ~OpenCLResidentTransformer() override { destroy_all(); }
+
+    Status init(const ResidentModelDesc& desc) {
+        if (!parent_.is_available() || !parent_.k_rmsnorm_ || !parent_.k_rope_kv_ ||
+            !parent_.k_flash_gqa_res_ || !parent_.k_swiglu_ || !parent_.k_argmax_s1_) {
+            return fail(ErrorCode::BackendUnavailable, "OpenCL resident kernels unavailable");
+        }
+        if (desc.layers.empty() || desc.hidden_size == 0 || desc.intermediate_size == 0 ||
+            desc.head_dim == 0 || desc.head_dim > 256 || desc.num_heads == 0 || desc.num_kv_heads == 0) {
+            return fail(ErrorCode::InvalidArgument, "Invalid ResidentModelDesc for OpenCL");
+        }
+        std::lock_guard<std::mutex> lk(parent_.mu_);
+
+        H_ = desc.hidden_size; I_ = desc.intermediate_size; V_ = desc.vocab_size;
+        num_heads_ = desc.num_heads; num_kv_heads_ = desc.num_kv_heads;
+        head_dim_ = desc.head_dim; rotary_dim_ = desc.rotary_dim > 0 ? desc.rotary_dim : desc.head_dim;
+        max_seq_ = desc.max_seq_len; max_batch_ = std::max<std::size_t>(1, desc.max_batch_size);
+        q_dim_ = num_heads_ * head_dim_; kv_dim_ = num_kv_heads_ * head_dim_;
+
+        cl_int err = CL_SUCCESS;
+        d_dummy_ = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_ONLY, 64, nullptr, &err);
+        if (!d_dummy_ || err != CL_SUCCESS) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL dummy alloc failed"); }
+
+        auto alloc_and_copy = [&](const void* src, std::size_t bytes, cl_mem& dst) -> bool {
+            if (!src || bytes == 0) { dst = nullptr; return true; }
+            cl_int e = CL_SUCCESS;
+            dst = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+                                             bytes, const_cast<void*>(src), &e);
+            if (!dst || e != CL_SUCCESS) return false;
+            allocated_.push_back(dst);
+            return true;
+        };
+        auto upload_weight = [&](const QuantLinearWeight& W, const float* bias, OpenCLDeviceWeight& out) -> bool {
+            if (W.row_scales != nullptr) return false;
+            std::size_t off = 0, len = 0;
+            if (!OpenCLBackend::compute_weight_slice_bytes(W, 0, W.rows, off, len)) return false;
+            if (!alloc_and_copy(W.ptr + off, len, out.dW)) return false;
+            out.fmt = W.format; out.N = W.rows; out.K = W.cols;
+            out.tensor_scale = W.tensor_scale; out.has_bias = (bias != nullptr);
+            if (bias) { if (!alloc_and_copy(bias, W.rows * sizeof(float), out.dB)) return false; }
+            else out.dB = d_dummy_;
+            return true;
+        };
+
+        const std::size_t tbl_bytes = max_seq_ * (rotary_dim_ / 2) * sizeof(float);
+        if (!alloc_and_copy(desc.cos_table, tbl_bytes, d_cos_tbl_) ||
+            !alloc_and_copy(desc.sin_table, tbl_bytes, d_sin_tbl_)) {
+            destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL RoPE upload failed");
+        }
+
+        layers_.resize(desc.layers.size());
+        for (std::size_t i = 0; i < desc.layers.size(); ++i) {
+            const auto& src = desc.layers[i];
+            auto& dst = layers_[i];
+            dst.norm_eps = src.norm_eps; dst.zero_centered = src.norm_zero_centered ? 1 : 0;
+            dst.has_qn = src.q_norm_w ? 1 : 0; dst.has_kn = src.k_norm_w ? 1 : 0;
+            if (!alloc_and_copy(src.in_norm_w, H_ * sizeof(bf16), dst.d_in_norm) ||
+                !alloc_and_copy(src.post_norm_w, H_ * sizeof(bf16), dst.d_post_norm)) {
+                destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL norm upload failed");
+            }
+            if (src.q_norm_w) { if (!alloc_and_copy(src.q_norm_w, head_dim_ * sizeof(bf16), dst.d_q_norm)) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL q_norm failed"); } }
+            else dst.d_q_norm = d_dummy_;
+            if (src.k_norm_w) { if (!alloc_and_copy(src.k_norm_w, head_dim_ * sizeof(bf16), dst.d_k_norm)) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL k_norm failed"); } }
+            else dst.d_k_norm = d_dummy_;
+
+            if (!upload_weight(src.wq, src.bq, dst.wq) || !upload_weight(src.wk, src.bk, dst.wk) ||
+                !upload_weight(src.wv, src.bv, dst.wv) || !upload_weight(src.wo, nullptr, dst.wo) ||
+                !upload_weight(src.w_gate, nullptr, dst.w_gate) || !upload_weight(src.w_up, nullptr, dst.w_up) ||
+                !upload_weight(src.w_down, nullptr, dst.w_down)) {
+                destroy_locked(); return fail(ErrorCode::UnsupportedDtype, "OpenCL resident weight upload failed");
+            }
+        }
+        has_lm_head_ = desc.has_lm_head;
+        if (has_lm_head_) {
+            final_norm_eps_ = desc.final_norm_eps;
+            final_norm_zero_centered_ = desc.final_norm_zero_centered ? 1 : 0;
+            if (!alloc_and_copy(desc.final_norm_w, H_ * sizeof(bf16), d_final_norm_) ||
+                !upload_weight(desc.lm_head_w, nullptr, lm_head_)) {
+                destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL lm_head upload failed");
+            }
+        }
+        if (!alloc_kv_buffers(max_batch_) || !ensure_tok_capacity_locked(std::max<std::size_t>(128, max_batch_)) ||
+            !ensure_batch_meta_locked(max_batch_)) {
+            destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "OpenCL KV/scratch alloc failed");
+        }
+        parent_.cl_.clFinish(parent_.queue_);
+        return {};
+    }
+
+    std::size_t num_resident_layers() const noexcept override { return layers_.size(); }
+    bool has_lm_head() const noexcept override { return has_lm_head_; }
+    bool graph_enabled() const noexcept override { return false; }
+    void reset() noexcept override {}
+    void rewind(std::size_t, std::size_t) noexcept override {}
+
+    Status ensure_batch_capacity(std::size_t batch_size) override {
+        if (batch_size <= max_batch_) return {};
+        std::lock_guard<std::mutex> lk(parent_.mu_);
+        if (!alloc_kv_buffers(batch_size) || !ensure_batch_meta_locked(batch_size)) {
+            return fail(ErrorCode::OutOfDeviceMemory, "OpenCL KV resize failed");
+        }
+        max_batch_ = batch_size;
+        return {};
+    }
+
+    Result<std::size_t> forward_greedy(
+        const bf16* hidden_in, std::size_t seq_len, std::size_t past_len,
+        std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) override
+    {
+        if (!has_lm_head_ || seq_len == 0) return fail(ErrorCode::InvalidArgument, "Invalid OpenCL forward_greedy");
+        std::vector<std::size_t> sl{seq_len}, pl{past_len};
+        auto res = forward_batch_greedy(hidden_in, sl, pl, out_linear_ops, out_linear_rows);
+        if (!res) return std::unexpected(res.error());
+        return (*res)[0];
+    }
+
+    Result<std::vector<std::size_t>> forward_batch_greedy(
+        const bf16* hidden_in, std::span<const std::size_t> seq_lens, std::span<const std::size_t> past_lens,
+        std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) override
+    {
+        return forward_greedy_impl(hidden_in, seq_lens, past_lens, false, out_linear_ops, out_linear_rows);
+    }
+
+    Result<std::vector<std::size_t>> forward_verify_greedy(
+        const bf16* hidden_in, std::size_t seq_len, std::size_t past_len,
+        std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) override
+    {
+        std::vector<std::size_t> sl{seq_len}, pl{past_len};
+        return forward_greedy_impl(hidden_in, sl, pl, true, out_linear_ops, out_linear_rows);
+    }
+
+    Status forward_logits(
+        const bf16* hidden_in, std::span<const std::size_t> seq_lens, std::span<const std::size_t> past_lens,
+        float* logits_out, std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) override
+    {
+        if (!has_lm_head_ || !logits_out || seq_lens.empty() || seq_lens.size() != past_lens.size()) {
+            return fail(ErrorCode::InvalidArgument, "Invalid OpenCL forward_logits");
+        }
+        const std::size_t B = seq_lens.size();
+        std::size_t total_tok = 0;
+        for (std::size_t s : seq_lens) total_tok += s;
+        if (auto st = ensure_batch_capacity(B); !st) return st;
+
+        std::lock_guard<std::mutex> lk(parent_.mu_);
+        if (!ensure_tok_capacity_locked(total_tok)) return fail(ErrorCode::OutOfDeviceMemory, "OpenCL scratch resize failed");
+
+        upload_batch_meta_and_hidden(hidden_in, seq_lens, past_lens, total_tok);
+        if (!enqueue_layers_and_final_norm(total_tok, B, false) ||
+            !enqueue_linear(d_normed_, lm_head_, d_logits_, B)) {
+            return fail(ErrorCode::DeviceLost, "OpenCL resident logits failed");
+        }
+        cl_uint total_l = static_cast<cl_uint>(B * V_);
+        parent_.cl_.clSetKernelArg(parent_.k_bf16_to_f32_, 0, sizeof(cl_mem), &d_logits_);
+        parent_.cl_.clSetKernelArg(parent_.k_bf16_to_f32_, 1, sizeof(cl_mem), &d_logits_f32_);
+        parent_.cl_.clSetKernelArg(parent_.k_bf16_to_f32_, 2, sizeof(cl_uint), &total_l);
+        std::size_t l1 = 64, g1 = ((total_l + 63u) / 64u) * 64u;
+        if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_bf16_to_f32_, 1, nullptr, &g1, &l1, 0, nullptr, nullptr) != CL_SUCCESS ||
+            parent_.cl_.clEnqueueReadBuffer(parent_.queue_, d_logits_f32_, CL_TRUE, 0, B * V_ * sizeof(float), logits_out, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return fail(ErrorCode::DeviceLost, "OpenCL resident logits readback failed");
+        }
+        count_forward_ops(B, true, out_linear_ops, out_linear_rows);
+        return {};
+    }
+
+    Status forward_layers(
+        const bf16* hidden_in, bf16* hidden_out,
+        std::span<const std::size_t> seq_lens, std::span<const std::size_t> past_lens,
+        std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) override
+    {
+        if (!hidden_in || !hidden_out || seq_lens.empty() || seq_lens.size() != past_lens.size()) {
+            return fail(ErrorCode::InvalidArgument, "Invalid OpenCL forward_layers");
+        }
+        const std::size_t B = seq_lens.size();
+        std::size_t total_tok = 0;
+        for (std::size_t s : seq_lens) total_tok += s;
+        if (total_tok == 0) return {};
+        if (auto st = ensure_batch_capacity(B); !st) return st;
+
+        std::lock_guard<std::mutex> lk(parent_.mu_);
+        if (!ensure_tok_capacity_locked(total_tok)) return fail(ErrorCode::OutOfDeviceMemory, "OpenCL scratch resize failed");
+
+        upload_batch_meta_and_hidden(hidden_in, seq_lens, past_lens, total_tok);
+        if (!enqueue_layers_only(total_tok, B, false) ||
+            parent_.cl_.clEnqueueReadBuffer(parent_.queue_, d_hidden_, CL_TRUE, 0,
+                                            total_tok * H_ * sizeof(bf16), hidden_out, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return fail(ErrorCode::DeviceLost, "OpenCL forward_layers failed");
+        }
+        count_forward_ops(B, false, out_linear_ops, out_linear_rows);
+        return {};
+    }
+
+private:
+    Result<std::vector<std::size_t>> forward_greedy_impl(
+        const bf16* hidden_in, std::span<const std::size_t> seq_lens, std::span<const std::size_t> past_lens,
+        bool all_positions, std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows)
+    {
+        if (!has_lm_head_ || !hidden_in || seq_lens.empty() || seq_lens.size() != past_lens.size()) {
+            return fail(ErrorCode::InvalidArgument, "Invalid OpenCL forward_greedy args");
+        }
+        const std::size_t B = seq_lens.size();
+        std::size_t total_tok = 0;
+        for (std::size_t s : seq_lens) {
+            if (s == 0) return fail(ErrorCode::InvalidArgument, "Empty seq_len in OpenCL forward_greedy");
+            total_tok += s;
+        }
+        if (total_tok == 0) return std::vector<std::size_t>{};
+
+        const std::size_t out_n = all_positions ? total_tok : B;
+        if (auto st = ensure_batch_capacity(B); !st) return std::unexpected(st.error());
+
+        std::lock_guard<std::mutex> lk(parent_.mu_);
+        if (!ensure_batch_meta_locked(std::max(B, out_n)) || !ensure_tok_capacity_locked(total_tok)) {
+            return fail(ErrorCode::OutOfDeviceMemory, "OpenCL scratch resize failed");
+        }
+
+        upload_batch_meta_and_hidden(hidden_in, seq_lens, past_lens, total_tok);
+        if (!enqueue_layers_and_final_norm(total_tok, B, all_positions) ||
+            !enqueue_linear(d_normed_, lm_head_, d_logits_, out_n)) {
+            return fail(ErrorCode::DeviceLost, "OpenCL greedy forward failed");
+        }
+        cl_uint uB = static_cast<cl_uint>(out_n), uV = static_cast<cl_uint>(V_);
+        cl_uint uG = static_cast<cl_uint>(std::min<std::size_t>(256, (V_ + 255) / 256));
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s1_, 0, sizeof(cl_mem), &d_logits_);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s1_, 1, sizeof(cl_mem), &d_argmax_vals_);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s1_, 2, sizeof(cl_mem), &d_argmax_ids_);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s1_, 3, sizeof(cl_uint), &uB);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s1_, 4, sizeof(cl_uint), &uV);
+        std::size_t l1[2] = {64, 1}, g1[2] = {static_cast<std::size_t>(uG) * 64, out_n};
+        if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_argmax_s1_, 2, nullptr, g1, l1, 0, nullptr, nullptr) != CL_SUCCESS) {
+            return fail(ErrorCode::DeviceLost, "OpenCL argmax s1 failed");
+        }
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s2_, 0, sizeof(cl_mem), &d_argmax_vals_);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s2_, 1, sizeof(cl_mem), &d_argmax_ids_);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s2_, 2, sizeof(cl_mem), &d_argmax_out_);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s2_, 3, sizeof(cl_uint), &uB);
+        parent_.cl_.clSetKernelArg(parent_.k_argmax_s2_, 4, sizeof(cl_uint), &uG);
+        std::size_t l2 = 64, g2 = out_n * 64;
+        std::vector<cl_uint> h_toks(out_n, 0u);
+        if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_argmax_s2_, 1, nullptr, &g2, &l2, 0, nullptr, nullptr) != CL_SUCCESS ||
+            parent_.cl_.clEnqueueReadBuffer(parent_.queue_, d_argmax_out_, CL_TRUE, 0, out_n * sizeof(cl_uint), h_toks.data(), 0, nullptr, nullptr) != CL_SUCCESS) {
+            return fail(ErrorCode::DeviceLost, "OpenCL argmax readback failed");
+        }
+        count_forward_ops(out_n, true, out_linear_ops, out_linear_rows);
+        std::vector<std::size_t> out(out_n);
+        for (std::size_t i = 0; i < out_n; ++i) out[i] = static_cast<std::size_t>(h_toks[i]);
+        return out;
+    }
+
+    bool alloc_kv_buffers(std::size_t batch_cap) noexcept {
+        const std::size_t bytes = std::max<std::size_t>(64, batch_cap * layers_.size() * num_kv_heads_ * max_seq_ * head_dim_ * sizeof(bf16));
+        cl_int err = CL_SUCCESS;
+        cl_mem nk = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, bytes, nullptr, &err);
+        if (!nk || err != CL_SUCCESS) return false;
+        cl_mem nv = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, bytes, nullptr, &err);
+        if (!nv || err != CL_SUCCESS) { parent_.cl_.clReleaseMemObject(nk); return false; }
+        const std::size_t old_bytes = d_kv_k_
+            ? (max_batch_ * layers_.size() * num_kv_heads_ * max_seq_ * head_dim_ * sizeof(bf16))
+            : 0;
+        if (old_bytes > 0 && parent_.cl_.clEnqueueCopyBuffer) {
+            const std::size_t copy_sz = std::min(old_bytes, bytes);
+            if (d_kv_k_) parent_.cl_.clEnqueueCopyBuffer(parent_.queue_, d_kv_k_, nk, 0, 0, copy_sz, 0, nullptr, nullptr);
+            if (d_kv_v_) parent_.cl_.clEnqueueCopyBuffer(parent_.queue_, d_kv_v_, nv, 0, 0, copy_sz, 0, nullptr, nullptr);
+            parent_.cl_.clFinish(parent_.queue_);
+        }
+        if (d_kv_k_) parent_.cl_.clReleaseMemObject(d_kv_k_);
+        if (d_kv_v_) parent_.cl_.clReleaseMemObject(d_kv_v_);
+        d_kv_k_ = nk;
+        d_kv_v_ = nv;
+        return true;
+    }
+
+    bool ensure_batch_meta_locked(std::size_t batch_cap) noexcept {
+        if (batch_cap <= meta_batch_cap_) return true;
+        auto rel = [&](cl_mem& m) { if (m) { parent_.cl_.clReleaseMemObject(m); m = nullptr; } };
+        rel(d_pos_arr_); rel(d_seq_offs_); rel(d_seq_lens_); rel(d_last_idx_);
+        rel(d_logits_); rel(d_logits_f32_); rel(d_argmax_vals_); rel(d_argmax_ids_); rel(d_argmax_out_);
+        meta_batch_cap_ = 0;
+        const std::size_t mb = std::max<std::size_t>(batch_cap, 4) * sizeof(cl_uint);
+        cl_int e = CL_SUCCESS;
+        d_pos_arr_  = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_ONLY, mb, nullptr, &e);
+        d_seq_offs_ = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_ONLY, mb, nullptr, &e);
+        d_seq_lens_ = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_ONLY, mb, nullptr, &e);
+        d_last_idx_ = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_ONLY, mb, nullptr, &e);
+        if (!d_pos_arr_ || !d_seq_offs_ || !d_seq_lens_ || !d_last_idx_) return false;
+        if (has_lm_head_) {
+            const std::size_t arg_g = std::max<std::size_t>(1, std::min<std::size_t>(256, (V_ + 255) / 256));
+            d_logits_      = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, batch_cap * V_ * sizeof(bf16), nullptr, &e);
+            d_logits_f32_  = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_WRITE_ONLY, batch_cap * V_ * sizeof(float), nullptr, &e);
+            d_argmax_vals_ = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, batch_cap * arg_g * sizeof(float), nullptr, &e);
+            d_argmax_ids_  = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, batch_cap * arg_g * sizeof(cl_uint), nullptr, &e);
+            d_argmax_out_  = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_WRITE_ONLY, batch_cap * sizeof(cl_uint), nullptr, &e);
+            if (!d_logits_ || !d_logits_f32_ || !d_argmax_vals_ || !d_argmax_ids_ || !d_argmax_out_) return false;
+        }
+        meta_batch_cap_ = batch_cap;
+        return true;
+    }
+
+    bool ensure_tok_capacity_locked(std::size_t tok_need) noexcept {
+        if (tok_need <= tok_cap_) return true;
+        auto rel = [&](cl_mem& m) { if (m) { parent_.cl_.clReleaseMemObject(m); m = nullptr; } };
+        rel(d_hidden_); rel(d_normed_); rel(d_delta_); rel(d_q_); rel(d_k_); rel(d_v_);
+        rel(d_attn_out_); rel(d_gate_); rel(d_up_);
+        cl_int e = CL_SUCCESS;
+        d_hidden_   = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * H_ * sizeof(bf16), nullptr, &e);
+        d_normed_   = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * H_ * sizeof(bf16), nullptr, &e);
+        d_delta_    = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * H_ * sizeof(bf16), nullptr, &e);
+        d_q_        = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * q_dim_ * sizeof(bf16), nullptr, &e);
+        d_k_        = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * kv_dim_ * sizeof(bf16), nullptr, &e);
+        d_v_        = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * kv_dim_ * sizeof(bf16), nullptr, &e);
+        d_attn_out_ = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * q_dim_ * sizeof(bf16), nullptr, &e);
+        d_gate_     = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * I_ * sizeof(bf16), nullptr, &e);
+        d_up_       = parent_.cl_.clCreateBuffer(parent_.ctx_, CL_MEM_READ_WRITE, tok_need * I_ * sizeof(bf16), nullptr, &e);
+        if (!d_hidden_ || !d_normed_ || !d_delta_ || !d_q_ || !d_k_ || !d_v_ ||
+            !d_attn_out_ || !d_gate_ || !d_up_) { tok_cap_ = 0; return false; }
+        tok_cap_ = tok_need;
+        return true;
+    }
+
+    void upload_batch_meta_and_hidden(const bf16* hidden_in, std::span<const std::size_t> seq_lens,
+                                      std::span<const std::size_t> past_lens, std::size_t total_tok) noexcept {
+        const std::size_t B = seq_lens.size();
+        h_pos_tmp_.resize(B); h_offs_tmp_.resize(B); h_lens_tmp_.resize(B); h_last_tmp_.resize(B);
+        cl_uint off = 0u;
+        for (std::size_t b = 0; b < B; ++b) {
+            h_pos_tmp_[b] = static_cast<cl_uint>(past_lens[b]);
+            h_offs_tmp_[b] = off;
+            h_lens_tmp_[b] = static_cast<cl_uint>(seq_lens[b]);
+            h_last_tmp_[b] = off + static_cast<cl_uint>(seq_lens[b]) - 1u;
+            off += static_cast<cl_uint>(seq_lens[b]);
+        }
+        parent_.cl_.clEnqueueWriteBuffer(parent_.queue_, d_hidden_,   CL_FALSE, 0, total_tok * H_ * sizeof(bf16), hidden_in, 0, nullptr, nullptr);
+        parent_.cl_.clEnqueueWriteBuffer(parent_.queue_, d_pos_arr_,  CL_FALSE, 0, B * sizeof(cl_uint), h_pos_tmp_.data(), 0, nullptr, nullptr);
+        parent_.cl_.clEnqueueWriteBuffer(parent_.queue_, d_seq_offs_, CL_FALSE, 0, B * sizeof(cl_uint), h_offs_tmp_.data(), 0, nullptr, nullptr);
+        parent_.cl_.clEnqueueWriteBuffer(parent_.queue_, d_seq_lens_, CL_FALSE, 0, B * sizeof(cl_uint), h_lens_tmp_.data(), 0, nullptr, nullptr);
+        parent_.cl_.clEnqueueWriteBuffer(parent_.queue_, d_last_idx_, CL_FALSE, 0, B * sizeof(cl_uint), h_last_tmp_.data(), 0, nullptr, nullptr);
+    }
+
+    bool enqueue_linear(cl_mem dX, const OpenCLDeviceWeight& W, cl_mem dY, std::size_t M) noexcept {
+        cl_kernel kern = nullptr;
+        bool is_wg_gemv = false, is_tiled_16 = false;
+        if (W.fmt == WeightFormat::BF16) {
+            if (M == 1 && parent_.k_gemv_bf16_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_bf16_; is_wg_gemv = true; }
+            else if (M >= 16 && parent_.use_tiled_ && parent_.k_bf16_tiled_ && parent_.caps_.max_workgroup_size >= 256) { kern = parent_.k_bf16_tiled_; is_tiled_16 = true; }
+            else kern = parent_.k_bf16_;
+        } else if (W.fmt == WeightFormat::GGUF_Q8_0) {
+            if (M == 1 && parent_.k_gemv_q8_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_q8_; is_wg_gemv = true; }
+            else kern = parent_.k_q8_;
+        } else if (W.fmt == WeightFormat::GGUF_Q4_0) {
+            if (M == 1 && parent_.k_gemv_q4_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_q4_; is_wg_gemv = true; }
+            else kern = parent_.k_q4_;
+        } else if (W.fmt == WeightFormat::GGUF_Q5_0) kern = parent_.k_q5_0_;
+        else if (W.fmt == WeightFormat::GGUF_Q4_K && (W.K % 256) == 0) kern = parent_.k_q4k_;
+        else if (W.fmt == WeightFormat::GGUF_Q5_K && (W.K % 256) == 0) kern = parent_.k_q5k_;
+        else if (W.fmt == WeightFormat::GGUF_Q6_K && (W.K % 256) == 0) kern = parent_.k_q6k_;
+        else if (W.fmt == WeightFormat::F16) kern = parent_.k_f16_;
+        else if (W.fmt == WeightFormat::FP8_E4M3) kern = parent_.k_fp8_;
+        else if (W.fmt == WeightFormat::INT8_SCALED) kern = parent_.k_int8_;
+        if (!kern) return false;
+
+        cl_uint uM = static_cast<cl_uint>(M), uN = static_cast<cl_uint>(W.N), uK = static_cast<cl_uint>(W.K), uRb = 0u;
+        cl_int hb = W.has_bias ? 1 : 0;
+        parent_.cl_.clSetKernelArg(kern, 0, sizeof(cl_mem), &dX);
+        parent_.cl_.clSetKernelArg(kern, 1, sizeof(cl_mem), &W.dW);
+        parent_.cl_.clSetKernelArg(kern, 2, sizeof(cl_mem), &W.dB);
+        parent_.cl_.clSetKernelArg(kern, 3, sizeof(cl_mem), &dY);
+        parent_.cl_.clSetKernelArg(kern, 4, sizeof(cl_uint), &uM);
+        parent_.cl_.clSetKernelArg(kern, 5, sizeof(cl_uint), &uN);
+        parent_.cl_.clSetKernelArg(kern, 6, sizeof(cl_uint), &uK);
+        parent_.cl_.clSetKernelArg(kern, 7, sizeof(cl_uint), &uN);
+        parent_.cl_.clSetKernelArg(kern, 8, sizeof(cl_uint), &uRb);
+        parent_.cl_.clSetKernelArg(kern, 9, sizeof(cl_int), &hb);
+        if (kern == parent_.k_fp8_ || kern == parent_.k_int8_) {
+            float ts = W.tensor_scale;
+            parent_.cl_.clSetKernelArg(kern, 10, sizeof(float), &ts);
+        }
+        if (is_wg_gemv) {
+            std::size_t local1 = 64, global1 = W.N * 64;
+            return parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, kern, 1, nullptr, &global1, &local1, 0, nullptr, nullptr) == CL_SUCCESS;
+        }
+        std::size_t local[2] = {
+            is_tiled_16 ? std::size_t{16} : std::min<std::size_t>(parent_.wg_x_, 16),
+            is_tiled_16 ? std::size_t{16} : std::min<std::size_t>(parent_.wg_y_, M == 1 ? 1 : 16)
+        };
+        std::size_t global[2] = {((W.N + local[0] - 1) / local[0]) * local[0], ((M + local[1] - 1) / local[1]) * local[1]};
+        return parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, kern, 2, nullptr, global, local, 0, nullptr, nullptr) == CL_SUCCESS;
+    }
+
+    bool enqueue_layers_only(std::size_t total_tok, std::size_t B, bool fuse_tail_final_norm) noexcept {
+        const std::size_t L = layers_.size();
+        cl_uint uM = static_cast<cl_uint>(total_tok), uD = static_cast<cl_uint>(H_), uB = static_cast<cl_uint>(B);
+        cl_uint u_nh = static_cast<cl_uint>(num_heads_), u_nk = static_cast<cl_uint>(num_kv_heads_);
+        cl_uint u_hd = static_cast<cl_uint>(head_dim_), u_rd = static_cast<cl_uint>(rotary_dim_);
+        cl_uint u_ms = static_cast<cl_uint>(max_seq_), u_nl = static_cast<cl_uint>(L);
+        float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
+
+        auto launch_rmsnorm = [&](cl_mem x, cl_mem g, cl_mem y, cl_uint rows, float eps, int zc) -> bool {
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 0, sizeof(cl_mem), &x);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 1, sizeof(cl_mem), &g);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 2, sizeof(cl_mem), &y);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 3, sizeof(cl_uint), &rows);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 4, sizeof(cl_uint), &uD);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 5, sizeof(float), &eps);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 6, sizeof(cl_int), &zc);
+            std::size_t l = 64, gl = static_cast<std::size_t>(rows) * 64;
+            return parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_rmsnorm_, 1, nullptr, &gl, &l, 0, nullptr, nullptr) == CL_SUCCESS;
+        };
+        auto launch_fused_rn = [&](cl_mem r, cl_mem d, cl_mem g, cl_mem y, float eps, int zc) -> bool {
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 0, sizeof(cl_mem), &r);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 1, sizeof(cl_mem), &d);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 2, sizeof(cl_mem), &g);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 3, sizeof(cl_mem), &y);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 4, sizeof(cl_uint), &uM);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 5, sizeof(cl_uint), &uD);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 6, sizeof(float), &eps);
+            parent_.cl_.clSetKernelArg(parent_.k_fused_res_norm_, 7, sizeof(cl_int), &zc);
+            std::size_t l = 64, gl = total_tok * 64;
+            return parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_fused_res_norm_, 1, nullptr, &gl, &l, 0, nullptr, nullptr) == CL_SUCCESS;
+        };
+
+        if (!launch_rmsnorm(d_hidden_, layers_[0].d_in_norm, d_normed_, uM, layers_[0].norm_eps, layers_[0].zero_centered)) return false;
+
+        for (std::size_t l = 0; l < L; ++l) {
+            const auto& lay = layers_[l];
+            if (!enqueue_linear(d_normed_, lay.wq, d_q_, total_tok) ||
+                !enqueue_linear(d_normed_, lay.wk, d_k_, total_tok) ||
+                !enqueue_linear(d_normed_, lay.wv, d_v_, total_tok)) return false;
+
+            cl_uint u_li = static_cast<cl_uint>(l);
+            float eps = lay.norm_eps; int zc = lay.zero_centered, hqn = lay.has_qn, hkn = lay.has_kn;
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 0, sizeof(cl_mem), &d_q_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 1, sizeof(cl_mem), &d_k_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 2, sizeof(cl_mem), &d_v_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 3, sizeof(cl_mem), &d_kv_k_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 4, sizeof(cl_mem), &d_kv_v_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 5, sizeof(cl_mem), &lay.d_q_norm);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 6, sizeof(cl_mem), &lay.d_k_norm);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 7, sizeof(cl_mem), &d_cos_tbl_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 8, sizeof(cl_mem), &d_sin_tbl_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 9, sizeof(cl_mem), &d_pos_arr_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 10, sizeof(cl_mem), &d_seq_offs_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 11, sizeof(cl_mem), &d_seq_lens_);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 12, sizeof(cl_uint), &uB);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 13, sizeof(cl_uint), &uM);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 14, sizeof(cl_uint), &u_nh);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 15, sizeof(cl_uint), &u_nk);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 16, sizeof(cl_uint), &u_hd);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 17, sizeof(cl_uint), &u_rd);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 18, sizeof(cl_uint), &u_ms);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 19, sizeof(cl_uint), &u_li);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 20, sizeof(cl_uint), &u_nl);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 21, sizeof(float), &eps);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 22, sizeof(cl_int), &zc);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 23, sizeof(cl_int), &hqn);
+            parent_.cl_.clSetKernelArg(parent_.k_rope_kv_, 24, sizeof(cl_int), &hkn);
+            std::size_t rl[2] = {64, 1}, rg[2] = {num_heads_ * 64, total_tok};
+            if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_rope_kv_, 2, nullptr, rg, rl, 0, nullptr, nullptr) != CL_SUCCESS) return false;
+
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 0, sizeof(cl_mem), &d_q_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 1, sizeof(cl_mem), &d_kv_k_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 2, sizeof(cl_mem), &d_kv_v_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 3, sizeof(cl_mem), &d_attn_out_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 4, sizeof(cl_mem), &d_pos_arr_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 5, sizeof(cl_mem), &d_seq_offs_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 6, sizeof(cl_mem), &d_seq_lens_);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 7, sizeof(cl_uint), &uB);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 8, sizeof(cl_uint), &uM);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 9, sizeof(cl_uint), &u_nh);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 10, sizeof(cl_uint), &u_nk);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 11, sizeof(cl_uint), &u_hd);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 12, sizeof(cl_uint), &u_ms);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 13, sizeof(cl_uint), &u_li);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 14, sizeof(cl_uint), &u_nl);
+            parent_.cl_.clSetKernelArg(parent_.k_flash_gqa_res_, 15, sizeof(float), &attn_scale);
+            if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_flash_gqa_res_, 2, nullptr, rg, rl, 0, nullptr, nullptr) != CL_SUCCESS) return false;
+
+            if (!enqueue_linear(d_attn_out_, lay.wo, d_delta_, total_tok)) return false;
+            if (!launch_fused_rn(d_hidden_, d_delta_, lay.d_post_norm, d_normed_, eps, zc)) return false;
+            if (!enqueue_linear(d_normed_, lay.w_gate, d_gate_, total_tok) ||
+                !enqueue_linear(d_normed_, lay.w_up,   d_up_,   total_tok)) return false;
+
+            cl_uint sw_n = static_cast<cl_uint>(total_tok * I_);
+            parent_.cl_.clSetKernelArg(parent_.k_swiglu_, 0, sizeof(cl_mem), &d_gate_);
+            parent_.cl_.clSetKernelArg(parent_.k_swiglu_, 1, sizeof(cl_mem), &d_up_);
+            parent_.cl_.clSetKernelArg(parent_.k_swiglu_, 2, sizeof(cl_uint), &sw_n);
+            std::size_t sl1 = 64, sg1 = ((sw_n + 63u) / 64u) * 64u;
+            if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_swiglu_, 1, nullptr, &sg1, &sl1, 0, nullptr, nullptr) != CL_SUCCESS) return false;
+
+            if (!enqueue_linear(d_gate_, lay.w_down, d_delta_, total_tok)) return false;
+            if (l + 1 < L) {
+                if (!launch_fused_rn(d_hidden_, d_delta_, layers_[l + 1].d_in_norm, d_normed_,
+                                     layers_[l + 1].norm_eps, layers_[l + 1].zero_centered)) return false;
+            } else if (fuse_tail_final_norm && total_tok == B) {
+                if (!launch_fused_rn(d_hidden_, d_delta_, d_final_norm_, d_normed_,
+                                     final_norm_eps_, final_norm_zero_centered_)) return false;
+            } else {
+                cl_uint res_n = static_cast<cl_uint>(total_tok * H_);
+                parent_.cl_.clSetKernelArg(parent_.k_res_add_, 0, sizeof(cl_mem), &d_hidden_);
+                parent_.cl_.clSetKernelArg(parent_.k_res_add_, 1, sizeof(cl_mem), &d_delta_);
+                parent_.cl_.clSetKernelArg(parent_.k_res_add_, 2, sizeof(cl_uint), &res_n);
+                std::size_t rl1 = 64, rg1 = ((res_n + 63u) / 64u) * 64u;
+                if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_res_add_, 1, nullptr, &rg1, &rl1, 0, nullptr, nullptr) != CL_SUCCESS) return false;
+            }
+        }
+        return true;
+    }
+
+    bool enqueue_layers_and_final_norm(std::size_t total_tok, std::size_t B, bool all_positions) noexcept {
+        if (all_positions) {
+            if (!enqueue_layers_only(total_tok, B, false)) return false;
+            cl_uint uM = static_cast<cl_uint>(total_tok), uD = static_cast<cl_uint>(H_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 0, sizeof(cl_mem), &d_hidden_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 1, sizeof(cl_mem), &d_final_norm_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 2, sizeof(cl_mem), &d_normed_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 3, sizeof(cl_uint), &uM);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 4, sizeof(cl_uint), &uD);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 5, sizeof(float), &final_norm_eps_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 6, sizeof(cl_int), &final_norm_zero_centered_);
+            std::size_t l = 64, gl = total_tok * 64;
+            return parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_rmsnorm_, 1, nullptr, &gl, &l, 0, nullptr, nullptr) == CL_SUCCESS;
+        }
+        const bool fused_tail = (total_tok == B);
+        if (!enqueue_layers_only(total_tok, B, fused_tail)) return false;
+        if (!fused_tail) {
+            cl_uint uB = static_cast<cl_uint>(B), uH = static_cast<cl_uint>(H_);
+            parent_.cl_.clSetKernelArg(parent_.k_gather_last_, 0, sizeof(cl_mem), &d_hidden_);
+            parent_.cl_.clSetKernelArg(parent_.k_gather_last_, 1, sizeof(cl_mem), &d_delta_);
+            parent_.cl_.clSetKernelArg(parent_.k_gather_last_, 2, sizeof(cl_mem), &d_last_idx_);
+            parent_.cl_.clSetKernelArg(parent_.k_gather_last_, 3, sizeof(cl_uint), &uB);
+            parent_.cl_.clSetKernelArg(parent_.k_gather_last_, 4, sizeof(cl_uint), &uH);
+            std::size_t gl_l[2] = {64, 1}, gl_g[2] = {((H_ + 63) / 64) * 64, B};
+            if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_gather_last_, 2, nullptr, gl_g, gl_l, 0, nullptr, nullptr) != CL_SUCCESS) return false;
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 0, sizeof(cl_mem), &d_delta_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 1, sizeof(cl_mem), &d_final_norm_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 2, sizeof(cl_mem), &d_normed_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 3, sizeof(cl_uint), &uB);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 4, sizeof(cl_uint), &uH);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 5, sizeof(float), &final_norm_eps_);
+            parent_.cl_.clSetKernelArg(parent_.k_rmsnorm_, 6, sizeof(cl_int), &final_norm_zero_centered_);
+            std::size_t nl = 64, ng = B * 64;
+            if (parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, parent_.k_rmsnorm_, 1, nullptr, &ng, &nl, 0, nullptr, nullptr) != CL_SUCCESS) return false;
+        }
+        return true;
+    }
+
+    void count_forward_ops(std::size_t n_tok, bool include_lm_head,
+                           std::uint64_t& out_ops, std::uint64_t& out_rows) const noexcept {
+        std::uint64_t L = static_cast<std::uint64_t>(layers_.size());
+        out_ops  = L * 7ull * static_cast<std::uint64_t>(n_tok);
+        out_rows = L * (q_dim_ + 2ull * kv_dim_ + H_ + 2ull * I_ + H_) * static_cast<std::uint64_t>(n_tok);
+        if (include_lm_head && has_lm_head_) {
+            out_ops  += static_cast<std::uint64_t>(n_tok);
+            out_rows += static_cast<std::uint64_t>(V_) * static_cast<std::uint64_t>(n_tok);
+        }
+    }
+
+    void destroy_locked() noexcept {
+        for (cl_mem m : allocated_) if (m) parent_.cl_.clReleaseMemObject(m);
+        allocated_.clear();
+        auto rel = [&](cl_mem& m) { if (m) { parent_.cl_.clReleaseMemObject(m); m = nullptr; } };
+        rel(d_dummy_); rel(d_kv_k_); rel(d_kv_v_);
+        rel(d_pos_arr_); rel(d_seq_offs_); rel(d_seq_lens_); rel(d_last_idx_);
+        rel(d_logits_); rel(d_logits_f32_); rel(d_argmax_vals_); rel(d_argmax_ids_); rel(d_argmax_out_);
+        rel(d_hidden_); rel(d_normed_); rel(d_delta_);
+        rel(d_q_); rel(d_k_); rel(d_v_); rel(d_attn_out_); rel(d_gate_); rel(d_up_);
+        tok_cap_ = 0; meta_batch_cap_ = 0;
+    }
+
+    void destroy_all() noexcept {
+        if (!parent_.is_available()) return;
+        std::lock_guard<std::mutex> lk(parent_.mu_);
+        destroy_locked();
+    }
+
+    OpenCLBackend& parent_;
+    std::size_t H_ = 0, I_ = 0, V_ = 0, num_heads_ = 0, num_kv_heads_ = 0, head_dim_ = 0, rotary_dim_ = 0;
+    std::size_t max_seq_ = 0, max_batch_ = 1, q_dim_ = 0, kv_dim_ = 0;
+    bool has_lm_head_ = false;
+    float final_norm_eps_ = 1e-6f;
+    int final_norm_zero_centered_ = 0;
+    std::vector<OpenCLResidentLayer> layers_;
+    OpenCLDeviceWeight lm_head_;
+    cl_mem d_cos_tbl_ = nullptr, d_sin_tbl_ = nullptr, d_final_norm_ = nullptr, d_dummy_ = nullptr;
+    std::vector<cl_mem> allocated_;
+    cl_mem d_kv_k_ = nullptr, d_kv_v_ = nullptr;
+    cl_mem d_pos_arr_ = nullptr, d_seq_offs_ = nullptr, d_seq_lens_ = nullptr, d_last_idx_ = nullptr;
+    cl_mem d_logits_ = nullptr, d_logits_f32_ = nullptr, d_argmax_vals_ = nullptr, d_argmax_ids_ = nullptr, d_argmax_out_ = nullptr;
+    cl_mem d_hidden_ = nullptr, d_normed_ = nullptr, d_delta_ = nullptr;
+    cl_mem d_q_ = nullptr, d_k_ = nullptr, d_v_ = nullptr, d_attn_out_ = nullptr, d_gate_ = nullptr, d_up_ = nullptr;
+    std::size_t tok_cap_ = 0, meta_batch_cap_ = 0;
+    std::vector<cl_uint> h_pos_tmp_, h_offs_tmp_, h_lens_tmp_, h_last_tmp_;
+};
+
+inline Result<std::unique_ptr<IResidentTransformer>> OpenCLBackend::create_resident_transformer(const ResidentModelDesc& desc) {
+    if (desc.final_logit_softcap > 0.0f) {
+        return fail(ErrorCode::UnsupportedDtype, "Backend resident engine supports standard dense SwiGLU/GQA layers");
+    }
+    for (const auto& l : desc.layers) {
+        if (l.has_output_gate || l.use_geglu || l.sliding_window > 0 ||
+            l.attn_logit_softcap > 0.0f || l.attn_scale_override > 0.0f ||
+            l.pre_ffn_norm_w != nullptr || l.post_ffn_norm_w != nullptr) {
+            return fail(ErrorCode::UnsupportedDtype, "Backend resident engine supports standard dense SwiGLU/GQA layers");
+        }
+    }
+    auto eng = std::make_unique<OpenCLResidentTransformer>(*this);
+    auto st  = eng->init(desc);
+    if (!st) return std::unexpected(st.error());
+    return eng;
+}
 
 } // namespace
 

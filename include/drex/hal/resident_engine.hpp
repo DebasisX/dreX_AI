@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drex/components/kv_cache.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/core/status.hpp"
 #include "drex/core/types.hpp"
@@ -39,6 +40,15 @@ struct ResidentLayerDesc {
     QuantLinearWeight w_gate;
     QuantLinearWeight w_up;
     QuantLinearWeight w_down;
+
+    // Extended per-layer flags (Qwen3.5 gated attention, Gemma 2/3 GeGLU / SWA / SoftCap / 4-norm sandwich)
+    bool        has_output_gate     = false;
+    bool        use_geglu           = false;
+    std::size_t sliding_window      = 0;
+    float       attn_logit_softcap  = 0.0f;
+    float       attn_scale_override = 0.0f;
+    const bf16* pre_ffn_norm_w      = nullptr;
+    const bf16* post_ffn_norm_w     = nullptr;
 };
 
 struct ResidentModelDesc {
@@ -51,6 +61,7 @@ struct ResidentModelDesc {
     std::size_t rotary_dim      = 0;
     std::size_t max_seq_len     = 0;
     std::size_t max_batch_size  = 1;
+    KvCacheDtype kv_dtype       = KvCacheDtype::BF16;
 
     const float* cos_table      = nullptr; // [max_seq_len, rotary_dim / 2]
     const float* sin_table      = nullptr; // [max_seq_len, rotary_dim / 2]
@@ -61,6 +72,7 @@ struct ResidentModelDesc {
     const bf16*       final_norm_w             = nullptr;
     float             final_norm_eps           = 1e-6f;
     bool              final_norm_zero_centered = false;
+    float             final_logit_softcap      = 0.0f;
     QuantLinearWeight lm_head_w;
 };
 
@@ -89,6 +101,47 @@ public:
         std::span<const std::size_t> past_lens,
         std::uint64_t& out_linear_ops,
         std::uint64_t& out_linear_rows) = 0;
+
+    // Speculative decode verification verification (seq_len candidate tokens, returns seq_len greedy tokens)
+    virtual Result<std::vector<std::size_t>> forward_verify_greedy(
+        const bf16* hidden_in,
+        std::size_t seq_len,
+        std::size_t past_len,
+        std::uint64_t& out_linear_ops,
+        std::uint64_t& out_linear_rows)
+    {
+        (void)hidden_in; (void)seq_len; (void)past_len;
+        (void)out_linear_ops; (void)out_linear_rows;
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not implement resident forward_verify_greedy");
+    }
+
+    // Optional GPU PagedAttention KV Pool (zero-fragmentation continuous batching)
+    virtual bool supports_paged_kv() const noexcept { return false; }
+
+    virtual Status init_paged_kv(std::size_t num_physical_blocks, std::size_t block_size) {
+        (void)num_physical_blocks; (void)block_size;
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not implement GPU paged KV pool");
+    }
+
+    virtual Status copy_paged_block(std::uint32_t src_block, std::uint32_t dst_block) {
+        (void)src_block; (void)dst_block;
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not implement GPU paged block copy");
+    }
+
+    virtual Result<std::vector<std::size_t>> forward_paged_greedy(
+        const bf16* hidden_in,
+        std::span<const std::size_t> seq_lens,
+        std::span<const std::size_t> past_lens,
+        std::span<const std::uint32_t> block_tables,
+        std::size_t max_blocks_per_seq,
+        std::uint64_t& out_linear_ops,
+        std::uint64_t& out_linear_rows)
+    {
+        (void)hidden_in; (void)seq_lens; (void)past_lens;
+        (void)block_tables; (void)max_blocks_per_seq;
+        (void)out_linear_ops; (void)out_linear_rows;
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not implement GPU resident PagedAttention");
+    }
 
     // Full-model logits forward (B sequences packed in hidden_in, outputs [B, vocab_size] FP32)
     virtual Status forward_logits(

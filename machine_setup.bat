@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions DisableDelayedExpansion
+setlocal EnableExtensions EnableDelayedExpansion
 
 REM ============================================================================
 REM dreX_AI (DREX v4.0) - Windows Machine Setup & Verification Script
@@ -311,43 +311,43 @@ if "%NEED_INSTALL%"=="1" (
     )
 
     set "DO_INSTALL=%AUTO_INSTALL%"
-    if "%INSTALL_MSVC%"=="1" set "DO_INSTALL=1"
-    if "%DO_INSTALL%"=="0" (
+    if "!INSTALL_MSVC!"=="1" set "DO_INSTALL=1"
+    if "!DO_INSTALL!"=="0" (
         set /p "ANS=[dreX_Setup] Install missing required build tools via winget? [Y/n]: "
-        if /I "%ANS%"=="" set "DO_INSTALL=1"
-        if /I "%ANS%"=="Y" set "DO_INSTALL=1"
+        if /I "!ANS!"=="" set "DO_INSTALL=1"
+        if /I "!ANS!"=="Y" set "DO_INSTALL=1"
     )
 
-    if not "%DO_INSTALL%"=="1" (
+    if not "!DO_INSTALL!"=="1" (
         echo [dreX_Setup] Skipping installation.
-        if "%CMAKE_OK%"=="0" exit /b 1
-        if "%HAS_CPP%"=="0" exit /b 1
+        if "!CMAKE_OK!"=="0" exit /b 1
+        if "!HAS_CPP!"=="0" exit /b 1
         goto check_nvrtc_install
     )
 
-    if "%CMAKE_OK%"=="0" (
+    if "!CMAKE_OK!"=="0" (
         echo [dreX_Setup] Installing CMake via winget...
         winget install --id Kitware.CMake -e --accept-package-agreements --accept-source-agreements
     )
-    if "%HAS_NINJA%"=="0" (
+    if "!HAS_NINJA!"=="0" (
         echo [dreX_Setup] Installing Ninja via winget...
         winget install --id Ninja-build.Ninja -e --accept-package-agreements --accept-source-agreements
     )
-    if "%INSTALL_MSVC%"=="1" if "%HAS_MSVC%"=="0" (
+    if "!INSTALL_MSVC!"=="1" if "!HAS_MSVC!"=="0" (
         echo [dreX_Setup] Installing Visual Studio 2022 Build Tools ^(Desktop C++ + Windows SDK^)...
         winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements --accept-source-agreements --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
     )
-    if "%HAS_CPP%"=="0" if "%INSTALL_MSVC%"=="0" (
+    if "!HAS_CPP!"=="0" if "!INSTALL_MSVC!"=="0" (
         echo [dreX_Setup] Installing WinLibs MinGW-w64 GCC + Ninja via winget...
         winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e --accept-package-agreements --accept-source-agreements
     )
 
     echo [dreX_Setup] Refreshing PATH and re-checking tools...
-    if exist "%ProgramFiles%\CMake\bin" set "PATH=%ProgramFiles%\CMake\bin;%PATH%"
-    if exist "%LocalAppData%\Microsoft\WinGet\Links" set "PATH=%LocalAppData%\Microsoft\WinGet\Links;%PATH%"
+    if exist "%ProgramFiles%\CMake\bin" set "PATH=%ProgramFiles%\CMake\bin;!PATH!"
+    if exist "%LocalAppData%\Microsoft\WinGet\Links" set "PATH=%LocalAppData%\Microsoft\WinGet\Links;!PATH!"
     for /f "delims=" %%D in ('dir /b /ad "%LocalAppData%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*" 2^>nul') do (
         if exist "%LocalAppData%\Microsoft\WinGet\Packages\%%D\mingw64\bin" (
-            set "PATH=%LocalAppData%\Microsoft\WinGet\Packages\%%D\mingw64\bin;%PATH%"
+            set "PATH=%LocalAppData%\Microsoft\WinGet\Packages\%%D\mingw64\bin;!PATH!"
         )
     )
     for %%P in (
@@ -364,11 +364,11 @@ if "%NEED_INSTALL%"=="1" (
     where g++   >nul 2>&1 && set "HAS_CPP=1"
     where cl    >nul 2>&1 && set "HAS_CPP=1"
 
-    if "%CMAKE_OK%"=="0" (
+    if "!CMAKE_OK!"=="0" (
         echo [dreX_Setup] ERROR: CMake still not visible on PATH. Open a new terminal and re-run machine_setup.bat.
         exit /b 1
     )
-    if "%HAS_CPP%"=="0" (
+    if "!HAS_CPP!"=="0" (
         echo [dreX_Setup] ERROR: C++23 compiler still not visible on PATH. Open a new terminal and re-run machine_setup.bat.
         exit /b 1
     )
@@ -412,7 +412,7 @@ if "%HAS_CUBLAS%"=="0" (
     )
     if exist "%ROOT_DIR%\lib\cublas64_13.dll" set "HAS_CUBLAS=1"
     if exist "%ROOT_DIR%\lib\cublas64_12.dll" set "HAS_CUBLAS=1"
-    if "%HAS_CUBLAS%"=="1" echo [dreX_Setup] Staged cuBLAS DLLs into "%ROOT_DIR%\lib\".
+    if "!HAS_CUBLAS!"=="1" echo [dreX_Setup] Staged cuBLAS DLLs into "%ROOT_DIR%\lib\".
 )
 
 :after_install
@@ -456,7 +456,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [dreX_Setup] Setup complete! Launch dreX_AI anytime with:
+echo [dreX_Setup] Setup complete^! Launch dreX_AI anytime with:
 echo   .\chat_win.bat
 echo   .\chat_win.bat --bench
 exit /b 0

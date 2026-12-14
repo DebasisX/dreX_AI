@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(drex_v3 VERSION 3.1.0 LANGUAGES CXX)
+project(drex VERSION 4.1.0 LANGUAGES CXX)
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     set(CMAKE_CXX_STANDARD 26)
@@ -24,13 +24,15 @@ set(DREX_ISA "auto" CACHE STRING "Target ISA override (auto, amx, avx512_bf16, a
 set(DREX_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${DREX_GENERATED_DIR}")
 
-set(DREX_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib" CACHE PATH "Single canonical output directory for drex_lib shared library")
+if(ANDROID OR CMAKE_CROSSCOMPILING)
+    set(DREX_LIB_DIR "${CMAKE_BINARY_DIR}/lib" CACHE PATH "Canonical output directory for cross-compiled drex_lib shared library")
+else()
+    set(DREX_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib" CACHE PATH "Single canonical output directory for drex_lib shared library")
+endif()
 file(MAKE_DIRECTORY "${DREX_LIB_DIR}")
 
 # Keep static lib, shared DLL/SO, and executables in a predictable output folder
-if(WIN32)
-    add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX)
-endif()
+# (WIN32 definitions applied above)
 
 if(MSVC)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
@@ -59,9 +61,7 @@ if(_DREX_ISA_LC STREQUAL "auto" AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING AND
     endif()
 endif()
 
-if(WIN32)
-    add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX)
-endif()
+# (WIN32 definitions applied above)
 
 if(MSVC)
     list(APPEND DREX_COMPILE_FLAGS /O2 /Oi /Ot /fp:fast /W4 /wd4100 /wd4244 /wd4267)
@@ -155,11 +155,21 @@ set(DREX_CORE_SOURCES
     src/backends/backend_registry.cpp
     src/backends/opencl/opencl_backend.cpp
     src/backends/vulkan/vulkan_backend.cpp
-    src/backends/cuda/cuda_backend.cpp
     src/backends/npu/qnn_htp_backend.cpp
-    src/backends/npu/directml_backend.cpp
-    src/backends/npu/hailo_backend.cpp
 )
+if(NOT ANDROID AND NOT APPLE)
+    list(APPEND DREX_CORE_SOURCES
+        src/backends/cuda/cuda_backend.cpp
+        src/backends/rocm/rocm_backend.cpp
+        src/backends/npu/openvino_backend.cpp
+    )
+endif()
+if(WIN32)
+    list(APPEND DREX_CORE_SOURCES src/backends/npu/directml_backend.cpp)
+endif()
+if(NOT ANDROID)
+    list(APPEND DREX_CORE_SOURCES src/backends/npu/hailo_backend.cpp)
+endif()
 
 # Auto-detect HailoRT C++ SDK (e.g. `sudo apt install hailo-all` on Raspberry Pi OS)
 find_path(DREX_HAILORT_INCLUDE_DIR NAMES hailo/hailort.hpp PATHS /usr/include /usr/local/include)
@@ -174,6 +184,7 @@ else()
 endif()
 if(APPLE)
     list(APPEND DREX_CORE_SOURCES src/backends/metal/metal_backend.mm)
+    set_source_files_properties(src/backends/metal/metal_backend.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     list(APPEND DREX_LINK_LIBS "-framework Metal" "-framework Foundation")
 endif()
 
@@ -241,6 +252,12 @@ if(DREX_BUILD_TOOLS)
 
     add_executable(drex_cli tools/drex_cli.cpp)
     target_link_libraries(drex_cli PRIVATE drex_v3)
+
+    add_executable(drex_serve tools/drex_serve.cpp)
+    target_link_libraries(drex_serve PRIVATE drex_v3)
+    if(WIN32)
+        target_link_libraries(drex_serve PRIVATE ws2_32)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -255,6 +272,14 @@ if(DREX_BUILD_TESTS)
     add_executable(test_drex_v4_hetero tests/test_drex_v4_hetero.cpp)
     target_link_libraries(test_drex_v4_hetero PRIVATE drex_v3)
     add_test(NAME test_drex_v4_hetero COMMAND test_drex_v4_hetero)
+
+    if(DREX_BUILD_SHARED AND NOT CMAKE_CROSSCOMPILING)
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_FOUND)
+            add_test(NAME test_python_shared COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_shared.py")
+            set_tests_properties(test_python_shared PROPERTIES ENVIRONMENT "DREX_SHARED_LIB=$<TARGET_FILE:drex_lib>")
+        endif()
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -270,7 +295,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         endif()
     endforeach()
     if(_INTEL_RUNTIME_DLLS)
-        foreach(_t drex_lib drex_cli drex_probe test_drex_v3)
+        foreach(_t drex_lib drex_cli drex_probe drex_serve test_drex_v3 test_drex_v4_hetero)
             if(TARGET ${_t})
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different

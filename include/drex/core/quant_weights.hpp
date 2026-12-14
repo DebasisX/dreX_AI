@@ -19,6 +19,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace drex {
@@ -27,7 +28,7 @@ namespace drex {
 // Portable IEEE FP16 -> FP32 & FP8 (E4M3FN) -> FP32 fast bit-exact converters
 // ============================================================================
 inline float fp16_to_f32(std::uint16_t h) noexcept {
-#if (defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__F16C__) || defined(_MSC_VER)) && (defined(__AVX2__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(_M_X64))
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 #else
     std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
@@ -46,47 +47,39 @@ inline float fp16_to_f32(std::uint16_t h) noexcept {
 #endif
 }
 
-// Lookup table for all 256 FP8 E4M3FN values -> exact FP32 (fits in 4 cache lines = 1KB L1!)
 inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
-    static const std::array<float, 256> lut = []() {
-        std::array<float, 256> t{};
-        for (int b = 0; b < 256; ++b) {
-            std::uint32_t sign = (b & 0x80) ? 0x80000000u : 0u;
-            int exp  = (b >> 3) & 0x0F;
-            int mant = b & 0x07;
-            float val = 0.0f;
-            if (exp == 0) {
-                val = std::ldexp(static_cast<float>(mant) / 8.0f, -6);
-            } else if (exp == 15 && mant == 7) {
-                val = 0.0f; // E4M3FN NaN -> clamp to 0 for safe FMA
-            } else {
-                val = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
-            }
-            if (sign) val = -val;
-            t[b] = val;
-        }
-        return t;
-    }();
-    return lut;
+    return simd::fp8_e4m3_lut();
 }
 
 enum class WeightFormat : std::uint8_t {
     Empty = 0,
-    BF16,        // Zero-copy [N, K] bf16
-    BF16_PACKED, // NR-interleaved [ceil(N/NR), K, NR] bf16 (Pack B)
-    BF16_VNNI2,  // VNNI-2 interleaved [ceil(N/NR), (K+1)/2, NR, 2] bf16 (AMX / AVX-512 / AVX2)
-    F16,         // Zero-copy [N, K] IEEE fp16
-    F32,         // Zero-copy [N, K] fp32
-    F32_PACKED,  // NR-interleaved [ceil(N/NR), K, NR] fp32 (Pack B)
-    FP8_E4M3,    // Zero-copy [N, K] uint8 (E4M3FN) + scale
-    INT8_SCALED, // Zero-copy [N, K] int8 + per-row or scalar scale
-    GGUF_Q8_0,   // Zero-copy GGUF Q8_0 (34B / 32 elems)
-    Q8_VNNI4,    // VNNI-4 packed [ceil(N/NR), K/32, (NR*4 + NR*32)B] Q8 (vpdpbusd broadcast-A)
-    GGUF_Q4_0,   // Zero-copy GGUF Q4_0 (18B / 32 elems)
-    GGUF_Q5_0,   // Zero-copy GGUF Q5_0 (22B / 32 elems)
-    GGUF_Q4_K,   // Zero-copy GGUF Q4_K (144B / 256 elems)
-    GGUF_Q5_K,   // Zero-copy GGUF Q5_K (176B / 256 elems)
-    GGUF_Q6_K,   // Zero-copy GGUF Q6_K (210B / 256 elems)
+    BF16,         // Zero-copy [N, K] bf16
+    BF16_PACKED,  // NR-interleaved [ceil(N/NR), K, NR] bf16 (Pack B)
+    BF16_VNNI2,   // VNNI-2 interleaved [ceil(N/NR), (K+1)/2, NR, 2] bf16 (AMX / AVX-512 / AVX2)
+    F16,          // Zero-copy [N, K] IEEE fp16
+    F32,          // Zero-copy [N, K] fp32
+    F32_PACKED,   // NR-interleaved [ceil(N/NR), K, NR] fp32 (Pack B)
+    FP8_E4M3,     // Zero-copy [N, K] uint8 (E4M3FN) + scale
+    INT8_SCALED,  // Zero-copy [N, K] int8 + per-row or scalar scale
+    GGUF_Q8_0,    // Zero-copy GGUF Q8_0 (34B / 32 elems)
+    Q8_VNNI4,     // VNNI-4 packed [ceil(N/NR), K/32, (NR*4 + NR*32)B] Q8 (vpdpbusd broadcast-A)
+    GGUF_Q4_0,    // Zero-copy GGUF Q4_0 (18B / 32 elems)
+    Q4_VNNI4,     // VNNI-4 packed [ceil(N/NR), K/32, NR*24B] 4-bit (d, m, quad nibbles)
+    GGUF_Q4_1,    // Zero-copy GGUF Q4_1 (20B / 32 elems)
+    GGUF_Q5_0,    // Zero-copy GGUF Q5_0 (22B / 32 elems)
+    GGUF_Q5_1,    // Zero-copy GGUF Q5_1 (24B / 32 elems)
+    GGUF_Q2_K,    // Zero-copy GGUF Q2_K (84B / 256 elems)
+    GGUF_Q3_K,    // Zero-copy GGUF Q3_K (110B / 256 elems)
+    GGUF_Q4_K,    // Zero-copy GGUF Q4_K (144B / 256 elems)
+    GGUF_Q5_K,    // Zero-copy GGUF Q5_K (176B / 256 elems)
+    GGUF_Q6_K,    // Zero-copy GGUF Q6_K (210B / 256 elems)
+    GGUF_IQ4_NL,  // Zero-copy GGUF IQ4_NL (18B / 32 elems)
+    GGUF_IQ4_XS,  // Zero-copy GGUF IQ4_XS (136B / 256 elems)
+    GGUF_IQ3_XXS, // Zero-copy GGUF IQ3_XXS (98B / 256 elems)
+    GGUF_IQ2_XXS, // Zero-copy GGUF IQ2_XXS (66B / 256 elems)
+    ST_AWQ_INT4,  // Safetensors AWQ INT4 [N, K/8] uint32 + group scales + packed qzeros
+    ST_GPTQ_INT4, // Safetensors GPTQ INT4 [N, K/8] uint32 + group scales + packed qzeros
+    ST_MXFP4,     // Safetensors OCP MXFP4 [N, K/2] E2M1 nibbles + [N, K/32] E8M0 uint8 scales
 };
 
 inline WeightFormat parse_weight_format(const std::string& s) noexcept {
@@ -94,9 +87,27 @@ inline WeightFormat parse_weight_format(const std::string& s) noexcept {
     if (s == "bf16_vnni2" || s == "bf16_vnni") return WeightFormat::BF16_VNNI2;
     if (s == "f32" || s == "fp32")     return WeightFormat::F32;
     if (s == "f16" || s == "fp16")     return WeightFormat::F16;
+    if (s == "fp8" || s == "fp8_e4m3") return WeightFormat::FP8_E4M3;
+    if (s == "int8")                   return WeightFormat::INT8_SCALED;
     if (s == "q8_0" || s == "q8")      return WeightFormat::GGUF_Q8_0;
     if (s == "q8_vnni4" || s == "q8_vnni" || s == "int8_vnni4" || s == "q8_packed") return WeightFormat::Q8_VNNI4;
     if (s == "q4_0" || s == "q4")      return WeightFormat::GGUF_Q4_0;
+    if (s == "q4_vnni4" || s == "q4_vnni" || s == "q4_packed") return WeightFormat::Q4_VNNI4;
+    if (s == "q4_1")                   return WeightFormat::GGUF_Q4_1;
+    if (s == "q5_0")                   return WeightFormat::GGUF_Q5_0;
+    if (s == "q5_1")                   return WeightFormat::GGUF_Q5_1;
+    if (s == "q2_k")                   return WeightFormat::GGUF_Q2_K;
+    if (s == "q3_k")                   return WeightFormat::GGUF_Q3_K;
+    if (s == "q4_k")                   return WeightFormat::GGUF_Q4_K;
+    if (s == "q5_k")                   return WeightFormat::GGUF_Q5_K;
+    if (s == "q6_k")                   return WeightFormat::GGUF_Q6_K;
+    if (s == "iq4_nl")                 return WeightFormat::GGUF_IQ4_NL;
+    if (s == "iq4_xs")                 return WeightFormat::GGUF_IQ4_XS;
+    if (s == "iq3_xxs")                return WeightFormat::GGUF_IQ3_XXS;
+    if (s == "iq2_xxs")                return WeightFormat::GGUF_IQ2_XXS;
+    if (s == "awq" || s == "awq_int4") return WeightFormat::ST_AWQ_INT4;
+    if (s == "gptq" || s == "gptq_int4") return WeightFormat::ST_GPTQ_INT4;
+    if (s == "mxfp4")                  return WeightFormat::ST_MXFP4;
     if (s == "bf16_packed")            return WeightFormat::BF16_PACKED;
     if (s == "f32_packed")             return WeightFormat::F32_PACKED;
     return WeightFormat::Empty; // auto
@@ -111,6 +122,7 @@ inline WeightFormat default_compiled_weight_format() noexcept {
         case cfg::CompiledDtype::Q8_0:       return WeightFormat::GGUF_Q8_0;
         case cfg::CompiledDtype::Q8_VNNI4:   return WeightFormat::Q8_VNNI4;
         case cfg::CompiledDtype::Q4_0:       return WeightFormat::GGUF_Q4_0;
+        case cfg::CompiledDtype::Q4_VNNI4:   return WeightFormat::Q4_VNNI4;
         default:                             return WeightFormat::Empty;
     }
 }
@@ -118,7 +130,7 @@ inline WeightFormat default_compiled_weight_format() noexcept {
 // ============================================================================
 // Unified Zero-Copy / Packed Weight Linear Reference
 // Seamlessly drives BF16, BF16_PACKED, F16, F32, F32_PACKED, FP8, INT8,
-// Q8_0, Q4_0, Q4_K, Q5_K, and Q6_K weights!
+// Q8_0, Q4_0..Q6_K, IQ2_XXS..IQ4_XS, AWQ, GPTQ, and MXFP4 weights!
 // ============================================================================
 struct QuantLinearWeight {
     WeightFormat format     = WeightFormat::Empty;
@@ -128,6 +140,10 @@ struct QuantLinearWeight {
     float tensor_scale      = 1.0f;
     const float* row_scales = nullptr; // optional [rows] per-channel scale
     std::size_t pack_nr     = 0;       // NR panel width when format == *_PACKED
+    const std::uint8_t* aux_scales = nullptr; // [N, K/group_size] F16/BF16 (AWQ/GPTQ) or [N, K/32] E8M0 (MXFP4)
+    const std::uint8_t* aux_zeros  = nullptr; // packed uint32 qzeros (AWQ/GPTQ)
+    std::uint16_t group_size = 0;             // e.g. 128 for AWQ/GPTQ, 32 for MXFP4
+    std::uint8_t  aux_dtype  = 0;             // 0 = F16, 1 = BF16, 2 = E8M0
 
     QuantLinearWeight() = default;
     QuantLinearWeight(WeightFormat fmt, const std::uint8_t* p, std::size_t r, std::size_t c,
@@ -148,24 +164,57 @@ struct QuantLinearWeight {
 
     std::size_t extent(std::size_t dim) const noexcept { return dim == 0 ? rows : cols; }
 
+    QuantLinearWeight slice_rows(std::size_t row_begin, std::size_t row_count) const noexcept {
+        if (!ptr || pack_nr > 0 || row_begin > rows || row_count > rows - row_begin) return QuantLinearWeight{};
+        QuantLinearWeight sub = *this;
+        sub.ptr  = ptr + row_begin * row_bytes();
+        sub.rows = row_count;
+        if (row_scales) sub.row_scales = row_scales + row_begin;
+        if (aux_scales && group_size > 0) {
+            const std::size_t n_groups = (cols + group_size - 1) / group_size;
+            if (aux_dtype == 2) {
+                sub.aux_scales = aux_scales + row_begin * n_groups;
+            } else {
+                sub.aux_scales = aux_scales + row_begin * n_groups * ((aux_dtype == 1) ? 4 : 2);
+                if (aux_zeros) {
+                    const std::size_t z_kw = (n_groups + 7) / 8;
+                    sub.aux_zeros = aux_zeros + row_begin * z_kw * 4;
+                }
+            }
+        }
+        return sub;
+    }
+
     std::size_t row_bytes() const noexcept {
         switch (format) {
             case WeightFormat::BF16:
             case WeightFormat::BF16_PACKED:
             case WeightFormat::BF16_VNNI2:
-            case WeightFormat::F16:         return cols * 2;
+            case WeightFormat::F16:          return cols * 2;
             case WeightFormat::F32:
-            case WeightFormat::F32_PACKED:  return cols * 4;
+            case WeightFormat::F32_PACKED:   return cols * 4;
             case WeightFormat::FP8_E4M3:
-            case WeightFormat::INT8_SCALED: return cols;
-            case WeightFormat::GGUF_Q8_0:   return (cols / 32) * 34;
-            case WeightFormat::Q8_VNNI4:    return (cols / 32) * 36;
-            case WeightFormat::GGUF_Q4_0:   return (cols / 32) * 18;
-            case WeightFormat::GGUF_Q5_0:   return (cols / 32) * 22;
-            case WeightFormat::GGUF_Q4_K:   return (cols / 256) * 144;
-            case WeightFormat::GGUF_Q5_K:   return (cols / 256) * 176;
-            case WeightFormat::GGUF_Q6_K:   return (cols / 256) * 210;
-            default:                        return cols * 2;
+            case WeightFormat::INT8_SCALED:  return cols;
+            case WeightFormat::GGUF_Q8_0:    return (cols / 32) * 34;
+            case WeightFormat::Q8_VNNI4:     return (cols / 32) * 36;
+            case WeightFormat::GGUF_Q4_0:    return (cols / 32) * 18;
+            case WeightFormat::Q4_VNNI4:     return (cols / 32) * 24;
+            case WeightFormat::GGUF_Q4_1:    return (cols / 32) * 20;
+            case WeightFormat::GGUF_Q5_0:    return (cols / 32) * 22;
+            case WeightFormat::GGUF_Q5_1:    return (cols / 32) * 24;
+            case WeightFormat::GGUF_Q2_K:    return (cols / 256) * 84;
+            case WeightFormat::GGUF_Q3_K:    return (cols / 256) * 110;
+            case WeightFormat::GGUF_Q4_K:    return (cols / 256) * 144;
+            case WeightFormat::GGUF_Q5_K:    return (cols / 256) * 176;
+            case WeightFormat::GGUF_Q6_K:    return (cols / 256) * 210;
+            case WeightFormat::GGUF_IQ4_NL:  return (cols / 32) * 18;
+            case WeightFormat::GGUF_IQ4_XS:  return (cols / 256) * 136;
+            case WeightFormat::GGUF_IQ3_XXS: return (cols / 256) * 98;
+            case WeightFormat::GGUF_IQ2_XXS: return (cols / 256) * 66;
+            case WeightFormat::ST_AWQ_INT4:
+            case WeightFormat::ST_GPTQ_INT4: return (cols / 8) * 4;
+            case WeightFormat::ST_MXFP4:     return cols / 2;
+            default:                         return cols * 2;
         }
     }
 
@@ -181,6 +230,41 @@ struct QuantLinearWeight {
 
     static QuantLinearWeight from_q8_vnni4(const std::uint8_t* p, std::size_t r, std::size_t c, std::size_t pnr) noexcept {
         return QuantLinearWeight(WeightFormat::Q8_VNNI4, p, r, c, 1.0f, nullptr, pnr);
+    }
+
+    static QuantLinearWeight from_q4_vnni4(const std::uint8_t* p, std::size_t r, std::size_t c, std::size_t pnr) noexcept {
+        return QuantLinearWeight(WeightFormat::Q4_VNNI4, p, r, c, 1.0f, nullptr, pnr);
+    }
+
+    static QuantLinearWeight from_awq_int4(const std::uint32_t* qweight, const std::uint8_t* scales,
+                                           const std::uint32_t* qzeros, std::size_t r, std::size_t c,
+                                           std::uint16_t grp_size = 128, std::uint8_t scale_dtype = 0) noexcept {
+        QuantLinearWeight q(WeightFormat::ST_AWQ_INT4, reinterpret_cast<const std::uint8_t*>(qweight), r, c);
+        q.aux_scales = scales;
+        q.aux_zeros  = reinterpret_cast<const std::uint8_t*>(qzeros);
+        q.group_size = grp_size;
+        q.aux_dtype  = scale_dtype;
+        return q;
+    }
+
+    static QuantLinearWeight from_gptq_int4(const std::uint32_t* qweight, const std::uint8_t* scales,
+                                            const std::uint32_t* qzeros, std::size_t r, std::size_t c,
+                                            std::uint16_t grp_size = 128, std::uint8_t scale_dtype = 0) noexcept {
+        QuantLinearWeight q(WeightFormat::ST_GPTQ_INT4, reinterpret_cast<const std::uint8_t*>(qweight), r, c);
+        q.aux_scales = scales;
+        q.aux_zeros  = reinterpret_cast<const std::uint8_t*>(qzeros);
+        q.group_size = grp_size;
+        q.aux_dtype  = scale_dtype;
+        return q;
+    }
+
+    static QuantLinearWeight from_mxfp4(const std::uint8_t* blocks, const std::uint8_t* scales_e8m0,
+                                        std::size_t r, std::size_t c, std::uint16_t grp_size = 32) noexcept {
+        QuantLinearWeight q(WeightFormat::ST_MXFP4, blocks, r, c);
+        q.aux_scales = scales_e8m0;
+        q.group_size = grp_size;
+        q.aux_dtype  = 2; // E8M0
+        return q;
     }
 
     static QuantLinearWeight from_f16(const std::uint16_t* p, std::size_t r, std::size_t c) noexcept {
@@ -210,17 +294,26 @@ struct QuantLinearWeight {
         QuantLinearWeight q;
         q.ptr  = tv.ptr;
         q.rows = tv.shape[0];
+        if (q.rows == 0) return fail(ErrorCode::InvalidDimension, "Zero rows in GGUF weight");
         q.cols = tv.numel() / q.rows;
         switch (tv.type) {
-            case GgmlType::BF16: q.format = WeightFormat::BF16; break;
-            case GgmlType::F16:  q.format = WeightFormat::F16;  break;
-            case GgmlType::F32:  q.format = WeightFormat::F32;  break;
-            case GgmlType::Q8_0: q.format = WeightFormat::GGUF_Q8_0; break;
-            case GgmlType::Q4_0: q.format = WeightFormat::GGUF_Q4_0; break;
-            case GgmlType::Q5_0: q.format = WeightFormat::GGUF_Q5_0; break;
-            case GgmlType::Q4_K: q.format = WeightFormat::GGUF_Q4_K; break;
-            case GgmlType::Q5_K: q.format = WeightFormat::GGUF_Q5_K; break;
-            case GgmlType::Q6_K: q.format = WeightFormat::GGUF_Q6_K; break;
+            case GgmlType::BF16:    q.format = WeightFormat::BF16; break;
+            case GgmlType::F16:     q.format = WeightFormat::F16;  break;
+            case GgmlType::F32:     q.format = WeightFormat::F32;  break;
+            case GgmlType::Q8_0:    q.format = WeightFormat::GGUF_Q8_0; break;
+            case GgmlType::Q4_0:    q.format = WeightFormat::GGUF_Q4_0; break;
+            case GgmlType::Q4_1:    q.format = WeightFormat::GGUF_Q4_1; break;
+            case GgmlType::Q5_0:    q.format = WeightFormat::GGUF_Q5_0; break;
+            case GgmlType::Q5_1:    q.format = WeightFormat::GGUF_Q5_1; break;
+            case GgmlType::Q2_K:    q.format = WeightFormat::GGUF_Q2_K; break;
+            case GgmlType::Q3_K:    q.format = WeightFormat::GGUF_Q3_K; break;
+            case GgmlType::Q4_K:    q.format = WeightFormat::GGUF_Q4_K; break;
+            case GgmlType::Q5_K:    q.format = WeightFormat::GGUF_Q5_K; break;
+            case GgmlType::Q6_K:    q.format = WeightFormat::GGUF_Q6_K; break;
+            case GgmlType::IQ4_NL:  q.format = WeightFormat::GGUF_IQ4_NL; break;
+            case GgmlType::IQ4_XS:  q.format = WeightFormat::GGUF_IQ4_XS; break;
+            case GgmlType::IQ3_XXS: q.format = WeightFormat::GGUF_IQ3_XXS; break;
+            case GgmlType::IQ2_XXS: q.format = WeightFormat::GGUF_IQ2_XXS; break;
             default: return fail(ErrorCode::UnsupportedDtype, "Unsupported GGUF weight quant type");
         }
         return q;
@@ -233,6 +326,7 @@ struct QuantLinearWeight {
         if (tv->shape.size() < 2) return fail(ErrorCode::InvalidDimension, "Expected >=2D weight: " + weight_key);
 
         std::size_t rows = tv->shape[0];
+        if (rows == 0) return fail(ErrorCode::InvalidDimension, "Zero rows in weight: " + weight_key);
         std::size_t cols = tv->numel() / rows;
 
         float scalar_scale = 1.0f;
@@ -245,6 +339,7 @@ struct QuantLinearWeight {
                 if (stv && stv->numel() == 1) {
                     if (stv->dtype == DType::F32) std::memcpy(&scalar_scale, stv->ptr, 4);
                     else if (stv->dtype == DType::BF16) { bf16 b; std::memcpy(&b, stv->ptr, 2); scalar_scale = b.to_float(); }
+                    else if (stv->dtype == DType::F16) { std::uint16_t h; std::memcpy(&h, stv->ptr, 2); scalar_scale = fp16_to_f32(h); }
                 } else if (stv && stv->numel() == rows) {
                     auto rs = arch.get_f32_1d(base + suf);
                     if (rs) row_scales = rs->data_handle();
@@ -262,7 +357,7 @@ struct QuantLinearWeight {
         if (tv->dtype == DType::F32 && scalar_scale == 1.0f && row_scales == nullptr) {
             return from_f32(reinterpret_cast<const float*>(tv->ptr), rows, cols);
         }
-        if (tv->dtype == DType::BF16 || tv->dtype == DType::F32) {
+        if (tv->dtype == DType::BF16 || tv->dtype == DType::F32 || tv->dtype == DType::F16) {
             auto v = arch.get_bf16_2d_reshaped(weight_key, rows, cols);
             if (!v) return std::unexpected(v.error());
             QuantLinearWeight q = from_bf16(*v);
@@ -281,16 +376,28 @@ struct QuantLinearWeight {
 };
 
 inline std::uint16_t f32_to_fp16(float f) noexcept {
-#if (defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(_M_X64))
+#if (defined(__F16C__) || defined(_MSC_VER)) && (defined(__AVX2__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(_M_X64))
     return static_cast<std::uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT)));
 #else
     std::uint32_t b = std::bit_cast<std::uint32_t>(f);
     std::uint32_t sign = (b >> 16) & 0x8000u;
+    std::uint32_t abs_b = b & 0x7FFFFFFFu;
+    if (abs_b > 0x7F800000u) return static_cast<std::uint16_t>(sign | 0x7E00u); // NaN -> qNaN
+    if (abs_b == 0x7F800000u) return static_cast<std::uint16_t>(sign | 0x7C00u); // Inf
     int exp = static_cast<int>((b >> 23) & 0xFFu) - 127 + 15;
-    std::uint32_t mant = (b >> 13) & 0x03FFu;
-    if (exp <= 0) return static_cast<std::uint16_t>(sign);
+    std::uint32_t mant = b & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<std::uint16_t>(sign);
+        mant |= 0x00800000u;
+        std::uint32_t shift = static_cast<std::uint32_t>(14 - exp);
+        std::uint32_t round_bit = 1u << (shift - 1);
+        return static_cast<std::uint16_t>(sign | ((mant + round_bit) >> shift));
+    }
     if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
-    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | mant);
+    std::uint32_t lsb = (mant >> 13) & 1u;
+    std::uint32_t rounded = (static_cast<std::uint32_t>(exp) << 10) + ((mant + 0x00000FFFu + lsb) >> 13);
+    if (rounded >= 0x7C00u) return static_cast<std::uint16_t>(sign | 0x7C00u);
+    return static_cast<std::uint16_t>(sign | rounded);
 #endif
 }
 
@@ -319,6 +426,7 @@ inline QuantLinearWeight convert_and_pack_weight(
     bool force_linear_pack = (eff_fmt == WeightFormat::BF16_PACKED || eff_fmt == WeightFormat::F32_PACKED);
     bool want_vnni2 = (eff_fmt == WeightFormat::BF16_VNNI2);
     bool want_vnni4 = (eff_fmt == WeightFormat::Q8_VNNI4);
+    bool want_q4_vnni4 = (eff_fmt == WeightFormat::Q4_VNNI4);
     if (eff_fmt == WeightFormat::BF16_PACKED || eff_fmt == WeightFormat::BF16_VNNI2) {
         eff_fmt = WeightFormat::BF16;
         pack_b = true;
@@ -331,6 +439,11 @@ inline QuantLinearWeight convert_and_pack_weight(
         eff_fmt = WeightFormat::GGUF_Q8_0;
         pack_b = true;
         want_vnni4 = true;
+    }
+    if (eff_fmt == WeightFormat::Q4_VNNI4) {
+        eff_fmt = (src.format == WeightFormat::GGUF_Q4_K) ? WeightFormat::GGUF_Q4_K : WeightFormat::GGUF_Q4_0;
+        pack_b = true;
+        want_q4_vnni4 = true;
     }
 
     auto pick_vnni_nr = [&]() -> std::size_t {
@@ -368,7 +481,7 @@ inline QuantLinearWeight convert_and_pack_weight(
         return ptr;
     };
 
-    // Support direct zero-dequant repack of GGUF Q8_0 -> Q8_VNNI4 when requested
+    // Support direct zero-dequant repack of GGUF Q8_0 -> Q8_VNNI4 and Q4_0 / Q4_K -> Q4_VNNI4 when requested
     if (src.format == WeightFormat::GGUF_Q8_0 && eff_fmt == WeightFormat::GGUF_Q8_0 &&
         (want_vnni4 || (pack_b && (requested_nr == 0 || requested_nr == 8 || requested_nr == 16))) &&
         (K % 32) == 0) {
@@ -376,6 +489,22 @@ inline QuantLinearWeight convert_and_pack_weight(
         BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q8_vnni4(R, K, nr));
         pack::pack_b_q8_vnni4_from_q8_0(src.ptr, R, K, nr, packed_buf.data(), fp16_to_f32, pool);
         return QuantLinearWeight::from_q8_vnni4(shard_and_store(packed_buf), R, K, nr);
+    }
+    if (src.format == WeightFormat::GGUF_Q4_0 && eff_fmt == WeightFormat::GGUF_Q4_0 &&
+        (want_q4_vnni4 || (pack_b && (requested_nr == 0 || requested_nr == 8 || requested_nr == 16))) &&
+        (K % 32) == 0) {
+        const std::size_t nr = pick_vnni_nr();
+        BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q4_vnni4(R, K, nr));
+        pack::pack_b_q4_vnni4_from_q4_0(src.ptr, R, K, nr, packed_buf.data(), fp16_to_f32, pool);
+        return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr);
+    }
+    if (src.format == WeightFormat::GGUF_Q4_K && eff_fmt == WeightFormat::GGUF_Q4_K &&
+        (want_q4_vnni4 || (pack_b && (requested_nr == 0 || requested_nr == 8 || requested_nr == 16))) &&
+        (K % 256) == 0) {
+        const std::size_t nr = pick_vnni_nr();
+        BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q4_vnni4(R, K, nr));
+        pack::pack_b_q4_vnni4_from_q4_k(src.ptr, R, K, nr, packed_buf.data(), fp16_to_f32, pool);
+        return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr);
     }
 
     // Can only quantize/convert uncompressed continuous dense weights (BF16 / F16 / F32) without external row scales
@@ -400,7 +529,7 @@ inline QuantLinearWeight convert_and_pack_weight(
             }
         };
         if (pool && pool->num_workers() > 1 && R >= 16) {
-            pool->parallel_for(0, R, 8, deq_rows);
+            pool->parallel_for(R, 8, pool->num_workers(), deq_rows);
         } else {
             deq_rows(0, R, 0);
         }
@@ -483,6 +612,12 @@ inline QuantLinearWeight convert_and_pack_weight(
             BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q8_vnni4(R, K, nr));
             pack::pack_b_q8_vnni4_from_q8_0(buf.data(), R, K, nr, packed_buf.data(), fp16_to_f32, pool);
             return QuantLinearWeight::from_q8_vnni4(shard_and_store(packed_buf), R, K, nr);
+        }
+        if (is_q4 && (want_q4_vnni4 || (pack_b && (requested_nr == 0 || requested_nr == 8 || requested_nr == 16)))) {
+            const std::size_t nr = pick_vnni_nr();
+            BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q4_vnni4(R, K, nr));
+            pack::pack_b_q4_vnni4_from_q4_0(buf.data(), R, K, nr, packed_buf.data(), fp16_to_f32, pool);
+            return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr);
         }
 
         return QuantLinearWeight(eff_fmt, shard_and_store(buf), R, K);
@@ -584,18 +719,6 @@ inline QuantLinearWeight convert_and_pack_weight(
     return cur;
 }
 
-// Fast parallel in-RAM BF16 -> Q8_0 / Q4_0 quantizer (kept for backward compatibility)
-
-template <typename ArenaVec>
-inline QuantLinearWeight quantize_bf16_weight_in_ram(
-    const QuantLinearWeight& src,
-    WeightFormat target_fmt,
-    ArenaVec& arena,
-    ThreadPool* pool = nullptr)
-{
-    return convert_and_pack_weight(src, target_fmt, false, arena, pool);
-}
-
 namespace ops {
 
 namespace detail {
@@ -610,35 +733,184 @@ inline void unpack_q4k_scale_min(const std::uint8_t* sc, int idx, std::uint8_t& 
     }
 }
 
+inline void unpack_q3k_scales(const std::uint8_t* sc12, std::int8_t out16[16]) noexcept {
+    std::uint32_t aux[4]{};
+    std::memcpy(aux, sc12, 12);
+    constexpr std::uint32_t kmask1 = 0x03030303u;
+    constexpr std::uint32_t kmask2 = 0x0f0f0f0fu;
+    const std::uint32_t tmp = aux[2];
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    std::memcpy(out16, aux, 16);
+}
+
+inline constexpr std::int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+inline constexpr float k_mxfp4_e2m1_lut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+inline float e8m0_to_f32(std::uint8_t e) noexcept {
+    if (e == 255u) return 0.0f;
+    std::uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<std::uint32_t>(e) << 23);
+    return std::bit_cast<float>(bits);
+}
+
+inline float read_aux_group_scale(const QuantLinearWeight& W, std::size_t idx) noexcept {
+    if (!W.aux_scales) return 1.0f;
+    if (W.aux_dtype == 1u) {
+        bf16 v;
+        std::memcpy(&v, W.aux_scales + idx * 2, 2);
+        return v.to_float();
+    }
+    if (W.aux_dtype == 2u) {
+        return e8m0_to_f32(W.aux_scales[idx]);
+    }
+    std::uint16_t h = 0;
+    std::memcpy(&h, W.aux_scales + idx * 2, 2);
+    return fp16_to_f32(h);
+}
+
+inline constexpr std::uint8_t k_awq_nibble_order[8] = {0, 2, 4, 6, 1, 3, 5, 7};
+
+inline int read_packed_int4_word(const std::uint32_t* row_words, std::size_t k, bool is_awq) noexcept {
+    const std::uint32_t w = row_words[k >> 3];
+    const std::size_t lane = is_awq ? k_awq_nibble_order[k & 7u] : (k & 7u);
+    return static_cast<int>((w >> (lane * 4u)) & 0x0Fu);
+}
+
+inline int read_group_zero(const QuantLinearWeight& W, std::size_t row_idx, std::size_t g, std::size_t n_groups, bool is_awq) noexcept {
+    if (!W.aux_zeros) return 8;
+    const std::size_t zwords_per_row = (n_groups + 7) / 8;
+    const std::uint32_t* zrow = reinterpret_cast<const std::uint32_t*>(W.aux_zeros) + row_idx * zwords_per_row;
+    const std::size_t lane = is_awq ? k_awq_nibble_order[g & 7u] : (g & 7u);
+    const int qz = static_cast<int>((zrow[g >> 3] >> (lane * 4u)) & 0x0Fu);
+    return is_awq ? qz : (qz + 1);
+}
+
+inline constexpr std::uint8_t k_ksigns_iq2xs[128] = {
+      0, 129, 130,   3, 132,   5,   6, 135, 136,   9,  10, 139,  12, 141, 142,  15,
+    144,  17,  18, 147,  20, 149, 150,  23,  24, 153, 154,  27, 156,  29,  30, 159,
+    160,  33,  34, 163,  36, 165, 166,  39,  40, 169, 170,  43, 172,  45,  46, 175,
+     48, 177, 178,  51, 180,  53,  54, 183, 184,  57,  58, 187,  60, 189, 190,  63,
+    192,  65,  66, 195,  68, 197, 198,  71,  72, 201, 202,  75, 204,  77,  78, 207,
+     80, 209, 210,  83, 212,  85,  86, 215, 216,  89,  90, 219,  92, 221, 222,  95,
+     96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
+    240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255
+};
+
+inline constexpr std::uint8_t k_kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+
+inline constexpr std::uint64_t k_iq2xxs_grid[256] = {
+    0x0808080808080808ULL, 0x080808080808082bULL, 0x0808080808081919ULL, 0x0808080808082b08ULL,
+    0x0808080808082b2bULL, 0x0808080808190819ULL, 0x0808080808191908ULL, 0x08080808082b0808ULL,
+    0x08080808082b082bULL, 0x08080808082b2b08ULL, 0x08080808082b2b2bULL, 0x0808080819080819ULL,
+    0x0808080819081908ULL, 0x0808080819190808ULL, 0x0808080819192b08ULL, 0x08080808192b0819ULL,
+    0x08080808192b1908ULL, 0x080808082b080808ULL, 0x080808082b08082bULL, 0x080808082b082b2bULL,
+    0x080808082b2b082bULL, 0x0808081908080819ULL, 0x0808081908081908ULL, 0x0808081908190808ULL,
+    0x0808081908191919ULL, 0x0808081919080808ULL, 0x080808192b081908ULL, 0x080808192b192b08ULL,
+    0x0808082b08080808ULL, 0x0808082b0808082bULL, 0x0808082b082b082bULL, 0x0808082b2b08082bULL,
+    0x0808190808080819ULL, 0x0808190808081908ULL, 0x0808190808190808ULL, 0x08081908082b0819ULL,
+    0x08081908082b1908ULL, 0x0808190819080808ULL, 0x080819081908082bULL, 0x0808190819082b08ULL,
+    0x08081908192b0808ULL, 0x080819082b080819ULL, 0x080819082b081908ULL, 0x080819082b190808ULL,
+    0x080819082b2b1908ULL, 0x0808191908080808ULL, 0x080819190808082bULL, 0x0808191908082b08ULL,
+    0x08081919082b0808ULL, 0x080819191908192bULL, 0x08081919192b2b19ULL, 0x080819192b080808ULL,
+    0x080819192b190819ULL, 0x0808192b08082b19ULL, 0x0808192b08190808ULL, 0x0808192b19080808ULL,
+    0x0808192b2b081908ULL, 0x0808192b2b2b1908ULL, 0x08082b0808080808ULL, 0x08082b0808081919ULL,
+    0x08082b0808082b08ULL, 0x08082b0808191908ULL, 0x08082b08082b2b08ULL, 0x08082b0819080819ULL,
+    0x08082b0819081908ULL, 0x08082b0819190808ULL, 0x08082b081919082bULL, 0x08082b082b082b08ULL,
+    0x08082b1908081908ULL, 0x08082b1919080808ULL, 0x08082b2b0808082bULL, 0x08082b2b08191908ULL,
+    0x0819080808080819ULL, 0x0819080808081908ULL, 0x0819080808190808ULL, 0x08190808082b0819ULL,
+    0x0819080819080808ULL, 0x08190808192b0808ULL, 0x081908082b081908ULL, 0x081908082b190808ULL,
+    0x081908082b191919ULL, 0x0819081908080808ULL, 0x0819081908082b08ULL, 0x08190819082b0808ULL,
+    0x0819081919190808ULL, 0x0819081919192b2bULL, 0x081908192b080808ULL, 0x0819082b082b1908ULL,
+    0x0819082b19081919ULL, 0x0819190808080808ULL, 0x0819190808082b08ULL, 0x08191908082b0808ULL,
+    0x08191908082b1919ULL, 0x0819190819082b19ULL, 0x081919082b080808ULL, 0x0819191908192b08ULL,
+    0x08191919192b082bULL, 0x0819192b08080808ULL, 0x0819192b0819192bULL, 0x08192b0808080819ULL,
+    0x08192b0808081908ULL, 0x08192b0808190808ULL, 0x08192b0819080808ULL, 0x08192b082b080819ULL,
+    0x08192b1908080808ULL, 0x08192b1908081919ULL, 0x08192b192b2b0808ULL, 0x08192b2b19190819ULL,
+    0x082b080808080808ULL, 0x082b08080808082bULL, 0x082b080808082b2bULL, 0x082b080819081908ULL,
+    0x082b0808192b0819ULL, 0x082b08082b080808ULL, 0x082b08082b08082bULL, 0x082b0819082b2b19ULL,
+    0x082b081919082b08ULL, 0x082b082b08080808ULL, 0x082b082b0808082bULL, 0x082b190808080819ULL,
+    0x082b190808081908ULL, 0x082b190808190808ULL, 0x082b190819080808ULL, 0x082b19081919192bULL,
+    0x082b191908080808ULL, 0x082b191919080819ULL, 0x082b1919192b1908ULL, 0x082b192b2b190808ULL,
+    0x082b2b0808082b08ULL, 0x082b2b08082b0808ULL, 0x082b2b082b191908ULL, 0x082b2b2b19081908ULL,
+    0x1908080808080819ULL, 0x1908080808081908ULL, 0x1908080808190808ULL, 0x1908080808192b08ULL,
+    0x19080808082b0819ULL, 0x19080808082b1908ULL, 0x1908080819080808ULL, 0x1908080819082b08ULL,
+    0x190808081919192bULL, 0x19080808192b0808ULL, 0x190808082b080819ULL, 0x190808082b081908ULL,
+    0x190808082b190808ULL, 0x1908081908080808ULL, 0x19080819082b0808ULL, 0x19080819192b0819ULL,
+    0x190808192b080808ULL, 0x190808192b081919ULL, 0x1908082b08080819ULL, 0x1908082b08190808ULL,
+    0x1908082b19082b08ULL, 0x1908082b1919192bULL, 0x1908082b192b2b08ULL, 0x1908190808080808ULL,
+    0x1908190808082b08ULL, 0x19081908082b0808ULL, 0x190819082b080808ULL, 0x190819082b192b19ULL,
+    0x190819190819082bULL, 0x19081919082b1908ULL, 0x1908192b08080808ULL, 0x19082b0808080819ULL,
+    0x19082b0808081908ULL, 0x19082b0808190808ULL, 0x19082b0819080808ULL, 0x19082b0819081919ULL,
+    0x19082b1908080808ULL, 0x19082b1919192b08ULL, 0x19082b19192b0819ULL, 0x19082b192b08082bULL,
+    0x19082b2b19081919ULL, 0x19082b2b2b190808ULL, 0x1919080808080808ULL, 0x1919080808082b08ULL,
+    0x1919080808190819ULL, 0x1919080808192b19ULL, 0x19190808082b0808ULL, 0x191908082b080808ULL,
+    0x191908082b082b08ULL, 0x1919081908081908ULL, 0x191908191908082bULL, 0x191908192b2b1908ULL,
+    0x1919082b2b190819ULL, 0x191919082b190808ULL, 0x191919082b19082bULL, 0x1919191908082b2bULL,
+    0x1919192b08080819ULL, 0x1919192b19191908ULL, 0x19192b0808080808ULL, 0x19192b0808190819ULL,
+    0x19192b0808192b19ULL, 0x19192b08192b1908ULL, 0x19192b1919080808ULL, 0x19192b2b08082b08ULL,
+    0x192b080808081908ULL, 0x192b080808190808ULL, 0x192b080819080808ULL, 0x192b0808192b2b08ULL,
+    0x192b081908080808ULL, 0x192b081919191919ULL, 0x192b082b08192b08ULL, 0x192b082b192b0808ULL,
+    0x192b190808080808ULL, 0x192b190808081919ULL, 0x192b191908190808ULL, 0x192b19190819082bULL,
+    0x192b19192b081908ULL, 0x192b2b081908082bULL, 0x2b08080808080808ULL, 0x2b0808080808082bULL,
+    0x2b08080808082b2bULL, 0x2b08080819080819ULL, 0x2b0808082b08082bULL, 0x2b08081908081908ULL,
+    0x2b08081908192b08ULL, 0x2b08081919080808ULL, 0x2b08082b08190819ULL, 0x2b08190808080819ULL,
+    0x2b08190808081908ULL, 0x2b08190808190808ULL, 0x2b08190808191919ULL, 0x2b08190819080808ULL,
+    0x2b081908192b0808ULL, 0x2b08191908080808ULL, 0x2b0819191908192bULL, 0x2b0819192b191908ULL,
+    0x2b08192b08082b19ULL, 0x2b08192b19080808ULL, 0x2b08192b192b0808ULL, 0x2b082b080808082bULL,
+    0x2b082b1908081908ULL, 0x2b082b2b08190819ULL, 0x2b19080808081908ULL, 0x2b19080808190808ULL,
+    0x2b190808082b1908ULL, 0x2b19080819080808ULL, 0x2b1908082b2b0819ULL, 0x2b1908190819192bULL,
+    0x2b1908192b080808ULL, 0x2b19082b19081919ULL, 0x2b19190808080808ULL, 0x2b191908082b082bULL,
+    0x2b19190819081908ULL, 0x2b19191919190819ULL, 0x2b192b082b080819ULL, 0x2b192b19082b0808ULL,
+    0x2b2b08080808082bULL, 0x2b2b080819190808ULL, 0x2b2b08082b081919ULL, 0x2b2b081908082b19ULL,
+    0x2b2b082b08080808ULL, 0x2b2b190808192b08ULL, 0x2b2b2b0819190808ULL, 0x2b2b2b1908081908ULL
+};
+
+inline constexpr std::uint32_t k_iq3xxs_grid[256] = {
+    0x04040404u, 0x04040414u, 0x04040424u, 0x04040c0cu, 0x04040c1cu, 0x04040c3eu, 0x04041404u, 0x04041414u,
+    0x04041c0cu, 0x04042414u, 0x04043e1cu, 0x04043e2cu, 0x040c040cu, 0x040c041cu, 0x040c0c04u, 0x040c0c14u,
+    0x040c140cu, 0x040c142cu, 0x040c1c04u, 0x040c1c14u, 0x040c240cu, 0x040c2c24u, 0x040c3e04u, 0x04140404u,
+    0x04140414u, 0x04140424u, 0x04140c0cu, 0x04141404u, 0x04141414u, 0x04141c0cu, 0x04141c1cu, 0x04141c3eu,
+    0x04142c0cu, 0x04142c3eu, 0x04143e2cu, 0x041c040cu, 0x041c043eu, 0x041c0c04u, 0x041c0c14u, 0x041c142cu,
+    0x041c3e04u, 0x04240c1cu, 0x04241c3eu, 0x04242424u, 0x04242c3eu, 0x04243e1cu, 0x04243e2cu, 0x042c040cu,
+    0x042c043eu, 0x042c1c14u, 0x042c2c14u, 0x04341c2cu, 0x04343424u, 0x043e0c04u, 0x043e0c24u, 0x043e0c34u,
+    0x043e241cu, 0x043e340cu, 0x0c04040cu, 0x0c04041cu, 0x0c040c04u, 0x0c040c14u, 0x0c04140cu, 0x0c04141cu,
+    0x0c041c04u, 0x0c041c14u, 0x0c041c24u, 0x0c04243eu, 0x0c042c04u, 0x0c0c0404u, 0x0c0c0414u, 0x0c0c0c0cu,
+    0x0c0c1404u, 0x0c0c1414u, 0x0c14040cu, 0x0c14041cu, 0x0c140c04u, 0x0c140c14u, 0x0c14140cu, 0x0c141c04u,
+    0x0c143e14u, 0x0c1c0404u, 0x0c1c0414u, 0x0c1c1404u, 0x0c1c1c0cu, 0x0c1c2434u, 0x0c1c3434u, 0x0c24040cu,
+    0x0c24042cu, 0x0c242c04u, 0x0c2c1404u, 0x0c2c1424u, 0x0c2c2434u, 0x0c2c3e0cu, 0x0c34042cu, 0x0c3e1414u,
+    0x0c3e2404u, 0x14040404u, 0x14040414u, 0x14040c0cu, 0x14040c1cu, 0x14041404u, 0x14041414u, 0x14041434u,
+    0x14041c0cu, 0x14042414u, 0x140c040cu, 0x140c041cu, 0x140c042cu, 0x140c0c04u, 0x140c0c14u, 0x140c140cu,
+    0x140c1c04u, 0x140c341cu, 0x140c343eu, 0x140c3e04u, 0x14140404u, 0x14140414u, 0x14140c0cu, 0x14140c3eu,
+    0x14141404u, 0x14141414u, 0x14141c3eu, 0x14142404u, 0x14142c2cu, 0x141c040cu, 0x141c0c04u, 0x141c0c24u,
+    0x141c3e04u, 0x141c3e24u, 0x14241c2cu, 0x14242c1cu, 0x142c041cu, 0x142c143eu, 0x142c240cu, 0x142c3e24u,
+    0x143e040cu, 0x143e041cu, 0x143e0c34u, 0x143e242cu, 0x1c04040cu, 0x1c040c04u, 0x1c040c14u, 0x1c04140cu,
+    0x1c04141cu, 0x1c042c04u, 0x1c04342cu, 0x1c043e14u, 0x1c0c0404u, 0x1c0c0414u, 0x1c0c1404u, 0x1c0c1c0cu,
+    0x1c0c2424u, 0x1c0c2434u, 0x1c14040cu, 0x1c14041cu, 0x1c140c04u, 0x1c14142cu, 0x1c142c14u, 0x1c143e14u,
+    0x1c1c0c0cu, 0x1c1c1c1cu, 0x1c241c04u, 0x1c24243eu, 0x1c243e14u, 0x1c2c0404u, 0x1c2c0434u, 0x1c2c1414u,
+    0x1c2c2c2cu, 0x1c340c24u, 0x1c341c34u, 0x1c34341cu, 0x1c3e1c1cu, 0x1c3e3404u, 0x24040424u, 0x24040c3eu,
+    0x24041c2cu, 0x24041c3eu, 0x24042c1cu, 0x24042c3eu, 0x240c3e24u, 0x24141404u, 0x24141c3eu, 0x24142404u,
+    0x24143404u, 0x24143434u, 0x241c043eu, 0x241c242cu, 0x24240424u, 0x24242c0cu, 0x24243424u, 0x242c142cu,
+    0x242c241cu, 0x242c3e04u, 0x243e042cu, 0x243e0c04u, 0x243e0c14u, 0x243e1c04u, 0x2c040c14u, 0x2c04240cu,
+    0x2c043e04u, 0x2c0c0404u, 0x2c0c0434u, 0x2c0c1434u, 0x2c0c2c2cu, 0x2c140c24u, 0x2c141c14u, 0x2c143e14u,
+    0x2c1c0414u, 0x2c1c2c1cu, 0x2c240c04u, 0x2c24141cu, 0x2c24143eu, 0x2c243e14u, 0x2c2c0414u, 0x2c2c1c0cu,
+    0x2c342c04u, 0x2c3e1424u, 0x2c3e2414u, 0x34041424u, 0x34042424u, 0x34042434u, 0x34043424u, 0x340c140cu,
+    0x340c340cu, 0x34140c3eu, 0x34143424u, 0x341c1c04u, 0x341c1c34u, 0x34242424u, 0x342c042cu, 0x342c2c14u,
+    0x34341c1cu, 0x343e041cu, 0x343e140cu, 0x3e04041cu, 0x3e04042cu, 0x3e04043eu, 0x3e040c04u, 0x3e041c14u,
+    0x3e042c14u, 0x3e0c1434u, 0x3e0c2404u, 0x3e140c14u, 0x3e14242cu, 0x3e142c14u, 0x3e1c0404u, 0x3e1c0c2cu,
+    0x3e1c1c1cu, 0x3e1c3404u, 0x3e24140cu, 0x3e24240cu, 0x3e2c0404u, 0x3e2c0414u, 0x3e2c1424u, 0x3e341c04u
+};
+
 inline void apply_swiglu_f32_to_bf16(const float* __restrict g, const float* __restrict u,
                                      bf16* __restrict dst, std::size_t len) noexcept {
-    std::size_t i = 0;
-#if defined(__AVX512F__)
-    const __m512 one  = _mm512_set1_ps(1.0f);
-    const __m512 zero = _mm512_setzero_ps();
-    for (; i + 16 <= len; i += 16) {
-        __m512 gx = _mm512_loadu_ps(g + i);
-        __m512 ux = _mm512_loadu_ps(u + i);
-        __m512 num = _mm512_mul_ps(gx, ux);
-        __m512 den = _mm512_add_ps(one, simd::fast_exp_avx512(_mm512_sub_ps(zero, gx)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), simd::f32_to_bf16_16(_mm512_div_ps(num, den)));
-    }
-#elif defined(__AVX2__)
-    const __m256 one  = _mm256_set1_ps(1.0f);
-    const __m256 zero = _mm256_setzero_ps();
-    for (; i + 8 <= len; i += 8) {
-        __m256 gx = _mm256_loadu_ps(g + i);
-        __m256 ux = _mm256_loadu_ps(u + i);
-        __m256 num = _mm256_mul_ps(gx, ux);
-        __m256 den = _mm256_add_ps(one, simd::fast_exp_avx2(_mm256_sub_ps(zero, gx)));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), simd::f32_to_bf16_8(_mm256_div_ps(num, den)));
-    }
-#endif
-    for (; i < len; ++i) {
-        float x = g[i];
-        float y = u[i];
-        dst[i] = bf16::from_float((x * y) / (1.0f + simd::fast_exp_scalar(-x)));
-    }
+    drex::ops::apply_swiglu_f32_to_bf16(g, u, dst, len);
 }
 
 } // namespace detail
@@ -779,7 +1051,7 @@ inline void dot4_q4_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
         std::memcpy(&dh0, p0, 2); std::memcpy(&dh1, p1, 2);
         std::memcpy(&dh2, p2, 2); std::memcpy(&dh3, p3, 2);
 
-#if defined(__F16C__) || defined(__AVX2__) || defined(__AVX512F__)
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
         __m128 dw4 = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0,
             static_cast<short>(dh3), static_cast<short>(dh2),
             static_cast<short>(dh1), static_cast<short>(dh0)));
@@ -853,9 +1125,13 @@ inline void dot4_q5_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
         std::uint16_t dh0, dh1, dh2, dh3;
         std::memcpy(&dh0, p0, 2); std::memcpy(&dh1, p1, 2);
         std::memcpy(&dh2, p2, 2); std::memcpy(&dh3, p3, 2);
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
         __m128 dw4 = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0,
             static_cast<short>(dh3), static_cast<short>(dh2),
             static_cast<short>(dh1), static_cast<short>(dh0)));
+#else
+        __m128 dw4 = _mm_set_ps(fp16_to_f32(dh3), fp16_to_f32(dh2), fp16_to_f32(dh1), fp16_to_f32(dh0));
+#endif
 
         corr = _mm_fnmadd_ps(dw4, _mm_set1_ps(2.0f * ab[b].d_sum8), corr);
         __m128 scale4 = _mm_mul_ps(dw4, _mm_set1_ps(ab[b].d));
@@ -1018,6 +1294,120 @@ inline float dot1_q4_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
     return simd::hsum_avx2(acc) + corr;
 }
 
+inline void dot4_q5_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i c16 = _mm256_set1_epi8(16);
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+    float corr0 = 0.0f, corr1 = 0.0f, corr2 = 0.0f, corr3 = 0.0f;
+
+    auto unpack_sm = [](const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+        if (idx < 4) {
+            s_out = sc[idx] & 63u;
+            m_out = sc[idx + 4] & 63u;
+        } else {
+            s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+            m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4));
+        }
+    };
+
+    for (std::size_t b = 0; b < nb_super; ++b) {
+        const std::size_t boff = b * 176;
+        const std::uint8_t* p[4] = {
+            r0 + 0 * stride + boff, r0 + 1 * stride + boff,
+            r0 + 2 * stride + boff, r0 + 3 * stride + boff
+        };
+        float dw[4], dmin[4];
+        for (int r = 0; r < 4; ++r) {
+            std::uint16_t dh = 0, dmh = 0;
+            std::memcpy(&dh, p[r], 2); std::memcpy(&dmh, p[r] + 2, 2);
+            dw[r]   = fp16_to_f32(dh);
+            dmin[r] = fp16_to_f32(dmh);
+        }
+        std::uint8_t u1 = 1u, u2 = 2u;
+        for (int is = 0; is < 8; is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
+            const auto& ab1 = ab[b * 8 + is + 0];
+            const auto& ab2 = ab[b * 8 + is + 1];
+            const __m256i as1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab1.qs));
+            const __m256i as2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab2.qs));
+            const __m256i vu1 = _mm256_set1_epi8(static_cast<char>(u1));
+            const __m256i vu2 = _mm256_set1_epi8(static_cast<char>(u2));
+            const float sumx1 = ab1.d_sum8 * 0.125f;
+            const float sumx2 = ab2.d_sum8 * 0.125f;
+            const std::size_t qs_off = 48 + static_cast<std::size_t>(is / 2) * 32;
+
+            auto step = [&](int r, __m256& acc, float& cr) {
+                std::uint8_t sc1, m1, sc2, m2;
+                unpack_sm(p[r] + 4, is + 0, sc1, m1);
+                unpack_sm(p[r] + 4, is + 1, sc2, m2);
+                cr -= dmin[r] * (static_cast<float>(m1) * sumx1 + static_cast<float>(m2) * sumx2);
+                __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p[r] + qs_off));
+                __m256i vqh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p[r] + 16));
+                __m256i h1  = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(vqh, vu1), vu1), c16);
+                __m256i h2  = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(vqh, vu2), vu2), c16);
+                __m256i q1  = _mm256_or_si256(_mm256_and_si256(raw, m0f), h1);
+                __m256i q2  = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f), h2);
+                __m256i dp1 = dpbusd256_u8s8(q1, as1);
+                __m256i dp2 = dpbusd256_u8s8(q2, as2);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * static_cast<float>(sc1) * ab1.d), _mm256_cvtepi32_ps(dp1), acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(dw[r] * static_cast<float>(sc2) * ab2.d), _mm256_cvtepi32_ps(dp2), acc);
+            };
+            step(0, acc0, corr0);
+            step(1, acc1, corr1);
+            step(2, acc2, corr2);
+            step(3, acc3, corr3);
+        }
+    }
+    out[0] = simd::hsum_avx2(acc0) + corr0 + (bias4 ? bias4[0] : 0.0f);
+    out[1] = simd::hsum_avx2(acc1) + corr1 + (bias4 ? bias4[1] : 0.0f);
+    out[2] = simd::hsum_avx2(acc2) + corr2 + (bias4 ? bias4[2] : 0.0f);
+    out[3] = simd::hsum_avx2(acc3) + corr3 + (bias4 ? bias4[3] : 0.0f);
+}
+
+inline float dot1_q5_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m256i c16 = _mm256_set1_epi8(16);
+    __m256 acc = _mm256_setzero_ps();
+    float corr = 0.0f;
+    auto unpack_sm = [](const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+        if (idx < 4) { s_out = sc[idx] & 63u; m_out = sc[idx + 4] & 63u; }
+        else { s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+               m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4)); }
+    };
+    for (std::size_t b = 0; b < nb_super; ++b, bp += 176) {
+        std::uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, bp, 2); std::memcpy(&dmh, bp + 2, 2);
+        float dw = fp16_to_f32(dh), dmin = fp16_to_f32(dmh);
+        const __m256i vqh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 16));
+        std::uint8_t u1 = 1u, u2 = 2u;
+        for (int is = 0; is < 8; is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
+            const auto& ab1 = ab[b * 8 + is + 0];
+            const auto& ab2 = ab[b * 8 + is + 1];
+            std::uint8_t sc1, m1, sc2, m2;
+            unpack_sm(bp + 4, is + 0, sc1, m1);
+            unpack_sm(bp + 4, is + 1, sc2, m2);
+            corr -= dmin * (static_cast<float>(m1) * (ab1.d_sum8 * 0.125f) + static_cast<float>(m2) * (ab2.d_sum8 * 0.125f));
+            const __m256i vu1 = _mm256_set1_epi8(static_cast<char>(u1));
+            const __m256i vu2 = _mm256_set1_epi8(static_cast<char>(u2));
+            __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 48 + (is / 2) * 32));
+            __m256i q1  = _mm256_or_si256(_mm256_and_si256(raw, m0f), _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(vqh, vu1), vu1), c16));
+            __m256i q2  = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f), _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(vqh, vu2), vu2), c16));
+            __m256i dp1 = dpbusd256_u8s8(q1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab1.qs)));
+            __m256i dp2 = dpbusd256_u8s8(q2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ab2.qs)));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * static_cast<float>(sc1) * ab1.d), _mm256_cvtepi32_ps(dp1), acc);
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(dw * static_cast<float>(sc2) * ab2.d), _mm256_cvtepi32_ps(dp2), acc);
+        }
+    }
+    return simd::hsum_avx2(acc) + corr;
+}
+
 inline void dot4_q6_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
                              const std::uint8_t* __restrict r0, std::size_t stride,
                              const float* bias4, float out[4]) noexcept
@@ -1158,9 +1548,13 @@ inline void dot4_q8_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
         std::uint16_t dh0, dh1, dh2, dh3;
         std::memcpy(&dh0, p0, 2); std::memcpy(&dh1, p1, 2);
         std::memcpy(&dh2, p2, 2); std::memcpy(&dh3, p3, 2);
+#if defined(__F16C__) || (defined(_MSC_VER) && (defined(__AVX2__) || defined(__AVX512F__)))
         __m128 dw4 = _mm_cvtph_ps(_mm_set_epi16(0, 0, 0, 0,
             static_cast<short>(dh3), static_cast<short>(dh2),
             static_cast<short>(dh1), static_cast<short>(dh0)));
+#else
+        __m128 dw4 = _mm_set_ps(fp16_to_f32(dh3), fp16_to_f32(dh2), fp16_to_f32(dh1), fp16_to_f32(dh0));
+#endif
 
 #if defined(__AVX512VNNI__) || defined(__AVXVNNI__)
         corr = _mm_fnmadd_ps(dw4, _mm_set1_ps(ab[b].d_sum128), corr);
@@ -1405,32 +1799,411 @@ inline float dot1_q8_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
     }
     return acc;
 }
+
+inline std::int32_t neon_dot16_u8s8(uint8x16_t wu8, int8x16_t as8) noexcept {
+#  if defined(__ARM_FEATURE_MATMUL_INT8)
+    return vaddvq_s32(vusdotq_s32(vdupq_n_s32(0), wu8, as8));
+#  elif defined(__ARM_FEATURE_DOTPROD)
+    return vaddvq_s32(vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(wu8), as8));
+#  else
+    int8x16_t ws = vreinterpretq_s8_u8(wu8);
+    int16x8_t p  = vmull_s8(vget_low_s8(ws), vget_low_s8(as8));
+    p = vmlal_s8(p, vget_high_s8(ws), vget_high_s8(as8));
+    int32x4_t iacc = vpaddlq_s16(p);
+#    if defined(__aarch64__)
+    return vaddvq_s32(iacc);
+#    else
+    int64x2_t p64 = vpaddlq_s32(iacc);
+    return static_cast<std::int32_t>(vgetq_lane_s64(p64, 0) + vgetq_lane_s64(p64, 1));
+#    endif
+#  endif
+}
+
+inline std::int32_t neon_dot16_s8s8(int8x16_t ws8, int8x16_t as8) noexcept {
+#  if defined(__ARM_FEATURE_DOTPROD)
+    return vaddvq_s32(vdotq_s32(vdupq_n_s32(0), ws8, as8));
+#  else
+    int16x8_t p = vmull_s8(vget_low_s8(ws8), vget_low_s8(as8));
+    p = vmlal_s8(p, vget_high_s8(ws8), vget_high_s8(as8));
+    int32x4_t iacc = vpaddlq_s16(p);
+#    if defined(__aarch64__)
+    return vaddvq_s32(iacc);
+#    else
+    int64x2_t p64 = vpaddlq_s32(iacc);
+    return static_cast<std::int32_t>(vgetq_lane_s64(p64, 0) + vgetq_lane_s64(p64, 1));
+#    endif
+#  endif
+}
+
+inline void dot4_q5_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float corr0 = 0.0f, corr1 = 0.0f, corr2 = 0.0f, corr3 = 0.0f;
+
+    auto block_dot = [&](const std::uint8_t* bp, int8x16_t as0, int8x16_t as1) noexcept -> std::int32_t {
+        std::uint32_t qh = 0; std::memcpy(&qh, bp + 2, 4);
+        std::uint8_t hb0[16], hb1[16];
+        for (int j = 0; j < 16; ++j) {
+            hb0[j] = ((qh >> j) & 1u) ? 16u : 0u;
+            hb1[j] = ((qh >> (j + 16)) & 1u) ? 16u : 0u;
+        }
+        uint8x16_t raw = vld1q_u8(bp + 6);
+        uint8x16_t w0  = vorrq_u8(vandq_u8(raw, m0f), vld1q_u8(hb0));
+        uint8x16_t w1  = vorrq_u8(vshrq_n_u8(raw, 4), vld1q_u8(hb1));
+        return neon_dot16_u8s8(w0, as0) + neon_dot16_u8s8(w1, as1);
+    };
+
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::size_t boff = b * 22;
+        const std::uint8_t* p0 = r0 + 0 * stride + boff;
+        const std::uint8_t* p1 = r0 + 1 * stride + boff;
+        const std::uint8_t* p2 = r0 + 2 * stride + boff;
+        const std::uint8_t* p3 = r0 + 3 * stride + boff;
+        std::uint16_t dh0, dh1, dh2, dh3;
+        std::memcpy(&dh0, p0, 2); std::memcpy(&dh1, p1, 2);
+        std::memcpy(&dh2, p2, 2); std::memcpy(&dh3, p3, 2);
+        float dw0 = fp16_to_f32(dh0), dw1 = fp16_to_f32(dh1), dw2 = fp16_to_f32(dh2), dw3 = fp16_to_f32(dh3);
+        const float c16_sum = ab[b].d_sum8 * 2.0f; // 16 * d * sum(qs)
+        corr0 -= dw0 * c16_sum; corr1 -= dw1 * c16_sum;
+        corr2 -= dw2 * c16_sum; corr3 -= dw3 * c16_sum;
+        int8x16_t as0 = vld1q_s8(ab[b].qs), as1 = vld1q_s8(ab[b].qs + 16);
+        acc0 += (dw0 * ab[b].d) * static_cast<float>(block_dot(p0, as0, as1));
+        acc1 += (dw1 * ab[b].d) * static_cast<float>(block_dot(p1, as0, as1));
+        acc2 += (dw2 * ab[b].d) * static_cast<float>(block_dot(p2, as0, as1));
+        acc3 += (dw3 * ab[b].d) * static_cast<float>(block_dot(p3, as0, as1));
+    }
+    out[0] = acc0 + corr0 + (bias4 ? bias4[0] : 0.0f);
+    out[1] = acc1 + corr1 + (bias4 ? bias4[1] : 0.0f);
+    out[2] = acc2 + corr2 + (bias4 ? bias4[2] : 0.0f);
+    out[3] = acc3 + corr3 + (bias4 ? bias4[3] : 0.0f);
+}
+
+inline float dot1_q5_0_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float acc = 0.0f, corr = 0.0f;
+    for (std::size_t b = 0; b < nb; ++b, bp += 22) {
+        std::uint16_t dh = 0; std::uint32_t qh = 0;
+        std::memcpy(&dh, bp, 2); std::memcpy(&qh, bp + 2, 4);
+        float dw = fp16_to_f32(dh);
+        corr -= dw * (ab[b].d_sum8 * 2.0f);
+        std::uint8_t hb0[16], hb1[16];
+        for (int j = 0; j < 16; ++j) {
+            hb0[j] = ((qh >> j) & 1u) ? 16u : 0u;
+            hb1[j] = ((qh >> (j + 16)) & 1u) ? 16u : 0u;
+        }
+        uint8x16_t raw = vld1q_u8(bp + 6);
+        uint8x16_t w0  = vorrq_u8(vandq_u8(raw, m0f), vld1q_u8(hb0));
+        uint8x16_t w1  = vorrq_u8(vshrq_n_u8(raw, 4), vld1q_u8(hb1));
+        int8x16_t as0  = vld1q_s8(ab[b].qs), as1 = vld1q_s8(ab[b].qs + 16);
+        std::int32_t id = neon_dot16_u8s8(w0, as0) + neon_dot16_u8s8(w1, as1);
+        acc += (dw * ab[b].d) * static_cast<float>(id);
+    }
+    return acc + corr;
+}
+
+inline void dot4_q4_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float acc[4]{}, corr[4]{};
+    auto unpack_sm = [](const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+        if (idx < 4) { s_out = sc[idx] & 63u; m_out = sc[idx + 4] & 63u; }
+        else { s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+               m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4)); }
+    };
+    for (std::size_t b = 0; b < nb_super; ++b) {
+        const std::size_t boff = b * 144;
+        const std::uint8_t* p[4] = { r0 + boff, r0 + stride + boff, r0 + 2 * stride + boff, r0 + 3 * stride + boff };
+        float dw[4], dmin[4];
+        for (int r = 0; r < 4; ++r) {
+            std::uint16_t dh = 0, dmh = 0;
+            std::memcpy(&dh, p[r], 2); std::memcpy(&dmh, p[r] + 2, 2);
+            dw[r] = fp16_to_f32(dh); dmin[r] = fp16_to_f32(dmh);
+        }
+        for (int is = 0; is < 8; is += 2) {
+            const auto& ab1 = ab[b * 8 + is + 0];
+            const auto& ab2 = ab[b * 8 + is + 1];
+            int8x16_t a10 = vld1q_s8(ab1.qs), a11 = vld1q_s8(ab1.qs + 16);
+            int8x16_t a20 = vld1q_s8(ab2.qs), a21 = vld1q_s8(ab2.qs + 16);
+            const float sumx1 = ab1.d_sum8 * 0.125f, sumx2 = ab2.d_sum8 * 0.125f;
+            const std::size_t qoff = 16 + static_cast<std::size_t>(is / 2) * 32;
+            for (int r = 0; r < 4; ++r) {
+                std::uint8_t sc1, m1, sc2, m2;
+                unpack_sm(p[r] + 4, is + 0, sc1, m1);
+                unpack_sm(p[r] + 4, is + 1, sc2, m2);
+                corr[r] -= dmin[r] * (static_cast<float>(m1) * sumx1 + static_cast<float>(m2) * sumx2);
+                uint8x16_t r0v = vld1q_u8(p[r] + qoff);
+                uint8x16_t r1v = vld1q_u8(p[r] + qoff + 16);
+                std::int32_t dp1 = neon_dot16_u8s8(vandq_u8(r0v, m0f), a10) + neon_dot16_u8s8(vandq_u8(r1v, m0f), a11);
+                std::int32_t dp2 = neon_dot16_u8s8(vshrq_n_u8(r0v, 4), a20) + neon_dot16_u8s8(vshrq_n_u8(r1v, 4), a21);
+                acc[r] += (dw[r] * static_cast<float>(sc1) * ab1.d) * static_cast<float>(dp1);
+                acc[r] += (dw[r] * static_cast<float>(sc2) * ab2.d) * static_cast<float>(dp2);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = acc[r] + corr[r] + (bias4 ? bias4[r] : 0.0f);
+}
+
+inline float dot1_q4_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    float acc = 0.0f, corr = 0.0f;
+    auto unpack_sm = [](const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+        if (idx < 4) { s_out = sc[idx] & 63u; m_out = sc[idx + 4] & 63u; }
+        else { s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+               m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4)); }
+    };
+    for (std::size_t b = 0; b < nb_super; ++b, bp += 144) {
+        std::uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, bp, 2); std::memcpy(&dmh, bp + 2, 2);
+        float dw = fp16_to_f32(dh), dmin = fp16_to_f32(dmh);
+        for (int is = 0; is < 8; is += 2) {
+            const auto& ab1 = ab[b * 8 + is + 0];
+            const auto& ab2 = ab[b * 8 + is + 1];
+            std::uint8_t sc1, m1, sc2, m2;
+            unpack_sm(bp + 4, is + 0, sc1, m1);
+            unpack_sm(bp + 4, is + 1, sc2, m2);
+            corr -= dmin * (static_cast<float>(m1) * (ab1.d_sum8 * 0.125f) + static_cast<float>(m2) * (ab2.d_sum8 * 0.125f));
+            uint8x16_t r0v = vld1q_u8(bp + 16 + (is / 2) * 32);
+            uint8x16_t r1v = vld1q_u8(bp + 16 + (is / 2) * 32 + 16);
+            std::int32_t dp1 = neon_dot16_u8s8(vandq_u8(r0v, m0f), vld1q_s8(ab1.qs))
+                             + neon_dot16_u8s8(vandq_u8(r1v, m0f), vld1q_s8(ab1.qs + 16));
+            std::int32_t dp2 = neon_dot16_u8s8(vshrq_n_u8(r0v, 4), vld1q_s8(ab2.qs))
+                             + neon_dot16_u8s8(vshrq_n_u8(r1v, 4), vld1q_s8(ab2.qs + 16));
+            acc += (dw * static_cast<float>(sc1) * ab1.d) * static_cast<float>(dp1);
+            acc += (dw * static_cast<float>(sc2) * ab2.d) * static_cast<float>(dp2);
+        }
+    }
+    return acc + corr;
+}
+
+inline void dot4_q5_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t c16 = vdupq_n_u8(16);
+    float acc[4]{}, corr[4]{};
+    auto unpack_sm = [](const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+        if (idx < 4) { s_out = sc[idx] & 63u; m_out = sc[idx + 4] & 63u; }
+        else { s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+               m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4)); }
+    };
+    for (std::size_t b = 0; b < nb_super; ++b) {
+        const std::size_t boff = b * 176;
+        const std::uint8_t* p[4] = { r0 + boff, r0 + stride + boff, r0 + 2 * stride + boff, r0 + 3 * stride + boff };
+        float dw[4], dmin[4];
+        for (int r = 0; r < 4; ++r) {
+            std::uint16_t dh = 0, dmh = 0;
+            std::memcpy(&dh, p[r], 2); std::memcpy(&dmh, p[r] + 2, 2);
+            dw[r] = fp16_to_f32(dh); dmin[r] = fp16_to_f32(dmh);
+        }
+        std::uint8_t u1 = 1u, u2 = 2u;
+        for (int is = 0; is < 8; is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
+            const auto& ab1 = ab[b * 8 + is + 0];
+            const auto& ab2 = ab[b * 8 + is + 1];
+            int8x16_t a10 = vld1q_s8(ab1.qs), a11 = vld1q_s8(ab1.qs + 16);
+            int8x16_t a20 = vld1q_s8(ab2.qs), a21 = vld1q_s8(ab2.qs + 16);
+            uint8x16_t vu1 = vdupq_n_u8(u1), vu2 = vdupq_n_u8(u2);
+            const float sumx1 = ab1.d_sum8 * 0.125f, sumx2 = ab2.d_sum8 * 0.125f;
+            const std::size_t qoff = 48 + static_cast<std::size_t>(is / 2) * 32;
+            for (int r = 0; r < 4; ++r) {
+                std::uint8_t sc1, m1, sc2, m2;
+                unpack_sm(p[r] + 4, is + 0, sc1, m1);
+                unpack_sm(p[r] + 4, is + 1, sc2, m2);
+                corr[r] -= dmin[r] * (static_cast<float>(m1) * sumx1 + static_cast<float>(m2) * sumx2);
+                uint8x16_t r0v = vld1q_u8(p[r] + qoff);
+                uint8x16_t r1v = vld1q_u8(p[r] + qoff + 16);
+                uint8x16_t qh0 = vld1q_u8(p[r] + 16);
+                uint8x16_t qh1 = vld1q_u8(p[r] + 32);
+                uint8x16_t q10 = vorrq_u8(vandq_u8(r0v, m0f), vandq_u8(vceqq_u8(vandq_u8(qh0, vu1), vu1), c16));
+                uint8x16_t q11 = vorrq_u8(vandq_u8(r1v, m0f), vandq_u8(vceqq_u8(vandq_u8(qh1, vu1), vu1), c16));
+                uint8x16_t q20 = vorrq_u8(vshrq_n_u8(r0v, 4), vandq_u8(vceqq_u8(vandq_u8(qh0, vu2), vu2), c16));
+                uint8x16_t q21 = vorrq_u8(vshrq_n_u8(r1v, 4), vandq_u8(vceqq_u8(vandq_u8(qh1, vu2), vu2), c16));
+                std::int32_t dp1 = neon_dot16_u8s8(q10, a10) + neon_dot16_u8s8(q11, a11);
+                std::int32_t dp2 = neon_dot16_u8s8(q20, a20) + neon_dot16_u8s8(q21, a21);
+                acc[r] += (dw[r] * static_cast<float>(sc1) * ab1.d) * static_cast<float>(dp1);
+                acc[r] += (dw[r] * static_cast<float>(sc2) * ab2.d) * static_cast<float>(dp2);
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = acc[r] + corr[r] + (bias4 ? bias4[r] : 0.0f);
+}
+
+inline float dot1_q5_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t c16 = vdupq_n_u8(16);
+    float acc = 0.0f, corr = 0.0f;
+    auto unpack_sm = [](const std::uint8_t* sc, int idx, std::uint8_t& s_out, std::uint8_t& m_out) noexcept {
+        if (idx < 4) { s_out = sc[idx] & 63u; m_out = sc[idx + 4] & 63u; }
+        else { s_out = static_cast<std::uint8_t>((sc[idx + 4] & 0x0Fu) | ((sc[idx - 4] >> 6) << 4));
+               m_out = static_cast<std::uint8_t>((sc[idx + 4] >> 4)    | ((sc[idx]     >> 6) << 4)); }
+    };
+    for (std::size_t b = 0; b < nb_super; ++b, bp += 176) {
+        std::uint16_t dh = 0, dmh = 0;
+        std::memcpy(&dh, bp, 2); std::memcpy(&dmh, bp + 2, 2);
+        float dw = fp16_to_f32(dh), dmin = fp16_to_f32(dmh);
+        uint8x16_t qh0 = vld1q_u8(bp + 16), qh1 = vld1q_u8(bp + 32);
+        std::uint8_t u1 = 1u, u2 = 2u;
+        for (int is = 0; is < 8; is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
+            const auto& ab1 = ab[b * 8 + is + 0];
+            const auto& ab2 = ab[b * 8 + is + 1];
+            std::uint8_t sc1, m1, sc2, m2;
+            unpack_sm(bp + 4, is + 0, sc1, m1);
+            unpack_sm(bp + 4, is + 1, sc2, m2);
+            corr -= dmin * (static_cast<float>(m1) * (ab1.d_sum8 * 0.125f) + static_cast<float>(m2) * (ab2.d_sum8 * 0.125f));
+            uint8x16_t vu1 = vdupq_n_u8(u1), vu2 = vdupq_n_u8(u2);
+            uint8x16_t r0v = vld1q_u8(bp + 48 + (is / 2) * 32);
+            uint8x16_t r1v = vld1q_u8(bp + 48 + (is / 2) * 32 + 16);
+            uint8x16_t q10 = vorrq_u8(vandq_u8(r0v, m0f), vandq_u8(vceqq_u8(vandq_u8(qh0, vu1), vu1), c16));
+            uint8x16_t q11 = vorrq_u8(vandq_u8(r1v, m0f), vandq_u8(vceqq_u8(vandq_u8(qh1, vu1), vu1), c16));
+            uint8x16_t q20 = vorrq_u8(vshrq_n_u8(r0v, 4), vandq_u8(vceqq_u8(vandq_u8(qh0, vu2), vu2), c16));
+            uint8x16_t q21 = vorrq_u8(vshrq_n_u8(r1v, 4), vandq_u8(vceqq_u8(vandq_u8(qh1, vu2), vu2), c16));
+            std::int32_t dp1 = neon_dot16_u8s8(q10, vld1q_s8(ab1.qs)) + neon_dot16_u8s8(q11, vld1q_s8(ab1.qs + 16));
+            std::int32_t dp2 = neon_dot16_u8s8(q20, vld1q_s8(ab2.qs)) + neon_dot16_u8s8(q21, vld1q_s8(ab2.qs + 16));
+            acc += (dw * static_cast<float>(sc1) * ab1.d) * static_cast<float>(dp1);
+            acc += (dw * static_cast<float>(sc2) * ab2.d) * static_cast<float>(dp2);
+        }
+    }
+    return acc + corr;
+}
+
+inline void dot4_q6_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                             const std::uint8_t* __restrict r0, std::size_t stride,
+                             const float* bias4, float out[4]) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t m03 = vdupq_n_u8(0x03);
+    const int8x16_t  c32 = vdupq_n_s8(32);
+    float acc[4]{};
+    for (std::size_t b = 0; b < nb_super; ++b) {
+        const std::size_t boff = b * 210;
+        const std::uint8_t* p[4] = { r0 + boff, r0 + stride + boff, r0 + 2 * stride + boff, r0 + 3 * stride + boff };
+        float dw[4];
+        for (int r = 0; r < 4; ++r) {
+            std::uint16_t dh = 0; std::memcpy(&dh, p[r] + 208, 2);
+            dw[r] = fp16_to_f32(dh);
+        }
+        for (int half = 0; half < 2; ++half) {
+            const auto& ab0 = ab[b * 8 + half * 4 + 0];
+            const auto& ab1 = ab[b * 8 + half * 4 + 1];
+            const auto& ab2 = ab[b * 8 + half * 4 + 2];
+            const auto& ab3 = ab[b * 8 + half * 4 + 3];
+            for (int is = 0; is < 2; ++is) {
+                const int l0 = is * 16;
+                int8x16_t a0 = vld1q_s8(ab0.qs + l0), a1 = vld1q_s8(ab1.qs + l0);
+                int8x16_t a2 = vld1q_s8(ab2.qs + l0), a3 = vld1q_s8(ab3.qs + l0);
+                for (int r = 0; r < 4; ++r) {
+                    const std::uint8_t* ql = p[r] + half * 64 + l0;
+                    const std::uint8_t* qh = p[r] + 128 + half * 32 + l0;
+                    const std::int8_t*  sc = reinterpret_cast<const std::int8_t*>(p[r] + 192 + half * 8);
+                    uint8x16_t ql0 = vld1q_u8(ql), ql1 = vld1q_u8(ql + 32), qhv = vld1q_u8(qh);
+                    int8x16_t q0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m0f), vshlq_n_u8(vandq_u8(qhv, m03), 4))), c32);
+                    int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m0f), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 2), m03), 4))), c32);
+                    int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 4), m03), 4))), c32);
+                    int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 6), m03), 4))), c32);
+                    acc[r] += dw[r] * static_cast<float>(sc[is + 0]) * ab0.d * static_cast<float>(neon_dot16_s8s8(q0, a0));
+                    acc[r] += dw[r] * static_cast<float>(sc[is + 2]) * ab1.d * static_cast<float>(neon_dot16_s8s8(q1, a1));
+                    acc[r] += dw[r] * static_cast<float>(sc[is + 4]) * ab2.d * static_cast<float>(neon_dot16_s8s8(q2, a2));
+                    acc[r] += dw[r] * static_cast<float>(sc[is + 6]) * ab3.d * static_cast<float>(neon_dot16_s8s8(q3, a3));
+                }
+            }
+        }
+    }
+    for (int r = 0; r < 4; ++r) out[r] = acc[r] + (bias4 ? bias4[r] : 0.0f);
+}
+
+inline float dot1_q6_k_act_q8(const ActBlockQ8* __restrict ab, std::size_t nb32,
+                              const std::uint8_t* __restrict bp) noexcept
+{
+    const std::size_t nb_super = nb32 / 8;
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+    const uint8x16_t m03 = vdupq_n_u8(0x03);
+    const int8x16_t  c32 = vdupq_n_s8(32);
+    float acc = 0.0f;
+    for (std::size_t b = 0; b < nb_super; ++b, bp += 210) {
+        std::uint16_t dh = 0; std::memcpy(&dh, bp + 208, 2);
+        float dw = fp16_to_f32(dh);
+        for (int half = 0; half < 2; ++half) {
+            const auto& ab0 = ab[b * 8 + half * 4 + 0];
+            const auto& ab1 = ab[b * 8 + half * 4 + 1];
+            const auto& ab2 = ab[b * 8 + half * 4 + 2];
+            const auto& ab3 = ab[b * 8 + half * 4 + 3];
+            for (int is = 0; is < 2; ++is) {
+                const int l0 = is * 16;
+                const std::uint8_t* ql = bp + half * 64 + l0;
+                const std::uint8_t* qh = bp + 128 + half * 32 + l0;
+                const std::int8_t*  sc = reinterpret_cast<const std::int8_t*>(bp + 192 + half * 8);
+                uint8x16_t ql0 = vld1q_u8(ql), ql1 = vld1q_u8(ql + 32), qhv = vld1q_u8(qh);
+                int8x16_t q0 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, m0f), vshlq_n_u8(vandq_u8(qhv, m03), 4))), c32);
+                int8x16_t q1 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, m0f), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 2), m03), 4))), c32);
+                int8x16_t q2 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql0, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 4), m03), 4))), c32);
+                int8x16_t q3 = vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(ql1, 4), vshlq_n_u8(vandq_u8(vshrq_n_u8(qhv, 6), m03), 4))), c32);
+                acc += dw * static_cast<float>(sc[is + 0]) * ab0.d * static_cast<float>(neon_dot16_s8s8(q0, vld1q_s8(ab0.qs + l0)));
+                acc += dw * static_cast<float>(sc[is + 2]) * ab1.d * static_cast<float>(neon_dot16_s8s8(q1, vld1q_s8(ab1.qs + l0)));
+                acc += dw * static_cast<float>(sc[is + 4]) * ab2.d * static_cast<float>(neon_dot16_s8s8(q2, vld1q_s8(ab2.qs + l0)));
+                acc += dw * static_cast<float>(sc[is + 6]) * ab3.d * static_cast<float>(neon_dot16_s8s8(q3, vld1q_s8(ab3.qs + l0)));
+            }
+        }
+    }
+    return acc;
+}
 #endif
 
 } // namespace vnni
 
 // ============================================================================
-// Zero-Copy Single-Row Dequantization to BF16 (used for quantized TokenEmbedding)
+// Zero-Copy Single-Row Dequantization to BF16 / F32
 // ============================================================================
-inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_idx, bf16* __restrict out) noexcept {
+namespace detail {
+
+template <typename OutT>
+inline OutT convert_dequant_out(float v) noexcept {
+    if constexpr (std::is_same_v<OutT, bf16>) {
+        return bf16::from_float(v);
+    } else {
+        return v;
+    }
+}
+
+template <typename OutT>
+inline void dequantize_row_impl(const QuantLinearWeight& W, std::size_t row_idx, OutT* __restrict out) noexcept {
     const std::size_t K = W.cols;
     (void)K;
     switch (W.format) {
         case WeightFormat::BF16: {
             const bf16* src = reinterpret_cast<const bf16*>(W.ptr) + row_idx * K;
             if (W.tensor_scale == 1.0f && W.row_scales == nullptr) {
-                std::memcpy(out, src, K * sizeof(bf16));
+                if constexpr (std::is_same_v<OutT, bf16>) {
+                    std::memcpy(out, src, K * sizeof(bf16));
+                } else {
+                    simd::bf16_to_f32_row(src, out, K);
+                }
             } else {
                 float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
-                for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(src[k].to_float() * sc);
+                for (std::size_t k = 0; k < K; ++k) out[k] = convert_dequant_out<OutT>(src[k].to_float() * sc);
             }
             return;
         }
         case WeightFormat::BF16_PACKED: {
-            const std::size_t nr = (W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
+            const std::size_t nr = (W.pack_nr == 16 || W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
             const std::size_t p = row_idx / nr, off = row_idx % nr;
             const bf16* panel = reinterpret_cast<const bf16*>(W.ptr) + p * K * nr;
-            for (std::size_t k = 0; k < K; ++k) out[k] = panel[k * nr + off];
+            for (std::size_t k = 0; k < K; ++k) out[k] = convert_dequant_out<OutT>(panel[k * nr + off].to_float());
             return;
         }
         case WeightFormat::BF16_VNNI2: {
@@ -1441,39 +2214,43 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
             for (std::size_t kp = 0; kp < k_pairs; ++kp) {
                 const std::size_t k0 = kp * 2;
                 const bf16* bp = panel + kp * (nr * 2) + off * 2;
-                out[k0] = bp[0];
-                if (k0 + 1 < K) out[k0 + 1] = bp[1];
+                out[k0] = convert_dequant_out<OutT>(bp[0].to_float());
+                if (k0 + 1 < K) out[k0 + 1] = convert_dequant_out<OutT>(bp[1].to_float());
             }
             return;
         }
         case WeightFormat::F32_PACKED: {
-            const std::size_t nr = (W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
+            const std::size_t nr = (W.pack_nr == 16 || W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
             const std::size_t p = row_idx / nr, off = row_idx % nr;
             const float* panel = reinterpret_cast<const float*>(W.ptr) + p * K * nr;
-            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(panel[k * nr + off]);
+            for (std::size_t k = 0; k < K; ++k) out[k] = convert_dequant_out<OutT>(panel[k * nr + off]);
             return;
         }
         case WeightFormat::F16: {
             const std::uint16_t* src = reinterpret_cast<const std::uint16_t*>(W.ptr) + row_idx * K;
-            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(fp16_to_f32(src[k]));
+            for (std::size_t k = 0; k < K; ++k) out[k] = convert_dequant_out<OutT>(fp16_to_f32(src[k]));
             return;
         }
         case WeightFormat::F32: {
             const float* src = reinterpret_cast<const float*>(W.ptr) + row_idx * K;
-            simd::f32_to_bf16_row(src, out, K);
+            if constexpr (std::is_same_v<OutT, bf16>) {
+                simd::f32_to_bf16_row(src, out, K);
+            } else {
+                std::memcpy(out, src, K * sizeof(float));
+            }
             return;
         }
         case WeightFormat::FP8_E4M3: {
             const auto& lut = fp8_e4m3_lut();
             const std::uint8_t* src = W.ptr + row_idx * K;
             float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
-            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(lut[src[k]] * sc);
+            for (std::size_t k = 0; k < K; ++k) out[k] = convert_dequant_out<OutT>(lut[src[k]] * sc);
             return;
         }
         case WeightFormat::INT8_SCALED: {
             const std::int8_t* src = reinterpret_cast<const std::int8_t*>(W.ptr) + row_idx * K;
             float sc = W.row_scales ? W.row_scales[row_idx] : W.tensor_scale;
-            for (std::size_t k = 0; k < K; ++k) out[k] = bf16::from_float(static_cast<float>(src[k]) * sc);
+            for (std::size_t k = 0; k < K; ++k) out[k] = convert_dequant_out<OutT>(static_cast<float>(src[k]) * sc);
             return;
         }
         case WeightFormat::GGUF_Q8_0: {
@@ -1484,7 +2261,7 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 std::memcpy(&d_h, bp, 2);
                 float d = fp16_to_f32(d_h);
                 const std::int8_t* qs = reinterpret_cast<const std::int8_t*>(bp + 2);
-                for (int j = 0; j < 32; ++j) out[b * 32 + j] = bf16::from_float(d * static_cast<float>(qs[j]));
+                for (int j = 0; j < 32; ++j) out[b * 32 + j] = convert_dequant_out<OutT>(d * static_cast<float>(qs[j]));
             }
             return;
         }
@@ -1501,7 +2278,7 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 for (std::size_t q = 0; q < 8; ++q) {
                     const std::uint8_t* qb = qs + q * (nr * 4) + off * 4;
                     for (std::size_t j = 0; j < 4; ++j) {
-                        out[b * 32 + q * 4 + j] = bf16::from_float(d * static_cast<float>(static_cast<int>(qb[j]) - 128));
+                        out[b * 32 + q * 4 + j] = convert_dequant_out<OutT>(d * static_cast<float>(static_cast<int>(qb[j]) - 128));
                     }
                 }
             }
@@ -1516,8 +2293,8 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 float d = fp16_to_f32(d_h);
                 const std::uint8_t* qs = bp + 2;
                 for (int j = 0; j < 16; ++j) {
-                    out[b * 32 + j]      = bf16::from_float(d * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8));
-                    out[b * 32 + j + 16] = bf16::from_float(d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8));
+                    out[b * 32 + j]      = convert_dequant_out<OutT>(d * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) - 8));
+                    out[b * 32 + j + 16] = convert_dequant_out<OutT>(d * static_cast<float>(static_cast<int>(qs[j] >> 4) - 8));
                 }
             }
             return;
@@ -1532,7 +2309,7 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 float d = fp16_to_f32(d_h), dmin = fp16_to_f32(dmin_h);
                 const std::uint8_t* sc = bp + 4;
                 const std::uint8_t* qs = bp + 16;
-                bf16* ob = out + b * 256;
+                OutT* ob = out + b * 256;
                 int is = 0;
                 for (int j = 0; j < 256; j += 64, qs += 32, is += 2) {
                     std::uint8_t sc1, m1, sc2, m2;
@@ -1541,8 +2318,8 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                     float d1 = d * sc1, min1 = dmin * m1;
                     float d2 = d * sc2, min2 = dmin * m2;
                     for (int l = 0; l < 32; ++l) {
-                        ob[j + l]      = bf16::from_float(d1 * static_cast<float>(qs[l] & 0x0Fu) - min1);
-                        ob[j + 32 + l] = bf16::from_float(d2 * static_cast<float>(qs[l] >> 4)    - min2);
+                        ob[j + l]      = convert_dequant_out<OutT>(d1 * static_cast<float>(qs[l] & 0x0Fu) - min1);
+                        ob[j + 32 + l] = convert_dequant_out<OutT>(d2 * static_cast<float>(qs[l] >> 4)    - min2);
                     }
                 }
             }
@@ -1558,14 +2335,14 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 std::memcpy(&qh, bp + 2, 4);
                 const float d = fp16_to_f32(d_h);
                 const std::uint8_t* qs = bp + 6;
-                bf16* ob = out + b * 32;
+                OutT* ob = out + b * 32;
                 for (int j = 0; j < 16; ++j) {
                     const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10u);
                     const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10u);
                     const int q0  = (static_cast<int>(qs[j] & 0x0Fu) | xh0) - 16;
                     const int q1  = (static_cast<int>(qs[j] >> 4)    | xh1) - 16;
-                    ob[j]      = bf16::from_float(d * static_cast<float>(q0));
-                    ob[j + 16] = bf16::from_float(d * static_cast<float>(q1));
+                    ob[j]      = convert_dequant_out<OutT>(d * static_cast<float>(q0));
+                    ob[j + 16] = convert_dequant_out<OutT>(d * static_cast<float>(q1));
                 }
             }
             return;
@@ -1581,7 +2358,7 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 const std::uint8_t* sc = bp + 4;
                 const std::uint8_t* qh = bp + 16;
                 const std::uint8_t* qs = bp + 48;
-                bf16* ob = out + b * 256;
+                OutT* ob = out + b * 256;
                 int is = 0;
                 std::uint8_t u1 = 1u, u2 = 2u;
                 for (int j = 0; j < 256; j += 64, qs += 32, is += 2, u1 = static_cast<std::uint8_t>(u1 << 2), u2 = static_cast<std::uint8_t>(u2 << 2)) {
@@ -1593,8 +2370,8 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                     for (int l = 0; l < 32; ++l) {
                         int q1 = (qs[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
                         int q2 = (qs[l] >> 4)    + ((qh[l] & u2) ? 16 : 0);
-                        ob[j + l]      = bf16::from_float(d1 * static_cast<float>(q1) - min1);
-                        ob[j + 32 + l] = bf16::from_float(d2 * static_cast<float>(q2) - min2);
+                        ob[j + l]      = convert_dequant_out<OutT>(d1 * static_cast<float>(q1) - min1);
+                        ob[j + 32 + l] = convert_dequant_out<OutT>(d2 * static_cast<float>(q2) - min2);
                     }
                 }
             }
@@ -1610,7 +2387,7 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                 std::uint16_t d_h = 0;
                 std::memcpy(&d_h, bp + 208, 2);
                 float d = fp16_to_f32(d_h);
-                bf16* ob = out + b * 256;
+                OutT* ob = out + b * 256;
                 for (int n = 0; n < 256; n += 128, ql += 64, qh += 32, sc += 8, ob += 128) {
                     for (int l = 0; l < 32; ++l) {
                         int is = l / 16;
@@ -1618,18 +2395,255 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
                         int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
                         int q3 = static_cast<int>((ql[l]      >> 4)    | (((qh[l] >> 4) & 3u) << 4)) - 32;
                         int q4 = static_cast<int>((ql[l + 32] >> 4)    | (((qh[l] >> 6) & 3u) << 4)) - 32;
-                        ob[l + 0]  = bf16::from_float(d * sc[is + 0] * q1);
-                        ob[l + 32] = bf16::from_float(d * sc[is + 2] * q2);
-                        ob[l + 64] = bf16::from_float(d * sc[is + 4] * q3);
-                        ob[l + 96] = bf16::from_float(d * sc[is + 6] * q4);
+                        ob[l + 0]  = convert_dequant_out<OutT>(d * sc[is + 0] * q1);
+                        ob[l + 32] = convert_dequant_out<OutT>(d * sc[is + 2] * q2);
+                        ob[l + 64] = convert_dequant_out<OutT>(d * sc[is + 4] * q3);
+                        ob[l + 96] = convert_dequant_out<OutT>(d * sc[is + 6] * q4);
                     }
                 }
             }
             return;
         }
+        case WeightFormat::Q4_VNNI4: {
+            const std::size_t nr = (W.pack_nr == 16 || W.pack_nr == 8) ? W.pack_nr : 16;
+            const std::size_t nb = K / 32;
+            const std::size_t blk_bytes = pack::q4_vnni4_block_bytes(nr);
+            const std::size_t p = row_idx / nr, off = row_idx % nr;
+            const std::uint8_t* panel = W.ptr + p * nb * blk_bytes;
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::uint8_t* bp = panel + b * blk_bytes;
+                const float* scales = reinterpret_cast<const float*>(bp);
+                const float* mins   = scales + nr;
+                const float d = scales[off], m = mins[off];
+                const std::uint8_t* qs = bp + nr * sizeof(float) * 2;
+                for (std::size_t q = 0; q < 4; ++q) {
+                    const std::uint8_t* qb = qs + q * (nr * 4) + off * 4;
+                    for (std::size_t j = 0; j < 4; ++j) {
+                        out[b * 32 + q * 4 + j]      = convert_dequant_out<OutT>(d * static_cast<float>(qb[j] & 0x0Fu) + m);
+                        out[b * 32 + 16 + q * 4 + j] = convert_dequant_out<OutT>(d * static_cast<float>(qb[j] >> 4)    + m);
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q4_1: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 20;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 20) {
+                std::uint16_t dh = 0, mh = 0;
+                std::memcpy(&dh, bp, 2); std::memcpy(&mh, bp + 2, 2);
+                const float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+                const std::uint8_t* qs = bp + 4;
+                for (int j = 0; j < 16; ++j) {
+                    out[b * 32 + j]      = convert_dequant_out<OutT>(d * static_cast<float>(qs[j] & 0x0Fu) + m);
+                    out[b * 32 + j + 16] = convert_dequant_out<OutT>(d * static_cast<float>(qs[j] >> 4)    + m);
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q5_1: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 24;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 24) {
+                std::uint16_t dh = 0, mh = 0; std::uint32_t qh = 0;
+                std::memcpy(&dh, bp, 2); std::memcpy(&mh, bp + 2, 2); std::memcpy(&qh, bp + 4, 4);
+                const float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+                const std::uint8_t* qs = bp + 8;
+                for (int j = 0; j < 16; ++j) {
+                    const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10u);
+                    const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10u);
+                    out[b * 32 + j]      = convert_dequant_out<OutT>(d * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) | xh0) + m);
+                    out[b * 32 + j + 16] = convert_dequant_out<OutT>(d * static_cast<float>(static_cast<int>(qs[j] >> 4)    | xh1) + m);
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q2_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 84;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 84) {
+                const std::uint8_t* sc = bp;
+                const std::uint8_t* q  = bp + 16;
+                std::uint16_t dh = 0, dmh = 0;
+                std::memcpy(&dh, bp + 80, 2); std::memcpy(&dmh, bp + 82, 2);
+                const float d = fp16_to_f32(dh), dmin = fp16_to_f32(dmh);
+                OutT* ob = out + b * 256;
+                int is = 0;
+                for (int n = 0; n < 256; n += 128, q += 32) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j, shift += 2) {
+                        std::uint8_t s0 = sc[is++];
+                        float dl = d * (s0 & 0x0Fu), ml = dmin * (s0 >> 4);
+                        for (int l = 0; l < 16; ++l) ob[n + j * 32 + l] = convert_dequant_out<OutT>(dl * static_cast<float>((q[l] >> shift) & 3u) - ml);
+                        s0 = sc[is++];
+                        dl = d * (s0 & 0x0Fu); ml = dmin * (s0 >> 4);
+                        for (int l = 0; l < 16; ++l) ob[n + j * 32 + 16 + l] = convert_dequant_out<OutT>(dl * static_cast<float>((q[l + 16] >> shift) & 3u) - ml);
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_Q3_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 110;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 110) {
+                const std::uint8_t* hm = bp;
+                const std::uint8_t* q  = bp + 32;
+                std::int8_t scales[16];
+                ops::detail::unpack_q3k_scales(bp + 96, scales);
+                std::uint16_t dh = 0; std::memcpy(&dh, bp + 108, 2);
+                const float d_all = fp16_to_f32(dh);
+                OutT* ob = out + b * 256;
+                int is = 0; std::uint8_t m = 1u;
+                for (int n = 0; n < 256; n += 128, q += 32) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j, shift += 2, m = static_cast<std::uint8_t>(m << 1)) {
+                        float dl = d_all * static_cast<float>(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) {
+                            int w = static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                            ob[n + j * 32 + l] = convert_dequant_out<OutT>(dl * static_cast<float>(w));
+                        }
+                        dl = d_all * static_cast<float>(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) {
+                            int w = static_cast<int>((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4);
+                            ob[n + j * 32 + 16 + l] = convert_dequant_out<OutT>(dl * static_cast<float>(w));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ4_NL: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 18;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 18) {
+                std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* qs = bp + 2;
+                for (int j = 0; j < 16; ++j) {
+                    out[b * 32 + j]      = convert_dequant_out<OutT>(d * static_cast<float>(ops::detail::kvalues_iq4nl[qs[j] & 0x0Fu]));
+                    out[b * 32 + j + 16] = convert_dequant_out<OutT>(d * static_cast<float>(ops::detail::kvalues_iq4nl[qs[j] >> 4]));
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ4_XS: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 136;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 136) {
+                std::uint16_t dh = 0, sh = 0;
+                std::memcpy(&dh, bp, 2); std::memcpy(&sh, bp + 2, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* sl = bp + 4;
+                const std::uint8_t* qs = bp + 8;
+                OutT* ob = out + b * 256;
+                for (int ib = 0; ib < 8; ++ib, qs += 16, ob += 32) {
+                    int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4);
+                    float dl = d * static_cast<float>(ls - 32);
+                    for (int j = 0; j < 16; ++j) {
+                        ob[j]      = convert_dequant_out<OutT>(dl * static_cast<float>(ops::detail::kvalues_iq4nl[qs[j] & 0x0Fu]));
+                        ob[j + 16] = convert_dequant_out<OutT>(dl * static_cast<float>(ops::detail::kvalues_iq4nl[qs[j] >> 4]));
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ3_XXS: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 98;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 98) {
+                std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* qs = bp + 2;
+                const std::uint8_t* sas = qs + 64;
+                OutT* ob = out + b * 256;
+                for (int ib32 = 0; ib32 < 8; ++ib32, qs += 8) {
+                    std::uint32_t aux32 = 0; std::memcpy(&aux32, sas + 4 * ib32, 4);
+                    const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; ++l, ob += 8) {
+                        const std::uint8_t signs = ops::detail::k_ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+                        const std::uint32_t g1w = ops::detail::k_iq3xxs_grid[qs[2 * l + 0]];
+                        const std::uint32_t g2w = ops::detail::k_iq3xxs_grid[qs[2 * l + 1]];
+                        for (int j = 0; j < 4; ++j) {
+                            float v1 = static_cast<float>((g1w >> (j * 8)) & 0xFFu);
+                            float v2 = static_cast<float>((g2w >> (j * 8)) & 0xFFu);
+                            ob[j + 0] = convert_dequant_out<OutT>(db * v1 * ((signs & ops::detail::k_kmask_iq2xs[j + 0]) ? -1.0f : 1.0f));
+                            ob[j + 4] = convert_dequant_out<OutT>(db * v2 * ((signs & ops::detail::k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::GGUF_IQ2_XXS: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 66;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 66) {
+                std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* qs = bp + 2;
+                OutT* ob = out + b * 256;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    std::uint32_t aux32[2]{};
+                    std::memcpy(aux32, qs + 8 * ib32, 8);
+                    const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l, ob += 8) {
+                        const std::uint8_t idx = static_cast<std::uint8_t>((aux32[0] >> (l * 8)) & 0xFFu);
+                        const std::uint64_t gw = ops::detail::k_iq2xxs_grid[idx];
+                        const std::uint8_t signs = ops::detail::k_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
+                        for (int j = 0; j < 8; ++j) {
+                            float v = static_cast<float>((gw >> (j * 8)) & 0xFFu);
+                            ob[j] = convert_dequant_out<OutT>(db * v * ((signs & ops::detail::k_kmask_iq2xs[j]) ? -1.0f : 1.0f));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        case WeightFormat::ST_AWQ_INT4:
+        case WeightFormat::ST_GPTQ_INT4: {
+            const bool is_awq = (W.format == WeightFormat::ST_AWQ_INT4);
+            const std::size_t gs = W.group_size ? W.group_size : 128;
+            const std::size_t n_groups = (K + gs - 1) / gs;
+            const std::uint32_t* wrow = reinterpret_cast<const std::uint32_t*>(W.ptr) + row_idx * (K / 8);
+            for (std::size_t k = 0; k < K; ++k) {
+                const std::size_t g = k / gs;
+                const float sc = ops::detail::read_aux_group_scale(W, row_idx * n_groups + g);
+                const int zp = ops::detail::read_group_zero(W, row_idx, g, n_groups, is_awq);
+                const int q  = ops::detail::read_packed_int4_word(wrow, k, is_awq);
+                out[k] = convert_dequant_out<OutT>(static_cast<float>(q - zp) * sc);
+            }
+            return;
+        }
+        case WeightFormat::ST_MXFP4: {
+            const std::size_t gs = W.group_size ? W.group_size : 32;
+            const std::size_t n_groups = (K + gs - 1) / gs;
+            const std::uint8_t* wrow = W.ptr + row_idx * (K / 2);
+            for (std::size_t g = 0; g < n_groups; ++g) {
+                const float sc = ops::detail::read_aux_group_scale(W, row_idx * n_groups + g);
+                const std::size_t k0 = g * gs;
+                const std::size_t kend = std::min(K, k0 + gs);
+                for (std::size_t k = k0; k < kend; ++k) {
+                    const std::uint8_t byte = wrow[k >> 1];
+                    const std::uint8_t nib  = ((k & 1u) == 0u) ? (byte & 0x0Fu) : (byte >> 4);
+                    out[k] = convert_dequant_out<OutT>(ops::detail::k_mxfp4_e2m1_lut[nib] * sc);
+                }
+            }
+            return;
+        }
         default:
-            for (std::size_t k = 0; k < K; ++k) out[k] = bf16{};
+            for (std::size_t k = 0; k < K; ++k) out[k] = OutT{};
     }
+}
+
+} // namespace detail
+
+inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_idx, bf16* __restrict out) noexcept {
+    detail::dequantize_row_impl<bf16>(W, row_idx, out);
+}
+
+inline void dequantize_row_to_f32(const QuantLinearWeight& W, std::size_t row_idx, float* __restrict out) noexcept {
+    detail::dequantize_row_impl<float>(W, row_idx, out);
 }
 
 // ============================================================================
@@ -1661,7 +2675,7 @@ inline float dot_f32_quant_row(const float* __restrict a,
         }
 
         case WeightFormat::BF16_PACKED: {
-            const std::size_t nr = (W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
+            const std::size_t nr = (W.pack_nr == 16 || W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
             const std::size_t p = row_idx / nr, off = row_idx % nr;
             const bf16* panel = reinterpret_cast<const bf16*>(W.ptr) + p * K * nr;
             float s = 0.0f;
@@ -1683,7 +2697,7 @@ inline float dot_f32_quant_row(const float* __restrict a,
             return s;
         }
         case WeightFormat::F32_PACKED: {
-            const std::size_t nr = (W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
+            const std::size_t nr = (W.pack_nr == 16 || W.pack_nr == 8 || W.pack_nr == 4) ? W.pack_nr : 4;
             const std::size_t p = row_idx / nr, off = row_idx % nr;
             const float* panel = reinterpret_cast<const float*>(W.ptr) + p * K * nr;
             float s = 0.0f;
@@ -2167,6 +3181,290 @@ inline float dot_f32_quant_row(const float* __restrict a,
 #endif
         }
 
+        case WeightFormat::Q4_VNNI4: {
+            const std::size_t nr = (W.pack_nr == 16 || W.pack_nr == 8) ? W.pack_nr : 16;
+            const std::size_t nb = K / 32;
+            const std::size_t blk_bytes = pack::q4_vnni4_block_bytes(nr);
+            const std::size_t p = row_idx / nr, off = row_idx % nr;
+            const std::uint8_t* panel = W.ptr + p * nb * blk_bytes;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::uint8_t* bp = panel + b * blk_bytes;
+                const float* scales = reinterpret_cast<const float*>(bp);
+                const float* mins   = scales + nr;
+                const float d = scales[off], m = mins[off];
+                const std::uint8_t* qs = bp + nr * sizeof(float) * 2;
+                float bsum = 0.0f, asum = 0.0f;
+                for (std::size_t q = 0; q < 4; ++q) {
+                    const std::uint8_t* qb = qs + q * (nr * 4) + off * 4;
+                    for (std::size_t j = 0; j < 4; ++j) {
+                        const float a0 = a[b * 32 + q * 4 + j];
+                        const float a1 = a[b * 32 + 16 + q * 4 + j];
+                        bsum += a0 * static_cast<float>(qb[j] & 0x0Fu) + a1 * static_cast<float>(qb[j] >> 4);
+                        asum += a0 + a1;
+                    }
+                }
+                total += d * bsum + m * asum;
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_Q4_1: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 20;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 20) {
+                std::uint16_t dh = 0, mh = 0;
+                std::memcpy(&dh, bp, 2); std::memcpy(&mh, bp + 2, 2);
+                const float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+                const std::uint8_t* qs = bp + 4;
+                const float* ab = a + b * 32;
+                float bsum = 0.0f, asum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    bsum += ab[j] * static_cast<float>(qs[j] & 0x0Fu) + ab[j + 16] * static_cast<float>(qs[j] >> 4);
+                    asum += ab[j] + ab[j + 16];
+                }
+                total += d * bsum + m * asum;
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_Q5_1: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 24;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 24) {
+                std::uint16_t dh = 0, mh = 0; std::uint32_t qh = 0;
+                std::memcpy(&dh, bp, 2); std::memcpy(&mh, bp + 2, 2); std::memcpy(&qh, bp + 4, 4);
+                const float d = fp16_to_f32(dh), m = fp16_to_f32(mh);
+                const std::uint8_t* qs = bp + 8;
+                const float* ab = a + b * 32;
+                float bsum = 0.0f, asum = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    const int xh0 = static_cast<int>(((qh >> j) << 4) & 0x10u);
+                    const int xh1 = static_cast<int>((qh >> (j + 12)) & 0x10u);
+                    bsum += ab[j] * static_cast<float>(static_cast<int>(qs[j] & 0x0Fu) | xh0)
+                          + ab[j + 16] * static_cast<float>(static_cast<int>(qs[j] >> 4) | xh1);
+                    asum += ab[j] + ab[j + 16];
+                }
+                total += d * bsum + m * asum;
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_Q2_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 84;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 84) {
+                const std::uint8_t* sc = bp;
+                const std::uint8_t* q  = bp + 16;
+                std::uint16_t dh = 0, dmh = 0;
+                std::memcpy(&dh, bp + 80, 2); std::memcpy(&dmh, bp + 82, 2);
+                const float d = fp16_to_f32(dh), dmin = fp16_to_f32(dmh);
+                const float* ab = a + b * 256;
+                int is = 0;
+                for (int n = 0; n < 256; n += 128, q += 32) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j, shift += 2) {
+                        std::uint8_t s0 = sc[is++];
+                        float dl = d * (s0 & 0x0Fu), ml = dmin * (s0 >> 4);
+                        float dp = 0.0f, as = 0.0f;
+                        for (int l = 0; l < 16; ++l) { float xv = ab[n + j * 32 + l]; dp += xv * static_cast<float>((q[l] >> shift) & 3u); as += xv; }
+                        total += dl * dp - ml * as;
+                        s0 = sc[is++];
+                        dl = d * (s0 & 0x0Fu); ml = dmin * (s0 >> 4);
+                        dp = 0.0f; as = 0.0f;
+                        for (int l = 0; l < 16; ++l) { float xv = ab[n + j * 32 + 16 + l]; dp += xv * static_cast<float>((q[l + 16] >> shift) & 3u); as += xv; }
+                        total += dl * dp - ml * as;
+                    }
+                }
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_Q3_K: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 110;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 110) {
+                const std::uint8_t* hm = bp;
+                const std::uint8_t* q  = bp + 32;
+                std::int8_t scales[16];
+                detail::unpack_q3k_scales(bp + 96, scales);
+                std::uint16_t dh = 0; std::memcpy(&dh, bp + 108, 2);
+                const float d_all = fp16_to_f32(dh);
+                const float* ab = a + b * 256;
+                int is = 0; std::uint8_t m = 1u;
+                for (int n = 0; n < 256; n += 128, q += 32) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j, shift += 2, m = static_cast<std::uint8_t>(m << 1)) {
+                        float dl = d_all * static_cast<float>(scales[is++] - 32);
+                        float dp = 0.0f;
+                        for (int l = 0; l < 16; ++l) {
+                            int w = static_cast<int>((q[l] >> shift) & 3u) - ((hm[l] & m) ? 0 : 4);
+                            dp += ab[n + j * 32 + l] * static_cast<float>(w);
+                        }
+                        total += dl * dp;
+                        dl = d_all * static_cast<float>(scales[is++] - 32);
+                        dp = 0.0f;
+                        for (int l = 0; l < 16; ++l) {
+                            int w = static_cast<int>((q[l + 16] >> shift) & 3u) - ((hm[l + 16] & m) ? 0 : 4);
+                            dp += ab[n + j * 32 + 16 + l] * static_cast<float>(w);
+                        }
+                        total += dl * dp;
+                    }
+                }
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_IQ4_NL: {
+            const std::size_t n_blocks = K / 32;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 18;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 18) {
+                std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* qs = bp + 2;
+                const float* ab = a + b * 32;
+                float bs = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    bs += ab[j] * static_cast<float>(detail::kvalues_iq4nl[qs[j] & 0x0Fu])
+                        + ab[j + 16] * static_cast<float>(detail::kvalues_iq4nl[qs[j] >> 4]);
+                }
+                total += d * bs;
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_IQ4_XS: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 136;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 136) {
+                std::uint16_t dh = 0, sh = 0;
+                std::memcpy(&dh, bp, 2); std::memcpy(&sh, bp + 2, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* sl = bp + 4;
+                const std::uint8_t* qs = bp + 8;
+                const float* ab = a + b * 256;
+                for (int ib = 0; ib < 8; ++ib, qs += 16, ab += 32) {
+                    int ls = ((sl[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4);
+                    float dl = d * static_cast<float>(ls - 32);
+                    float bs = 0.0f;
+                    for (int j = 0; j < 16; ++j) {
+                        bs += ab[j] * static_cast<float>(detail::kvalues_iq4nl[qs[j] & 0x0Fu])
+                            + ab[j + 16] * static_cast<float>(detail::kvalues_iq4nl[qs[j] >> 4]);
+                    }
+                    total += dl * bs;
+                }
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_IQ3_XXS: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 98;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 98) {
+                std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* qs = bp + 2;
+                const std::uint8_t* sas = qs + 64;
+                const float* ab = a + b * 256;
+                for (int ib32 = 0; ib32 < 8; ++ib32, qs += 8) {
+                    std::uint32_t aux32 = 0; std::memcpy(&aux32, sas + 4 * ib32, 4);
+                    const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+                    for (int l = 0; l < 4; ++l, ab += 8) {
+                        const std::uint8_t signs = detail::k_ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+                        const std::uint32_t g1w = detail::k_iq3xxs_grid[qs[2 * l + 0]];
+                        const std::uint32_t g2w = detail::k_iq3xxs_grid[qs[2 * l + 1]];
+                        float bs = 0.0f;
+                        for (int j = 0; j < 4; ++j) {
+                            float v1 = static_cast<float>((g1w >> (j * 8)) & 0xFFu);
+                            float v2 = static_cast<float>((g2w >> (j * 8)) & 0xFFu);
+                            bs += ab[j + 0] * v1 * ((signs & detail::k_kmask_iq2xs[j + 0]) ? -1.0f : 1.0f);
+                            bs += ab[j + 4] * v2 * ((signs & detail::k_kmask_iq2xs[j + 4]) ? -1.0f : 1.0f);
+                        }
+                        total += db * bs;
+                    }
+                }
+            }
+            return total;
+        }
+
+        case WeightFormat::GGUF_IQ2_XXS: {
+            const std::size_t n_blocks = K / 256;
+            const std::uint8_t* bp = W.ptr + row_idx * n_blocks * 66;
+            float total = 0.0f;
+            for (std::size_t b = 0; b < n_blocks; ++b, bp += 66) {
+                std::uint16_t dh = 0; std::memcpy(&dh, bp, 2);
+                const float d = fp16_to_f32(dh);
+                const std::uint8_t* qs = bp + 2;
+                const float* ab = a + b * 256;
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    std::uint32_t aux32[2]{};
+                    std::memcpy(aux32, qs + 8 * ib32, 8);
+                    const float db = d * (0.5f + static_cast<float>(aux32[1] >> 28)) * 0.25f;
+                    for (int l = 0; l < 4; ++l, ab += 8) {
+                        const std::uint8_t idx = static_cast<std::uint8_t>((aux32[0] >> (l * 8)) & 0xFFu);
+                        const std::uint64_t gw = detail::k_iq2xxs_grid[idx];
+                        const std::uint8_t signs = detail::k_ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127u];
+                        float bs = 0.0f;
+                        for (int j = 0; j < 8; ++j) {
+                            float v = static_cast<float>((gw >> (j * 8)) & 0xFFu);
+                            bs += ab[j] * v * ((signs & detail::k_kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                        }
+                        total += db * bs;
+                    }
+                }
+            }
+            return total;
+        }
+
+        case WeightFormat::ST_AWQ_INT4:
+        case WeightFormat::ST_GPTQ_INT4: {
+            const bool is_awq = (W.format == WeightFormat::ST_AWQ_INT4);
+            const std::size_t gs = W.group_size ? W.group_size : 128;
+            const std::size_t n_groups = (K + gs - 1) / gs;
+            const std::uint32_t* wrow = reinterpret_cast<const std::uint32_t*>(W.ptr) + row_idx * (K / 8);
+            float total = 0.0f;
+            for (std::size_t g = 0; g < n_groups; ++g) {
+                const float sc = detail::read_aux_group_scale(W, row_idx * n_groups + g);
+                const int zp = detail::read_group_zero(W, row_idx, g, n_groups, is_awq);
+                const std::size_t k0 = g * gs;
+                const std::size_t kend = std::min(K, k0 + gs);
+                float gsum = 0.0f;
+                for (std::size_t k = k0; k < kend; ++k) {
+                    const int q = detail::read_packed_int4_word(wrow, k, is_awq);
+                    gsum += a[k] * static_cast<float>(q - zp);
+                }
+                total += gsum * sc;
+            }
+            return total;
+        }
+
+        case WeightFormat::ST_MXFP4: {
+            const std::size_t gs = W.group_size ? W.group_size : 32;
+            const std::size_t n_groups = (K + gs - 1) / gs;
+            const std::uint8_t* wrow = W.ptr + row_idx * (K / 2);
+            float total = 0.0f;
+            for (std::size_t g = 0; g < n_groups; ++g) {
+                const float sc = detail::read_aux_group_scale(W, row_idx * n_groups + g);
+                const std::size_t k0 = g * gs;
+                const std::size_t kend = std::min(K, k0 + gs);
+                float gsum = 0.0f;
+                for (std::size_t k = k0; k < kend; ++k) {
+                    const std::uint8_t byte = wrow[k >> 1];
+                    const std::uint8_t nib  = ((k & 1u) == 0u) ? (byte & 0x0Fu) : (byte >> 4);
+                    gsum += a[k] * detail::k_mxfp4_e2m1_lut[nib];
+                }
+                total += gsum * sc;
+            }
+            return total;
+        }
+
         default: return 0.0f;
     }
 }
@@ -2350,6 +3648,84 @@ inline void dot4_f32_quant_rows(const float* __restrict a,
 
 namespace detail {
 
+inline bool is_packed_format(WeightFormat f) noexcept {
+    return f == WeightFormat::BF16_PACKED || f == WeightFormat::BF16_VNNI2 ||
+           f == WeightFormat::F32_PACKED  || f == WeightFormat::Q8_VNNI4 ||
+           f == WeightFormat::Q4_VNNI4;
+}
+
+inline bool is_act_q8_unpacked_fmt(WeightFormat f, std::size_t K) noexcept {
+#if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
+    if ((K % 32) == 0 && (f == WeightFormat::GGUF_Q4_0 || f == WeightFormat::GGUF_Q8_0 || f == WeightFormat::GGUF_Q5_0))
+        return true;
+    if ((K % 256) == 0 && (f == WeightFormat::GGUF_Q4_K || f == WeightFormat::GGUF_Q5_K || f == WeightFormat::GGUF_Q6_K))
+        return true;
+#else
+    (void)f; (void)K;
+#endif
+    return false;
+}
+
+inline bool format_needs_act_q8(WeightFormat f, std::size_t K) noexcept {
+    if (f == WeightFormat::Q8_VNNI4 || f == WeightFormat::Q4_VNNI4) return (K % 32) == 0;
+    return is_act_q8_unpacked_fmt(f, K);
+}
+
+inline void eval_packed_rows(
+    float* __restrict dst, std::size_t ldc,
+    const float* __restrict a_wide, const vnni::ActBlockQ8* __restrict a_q8,
+    std::size_t M, std::size_t K,
+    const QuantLinearWeight& W, const float* bias,
+    std::size_t n0, std::size_t n1,
+    const bf16* __restrict a_bf16 = nullptr, std::size_t lda_bf16 = 0) noexcept
+{
+    const std::size_t nb = n1 - n0;
+    if (W.format == WeightFormat::BF16_VNNI2) {
+        pack::eval_bf16_vnni2_rows(dst, ldc, a_wide, M, K,
+            reinterpret_cast<const bf16*>(W.ptr), W.pack_nr, bias, n0, n1, a_bf16, lda_bf16);
+    } else if (W.format == WeightFormat::BF16_PACKED) {
+        pack::eval_packed_bf16_rows(dst, ldc, a_wide, M, K,
+            reinterpret_cast<const bf16*>(W.ptr), W.pack_nr, bias, n0, n1);
+    } else if (W.format == WeightFormat::F32_PACKED) {
+        pack::eval_packed_f32_rows(dst, ldc, a_wide, M, K,
+            reinterpret_cast<const float*>(W.ptr), W.pack_nr, bias, n0, n1);
+    } else if (W.format == WeightFormat::Q8_VNNI4 && a_q8 != nullptr) {
+        pack::eval_q8_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1);
+    } else if (W.format == WeightFormat::Q4_VNNI4 && a_q8 != nullptr) {
+        pack::eval_q4_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1);
+    } else {
+        for (std::size_t m = 0; m < M; ++m) {
+            for (std::size_t j = 0; j < nb; ++j) {
+                dst[m * ldc + j] = dot_f32_quant_row(a_wide + m * K, W, n0 + j) + (bias ? bias[n0 + j] : 0.0f);
+            }
+        }
+    }
+}
+
+#if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
+inline void eval_dot4_act_q8(WeightFormat fmt, const vnni::ActBlockQ8* aq, std::size_t nb,
+                             const std::uint8_t* wr, std::size_t stride, const float* b4, float out4[4]) noexcept
+{
+    if (fmt == WeightFormat::GGUF_Q4_0)      vnni::dot4_q4_0_act_q8(aq, nb, wr, stride, b4, out4);
+    else if (fmt == WeightFormat::GGUF_Q8_0) vnni::dot4_q8_0_act_q8(aq, nb, wr, stride, b4, out4);
+    else if (fmt == WeightFormat::GGUF_Q5_0) vnni::dot4_q5_0_act_q8(aq, nb, wr, stride, b4, out4);
+    else if (fmt == WeightFormat::GGUF_Q4_K) vnni::dot4_q4_k_act_q8(aq, nb, wr, stride, b4, out4);
+    else if (fmt == WeightFormat::GGUF_Q5_K) vnni::dot4_q5_k_act_q8(aq, nb, wr, stride, b4, out4);
+    else                                     vnni::dot4_q6_k_act_q8(aq, nb, wr, stride, b4, out4);
+}
+
+inline float eval_dot1_act_q8(WeightFormat fmt, const vnni::ActBlockQ8* aq, std::size_t nb,
+                              const std::uint8_t* wr) noexcept
+{
+    if (fmt == WeightFormat::GGUF_Q4_0)      return vnni::dot1_q4_0_act_q8(aq, nb, wr);
+    if (fmt == WeightFormat::GGUF_Q8_0)      return vnni::dot1_q8_0_act_q8(aq, nb, wr);
+    if (fmt == WeightFormat::GGUF_Q5_0)      return vnni::dot1_q5_0_act_q8(aq, nb, wr);
+    if (fmt == WeightFormat::GGUF_Q4_K)      return vnni::dot1_q4_k_act_q8(aq, nb, wr);
+    if (fmt == WeightFormat::GGUF_Q5_K)      return vnni::dot1_q5_k_act_q8(aq, nb, wr);
+    return vnni::dot1_q6_k_act_q8(aq, nb, wr);
+}
+#endif
+
 // Compute M x 4 output block for any QuantLinearWeight using MR=4 register blocking on AVX-512!
 inline void compute_quant_m_by_4_f32(
     float* __restrict c_tmp, // [M, 4] contiguous
@@ -2390,46 +3766,20 @@ inline void compute_quant_rows_bf16(
     std::size_t n0, std::size_t n1,
     const OpPlan& plan,
     const bf16* __restrict a_bf16 = nullptr,
-    std::size_t lda_bf16 = 0) noexcept
+    std::size_t lda_bf16 = 0)
 {
     if (n0 >= n1) return;
-    if (W.format == WeightFormat::BF16_PACKED || W.format == WeightFormat::BF16_VNNI2 ||
-        W.format == WeightFormat::F32_PACKED  || W.format == WeightFormat::Q8_VNNI4) {
+    if (is_packed_format(W.format)) {
         const std::size_t nb = n1 - n0;
         auto& c_tile = ops::detail::tls_c_scratch(M * nb);
-        if (W.format == WeightFormat::BF16_VNNI2) {
-            pack::eval_bf16_vnni2_rows(c_tile.data(), nb, a_wide, M, K,
-                reinterpret_cast<const bf16*>(W.ptr), W.pack_nr, bias, n0, n1, a_bf16, lda_bf16);
-        } else if (W.format == WeightFormat::BF16_PACKED) {
-            pack::eval_packed_bf16_rows(c_tile.data(), nb, a_wide, M, K,
-                reinterpret_cast<const bf16*>(W.ptr), W.pack_nr, bias, n0, n1);
-        } else if (W.format == WeightFormat::F32_PACKED) {
-            pack::eval_packed_f32_rows(c_tile.data(), nb, a_wide, M, K,
-                reinterpret_cast<const float*>(W.ptr), W.pack_nr, bias, n0, n1);
-        } else if (a_q8 != nullptr) {
-            pack::eval_q8_vnni4_rows(c_tile.data(), nb, a_q8, M, K,
-                W.ptr, W.pack_nr, bias, n0, n1);
-        } else {
-            for (std::size_t m = 0; m < M; ++m) {
-                for (std::size_t j = 0; j < nb; ++j) {
-                    c_tile[m * nb + j] = dot_f32_quant_row(a_wide + m * K, W, n0 + j) + (bias ? bias[n0 + j] : 0.0f);
-                }
-            }
-        }
+        eval_packed_rows(c_tile.data(), nb, a_wide, a_q8, M, K, W, bias, n0, n1, a_bf16, lda_bf16);
         for (std::size_t m = 0; m < M; ++m) {
             simd::f32_to_bf16_row(c_tile.data() + m * nb, c_base + m * out_stride + out_col_offset + n0, nb);
         }
         return;
     }
 #if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
-    const bool vnni_fast_fmt =
-        (W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0)
-#if defined(__AVX2__)
-        || ((K % 32) == 0 && W.format == WeightFormat::GGUF_Q5_0)
-        || ((K % 256) == 0 && (W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q6_K))
-#endif
-        ;
-    if (a_q8 != nullptr && vnni_fast_fmt) {
+    if (a_q8 != nullptr && is_act_q8_unpacked_fmt(W.format, K)) {
         const std::size_t nb = K / 32;
         const std::size_t stride = W.row_bytes();
         alignas(16) float tmp4[4];
@@ -2438,14 +3788,7 @@ inline void compute_quant_rows_bf16(
             const float* b4 = bias ? (bias + n) : nullptr;
             const std::uint8_t* wr = W.ptr + n * stride;
             for (std::size_t m = 0; m < M; ++m) {
-                const auto* aq = a_q8 + m * nb;
-                if (W.format == WeightFormat::GGUF_Q4_0)      vnni::dot4_q4_0_act_q8(aq, nb, wr, stride, b4, tmp4);
-                else if (W.format == WeightFormat::GGUF_Q8_0) vnni::dot4_q8_0_act_q8(aq, nb, wr, stride, b4, tmp4);
-#if defined(__AVX2__)
-                else if (W.format == WeightFormat::GGUF_Q5_0) vnni::dot4_q5_0_act_q8(aq, nb, wr, stride, b4, tmp4);
-                else if (W.format == WeightFormat::GGUF_Q4_K) vnni::dot4_q4_k_act_q8(aq, nb, wr, stride, b4, tmp4);
-                else if (W.format == WeightFormat::GGUF_Q6_K) vnni::dot4_q6_k_act_q8(aq, nb, wr, stride, b4, tmp4);
-#endif
+                eval_dot4_act_q8(W.format, a_q8 + m * nb, nb, wr, stride, b4, tmp4);
                 bf16* cm = c_base + m * out_stride + out_col_offset + n;
                 for (std::size_t j = 0; j < 4; ++j) cm[j] = bf16::from_float(tmp4[j]);
             }
@@ -2454,15 +3797,7 @@ inline void compute_quant_rows_bf16(
             const float bn = bias ? bias[n] : 0.0f;
             const std::uint8_t* wr = W.ptr + n * stride;
             for (std::size_t m = 0; m < M; ++m) {
-                const auto* aq = a_q8 + m * nb;
-                float v = 0.0f;
-                if (W.format == WeightFormat::GGUF_Q4_0)      v = vnni::dot1_q4_0_act_q8(aq, nb, wr);
-                else if (W.format == WeightFormat::GGUF_Q8_0) v = vnni::dot1_q8_0_act_q8(aq, nb, wr);
-#if defined(__AVX2__)
-                else if (W.format == WeightFormat::GGUF_Q5_0) v = vnni::dot1_q5_0_act_q8(aq, nb, wr);
-                else if (W.format == WeightFormat::GGUF_Q4_K) v = vnni::dot1_q4_k_act_q8(aq, nb, wr);
-                else if (W.format == WeightFormat::GGUF_Q6_K) v = vnni::dot1_q6_k_act_q8(aq, nb, wr);
-#endif
+                float v = eval_dot1_act_q8(W.format, a_q8 + m * nb, nb, wr);
                 c_base[m * out_stride + out_col_offset + n] = bf16::from_float(v + bn);
             }
         }
@@ -2565,7 +3900,7 @@ inline void linear_quant_bf16_out(
     const QuantLinearWeight& W,
     const float* bias,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     if (auto fn = planner.hetero_fn()) {
         thread_local bool tls_in_hetero = false;
@@ -2592,14 +3927,7 @@ inline void linear_quant_bf16_out(
     simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
     const float* a_ptr = a_wide.data();
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    const bool wants_q8 = (K % 32) == 0 && (
-        W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0 || W.format == WeightFormat::Q8_VNNI4
-#if defined(__AVX2__)
-        || W.format == WeightFormat::GGUF_Q5_0
-        || ((K % 256) == 0 && (W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q6_K))
-#endif
-    );
-    if (wants_q8) {
+    if (detail::format_needs_act_q8(W.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
         for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
         a_q8 = qbuf.data();
@@ -2628,7 +3956,7 @@ inline void linear_quant_f32_out(
     const QuantLinearWeight& W,
     const float* bias,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     if (W.is_pure_bf16()) {
         linear_f32_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W.ptr), W.rows, W.cols),
@@ -2647,29 +3975,16 @@ inline void linear_quant_f32_out(
     const bf16* a_bf16 = A.data_handle();
     float* c_base = C.data_handle();
 
-    if (W.format == WeightFormat::BF16_PACKED || W.format == WeightFormat::BF16_VNNI2 ||
-        W.format == WeightFormat::F32_PACKED  || W.format == WeightFormat::Q8_VNNI4) {
+    if (detail::is_packed_format(W.format)) {
         const vnni::ActBlockQ8* a_q8 = nullptr;
-        if (W.format == WeightFormat::Q8_VNNI4 && (K % 32) == 0) {
+        if ((W.format == WeightFormat::Q8_VNNI4 || W.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) {
             auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
             for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
             a_q8 = qbuf.data();
         }
         const std::size_t g = W.pack_nr ? W.pack_nr : 4;
         pool.parallel_for_static(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            if (W.format == WeightFormat::BF16_VNNI2) {
-                pack::eval_bf16_vnni2_rows(c_base + n0, N, a_ptr, M, K,
-                    reinterpret_cast<const bf16*>(W.ptr), W.pack_nr, bias, n0, n1, a_bf16, K);
-            } else if (W.format == WeightFormat::BF16_PACKED) {
-                pack::eval_packed_bf16_rows(c_base + n0, N, a_ptr, M, K,
-                    reinterpret_cast<const bf16*>(W.ptr), W.pack_nr, bias, n0, n1);
-            } else if (W.format == WeightFormat::F32_PACKED) {
-                pack::eval_packed_f32_rows(c_base + n0, N, a_ptr, M, K,
-                    reinterpret_cast<const float*>(W.ptr), W.pack_nr, bias, n0, n1);
-            } else {
-                pack::eval_q8_vnni4_rows(c_base + n0, N, a_q8, M, K,
-                    W.ptr, W.pack_nr, bias, n0, n1);
-            }
+            detail::eval_packed_rows(c_base + n0, N, a_ptr, a_q8, M, K, W, bias, n0, n1, a_bf16, K);
         });
         return;
     }
@@ -2709,7 +4024,7 @@ inline void fused_qkv_quant_bf16_out(
     const QuantLinearWeight& Wk, const float* bk,
     const QuantLinearWeight& Wv, const float* bv,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     const std::size_t M  = A.extent(0);
     const std::size_t K  = A.extent(1);
@@ -2727,15 +4042,9 @@ inline void fused_qkv_quant_bf16_out(
     simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
     const float* a_ptr = a_wide.data();
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    auto needs_q8 = [&](const QuantLinearWeight& W) {
-        return W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0 || W.format == WeightFormat::Q8_VNNI4
-#if defined(__AVX2__)
-            || W.format == WeightFormat::GGUF_Q5_0
-            || ((K % 256) == 0 && (W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q6_K))
-#endif
-            ;
-    };
-    if ((K % 32) == 0 && (needs_q8(Wq) || needs_q8(Wk) || needs_q8(Wv))) {
+    if (detail::format_needs_act_q8(Wq.format, K) ||
+        detail::format_needs_act_q8(Wk.format, K) ||
+        detail::format_needs_act_q8(Wv.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
         for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
         a_q8 = qbuf.data();
@@ -2777,7 +4086,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
     const QuantLinearWeight& W_gate,
     const QuantLinearWeight& W_up,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     if (W_gate.is_pure_bf16() && W_up.is_pure_bf16()) {
         fused_gate_up_swiglu_bf16(
@@ -2800,16 +4109,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
     simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
     const float* a_ptr = a_wide.data();
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    auto needs_q8 = [&](const QuantLinearWeight& W) {
-        return W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q8_0 || W.format == WeightFormat::Q8_VNNI4
-#if defined(__AVX2__)
-            || W.format == WeightFormat::GGUF_Q5_0
-            || ((K % 256) == 0 && (W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q6_K))
-#endif
-            ;
-    };
-    const bool use_vnni = (K % 32) == 0 && (needs_q8(W_gate) || needs_q8(W_up));
-    if (use_vnni) {
+    if (detail::format_needs_act_q8(W_gate.format, K) || detail::format_needs_act_q8(W_up.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
         for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
         a_q8 = qbuf.data();
@@ -2817,33 +4117,15 @@ inline void fused_gate_up_swiglu_quant_bf16(
     const bf16* a_bf16 = A.data_handle();
     bf16* o_base = out.data_handle();
 
-    auto is_packed_any = [](WeightFormat f) {
-        return f == WeightFormat::BF16_PACKED || f == WeightFormat::BF16_VNNI2 ||
-               f == WeightFormat::F32_PACKED  || f == WeightFormat::Q8_VNNI4;
-    };
-    if (is_packed_any(W_gate.format) || is_packed_any(W_up.format)) {
+    if (detail::is_packed_format(W_gate.format) || detail::is_packed_format(W_up.format)) {
         const std::size_t g = std::max<std::size_t>({std::size_t{4}, W_gate.pack_nr, W_up.pack_nr});
         pool.parallel_for_static(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
             const std::size_t nb = n1 - n0;
             auto& gu_buf = detail::tls_c_scratch(M * nb * 2);
             float* gp = gu_buf.data();
             float* up = gu_buf.data() + M * nb;
-            auto eval_one = [&](const QuantLinearWeight& Wx, float* dst) {
-                if (Wx.format == WeightFormat::BF16_VNNI2)
-                    pack::eval_bf16_vnni2_rows(dst, nb, a_ptr, M, K, reinterpret_cast<const bf16*>(Wx.ptr), Wx.pack_nr, nullptr, n0, n1, a_bf16, K);
-                else if (Wx.format == WeightFormat::BF16_PACKED)
-                    pack::eval_packed_bf16_rows(dst, nb, a_ptr, M, K, reinterpret_cast<const bf16*>(Wx.ptr), Wx.pack_nr, nullptr, n0, n1);
-                else if (Wx.format == WeightFormat::F32_PACKED)
-                    pack::eval_packed_f32_rows(dst, nb, a_ptr, M, K, reinterpret_cast<const float*>(Wx.ptr), Wx.pack_nr, nullptr, n0, n1);
-                else if (Wx.format == WeightFormat::Q8_VNNI4 && a_q8 != nullptr)
-                    pack::eval_q8_vnni4_rows(dst, nb, a_q8, M, K, Wx.ptr, Wx.pack_nr, nullptr, n0, n1);
-                else {
-                    for (std::size_t m = 0; m < M; ++m)
-                        for (std::size_t j = 0; j < nb; ++j) dst[m * nb + j] = dot_f32_quant_row(a_ptr + m * K, Wx, n0 + j);
-                }
-            };
-            eval_one(W_gate, gp);
-            eval_one(W_up, up);
+            detail::eval_packed_rows(gp, nb, a_ptr, a_q8, M, K, W_gate, nullptr, n0, n1, a_bf16, K);
+            detail::eval_packed_rows(up, nb, a_ptr, a_q8, M, K, W_up,   nullptr, n0, n1, a_bf16, K);
             for (std::size_t m = 0; m < M; ++m) {
                 detail::apply_swiglu_f32_to_bf16(gp + m * nb, up + m * nb, o_base + m * N + n0, nb);
             }
@@ -2853,15 +4135,9 @@ inline void fused_gate_up_swiglu_quant_bf16(
 
     auto run_slice = [&](std::size_t n0, std::size_t n1, std::size_t) {
 #if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
-        auto is_act_q8_fmt = [&](WeightFormat f) {
-            return f == WeightFormat::GGUF_Q4_0 || f == WeightFormat::GGUF_Q8_0
-#if defined(__AVX2__)
-                || ((K % 32) == 0 && f == WeightFormat::GGUF_Q5_0)
-                || ((K % 256) == 0 && (f == WeightFormat::GGUF_Q4_K || f == WeightFormat::GGUF_Q6_K))
-#endif
-                ;
-        };
-        if (a_q8 != nullptr && is_act_q8_fmt(W_gate.format) && is_act_q8_fmt(W_up.format)) {
+        if (a_q8 != nullptr &&
+            detail::is_act_q8_unpacked_fmt(W_gate.format, K) &&
+            detail::is_act_q8_unpacked_fmt(W_up.format, K)) {
             const std::size_t nb = K / 32;
             const std::size_t g_str = W_gate.row_bytes();
             const std::size_t u_str = W_up.row_bytes();
@@ -2870,41 +4146,16 @@ inline void fused_gate_up_swiglu_quant_bf16(
             for (; n + 4 <= n1; n += 4) {
                 for (std::size_t m = 0; m < M; ++m) {
                     const auto* aq = a_q8 + m * nb;
-                    if (W_gate.format == WeightFormat::GGUF_Q4_0)      vnni::dot4_q4_0_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
-                    else if (W_gate.format == WeightFormat::GGUF_Q8_0) vnni::dot4_q8_0_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
-#if defined(__AVX2__)
-                    else if (W_gate.format == WeightFormat::GGUF_Q5_0) vnni::dot4_q5_0_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
-                    else if (W_gate.format == WeightFormat::GGUF_Q4_K) vnni::dot4_q4_k_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
-                    else                                               vnni::dot4_q6_k_act_q8(aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
-#endif
-                    if (W_up.format == WeightFormat::GGUF_Q4_0)        vnni::dot4_q4_0_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
-                    else if (W_up.format == WeightFormat::GGUF_Q8_0)   vnni::dot4_q8_0_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
-#if defined(__AVX2__)
-                    else if (W_up.format == WeightFormat::GGUF_Q5_0)   vnni::dot4_q5_0_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
-                    else if (W_up.format == WeightFormat::GGUF_Q4_K)   vnni::dot4_q4_k_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
-                    else                                               vnni::dot4_q6_k_act_q8(aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
-#endif
+                    detail::eval_dot4_act_q8(W_gate.format, aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
+                    detail::eval_dot4_act_q8(W_up.format,   aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
                     detail::apply_swiglu_f32_to_bf16(g4, u4, o_base + m * N + n, 4);
                 }
             }
             for (; n < n1; ++n) {
                 for (std::size_t m = 0; m < M; ++m) {
                     const auto* aq = a_q8 + m * nb;
-                    float g = 0.0f, u = 0.0f;
-                    if (W_gate.format == WeightFormat::GGUF_Q4_0)      g = vnni::dot1_q4_0_act_q8(aq, nb, W_gate.ptr + n * g_str);
-                    else if (W_gate.format == WeightFormat::GGUF_Q8_0) g = vnni::dot1_q8_0_act_q8(aq, nb, W_gate.ptr + n * g_str);
-#if defined(__AVX2__)
-                    else if (W_gate.format == WeightFormat::GGUF_Q5_0) g = vnni::dot1_q5_0_act_q8(aq, nb, W_gate.ptr + n * g_str);
-                    else if (W_gate.format == WeightFormat::GGUF_Q4_K) g = vnni::dot1_q4_k_act_q8(aq, nb, W_gate.ptr + n * g_str);
-                    else                                               g = vnni::dot1_q6_k_act_q8(aq, nb, W_gate.ptr + n * g_str);
-#endif
-                    if (W_up.format == WeightFormat::GGUF_Q4_0)        u = vnni::dot1_q4_0_act_q8(aq, nb, W_up.ptr   + n * u_str);
-                    else if (W_up.format == WeightFormat::GGUF_Q8_0)   u = vnni::dot1_q8_0_act_q8(aq, nb, W_up.ptr   + n * u_str);
-#if defined(__AVX2__)
-                    else if (W_up.format == WeightFormat::GGUF_Q5_0)   u = vnni::dot1_q5_0_act_q8(aq, nb, W_up.ptr   + n * u_str);
-                    else if (W_up.format == WeightFormat::GGUF_Q4_K)   u = vnni::dot1_q4_k_act_q8(aq, nb, W_up.ptr   + n * u_str);
-                    else                                               u = vnni::dot1_q6_k_act_q8(aq, nb, W_up.ptr   + n * u_str);
-#endif
+                    float g = detail::eval_dot1_act_q8(W_gate.format, aq, nb, W_gate.ptr + n * g_str);
+                    float u = detail::eval_dot1_act_q8(W_up.format,   aq, nb, W_up.ptr   + n * u_str);
                     o_base[m * N + n] = bf16::from_float((g * u) / (1.0f + simd::fast_exp_scalar(-g)));
                 }
             }
@@ -2944,7 +4195,7 @@ inline std::size_t linear_argmax_quant(
     std::span<const bf16> hidden_row,
     const QuantLinearWeight& W_vocab,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     if (W_vocab.is_pure_bf16()) {
         return linear_argmax_bf16(
@@ -2955,20 +4206,14 @@ inline std::size_t linear_argmax_quant(
 
     const std::size_t V = W_vocab.rows;
     const std::size_t K = W_vocab.cols;
+    if (V == 0) return 0;
     const OpPlan plan = planner.plan_gemv_bytes(V, K, W_vocab.row_bytes());
 
     auto& a_f32 = detail::tls_a_scratch(K);
     simd::bf16_to_f32_row(hidden_row.data(), a_f32.data(), K);
     const float* a_ptr = a_f32.data();
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    const bool wants_q8 = (K % 32) == 0 && (
-        W_vocab.format == WeightFormat::GGUF_Q4_0 || W_vocab.format == WeightFormat::GGUF_Q8_0 || W_vocab.format == WeightFormat::Q8_VNNI4
-#if defined(__AVX2__)
-        || W_vocab.format == WeightFormat::GGUF_Q5_0
-        || ((K % 256) == 0 && (W_vocab.format == WeightFormat::GGUF_Q4_K || W_vocab.format == WeightFormat::GGUF_Q6_K))
-#endif
-    );
-    if (wants_q8) {
+    if (detail::format_needs_act_q8(W_vocab.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(K / 32);
         vnni::quantize_row_act_q8(a_ptr, qbuf.data(), K);
         a_q8 = qbuf.data();
@@ -2978,23 +4223,22 @@ inline std::size_t linear_argmax_quant(
         float val = -std::numeric_limits<float>::max();
         std::size_t idx = 0;
     };
-    std::vector<LocalBest> bests(pool.num_workers());
+    const std::size_t nw = std::max<std::size_t>(1, pool.num_workers());
+    LocalBest stack_bests[64];
+    static thread_local std::vector<LocalBest> heap_bests;
+    LocalBest* bests = stack_bests;
+    if (nw > 64) {
+        heap_bests.assign(nw, LocalBest{});
+        bests = heap_bests.data();
+    }
 
     pool.parallel_for_static(V, W_vocab.pack_nr ? W_vocab.pack_nr : 4, plan.num_threads,
         [&](std::size_t n0, std::size_t n1, std::size_t wid) {
             auto& lb = bests[wid];
-            if (W_vocab.format == WeightFormat::BF16_PACKED || W_vocab.format == WeightFormat::BF16_VNNI2 ||
-                W_vocab.format == WeightFormat::F32_PACKED  || W_vocab.format == WeightFormat::Q8_VNNI4) {
+            if (detail::is_packed_format(W_vocab.format)) {
                 const std::size_t nb = n1 - n0;
                 auto& vbuf = detail::tls_c_scratch(nb);
-                if (W_vocab.format == WeightFormat::BF16_VNNI2)
-                    pack::eval_bf16_vnni2_rows(vbuf.data(), nb, a_ptr, 1, K, reinterpret_cast<const bf16*>(W_vocab.ptr), W_vocab.pack_nr, nullptr, n0, n1, hidden_row.data(), K);
-                else if (W_vocab.format == WeightFormat::BF16_PACKED)
-                    pack::eval_packed_bf16_rows(vbuf.data(), nb, a_ptr, 1, K, reinterpret_cast<const bf16*>(W_vocab.ptr), W_vocab.pack_nr, nullptr, n0, n1);
-                else if (W_vocab.format == WeightFormat::F32_PACKED)
-                    pack::eval_packed_f32_rows(vbuf.data(), nb, a_ptr, 1, K, reinterpret_cast<const float*>(W_vocab.ptr), W_vocab.pack_nr, nullptr, n0, n1);
-                else
-                    pack::eval_q8_vnni4_rows(vbuf.data(), nb, a_q8, 1, K, W_vocab.ptr, W_vocab.pack_nr, nullptr, n0, n1);
+                detail::eval_packed_rows(vbuf.data(), nb, a_ptr, a_q8, 1, K, W_vocab, nullptr, n0, n1, hidden_row.data(), K);
                 for (std::size_t j = 0; j < nb; ++j) {
                     if (vbuf[j] > lb.val) { lb.val = vbuf[j]; lb.idx = n0 + j; }
                 }
@@ -3002,35 +4246,18 @@ inline std::size_t linear_argmax_quant(
             }
             alignas(16) float tmp[4];
 #if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
-            if (a_q8 != nullptr && (W_vocab.format == WeightFormat::GGUF_Q4_0 || W_vocab.format == WeightFormat::GGUF_Q8_0
-#if defined(__AVX2__)
-                || W_vocab.format == WeightFormat::GGUF_Q5_0 || W_vocab.format == WeightFormat::GGUF_Q4_K || W_vocab.format == WeightFormat::GGUF_Q6_K
-#endif
-            )) {
+            if (a_q8 != nullptr && detail::is_act_q8_unpacked_fmt(W_vocab.format, K)) {
                 const std::size_t nb = K / 32;
                 const std::size_t stride = W_vocab.row_bytes();
                 std::size_t n = n0;
                 for (; n + 4 <= n1; n += 4) {
-                    if (W_vocab.format == WeightFormat::GGUF_Q4_0)      vnni::dot4_q4_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
-                    else if (W_vocab.format == WeightFormat::GGUF_Q8_0) vnni::dot4_q8_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
-#if defined(__AVX2__)
-                    else if (W_vocab.format == WeightFormat::GGUF_Q5_0) vnni::dot4_q5_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
-                    else if (W_vocab.format == WeightFormat::GGUF_Q4_K) vnni::dot4_q4_k_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
-                    else                                                vnni::dot4_q6_k_act_q8(a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
-#endif
+                    detail::eval_dot4_act_q8(W_vocab.format, a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
                     for (std::size_t j = 0; j < 4; ++j) {
                         if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
                     }
                 }
                 for (; n < n1; ++n) {
-                    float v = 0.0f;
-                    if (W_vocab.format == WeightFormat::GGUF_Q4_0)      v = vnni::dot1_q4_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride);
-                    else if (W_vocab.format == WeightFormat::GGUF_Q8_0) v = vnni::dot1_q8_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride);
-#if defined(__AVX2__)
-                    else if (W_vocab.format == WeightFormat::GGUF_Q5_0) v = vnni::dot1_q5_0_act_q8(a_q8, nb, W_vocab.ptr + n * stride);
-                    else if (W_vocab.format == WeightFormat::GGUF_Q4_K) v = vnni::dot1_q4_k_act_q8(a_q8, nb, W_vocab.ptr + n * stride);
-                    else                                                v = vnni::dot1_q6_k_act_q8(a_q8, nb, W_vocab.ptr + n * stride);
-#endif
+                    float v = detail::eval_dot1_act_q8(W_vocab.format, a_q8, nb, W_vocab.ptr + n * stride);
                     if (v > lb.val) { lb.val = v; lb.idx = n; }
                 }
                 return;
@@ -3050,7 +4277,8 @@ inline std::size_t linear_argmax_quant(
         });
 
     LocalBest global_best;
-    for (const auto& lb : bests) {
+    for (std::size_t w = 0; w < nw; ++w) {
+        const auto& lb = bests[w];
         if (lb.val > global_best.val || (lb.val == global_best.val && lb.idx < global_best.idx)) {
             global_best = lb;
         }
@@ -3063,7 +4291,7 @@ inline void linear_batch_argmax_quant(
     std::span<std::size_t> out_ids,
     const QuantLinearWeight& W_vocab,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     const std::size_t M = hidden_rows.extent(0);
     if (M == 0) return;
@@ -3083,7 +4311,7 @@ inline void linear_batch_argmax_quant(
     const float* a_ptr = a_wide.data();
     const bf16* a_bf16 = hidden_rows.data_handle();
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    if (W_vocab.format == WeightFormat::Q8_VNNI4 && (K % 32) == 0) {
+    if ((W_vocab.format == WeightFormat::Q8_VNNI4 || W_vocab.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
         for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
         a_q8 = qbuf.data();
@@ -3099,18 +4327,10 @@ inline void linear_batch_argmax_quant(
             float* bval = best_vals.data() + wid * M;
             std::size_t* bidx = best_idxs.data() + wid * M;
 
-            if (W_vocab.format == WeightFormat::BF16_PACKED || W_vocab.format == WeightFormat::BF16_VNNI2 ||
-                W_vocab.format == WeightFormat::F32_PACKED  || W_vocab.format == WeightFormat::Q8_VNNI4) {
+            if (detail::is_packed_format(W_vocab.format)) {
                 const std::size_t nb = n1 - n0;
                 auto& c_tile = detail::tls_c_scratch(M * nb);
-                if (W_vocab.format == WeightFormat::BF16_VNNI2)
-                    pack::eval_bf16_vnni2_rows(c_tile.data(), nb, a_ptr, M, K, reinterpret_cast<const bf16*>(W_vocab.ptr), W_vocab.pack_nr, nullptr, n0, n1, a_bf16, K);
-                else if (W_vocab.format == WeightFormat::BF16_PACKED)
-                    pack::eval_packed_bf16_rows(c_tile.data(), nb, a_ptr, M, K, reinterpret_cast<const bf16*>(W_vocab.ptr), W_vocab.pack_nr, nullptr, n0, n1);
-                else if (W_vocab.format == WeightFormat::F32_PACKED)
-                    pack::eval_packed_f32_rows(c_tile.data(), nb, a_ptr, M, K, reinterpret_cast<const float*>(W_vocab.ptr), W_vocab.pack_nr, nullptr, n0, n1);
-                else
-                    pack::eval_q8_vnni4_rows(c_tile.data(), nb, a_q8, M, K, W_vocab.ptr, W_vocab.pack_nr, nullptr, n0, n1);
+                detail::eval_packed_rows(c_tile.data(), nb, a_ptr, a_q8, M, K, W_vocab, nullptr, n0, n1, a_bf16, K);
                 for (std::size_t m = 0; m < M; ++m) {
                     for (std::size_t j = 0; j < nb; ++j) {
                         float v = c_tile[m * nb + j];

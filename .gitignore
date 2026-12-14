@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 build-*/
+build_*/
 lib/
 *.apk
 CMakeFiles/
@@ -15,6 +16,19 @@ CMakeCache.txt
 *.exe
 *.pdb
 *.ilk
+*.exp
+
+# Hardware profile & runtime caches
+drex_hw_profile.json
+*.qnnbin
+drex_ptx_cache/
+drex_npu_cache/
+
+# Android Gradle / CMake local caches
+android/.gradle/
+android/.kotlin/
+android/local.properties
+android/app/.cxx/
 
 # Python virtual environments & caches
 env/

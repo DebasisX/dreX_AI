@@ -13,7 +13,9 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <span>
 #include <tuple>
+#include <vector>
 
 namespace drex::hal {
 
@@ -33,7 +35,7 @@ public:
                                       bool* out_was_cached = nullptr) {
         if (out_was_cached) *out_was_cached = false;
         if (!backend || !W.ptr || row_count == 0) return nullptr;
-        Key k{W.ptr, row_begin, row_count, static_cast<std::uint8_t>(backend->kind())};
+        Key k{W.ptr, row_begin, row_count, static_cast<std::uint8_t>(backend->kind()), backend->caps().device_index};
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = entries_.find(k);
@@ -45,13 +47,14 @@ public:
         auto res = backend->upload_weight_shard(W, row_begin, row_count);
         if (!res) return nullptr;
         std::lock_guard<std::mutex> lk(mu_);
-        auto [it, inserted] = entries_.emplace(k, Entry{backend, std::move(*res)});
-        if (!inserted) {
-            // Another thread raced us; free duplicate
-            DeviceBuffer dup = std::move(*res);
-            backend->free_buffer(dup);
+        auto it = entries_.find(k);
+        if (it != entries_.end()) {
+            backend->free_buffer(*res);
+            if (out_was_cached) *out_was_cached = true;
+            return &it->second.buf;
         }
-        return &it->second.buf;
+        auto [ins_it, _] = entries_.emplace(k, Entry{backend, std::move(*res)});
+        return &ins_it->second.buf;
     }
 
     // Per-shard CPU Pack-B / VNNI cache: packs ONLY the CPU's disjoint [row_begin..row_end) slice
@@ -64,9 +67,13 @@ public:
                                                    std::size_t pack_nr,
                                                    ThreadPool* pool) {
         if (!enable_pack_b || !W.ptr || row_count == 0) return nullptr;
-        if (W.format != WeightFormat::BF16 && W.format != WeightFormat::GGUF_Q8_0) return nullptr;
+        if (W.format != WeightFormat::BF16 && W.format != WeightFormat::GGUF_Q8_0 &&
+            W.format != WeightFormat::GGUF_Q4_0 && W.format != WeightFormat::GGUF_Q4_K) {
+            return nullptr;
+        }
+        if (W.format == WeightFormat::GGUF_Q4_K && (W.cols % 256) != 0) return nullptr;
 
-        Key k{W.ptr, row_begin, row_count, static_cast<std::uint8_t>(BackendKind::CPU)};
+        Key k{W.ptr, row_begin, row_count, static_cast<std::uint8_t>(BackendKind::CPU), 0u};
         {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = cpu_packed_.find(k);
@@ -75,17 +82,15 @@ public:
 
         QuantLinearWeight sub = W;
         sub.rows = row_count;
-        if (W.format == WeightFormat::BF16) {
-            sub.ptr = W.ptr + row_begin * W.cols * sizeof(bf16);
-        } else {
-            sub.ptr = W.ptr + row_begin * ((W.cols + 31) / 32) * 34;
-        }
+        sub.ptr = W.ptr + row_begin * W.row_bytes();
 
         WeightFormat dst_fmt = W.format;
         if (W.format == WeightFormat::BF16) {
             dst_fmt = enable_vnni ? WeightFormat::BF16_VNNI2 : WeightFormat::BF16_PACKED;
         } else if (W.format == WeightFormat::GGUF_Q8_0 && enable_vnni) {
             dst_fmt = WeightFormat::Q8_VNNI4;
+        } else if ((W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q4_K) && enable_vnni) {
+            dst_fmt = WeightFormat::Q4_VNNI4;
         } else {
             return nullptr;
         }
@@ -114,7 +119,7 @@ public:
     }
 
 private:
-    using Key = std::tuple<const std::uint8_t*, std::size_t, std::size_t, std::uint8_t>;
+    using Key = std::tuple<const std::uint8_t*, std::size_t, std::size_t, std::uint8_t, std::uint32_t>;
     struct Entry {
         IComputeBackend* backend = nullptr;
         DeviceBuffer     buf;
@@ -156,7 +161,8 @@ public:
         IComputeBackend* gpu_override = nullptr,
         IComputeBackend* npu_override = nullptr,
         HeterogeneousOpPlan* out_plan = nullptr,
-        WeightShardCache* shard_cache = nullptr)
+        WeightShardCache* shard_cache = nullptr,
+        std::span<IComputeBackend* const> gpu_overrides = {})
     {
         const std::size_t M = in_x.extent(0);
         const std::size_t K = in_x.extent(1);
@@ -171,13 +177,14 @@ public:
             return;
         }
 
+        auto& reg = BackendRegistry::instance();
         IComputeBackend* gpu = gpu_override ? gpu_override
-            : BackendRegistry::instance().best_for_class(DeviceClass::GPU);
+            : (!gpu_overrides.empty() ? gpu_overrides[0] : reg.best_for_class(DeviceClass::GPU));
         IComputeBackend* npu = npu_override ? npu_override
-            : BackendRegistry::instance().best_for_class(DeviceClass::NPU);
+            : reg.best_for_class(DeviceClass::NPU);
 
         HeterogeneousOpPlan plan = hetero_planner->plan_linear(
-            M, N, K, W.format, gpu != nullptr, npu != nullptr);
+            M, N, K, W.format, (gpu != nullptr || !gpu_overrides.empty()), npu != nullptr);
         if (out_plan) *out_plan = plan;
         hetero_planner->record_dispatch(plan);
 
@@ -216,34 +223,91 @@ public:
             }
         }
 
-        // 2. Launch GPU slice asynchronously
-        AsyncTicket gpu_ticket{};
-        bool gpu_launched = false;
-        bool gpu_was_cached = false;
-        decltype(clock::now()) t_gpu0{};
-        if (plan.uses_gpu() && gpu) {
-            LinearOpDesc d;
-            d.input_x   = in_x.data_handle();
-            d.output_y  = out_y.data_handle();
-            d.weight    = &W;
-            d.bias_f32  = bias_f32;
-            d.M         = M;
-            d.N_total   = N;
-            d.K         = K;
-            d.row_begin = plan.gpu_begin;
-            d.row_count = plan.gpu_rows;
-            const DeviceBuffer* cached = shard_cache
-                ? shard_cache->get_or_upload(gpu, W, plan.gpu_begin, plan.gpu_rows, &gpu_was_cached)
-                : nullptr;
-            t_gpu0 = clock::now();
-            auto res = gpu->launch_linear_async(d, cached);
-            if (res) {
-                gpu_ticket   = *res;
-                gpu_launched = true;
+        // 2. Launch ALL GPU slices asynchronously (single-GPU OR multi-GPU Tensor Parallelism!)
+        struct LaunchedGpuSlice {
+            IComputeBackend* dev        = nullptr;
+            std::size_t      row_begin  = 0;
+            std::size_t      row_count  = 0;
+            AsyncTicket      ticket{};
+            bool             launched   = false;
+            bool             was_cached = false;
+            decltype(clock::now()) t0{};
+        };
+        std::vector<LaunchedGpuSlice> launched_gpus;
+        if (plan.uses_gpu()) {
+            auto resolve_gpu = [&](std::size_t idx, BackendKind bk, std::uint32_t dev_idx) -> IComputeBackend* {
+                if (!gpu_overrides.empty()) {
+                    for (auto* b : gpu_overrides) {
+                        if (b && b->caps().device_index == dev_idx) return b;
+                    }
+                    if (idx < gpu_overrides.size() && gpu_overrides[idx]) return gpu_overrides[idx];
+                }
+                if (auto* b = reg.get(bk, dev_idx)) return b;
+                if (gpu_override) return gpu_override;
+                return gpu;
+            };
+
+            if (!plan.gpu_slices.empty()) {
+                launched_gpus.reserve(plan.gpu_slices.size());
+                for (std::size_t si = 0; si < plan.gpu_slices.size(); ++si) {
+                    const auto& gs = plan.gpu_slices[si];
+                    if (gs.row_count == 0) continue;
+                    LaunchedGpuSlice item;
+                    item.dev       = resolve_gpu(si, gs.backend, gs.device_index);
+                    item.row_begin = gs.row_begin;
+                    item.row_count = gs.row_count;
+                    if (item.dev) {
+                        LinearOpDesc d;
+                        d.input_x   = in_x.data_handle();
+                        d.output_y  = out_y.data_handle();
+                        d.weight    = &W;
+                        d.bias_f32  = bias_f32;
+                        d.M         = M;
+                        d.N_total   = N;
+                        d.K         = K;
+                        d.row_begin = gs.row_begin;
+                        d.row_count = gs.row_count;
+                        const DeviceBuffer* cached = shard_cache
+                            ? shard_cache->get_or_upload(item.dev, W, gs.row_begin, gs.row_count, &item.was_cached)
+                            : nullptr;
+                        item.t0 = clock::now();
+                        auto res = item.dev->launch_linear_async(d, cached);
+                        if (res) {
+                            item.ticket   = *res;
+                            item.launched = true;
+                        }
+                    }
+                    launched_gpus.push_back(std::move(item));
+                }
+            } else if (gpu) {
+                LaunchedGpuSlice item;
+                item.dev       = gpu;
+                item.row_begin = plan.gpu_begin;
+                item.row_count = plan.gpu_rows;
+                LinearOpDesc d;
+                d.input_x   = in_x.data_handle();
+                d.output_y  = out_y.data_handle();
+                d.weight    = &W;
+                d.bias_f32  = bias_f32;
+                d.M         = M;
+                d.N_total   = N;
+                d.K         = K;
+                d.row_begin = plan.gpu_begin;
+                d.row_count = plan.gpu_rows;
+                const DeviceBuffer* cached = shard_cache
+                    ? shard_cache->get_or_upload(gpu, W, plan.gpu_begin, plan.gpu_rows, &item.was_cached)
+                    : nullptr;
+                item.t0 = clock::now();
+                auto res = gpu->launch_linear_async(d, cached);
+                if (res) {
+                    item.ticket   = *res;
+                    item.launched = true;
+                }
+                launched_gpus.push_back(std::move(item));
             }
         }
 
-        // 3. Execute CPU slice inline while GPU & NPU run concurrently!
+        // 3. Execute CPU slice inline while ALL GPUs & NPU run concurrently!
         if (plan.uses_cpu()) {
             auto t_cpu0 = clock::now();
             execute_cpu_row_slice(out_y, in_x, W, bias_f32, plan.cpu_begin, plan.cpu_rows, cpu_planner, pool, shard_cache);
@@ -252,22 +316,28 @@ public:
             hetero_planner->record_timing(DeviceClass::CPU, cpu_us, plan.predicted_us);
         }
 
-        // 4. Synchronize GPU slice (with transparent CPU fallback on error)
+        // 4. Synchronize all GPU slices (with transparent per-slice CPU fallback on error)
         if (plan.uses_gpu()) {
-            bool ok = false;
-            if (gpu_launched && gpu) {
-                auto st = gpu->wait(gpu_ticket);
-                if (st) {
-                    ok = true;
-                    if (gpu_was_cached) {
-                        auto t_gpu1 = clock::now();
-                        double gpu_us = std::chrono::duration<double, std::micro>(t_gpu1 - t_gpu0).count();
-                        hetero_planner->record_timing(DeviceClass::GPU, gpu_us, plan.predicted_us);
+            if (launched_gpus.empty()) {
+                execute_cpu_row_slice(out_y, in_x, W, bias_f32, plan.gpu_begin, plan.gpu_rows, cpu_planner, pool);
+            } else {
+                for (auto& item : launched_gpus) {
+                    bool ok = false;
+                    if (item.launched && item.dev) {
+                        auto st = item.dev->wait(item.ticket);
+                        if (st) {
+                            ok = true;
+                            if (item.was_cached) {
+                                auto t_gpu1 = clock::now();
+                                double gpu_us = std::chrono::duration<double, std::micro>(t_gpu1 - item.t0).count();
+                                hetero_planner->record_timing(DeviceClass::GPU, gpu_us, plan.predicted_us);
+                            }
+                        }
+                    }
+                    if (!ok) {
+                        execute_cpu_row_slice(out_y, in_x, W, bias_f32, item.row_begin, item.row_count, cpu_planner, pool);
                     }
                 }
-            }
-            if (!ok) {
-                execute_cpu_row_slice(out_y, in_x, W, bias_f32, plan.gpu_begin, plan.gpu_rows, cpu_planner, pool);
             }
         }
 
@@ -343,22 +413,19 @@ public:
         QuantLinearWeight sub = W;
         sub.rows = row_count;
         bool direct_slice = false;
-        if (W.format == WeightFormat::BF16 && W.ptr) {
-            sub.ptr = W.ptr + row_begin * K * sizeof(bf16);
-            direct_slice = true;
-        } else if (W.format == WeightFormat::F16 && W.ptr) {
-            sub.ptr = W.ptr + row_begin * K * sizeof(std::uint16_t);
-            direct_slice = true;
-        } else if (W.format == WeightFormat::F32 && W.ptr) {
-            sub.ptr = W.ptr + row_begin * K * sizeof(float);
-            direct_slice = true;
-        } else if (W.format == WeightFormat::GGUF_Q8_0 && W.ptr) {
-            const std::size_t blocks_per_row = (K + 31) / 32;
-            sub.ptr = W.ptr + row_begin * blocks_per_row * 34;
-            direct_slice = true;
-        } else if (W.format == WeightFormat::GGUF_Q4_0 && W.ptr) {
-            const std::size_t blocks_per_row = (K + 31) / 32;
-            sub.ptr = W.ptr + row_begin * blocks_per_row * 18;
+        if (W.ptr && !is_cpu_packed_format(W.format)) {
+            sub.ptr = W.ptr + row_begin * W.row_bytes();
+            if (sub.row_scales) sub.row_scales += row_begin;
+            if (W.format == WeightFormat::ST_AWQ_INT4 || W.format == WeightFormat::ST_GPTQ_INT4) {
+                const std::size_t gs = W.group_size ? W.group_size : 128;
+                const std::size_t ng = (K + gs - 1) / gs;
+                if (sub.aux_scales) sub.aux_scales += row_begin * ng * 2;
+                if (sub.aux_zeros)  sub.aux_zeros  += row_begin * ((ng + 7) / 8) * 4;
+            } else if (W.format == WeightFormat::ST_MXFP4) {
+                const std::size_t gs = W.group_size ? W.group_size : 32;
+                const std::size_t ng = (K + gs - 1) / gs;
+                if (sub.aux_scales) sub.aux_scales += row_begin * ng;
+            }
             direct_slice = true;
         }
 

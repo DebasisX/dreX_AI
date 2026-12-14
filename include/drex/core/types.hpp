@@ -6,8 +6,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
+#include <limits>
 #include <new>
 #include <span>
 #include <type_traits>
@@ -69,6 +68,9 @@ struct AlignedAllocator {
 
     [[nodiscard]] T* allocate(std::size_t n) {
         if (n == 0) return nullptr;
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_alloc();
+        }
         return static_cast<T*>(numa::alloc_on_node(n * sizeof(T), Alignment, numa_node));
     }
 
@@ -108,31 +110,7 @@ using mdspan3d = std::mdspan<T, std::dextents<std::size_t, 3>>;
 template <typename T>
 using mdspan4d = std::mdspan<T, std::dextents<std::size_t, 4>>;
 
-template <typename T>
-using mdspan2d_strided = std::mdspan<T, std::dextents<std::size_t, 2>, std::layout_stride>;
-
-template <typename T>
-inline mdspan2d_strided<T> make_strided_2d(T* ptr, std::size_t rows, std::size_t cols,
-                                           std::size_t row_stride, std::size_t col_stride = 1) noexcept {
-    using ext_t = std::dextents<std::size_t, 2>;
-    std::array<std::size_t, 2> strides{row_stride, col_stride};
-    std::layout_stride::mapping<ext_t> mapping{ext_t{rows, cols}, strides};
-    return mdspan2d_strided<T>(ptr, mapping);
-}
-
 #else
-
-// Minimal C++23-compatible mdspan shim (exact same API: extent(d), data_handle(), operator[](i,j))
-template <std::size_t Rank>
-struct dextents {
-    std::array<std::size_t, Rank> dims{};
-    constexpr dextents() noexcept = default;
-    template <typename... Ts>
-        requires (sizeof...(Ts) == Rank)
-    constexpr dextents(Ts... ds) noexcept : dims{static_cast<std::size_t>(ds)...} {}
-    constexpr std::size_t extent(std::size_t r) const noexcept { return dims[r]; }
-    static constexpr std::size_t rank() noexcept { return Rank; }
-};
 
 template <typename T>
 class mdspan1d {
@@ -207,42 +185,12 @@ private:
     std::size_t d0_ = 0, d1_ = 0, d2_ = 0, d3_ = 0;
 };
 
-template <typename T>
-class mdspan2d_strided {
-public:
-    using element_type = T;
-    constexpr mdspan2d_strided() noexcept = default;
-    constexpr mdspan2d_strided(T* p, std::size_t r, std::size_t c,
-                               std::size_t s0, std::size_t s1) noexcept
-        : ptr_(p), d0_(r), d1_(c), s0_(s0), s1_(s1) {}
-    constexpr T* data_handle() const noexcept { return ptr_; }
-    constexpr std::size_t extent(std::size_t r) const noexcept { return r == 0 ? d0_ : d1_; }
-    constexpr std::size_t stride(std::size_t r) const noexcept { return r == 0 ? s0_ : s1_; }
-    constexpr T& operator[](std::size_t i, std::size_t j) const noexcept {
-        return ptr_[i * s0_ + j * s1_];
-    }
-private:
-    T* ptr_ = nullptr;
-    std::size_t d0_ = 0, d1_ = 0, s0_ = 0, s1_ = 1;
-};
-
-template <typename T>
-inline mdspan2d_strided<T> make_strided_2d(T* ptr, std::size_t rows, std::size_t cols,
-                                           std::size_t row_stride, std::size_t col_stride = 1) noexcept {
-    return mdspan2d_strided<T>(ptr, rows, cols, row_stride, col_stride);
-}
-
 #endif
 
 // Convenience row-slice helper over mdspan2d (zero copy!)
 template <typename T>
 inline std::span<T> row_span(mdspan2d<T> m, std::size_t r) noexcept {
     return std::span<T>(m.data_handle() + r * m.extent(1), m.extent(1));
-}
-
-template <typename T>
-inline mdspan2d<T> subrows(mdspan2d<T> m, std::size_t r0, std::size_t count) noexcept {
-    return mdspan2d<T>(m.data_handle() + r0 * m.extent(1), count, m.extent(1));
 }
 
 } // namespace drex

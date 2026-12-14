@@ -1,24 +1,24 @@
-# dreX_AI (DREX v4.0) — The Complete Master Book
+# dreX_AI (DREX v4.1) - The Complete Master Book
 
-> **All 12 Books combined into one authoritative reference:** Theory, End-to-End Execution, C++23 Implementation, 4-Stage Hardware Profiling & Auto-ISA, CPU/GPU/NPU Kernels (including CPU+GPU FlashAttention-2), Platform Optimizations, Parallelization, Loaders & APIs, Extension Standards, Multi-Platform Setup & One-Click Chat/Bench Launchers, Heterogeneous v4.0 Architecture, and Per-Device Weight Packing & Memory Layouts.
+> **All 13 Books combined into one authoritative reference:** Theory, End-to-End Execution, C++23 Implementation, Hardware Profiling & Auto-ISA, CPU/GPU/NPU Kernels (FlashAttention-2, Split-KV FlashDecoding, True PagedAttention, CUDA, ROCm, OpenCL, Vulkan, DirectML, Metal, QNN HTP VTCM Fused Blocks, OpenVINO, Hailo), Multi-GPU Tensor Parallelism, PagedKVCache + ContinuousBatchScheduler + OpenAI Server (`drex_serve`), Weight Packing, and the Complete Supported Models × Dtypes × Hardware Execution Path Matrix.
 
 ## Table of Contents
 
-1. **Book 1: Theory â€” AI, LLMs, Inference & C++23 From Scratch** (docs/BOOK_01_THEORY.md)
-2. **Book 2: End-to-End Flow â€” From Disk & Hardware Probe to Token Output** (docs/BOOK_02_END_TO_END_FLOW.md)
-3. **Book 3: Implementation & Architecture â€” Codebase & Core Types** (docs/BOOK_03_IMPLEMENTATION.md)
+1. **Book 1: Theory - AI, LLMs, Inference & C++23 From Scratch** (docs/BOOK_01_THEORY.md)
+2. **Book 2: End-to-End Flow - From Disk & Hardware Probe to Token Output** (docs/BOOK_02_END_TO_END_FLOW.md)
+3. **Book 3: Implementation & Architecture - Codebase & Core Types** (docs/BOOK_03_IMPLEMENTATION.md)
 4. **Book 4: Hardware Profiling, Auto-ISA & Compile-Time Specialization** (docs/BOOK_04_HARDWARE_PROFILING.md)
-5. **Book 5: Kernels â€” CPU SIMD/AMX, GPU OpenCL/Vulkan/Metal/CUDA & NPU Execution** (docs/BOOK_05_KERNELS.md)
+5. **Book 5: Kernels - CPU SIMD/AMX, GPU OpenCL/Vulkan/Metal/CUDA/ROCm & NPU Execution** (docs/BOOK_05_KERNELS.md)
 6. **Book 6: Optimization, Execution Paths & Silicon Architectures** (docs/BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md)
-7. **Book 7: Parallelization â€” ThreadPool, P/E Cores, Work-Stealing & NUMA** (docs/BOOK_07_PARALLELIZATION.md)
+7. **Book 7: Parallelization - ThreadPool, P/E Cores, Work-Stealing & NUMA** (docs/BOOK_07_PARALLELIZATION.md)
 8. **Book 8: Loaders, APIs & Runtime** (docs/BOOK_08_LOADERS_APIS_RUNTIME.md)
-9. **Book 9: Extending `dreX_AI` â€” Kernels, Components, Models & Standards** (docs/BOOK_09_EXTENDING_AND_STANDARDS.md)
+9. **Book 9: Extending dreX_AI - Kernels, Components, Models & Standards** (docs/BOOK_09_EXTENDING_AND_STANDARDS.md)
 10. **Book 10: Complete Setup, Installation, Build & Run Guide** (docs/BOOK_10_SETUP_BUILD_AND_RUN.md)
-11. **Book 11: DREX v4.0 â€” Heterogeneous CPU + GPU + NPU Compute Architecture** (docs/BOOK_11_HETEROGENEOUS_V4.md)
+11. **Book 11: DREX v4.1 - Heterogeneous CPU + GPU + NPU Compute Architecture** (docs/BOOK_11_HETEROGENEOUS_V4.md)
 12. **Book 12: Weight Packing, Memory Layouts & Zero-Overhead Caching** (docs/BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md)
+13. **Book 13: Supported Models, Dtypes & Hardware Execution Path Matrix** (docs/BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md)
 
 ---
-
 # Book 1: Theory — AI, LLMs, Inference & C++23 From Scratch
 
 Welcome to **Book 1** of the **dreX_AI** complete engineering guide. This book assumes **zero prior knowledge** of Artificial Intelligence, Large Language Models (LLMs), or C++. Every concept is built from first principles and tied directly to the exact files and symbols in `dreX_AI`.
@@ -114,6 +114,7 @@ and compares $\text{AI}$ against `ridge_ai_bf16()` or `ridge_ai_q8()` (where $\t
 4. **`if constexpr`:** Compile-time branching in `compiled_config.hpp` and `microkernels.hpp` that eliminates dead branches at compile time.
 5. **`alignas(64)`:** Prevents false sharing between CPU cores on per-thread atomics (`WorkSlot`, `generation_`, `completed_` in `parallel.hpp`).
 
+
 ---
 
 # Book 2: End-to-End Flow — From Disk & Hardware Probe to Token Output
@@ -163,6 +164,7 @@ This book traces the **exact execution path** through `dreX_AI`, naming the exac
    - `BpeTokenizer::StreamDecoder::push()` decodes each token to UTF-8 and invokes `TokenCallback.onToken(piece)` via `to_jstring()`.
    - Returns JSON with `ttftMs`, `itlMs`, `prefillTokSec`, `decodeTokSec`, `promptTokens`, `generatedTokens`.
 
+
 ---
 
 # Book 3: Implementation & Architecture — Codebase & Core Types
@@ -207,6 +209,7 @@ This book documents the internal C++23 architecture of `dreX_AI`, file by file.
 - `models/qwen2.hpp` & `src/models/qwen2.cpp`: `Qwen2Model` implementation.
 - `models/qwen_image.hpp` & `src/models/qwen_image.cpp`: `QwenImagePipeline` for batched diffusion.
 - `runtime/runtime.hpp` & `src/runtime.cpp`: `DrexRuntime` managing `HardwareProfile`, `RuntimePlanner`, `ThreadPool`, `IModel`, and optional `draft_model_` for speculative decoding (or `draft_ngram_lookup()` for zero-RAM n-gram drafting).
+
 
 ---
 
@@ -257,9 +260,14 @@ $$\text{AI}_{\text{ridge}}(d, \text{fmt}) = \frac{P_d(\text{fmt})}{B_d^{\text{me
 - If $\text{AI} \ge \text{AI}_{\text{ridge}}$, it is **Compute Bound** (e.g., Prefill `M >= 16` or Batched Decode `B >= 8`).
 
 ### Stage 4 — Concurrent Contention Matrix (`contention_matrix`)
-On Unified Memory (UMA) devices (Snapdragon 8 Elite, Apple Silicon, Intel iGPU laptops, Raspberry Pi 5), CPU, GPU, and NPU all share the same LPDDR DRAM controller! Running them simultaneously can reduce each unit's effective bandwidth (e.g., from `42 + 60 = 102 GB/s` theoretical down to `72 GB/s` measured aggregate).
+On Unified Memory (UMA) devices (Snapdragon 8 Elite, Snapdragon 8s Gen 4, Apple Silicon, Intel iGPU laptops, Raspberry Pi 5), CPU, GPU, and NPU all share the same LPDDR DRAM controller! Running them simultaneously can reduce each unit's effective bandwidth (e.g., from `42 + 60 = 102 GB/s` theoretical down to `72 GB/s` measured aggregate).
 
-DREX measures concurrent subsets $\mathcal{S} \in \{1..7\}$ (bitmask `kMaskCPU | kMaskGPU | kMaskNPU`) by running CPU, GPU, and NPU benchmarks **in parallel** and recording `ContentionEntry` (`cpu_eff_bw_gbps`, `gpu_eff_bw_gbps`, `npu_eff_bw_gbps`, `aggregate_bw_gbps`, `aggregate_gflops`) inside `drex_hw_profile.json`. The `HeterogeneousPlanner` uses these **measured contention-adjusted ceilings** rather than naive isolated sums!
+Both desktop (`tools/drex_probe.cpp`) and Android (`android/app/src/main/cpp/hw_profiler_bridge.hpp`) measure concurrent subsets $\mathcal{S} \in \{1..7\}$ (bitmask `kMaskCPU | kMaskGPU | kMaskNPU`) by running CPU, GPU, and NPU benchmarks **in parallel** (`CPU+GPU`, `CPU+NPU`, `GPU+NPU`, and `CPU+GPU+NPU` on Android) and recording `ContentionEntry` (`cpu_eff_bw_gbps`, `gpu_eff_bw_gbps`, `npu_eff_bw_gbps`, `aggregate_bw_gbps`, `aggregate_gflops`) inside `drex_hw_profile.json`. For **Qualcomm Hexagon HTP NPU**, `QnnHtpBackend::profile_device()` also runs live `QnnGraph` MatMul micro-benchmarks (compiling graphs during warmup before starting any timer) to measure true `launch_latency_us`, compute `peak_int8_gops`/`peak_fp16_gflops`, and `mem_bw_gbps` instead of relying on constants. The `HeterogeneousPlanner` uses these **measured contention-adjusted ceilings** rather than naive isolated sums!
+
+### Stage 5 / Step 8 — Exhaustive Per-Dtype Roofline & Subset Ceilings (`dtype_rooflines`, `subset_rooflines`)
+Both `tools/drex_probe.cpp` (`[8/8]`) and Android `hw_profiler_bridge.hpp` sweep every weight format empirically across CPU, fastest GPU, and NPU:
+- **`dtype_rooflines[]`:** Measures isolated prefill (`GFLOP/s`), cold-DRAM decode bandwidth (`GB/s`), theoretical Roofline ceiling, and achieved Roofline `%` efficiency across `f32`, `bf16`, `bf16_vnni2`, `q8_0`, `q8_vnni4`, `q5_0`, `q4_0`, `q4_k`, `q5_k`, and `q6_k` (plus GPU empirical `Q8_0`/`Q4_0` compute probing).
+- **`subset_rooflines[]`:** Summarizes effective compute (`GF/s`), bandwidth (`GB/s`), and optimal execution strategy (`CPU Peak`, `Full GPU Offload`, `Full NPU Offload`, `Tiered GPU -> NPU -> CPU Auto`, `Tiered Multi-Device Auto`) for each available subset mask (`1..7`), ensuring every platform follows whichever path is genuinely fastest for a given model and op size.
 
 ---
 
@@ -301,9 +309,10 @@ What `best_isa` automatically selects on every machine with **zero manual flags*
 
 ## 3. Generated Compile-Time Artifacts
 
-1. **`drex_hw_profile.json` (v4 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`, including `supports_tensor_cores` and `supports_graph_exec`), and `contention_matrix[]`.
+1. **`drex_hw_profile.json` (v5 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`, including `supports_tensor_cores` and `supports_graph_exec`), `contention_matrix[]`, `dtype_rooflines[]`, and `subset_rooflines[]`.
 2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`) plus fallback heterogeneous defaults exposed via `compiled_config_json()`.
 3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Ranks live GPUs by **tier first (`CUDA > discrete !is_uma > UMA`)** before selecting the primary accelerator, and emits static heterogeneous v4.1 `constexpr` constants (`DREX_COMPILED_ACCEL_V41_PRESENT`, `kHasGpuBackend`, `kHasNpuBackend`, `kIsUmaZeroCopy`, `kPreferredGpuBackendName`, `kGpuVramMb`, `kGpuResidentPreferred`, `kGpuHasTensorCores`, `kGpuHasGraphExec`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).
+
 
 ---
 
@@ -342,8 +351,8 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
    - Compute-bound prefill and batched decode ($B \ge 2$).
    - Tiles the loop nest into `MC × KC` (L2-resident activation panel), `NC × KC` (L3-resident weight panel), and `MR × NR` (register-resident FMA accumulator tile).
    - Uses `BF16_VNNI2` (`vdpbf16ps` / `vbfmmlaq_f32`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32` / `vmmlaq_s32`), `AMX` (`_tile_dpbf16ps` / `_tile_dpbssd`), or `Pack-B` contiguous panels when enabled.
-4. **Tier 3 — Zero-Copy Direct GGUF Dequant-on-the-Fly Microkernels:**
-   - When weights stay untouched in mmap (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`), DREX dequantizes directly inside SIMD registers (`AVX-512`, `AVX2`, `ARM64 NEON/DotProd/I8MM/SVE2`) without ever materializing an unpacked `FP32` or `BF16` matrix in RAM.
+4. **Tier 3 — Zero-Copy Direct Dequant-on-the-Fly Microkernels:**
+   - When weights stay untouched in mmap (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, plus zero-copy Safetensors `ST_AWQ_INT4`, `ST_GPTQ_INT4`, and OCP `ST_MXFP4`), DREX dequantizes directly inside SIMD registers (`AVX-512`, `AVX2`, `ARM64 NEON/DotProd/I8MM/SVE2`) without ever materializing an unpacked `FP32` or `BF16` matrix in RAM.
 
 ---
 
@@ -361,67 +370,74 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 - `AMX-BF16`: `_tile_loadd` + `_tile_dpbf16ps` computes `16 × 16` output `f32` tiles from `16 × 32` `bf16` inputs per instruction (1024 FLOPs per cycle per core).
 - `AMX-INT8`: `_tile_dpbssd` computes `16 × 16` `int32` tiles from `16 × 64` `int8` inputs (2048 INT8 OPs per cycle per core).
 
-### 2.3 Quantized GGUF Block Layouts Supported Natively (CPU + GPU)
+### 2.3 Quantized Block Layouts Supported Natively (CPU + GPU)
 
 | Format | Block Elements | Bytes / Block | Effective Bits/Weight | Structure |
 |---|---:|---:|---:|---|
-| `BF16` | 1 | 2 | 16.00 | IEEE bfloat16 (`uint16_t` upper 16 bits of `float32`) |
+| `BF16` / `F16` | 1 | 2 | 16.00 | IEEE `bfloat16` or IEEE `binary16` (`float16`) |
+| `FP8_E4M3` / `INT8_SCALED` | 1 | 1 | 8.00 | Safetensors `E4M3FN` or `int8` + tensor/row scales |
 | `GGUF_Q8_0` | 32 | 34 | 8.50 | `fp16 d` (2B) + `int8 qs[32]` (32B) |
-| `GGUF_Q4_0` | 32 | 18 | 4.50 | `fp16 d` (2B) + `uint8 qs[16]` (32 4-bit nibbles, offset `-8`) |
-| `GGUF_Q5_0` | 32 | 22 | 5.50 | `fp16 d` (2B) + `uint32 qh` (4B, 5th bit) + `uint8 qs[16]` (offset `-16`) |
-| `GGUF_Q4_K` | 256 | 144 | 4.50 | `fp16 d, dmin` (4B) + 6-bit packed `scales[12]` + `uint8 qs[128]` (8 sub-blocks of 32) |
-| `GGUF_Q5_K` | 256 | 176 | 5.50 | `fp16 d, dmin` (4B) + `scales[12]` + `uint8 qh[32]` (5th bit) + `uint8 qs[128]` |
-| `GGUF_Q6_K` | 256 | 210 | 6.56 | `uint8 ql[128]` + `uint8 qh[64]` + `int8 scales[16]` + `fp16 d` (2B at offset 208) |
+| `GGUF_Q4_0` / `GGUF_Q4_1` | 32 | 18 / 20 | 4.50 / 5.00 | `fp16 d` (+ `fp16 m` for `Q4_1`) + `uint8 qs[16]` |
+| `GGUF_Q5_0` / `GGUF_Q5_1` | 32 | 22 / 24 | 5.50 / 6.00 | `fp16 d` (+ `fp16 m` for `Q5_1`) + `uint32 qh` + `uint8 qs[16]` |
+| `GGUF_IQ4_NL` / `GGUF_IQ4_XS` | 32 / 256 | 18 / 136 | 4.50 / 4.25 | Non-linear `kvalues_iq4nl` LUT quantization |
+| `GGUF_Q2_K` / `GGUF_Q3_K` | 256 | 84 / 110 | 2.63 / 3.44 | 256-weight super-block with 2-bit / 3-bit quants + packed scales |
+| `GGUF_Q4_K` | 256 | 144 | 4.50 | `fp16 d, dmin` (4B) + 6-bit packed `scales[12]` + `uint8 qs[128]` |
+| `GGUF_Q5_K` | 256 | 176 | 5.50 | `fp16 d, dmin` (4B) + `scales[12]` + `uint8 qh[32]` + `uint8 qs[128]` |
+| `GGUF_Q6_K` | 256 | 210 | 6.56 | `uint8 ql[128]` + `uint8 qh[64]` + `int8 scales[16]` + `fp16 d` |
+| `GGUF_IQ3_XXS` / `GGUF_IQ2_XXS` | 256 | 98 / 66 | 3.06 / 2.06 | Ultra-compact grid-codebook GGUF quants (98B / 66B per 256) |
+| `ST_AWQ_INT4` / `ST_GPTQ_INT4` | group (`128`) | 4 / 8 elem | ~4.25 | Zero-copy Safetensors `uint32` packed nibbles + group scales + `qzeros` |
+| `ST_MXFP4` | 32 | 16 + 1 | 4.25 | OCP `E2M1` 4-bit nibbles (`K/2`) + `E8M0` uint8 block scales (`K/32`) |
 
-> **CPU AVX2-VNNI4 Fast Paths (`quant_weights.hpp`):** In addition to `Q4_0`, `Q8_0`, and packed `Q8_VNNI4`, DREX v4.1 includes `dpbusd256_u8s8` 4-row + 1-row kernels (`dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q6_k_act_q8`, plus `dot1_*` tails) so `GGUF_Q5_0`, `GGUF_Q4_K`, and `GGUF_Q6_K` stream directly through AVX-VNNI integer dot units (`max_rel = 0.0067–0.0106`).
+> **CPU Integer Dot-Product Fast Paths (x86 AVX-VNNI & ARM64 NEON DotProd/I8MM, `quant_weights.hpp`):** In addition to `Q4_0`, `Q8_0`, `Q8_VNNI4`, and `Q4_VNNI4` online-packed 4-bit panels (`pack_b_q4_vnni4_from_q4_0`), DREX implements 4-row and 1-row integer dot kernels (`dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q5_k_act_q8`, `dot4_q6_k_act_q8`, plus `dot1_*` tails) using `dpbusd256_u8s8` on x86 and `vdotq_s32`/`vusdotq` on ARM64 NEON (`max_rel = 0.0067–0.0106` live verified).
 
 ---
 
 ## 3. GPU Compute Kernels (Mobile & Desktop)
 
 ### 3.1 OpenCL Backend (`src/backends/opencl/opencl_backend.cpp`)
-Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compiles embedded OpenCL C kernels once and caches the driver-compiled machine binary (`CL_PROGRAM_BINARIES`) on disk keyed by `(device_name, driver_version, source_length)` for near-instant subsequent startups.
+Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compiles embedded 5-part OpenCL C kernels once and caches the driver-compiled machine binary (`CL_PROGRAM_BINARIES`) on disk keyed by `(device_name, driver_version, source_length)` for near-instant subsequent startups.
 
-**Embedded Kernels (10 total):**
+**Embedded Kernels & Resident Engine (`OpenCLResidentTransformer`):**
 1. **`drex_nop` & `drex_bw_stream`:** Measure true command-queue launch latency (µs) and cold-DRAM / VRAM `float4` streaming bandwidth (GB/s).
-2. **`drex_gemm_bf16`:** Coalesced global-buffer `BF16` GEMM baseline.
-3. **`drex_gemm_bf16_tiled`:** **16×16×16 `__local` shared-memory tiled GEMM** (`__local float As[16][16], Bs[16][16]`). Loads each input/weight tile once from DRAM into on-chip local memory, cutting global memory traffic by **16×** during prefill ($M \ge 16$).
-4. **`drex_gemm_bf16_img`:** **Adreno / Intel `image2d_t` texture-cache GEMM** (`read_imageui` with `CL_RGBA` + `CL_UNSIGNED_INT16` = 4 `bf16` weights per 64-bit texel read). Routes weight streaming through the GPU's dedicated read-only L1 texture cache (`TP` on Qualcomm Adreno 830 / sampler cache on Intel Iris Xe), achieving **184.4 GF/s** live on Iris Xe!
-5. **`drex_gemv_bf16_wg`, `drex_gemv_q8_0_wg`, `drex_gemv_q4_0_wg`:** **64-thread workgroup-reduced Decode GEMV** (`M == 1`). Each workgroup of 64 threads cooperates on a single output row `n`, striding across `K` by 64 (or blocks by 64) for coalesced 128-byte memory transactions, followed by a 6-step `__local float smem[64]` parallel tree reduction (`32 → 16 → 8 → 4 → 2 → 1`). Automatically dispatched whenever `desc.M == 1`!
-6. **`drex_gemm_q8_0`, `drex_gemm_q4_0`, `drex_gemm_q4_k`, `drex_gemm_q5_k`, `drex_gemm_q6_k`:** Direct dequant-in-register GPU kernels for **all 6 GGUF weight formats**, verified **bit-exact (`max_err = 0`)** against CPU reference kernels.
-
-**Autotuned Kernel Selection (`profile_device()`):**
-During hardware profiling, `OpenCLBackend` benchmarks `drex_gemm_bf16`, `drex_gemm_bf16_tiled`, and `drex_gemm_bf16_img` across workgroup sizes (`8×8`, `16×16`, `32×8`) and automatically locks onto the empirically fastest path (`use_image2d_` vs `use_tiled_`).
+2. **`drex_gemm_bf16`, `drex_gemm_bf16_tiled` & `drex_gemm_bf16_img`:** Global baseline, **16×16×16 `__local` tiled GEMM**, and **Adreno / Intel `image2d_t` texture-cache GEMM** (`read_imageui` with `CL_RGBA` + `CL_UNSIGNED_INT16`), achieving **184.4 GF/s** live on Iris Xe.
+3. **`drex_gemv_bf16_wg`, `drex_gemv_q8_0_wg`, `drex_gemv_q4_0_wg`:** **64-thread workgroup-reduced Decode GEMV** (`M == 1`) with 6-step `__local float smem[64]` tree reduction.
+4. **Full Format Matrix & FlashGQA:** Native GPU kernels across `BF16`, `F16` (`drex_gemm_f16`), `FP8_E4M3` (`drex_gemm_fp8_e4m3`), `INT8_SCALED` (`drex_gemm_int8_scaled`), `GGUF_Q8_0`, `GGUF_Q4_0`, `GGUF_Q5_0` (`drex_gemm_q5_0`), `GGUF_Q4_K`, `GGUF_Q5_K`, `GGUF_Q6_K`, plus `drex_flash_gqa_bf16` (live verified at `max_rel <= 0.0048`).
+5. **Zero-Host-Sync Resident Engine (`kOpenClKernelsSrcPart5` → `OpenCLResidentTransformer`):** Keeps hidden states and KV cache (`[B, L, nkv, max_seq, hd]`) resident on the OpenCL command queue with `drex_res_rmsnorm`, `drex_res_fused_res_norm`, `drex_res_add_bf16`, `drex_res_swiglu_bf16`, `drex_res_rope_kv`, `drex_res_flash_gqa`, `drex_res_gather_rows`, `drex_argmax_stage1_bf16` / `drex_argmax_stage2`, and `drex_res_bf16_to_f32` — single `clEnqueueReadBuffer` only for final tokens/logits (`prefill_max_err = 0.00098 BF16 / 0.00586 Q4_0` live on Intel Iris Xe).
 
 ### 3.2 Vulkan Compute Backend (`src/backends/vulkan/`)
-Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android Mali/Adreno/Xclipse, Raspberry Pi 4/5 Mesa `v3dv`, Windows, and Linux). All 9 GLSL 450 shaders in `src/backends/vulkan/shaders/` are AOT-compiled with `glslc -O` into `src/backends/vulkan/vulkan_spirv.hpp` (zero runtime GLSL compiler dependency!):
+Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android Mali/Adreno/Xclipse, Raspberry Pi 4/5 Mesa `v3dv`, Windows, and Linux). All 19 GLSL 450 shaders in `src/backends/vulkan/shaders/` are AOT-compiled with `glslc -O` into `src/backends/vulkan/vulkan_spirv.hpp` (zero runtime GLSL compiler dependency!):
 
 | Shader File | Pipeline Handle | Workgroup | Purpose & Dispatch Rule |
 |---|---|---|---|
-| `drex_nop.comp` | `pipe_nop_` | `1×1×1` | Dispatch & queue fence latency probe |
-| `drex_bw_stream.comp` | `pipe_bw_` | `256×1×1` | `uvec4` streaming memory bandwidth probe |
-| `drex_gemm_bf16.comp` | `pipe_bf16_` | `16×16×1` | **16×16 `shared` memory tiled `BF16` GEMM** (`M > 1`) |
-| `drex_gemv_bf16.comp` | `pipe_gemv_bf16_` | `64×1×1` | **64-thread `shared` tree-reduced Decode GEMV** (`M == 1`, dispatches `(N_slice, 1, 1)`) |
-| `drex_gemm_q8_0.comp` | `pipe_q8_` | `16×16×1` | Direct `GGUF_Q8_0` (`34B/32`) dequant GEMM |
-| `drex_gemm_q4_0.comp` | `pipe_q4_` | `16×16×1` | Direct `GGUF_Q4_0` (`18B/32`) dequant GEMM |
-| `drex_gemm_q4_k.comp` | `pipe_q4k_` | `16×16×1` | Direct `GGUF_Q4_K` (`144B/256`) dequant GEMM |
-| `drex_gemm_q5_k.comp` | `pipe_q5k_` | `16×16×1` | Direct `GGUF_Q5_K` (`176B/256`) dequant GEMM |
-| `drex_gemm_q6_k.comp` | `pipe_q6k_` | `16×16×1` | Direct `GGUF_Q6_K` (`210B/256`) dequant GEMM |
-| `drex_flash_gqa_bf16.comp` | `pipe_flash_gqa_` | `64×1×1` | **GPU FlashAttention-2** (`B_c = 32` tiled causal GQA, `head_dim <= 256`, zero $O(S^2)$ matrix) |
+| `drex_nop.comp` / `drex_bw_stream.comp` | `pipe_nop_` / `pipe_bw_` | `1×1` / `256×1` | Queue fence latency & `uvec4` BW probe |
+| `drex_gemm_bf16.comp` / `drex_gemv_bf16.comp` | `pipe_bf16_` / `pipe_gemv_bf16_` | `16×16` / `64×1` | 16×16 `shared` GEMM (`M > 1`) & 64-thread GEMV (`M == 1`) |
+| `drex_gemm_{f16,fp8_e4m3,int8_scaled}.comp` | `pipe_f16_` / `pipe_fp8_` / `pipe_int8_` | `16×16×1` | Native Safetensors `F16`, `FP8_E4M3`, `INT8_SCALED` GEMM |
+| `drex_gemm_{q8_0,q4_0,q5_0}.comp` | `pipe_q8_` / `pipe_q4_` / `pipe_q5_0_` | `16×16×1` | Direct 32-elem GGUF block dequant GEMM |
+| `drex_gemm_{q4_k,q5_k,q6_k}.comp` | `pipe_q4k_` / `pipe_q5k_` / `pipe_q6k_` | `16×16×1` | Direct 256-elem GGUF K-quant dequant GEMM |
+| `drex_flash_gqa_bf16.comp` | `pipe_flash_gqa_` | `64×1×1` | `B_c = 32` tiled causal GPU FlashAttention-2 (`head_dim <= 256`) |
+| `drex_res_{rmsnorm,elemwise,rope_kv,flash_gqa,argmax}.comp` | `pipe_res_*_` | `64×1×1` | **5 Zero-Host-Sync Resident SPIR-V shaders** (`bf16x2` word-atomic writes, `vkCmdPipelineBarrier` between dependent dispatches inside a single `VkCommandBuffer` submission with `vkResetDescriptorPool`) |
 
-> Upgrading `drex_gemm_bf16.comp` to 16×16 `shared` tiling more than doubled live Vulkan throughput on Intel Iris Xe (from ~50 GF/s to **132.4 GF/s**) with **`max_err = 0`** across GEMM, Decode GEMV, and all 3 K-quant shaders!
+> Upgrading `drex_gemm_bf16.comp` to 16×16 `shared` tiling more than doubled live Vulkan throughput on Intel Iris Xe (from ~50 GF/s to **132.4 GF/s**), and `VulkanResidentTransformer` runs prefill, greedy decode, batched decode, and speculative verify in **one `vkQueueSubmit` per forward pass** (`prefill_max_err = 0.00083 BF16 / 0.00572 Q4_0` live verified).
 
 ### 3.3 Apple Metal Backend (`src/backends/metal/metal_backend.mm`)
 Compiled on macOS/iOS with `-framework Metal -framework Foundation`:
 - Uses `MTLResourceStorageModeShared` so Apple Silicon's Unified Memory Architecture (M1/M2/M3/M4) shares physical pages between CPU and GPU with **zero H2D/D2H copies**.
-- Compiles MSL kernels (`drex_gemm_bf16`, `drex_gemm_q8_0`, `drex_gemm_q4_0`, `drex_nop`, `drex_bw_stream`) and dispatches asynchronously via `MTLCommandBuffer` (`[cmd commit]` in `launch_linear_async`, `[cmd waitUntilCompleted]` in `wait`).
+- **Full Format & FlashGQA MSL Coverage:** `drex_nop`, `drex_bw_stream`, `drex_gemm_bf16`, `drex_gemm_f16`, `drex_gemm_fp8_e4m3`, `drex_gemm_int8_scaled`, `drex_gemm_q8_0`, `drex_gemm_q4_0`, `drex_gemm_q5_0`, `drex_gemm_q4_k`, `drex_gemm_q5_k`, `drex_gemm_q6_k`, and `drex_flash_gqa_bf16`.
+- **Single-CommandBuffer Resident Engine (`MetalResidentTransformer`):** Encodes all layer RMSNorms, linears, RoPE+KV scatter, FlashGQA, SwiGLU, residual adds, last-row gather, and 2-stage argmax (`kMetalResidentKernelsSrc`) into **one serial `MTLComputeCommandEncoder` inside one `MTLCommandBuffer`**.
 
 ### 3.4 NVIDIA CUDA Backend (`src/backends/cuda/cuda_backend.cpp`)
 Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_120_0.dll` / `libnvrtc.so`, zero compile-time CUDA SDK headers required):
-- **PTX Compilation (`compute_89` / SM 80+ / Blackwell SM 120):** Embedded CUDA C++ kernels compile at runtime to PTX for all supported compute capabilities, driving a dedicated `CUstream` asynchronously (`cuMemcpyHtoDAsync`, `cuLaunchKernel`, `cuMemcpyDtoHAsync`, `cuStreamSynchronize`).
-- **Tensor Core Prefill GEMMs (`M >= 8`, `__CUDA_ARCH__ >= 800`):** `drex_tc_gemm_bf16`, `drex_tc_gemm_q8_0`, `drex_tc_gemm_q4_0`, `drex_tc_gemm_q5_0`, `drex_tc_gemm_q4_k`, and `drex_tc_gemm_q6_k` execute `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` directly on Ampere/Ada/Blackwell Tensor Cores (`32×36`-padded shared-memory tiles with on-the-fly dequantization in shared memory). Achieves **`2,247.26 GF/s`** live on RTX 5050 Laptop GPU (`2,173.66 tok/s` prefill on `Qwen2.5-0.5B Q4_K_M`).
-- **Coalesced `dp4a` Decode GEMVs (`M <= 4`):** `drex_quantize_x_q8_1` quantizes input activations into `Q8_1` (`40B/32` with precomputed sum compensation), then dispatches warp-cooperative `dp4a.s32.s32` kernels (`drex_gemv_q8_0_dp4a`, `drex_gemv_q4_0_dp4a`, `drex_gemv_q5_0_dp4a`, `drex_gemv_q4_k_dp4a`, `drex_gemv_q6_k_dp4a`) — live verified against CPU reference (`max_rel = 0.00181–0.00699`).
-- **Zero-Host-Sync GPU-Resident Transformer + CUDA Graphs (`CudaResidentTransformer`):** For models fitting in VRAM, all transformer weights and BF16 KV caches stay resident on device and execute end-to-end without returning to host between layers (`drex_rmsnorm_bf16`, `drex_fused_res_rmsnorm_bf16`, `drex_residual_add_bf16`, `drex_rope_kv_scatter_bf16`, `drex_flash_gqa_resident_bf16`, `drex_swiglu_inplace_bf16`, `drex_gather_last_rows_bf16`, `drex_argmax_stage1_bf16`, `drex_argmax_stage2`, `drex_bf16_to_f32`), capturing `M=1` decode via `cuStreamBeginCapture_v2` / `cuGraphInstantiate_v2` / `cuGraphLaunch` (**`3.60 ms` p50 / `3.33 ms` min ITL**).
+- **PTX Compilation + Disk Cache:** Embedded CUDA C++ kernels compile once and cache PTX under the OS temp cache (`drex_ptx_cache`) keyed by `(device_ordinal, sm_arch, source_hash)` across `compute_80` / `compute_89` / `sm_120` Blackwell.
+- **Full Format Matrix:** Native Tensor Core (`mma.sync.aligned.m16n8k16` for `M >= 8`), `dp4a` Decode GEMV (`M <= 4`), cuBLAS/cuBLASLt fast path, and fallback dequant kernels across `BF16`, `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, and `IQ4_XS` — live verified on RTX 5050 (`max_rel = 0.00181–0.00699`).
+- **Zero-Host-Sync GPU-Resident Transformer + Decode Kernel Fusions + Bucketed CUDA Graphs (`CudaResidentTransformer`):**
+  - **Fused Single-Launch `M == 1` Decode Kernels (`kCudaFusedDecodeSrc1` / `kCudaFusedDecodeSrc2`):** For `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, and `Q6_K`, fuses `wq + wk + wv` into **1 launch** (`drex_fused_qkv_*`, reading `d_normed_` once) and fuses `w_gate + w_up + swiglu` into **1 launch** (`drex_fused_gate_up_swiglu_*`, cutting 4 launches + intermediate `d_gate_`/`d_up_` DRAM traffic per layer).
+  - **Bucketed CUDA Graph Cache (`graph_cache_`):** Dynamically loads `cuStreamBeginCapture_v2` / `cuStreamEndCapture` / `cuGraphInstantiate_v2` / `cuGraphLaunch`, caching captured graphs by `(mode, bucket)` across single `M=1` decode, **bucketed batch decode (`B in {1, 2, 4, 8, 16, 32}`)**, and **speculative verification (`forward_verify_greedy`, `seq_len <= 16`)**.
+  - **Multi-GPU Tensor-Parallel Resident Engine (`MultiGpuCudaResidentTransformer`):** Returned by `create_multi_gpu_resident_transformer(gpus, desc)` across `G >= 2` CUDA GPUs; shards `wq`, `wk`, `wv`, `w_gate`, `w_up`, and KV-cache heads column-parallel across ranks, splits `wo` and `w_down` K-columns row-parallel per rank, and runs direct P2P/NVLink `cuMemcpyPeerAsync` + reduction (with host-staged fallback when P2P is unavailable).
+
+### 3.5 AMD ROCm / HIP Backend (`src/backends/rocm/rocm_backend.cpp`)
+Loaded dynamically via `libamdhip64.so` / `amdhip64.dll` + `libhiprtc.so` + `librocblas.so` (zero compile-time ROCm SDK required, caches HSACO on disk keyed by `(dev_ordinal, FNV-1a(source))`):
+- Supports `BF16` (`16×16` LDS tiled GEMM + `rocblas_gemm_ex` Matrix Core fast path for `M >= 8`), `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, plus `drex_flash_gqa_bf16`.
+- **`RocmResidentTransformer` (`kHipResidentSrc1` / `kHipResidentSrc2`):** Runs portable shared-memory reductions (`warpSize` 32 RDNA3/4 & 64 Instinct CDNA safe) for `drex_res_rmsnorm`, `drex_res_fused_res_norm`, `drex_res_add_bf16`, `drex_res_swiglu_bf16`, `drex_res_rope_kv`, `drex_res_flash_gqa`, `drex_res_gather_rows`, and 2-stage argmax completely inside device VRAM.
 
 ---
 
@@ -455,6 +471,7 @@ Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows S
   - **GPU (`execute_flash_gqa` across OpenCL, Vulkan SPIR-V, CUDA NVRTC, and Apple Metal MSL):** 64-thread workgroup per `(head, qi)` with `B_c = 32` shared-memory online-softmax tiling (`head_dim <= 256`, zero $O(S^2)$ matrix). Roofline-guarded via `RuntimePlanner::set_flash_gqa_hook` (`flops >= 3e7`) so short contexts stay zero-overhead on CPU while long contexts offload automatically to the fastest GPU (live verified at `max_err = 4.77e-7` on both OpenCL and Vulkan).
 - **Gated DeltaNet (`gated_deltanet.hpp`):** Recurrent linear-attention state update for Qwen3.5 / 3.6 / 3.8 3:1 hybrid layers ($O(1)$ per-token memory regardless of context length).
 - **MoE Router & Packed 3D Experts (`moe_layer.hpp`):** Top-$K$ softmax gating + sparse expert dispatch + shared expert fusion for Qwen3-MoE.
+
 
 ---
 
@@ -511,28 +528,31 @@ Because $Y_{m, n} = \sum_{k=0}^{K-1} X_{m, k} W_{n, k} + b_n$ is completely inde
 
 ### 2.1 Windows Laptops (Intel Core / Core Ultra, AMD Ryzen AI, NVIDIA/Intel/AMD GPUs)
 - **CPU:** Auto-ISA selects `avx512_vnni` / `avx2_vnni` / `avx2` / `amd` automatically from `drex_hw_profile.json`. Hybrid P-core / E-core thread weighting (`ThreadPool`) gives P-cores proportionally larger chunks (`weight = 2` vs `1`) so E-cores never stall the barrier.
-- **GPU (Tier-First Selection: Discrete CUDA > Intel/AMD Vulkan/OpenCL):**
-  - **NVIDIA Laptop GPU (`CudaBackend`):** Ranked first in `emit_compiled_accel_header()`. When a model fits in VRAM (e.g., `Qwen2.5-0.5B Q4_K_M` ~392 MB decode weights in RTX 5050's 8,150 MB VRAM), `CudaResidentTransformer` keeps all weights and KV caches resident on device — running `mma.sync` Tensor Cores for prefill (**2,173.66 tok/s**, **20.70 ms TTFT**), `dp4a` GEMV for decode, and **CUDA Graphs** to eliminate per-op host sync bottlenecks (**3.60 ms p50 ITL**, **255.93 tok/s** CLI / **288–323 tok/s** `bench.bat` `B=1` / **686–725 tok/s** `B=4`).
-  - **Intel Iris Xe / Arc / AMD Radeon:** `OpenCLBackend` (`image2d_t` L1 texture cache + 64-thread Decode GEMV + `Q4_K`/`Q5_K`/`Q6_K`) competes head-to-head against `VulkanBackend` (16×16 `shared` tiled SPIR-V + 64-thread GEMV + K-quants) during `drex_probe`, and `BackendRegistry::set_preferred_backend` locks in whichever measures faster!
+- **GPU (Tier-First Selection: Discrete CUDA > Intel/AMD Vulkan/OpenCL — Zero-Host-Sync Resident Everywhere):**
+  - **NVIDIA Laptop GPU (`CudaBackend`):** Ranked first in `emit_compiled_accel_header()`. When a model fits in VRAM (e.g., `Qwen2.5-0.5B Q4_K_M` ~392 MB decode weights in RTX 5050's 8,150 MB VRAM), `CudaResidentTransformer` keeps all weights and KV caches resident on device — running `mma.sync` Tensor Cores for prefill (**2,173.66 tok/s**, **20.70 ms TTFT**), fused single-launch QKV & Gate+Up+SwiGLU decode kernels, **bucketed CUDA Graphs** (`B in {1, 2, 4, 8, 16, 32}` + `forward_verify_greedy`) to eliminate per-op host sync bottlenecks (**3.60 ms p50 ITL**, **255.93 tok/s** CLI / **288–323 tok/s** `bench.bat` `B=1` / **686–725 tok/s** `B=4`).
+  - **Intel Iris Xe / Arc / AMD Radeon:** Both `OpenCLBackend` (`OpenCLResidentTransformer` + `image2d_t` + `F16`/`FP8`/`INT8`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K`) and `VulkanBackend` (`VulkanResidentTransformer` single-command-buffer SPIR-V + `F16`/`FP8`/`INT8`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K`) execute end-to-end with zero per-layer host bounce, while `drex_probe` Stage 8 sweeps **all dtypes including `Q5_K`** on GPU so `BackendRegistry::set_preferred_backend` locks in whichever measures fastest!
 - **Windows Copilot+ NPU (`DirectMLBackend`):**
   - Discovers MCDM Compute-Only NPUs (Intel AI Boost, Snapdragon X Elite, AMD XDNA) via `DXGI` / `D3D12` + `DirectML.dll`, packs weights once to `FP16`, and executes `DML_OPERATOR_GEMM` asynchronously on a compute queue.
 
 ### 2.2 macOS Apple Silicon (M1 / M2 / M3 / M4)
-- **CPU:** Auto-ISA selects `neon_i8mm` (`-march=armv8.6-a+dotprod+i8mm+bf16`), activating hardware `smmla` (INT8 matrix multiply) and `bfmmla` (BF16 matrix multiply) on Firestorm/Avalanche/Everest P-cores.
-- **GPU (`MetalBackend`):** Uses `MTLResourceStorageModeShared` directly over Apple's high-bandwidth Unified Memory (100–546 GB/s!), eliminating H2D/D2H transfers completely. Dispatches MSL `BF16` / `Q8_0` / `Q4_0` compute pipelines asynchronously via `MTLCommandBuffer`.
+- **CPU:** Auto-ISA selects `neon_i8mm` (`-march=armv8.6-a+dotprod+i8mm+bf16`), activating hardware `smmla` (INT8 matrix multiply) and `bfmmla` (BF16 matrix multiply) on Firestorm/Avalanche/Everest P-cores plus `dot4_*` NEON DotProd kernels for `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **GPU (`MetalBackend` & `MetalResidentTransformer`):** Uses `MTLResourceStorageModeShared` directly over Apple's high-bandwidth Unified Memory (100–546 GB/s!), eliminating H2D/D2H transfers completely. Compiles MSL kernels across `BF16`, `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, plus `drex_flash_gqa_bf16`, and encodes the full transformer layer stack into a single `MTLCommandBuffer` via `MetalResidentTransformer`.
 
-### 2.3 Android Flagships (Samsung Galaxy S25 Ultra — Snapdragon 8 Elite, Mali, Xclipse)
-Mobile SoCs require extreme care around **heterogeneous clusters, thermal throttling, packaging, and GPU/DSP driver loading**:
-1. **CPU (Oryon Gen2 2× Prime + 6× Performance):**
+### 2.3 Android Flagships (Samsung Galaxy S25 Ultra — Snapdragon 8 Elite, Snapdragon 8s Gen 4, Mali, Xclipse)
+Mobile SoCs require extreme care around **heterogeneous clusters, thermal throttling, packaging, SELinux device probing, and GPU/DSP driver loading**:
+1. **CPU (Oryon Gen2 / Cortex Prime + Performance + Efficiency):**
    - Compiled with `-O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16` (`android/app/src/main/cpp/CMakeLists.txt`).
    - **Prime Core Recovery:** Fixed Qualcomm `core_id == 0` collision bug in `src/hw_profile.cpp` so all 8 cores (including both 4.32 GHz Prime cores!) are discovered and scheduled.
    - **Caller-Thread Affinity Pinning (`src/parallel.cpp`):** `thread_local` pinning keeps the JNI caller thread on `workers_[0]` (Prime Core 0) so the main dispatch thread never bounces onto slower cores.
    - **Android Spin-Then-Park (`no_sleep = false` forced on `__ANDROID__`):** Spins for `kSpinIterations = 40000` (~100 µs) during active token generation for instant barrier wakeup, then parks cleanly on a condition variable at **0% CPU** between user messages so the phone stays cool and never hits thermal throttling!
-2. **Adreno 830 / Mali / Xclipse GPU:**
+2. **Adreno 830 / 825 / Mali / Xclipse GPU:**
    - `AndroidManifest.xml` declares `<uses-native-library>` (`required="false"`) for `libOpenCL.so`, `libOpenCL-pixel.so`, and `libcdsprpc.so` so Android 12+ linker namespaces allow dynamic loading.
-   - On Adreno 830, `OpenCLBackend` unlocks `image2d_t` L1 texture-cache streaming + 64-thread Decode GEMV + `Q4_K`/`Q5_K`/`Q6_K`. On Mali / Xclipse / Pixel devices without OpenCL, `VulkanBackend` automatically takes over with 16×16 shared-memory tiled SPIR-V + 64-thread Decode GEMV + `Q4_K`/`Q5_K`/`Q6_K`.
-3. **Hexagon HTP v79 NPU (8 MB VTCM):**
-   - Official `com.qualcomm.qti:qnn-runtime:2.53.0` AAR is packaged in `dreX_AI.apk` with `useLegacyPackaging = true` so uncompressed `.so` files (including `libQnnHtpV79Skel.so`) extract cleanly to `applicationInfo.nativeLibraryDir`, and `MainActivity.kt` sets `ADSP_LIBRARY_PATH` before loading JNI so FastRPC finds the Hexagon DSP skeleton.
+   - On Adreno GPUs, `OpenCLBackend` unlocks `image2d_t` L1 texture-cache streaming + 64-thread Decode GEMV + `F16`/`FP8`/`INT8`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` + **`OpenCLResidentTransformer`**. On Mali / Xclipse / Pixel devices without OpenCL, `VulkanBackend` automatically takes over with 16×16 shared-memory tiled SPIR-V + 64-thread Decode GEMV + `F16`/`FP8`/`INT8`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` + **`VulkanResidentTransformer`** (single `VkCommandBuffer` per token, zero per-layer host sync). Both OpenCL and Vulkan are benchmarked head-to-head inside `hw_profiler_bridge.hpp`, and `PeakModeScreen` displays the exact active GPU backend badge dynamically.
+3. **Hexagon HTP NPU (v79 on 8 Elite, v73 on 8s Gen 4, v75 on 8 Gen 3, v81 on 8 Elite Gen 2):**
+   - **SELinux-Safe Discovery (`probe_hexagon_silicon()`):** Instead of relying solely on OEM-restricted sysfs files, reads `__system_property_get` (`ro.soc.model`, `ro.soc.manufacturer`, `ro.board.platform`, `ro.hardware`) and dynamically verifies `libcdsprpc.so` (`dlopen`), detecting `SM8750` (8 Elite `v79`), `SM8735` (8s Gen 4 `v73`), `SM8650`, `SM8635`, `SM8550`, `SM7675`, and `SM8850`.
+   - **Active `QnnGraph` Execution (`DREX_HAS_QNN_SDK=1`):** Compiled with Qualcomm QAIRT SDK headers (`CMakeLists.txt` + `build.gradle.kts`) alongside official `com.qualcomm.qti:qnn-runtime:2.53.0` (`useLegacyPackaging = true`). `QnnHtpBackend::initialize()` automatically configures `ADSP_LIBRARY_PATH` via `dladdr` to the APK `nativeLibraryDir` so FastRPC loads `libQnnHtpV73Skel.so` / `libQnnHtpV79Skel.so`.
+   - **Universal Quantized Support & Live Profiling:** `upload_weight_shard()` packs `BF16`, `F16`, `F32`, and all GGUF quants (`Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`) into `W8A16` INT8 shards, `free_memory_bytes()` budgets 50% of available UMA RAM, and `profile_device()` measures live `QnnGraph` compute, decode BW, and launch latency.
+   - **Optimal Path Selection (`hetero_planner.hpp` + `drex_jni.cpp`):** `drex_jni.cpp` enables `enable_hetero = true, hw_mask = kMaskAll`; Android's profiler builds full `contention_matrix` (`CPU+GPU`, `CPU+NPU`, `GPU+NPU`, `CPU+GPU+NPU`), `dtype_rooflines`, and `subset_rooflines` so the planner automatically chooses whichever single device (`CpuOnly`, Full GPU, Full NPU) or combined split is strictly fastest on your phone.
 4. **Closed-Loop Thermal Protection:**
    - `MainActivity.kt` / `PeakModeViewModel` forwards `PowerManager.getThermalHeadroom(10)` into `HeterogeneousPlanner::set_thermal_headroom()`. As headroom approaches `1.0` (throttling threshold), DREX smoothly derates GPU/NPU share to prevent sudden FPS/tok/s cliffs.
 
@@ -545,11 +565,17 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
   - Auto-detected in `CMakeLists.txt` when `sudo apt install hailo-all` is installed (`DREX_HAS_HAILORT=1`).
   - Transfer-Aware Roofline models Pi 5's PCIe Gen3 x1 link (`~0.85 GB/s`, `180 µs` launch latency): tiny decode (`M = 1`) stays on Cortex-A76 CPU (avoiding PCIe tax), while compute-bound prefill (`M = 64, N = 2048, K = 1024`) automatically achieves a **3-way split (NPU 1168 rows + VideoCore VII GPU 336 rows + Cortex-A76 CPU 544 rows → 3.72× estimated speedup)**!
 
-### 2.5 x86_64 & ARM64 Servers
+### 2.5 x86_64 & ARM64 Servers ("The Final Boss")
 - **CPU ISAs:** Intel AMX (`_tile_dpbf16ps` / `_tile_dpbssd`), AVX-512 BF16/VNNI, AMD Zen 4/5 AVX-512, ARMv9 SVE2 (`-march=armv9-a+sve2+bf16+i8mm`).
 - **NUMA Awareness (`DREX_HAS_LIBNUMA`):** Multi-socket Linux servers bind weight slices (`row-mbind`) and `KVCache` pages (`commit_by_kv_head`) to local NUMA nodes via `NumaBuffer` deferred commit, preventing cross-socket UPI/Infinity Fabric stalls.
 - **Zero-Sleep Server ThreadPool (`DREX_NO_SLEEP=1`):** Keeps worker threads spinning continuously for sub-microsecond barrier latency in dedicated server deployments.
-- **Discrete GPUs:** `CudaBackend` (NVIDIA) and `OpenCLBackend` / `VulkanBackend` with PCIe H2D/D2H bandwidth accounted for in the Roofline cost model.
+- **Supercharged NVIDIA CUDA & Zero-Ping-Pong VRAM Residency:** `CudaBackend` adds full GGUF/IQ/FP8/F16 coverage (`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ4_XS`, `F16`, `FP8_E4M3`, `INT8_SCALED`), pinned host DMA staging (`cuMemHostAlloc`/`cuMemFreeHost`), on-disk NVRTC PTX caching (`drex_ptx_cache`), fused decode kernels (`drex_fused_qkv_*`, `drex_fused_gate_up_swiglu_*`), and `CudaResidentTransformer` **bucketed CUDA Graphs (`B in {1, 2, 4, 8, 16, 32}` + speculative `forward_verify_greedy`)**.
+- **Multi-GPU Tensor Parallelism (2× / 4× / 8× — Even Mixed GPUs!):** `create_all_cuda_backends()` and `create_all_rocm_backends()` enumerate all discrete GPUs (`device_index = 0..G-1`).
+  - **Resident TP (`MultiGpuCudaResidentTransformer` via `create_multi_gpu_resident_transformer`):** When a model spans 2–8 NVIDIA GPUs cleanly, `Qwen2Model::ensure_resident_ready()` shards `wq`/`wk`/`wv`/`w_gate`/`w_up` + KV heads column-parallel and `wo`/`w_down` row-parallel across GPUs, synchronizing via direct NVLink/P2P `cuMemcpyPeerAsync` AllReduce without host bounce.
+  - **Heterogeneous Water-Filling (`HeterogeneousPlanner`):** For spill/mixed setups, solves closed-form water-filling across all $G$ GPUs + NPU + CPU — e.g., `RTX 4090 (5312 rows) + RTX 3090 (2784 rows) + CPU (96 rows)` (`80.77×` predicted speedup).
+- **AMD Datacenter (`BackendKind::ROCm` & `RocmResidentTransformer`) & Intel Server (`BackendKind::OpenVino`):** Zero-SDK `libamdhip64.so` + `libhiprtc.so` + `librocblas.so` (HSACO disk cache, MFMA/`rocblas_gemm_ex`, portable wave32/wave64 `RocmResidentTransformer`, full GGUF/IQ/FP8/F16 formats, FlashAttention-2) and `libopenvino_c.so` (Intel Data Center GPU Max / Core Ultra Linux NPU).
+- **Production Serving (`PagedKVCache`, `ContinuousBatchScheduler`, `drex_serve`):** Dynamic 16-token block allocation + Copy-on-Write prefix sharing (`fork_sequence`), iteration-level batching scheduler, and a zero-dependency C++23 OpenAI SSE streaming + Prometheus `/metrics` HTTP server (`tools/drex_serve.cpp`).
+
 
 ---
 
@@ -582,6 +608,7 @@ This book documents `include/drex/core/parallel.hpp` and `src/parallel.cpp`.
 - In `worker_loop`:
   - If `no_sleep_ == true`: spins indefinitely on `generation_`.
   - If `no_sleep_ == false` (forced on `__ANDROID__`): spins for `kSpinIterations` (`40000` on Android, `12000` elsewhere) and then parks on `sleep_cv_`.
+
 
 ---
 
@@ -619,6 +646,7 @@ Exports `drex_create`, `drex_create_ex`, `drex_destroy`, `drex_load_model`, `dre
 - `cpp/drex_jni.cpp`: Implements `nativeGetDeviceInfo`, `nativeReadProfile`, `nativeRunProfiler`, `nativeLoadModel`, `nativeUnloadModel`, `nativeStopGeneration`, `nativeGenerateChat`, and `nativeRunBenchmark`.
 - `java/com/drex/ai/MainActivity.kt` & `ui/screens/ChatScreen.kt`: Edge-to-edge Jetpack Compose UI with `.consumeWindowInsets(padding)` and `.imePadding()` so the chat composer rises cleanly above the soft keyboard.
 - `java/com/drex/ai/data/HuggingFaceClient.kt`: Streams GGUF downloads to `<filename>.part` in `modelsDir` via OkHttp.
+
 
 ---
 
@@ -659,6 +687,7 @@ This book documents the engineering standards and exact steps to extend `dreX_AI
 3. Register a factory in `ModelRegistry::instance()` and invoke registration in `DrexRuntime::DrexRuntime()` (`src/runtime.cpp`).
 4. Add `src/models/<name>.cpp` to both `CMakeLists.txt` (`DREX_CORE_SOURCES`) and `android/app/src/main/cpp/CMakeLists.txt`.
 
+
 ---
 
 # Book 10: Complete Setup, Installation, Build & Run Guide
@@ -676,11 +705,36 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 | Platform | Required Tools | Optional Accelerator Runtimes (Auto-Detected) |
 |---|---|---|
-| **Windows 10/11** | MSVC 2022+ (or Intel oneAPI `icx`), CMake `>= 3.25`, Windows 10/11 SDK | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` (built-in / NPU driver) |
+| **Windows 10/11** | MSVC 2022+ / Intel oneAPI `icx` (full DirectML NPU/GPU) **or** MinGW-w64 GCC 13+ + Ninja (CPU + OpenCL + Vulkan + CUDA; DirectML stub), CMake `>= 3.25` | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` (built-in / NPU driver) |
 | **macOS Apple Silicon** | Xcode Command Line Tools (`clang++`), CMake `>= 3.25` | Metal & Foundation frameworks (built into macOS) |
 | **Linux x86_64 / ARM64** | GCC 13+ or Clang 17+, CMake `>= 3.25`, Ninja/Make | `libnuma-dev` (multi-socket), Mesa/vendor OpenCL & Vulkan ICDs, NVIDIA CUDA Driver + NVRTC |
 | **Raspberry Pi 4 / 5** | Raspberry Pi OS 64-bit (`aarch64`), `g++`/`clang++`, `cmake`, `mesa-vulkan-drivers` | `sudo apt install hailo-all` (enables native Hailo-8/8L/10H `InferModel::run_async`) |
 | **Android APK** | JDK 17, Android SDK 35 (`minSdk 29`), Android NDK `r27c`, Gradle `8.10.2` | `com.qualcomm.qti:qnn-runtime:2.53.0` (auto-fetched from Maven Central); optional Qualcomm QAIRT SDK (`-DDREX_QNN_SDK_ROOT=...`) |
+
+---
+
+## 1.5 First-Time Machine Setup (`machine_setup.bat` / `machine_setup.sh`)
+
+Run the machine setup script once on any fresh machine before building or running `chat_win.bat` / `chat_linux.sh`. It checks required compilers and CMake `>= 3.25`, inspects GPU/NPU headers and runtime libraries, auto-detects NVIDIA GPUs (`nvcuda.dll` / `libcuda.so.1`) and installs/stages NVRTC (`nvidia-cuda-nvrtc-cu12`) into `lib/` so `CudaBackend` activates automatically, offers to install missing dependencies via the OS package manager (`winget`, `apt`, `dnf`, `pacman`, `brew`), builds `drex_probe` + `drex_cli` + `drex_lib`, and generates your initial `drex_hw_profile.json`.
+
+**Windows (`machine_setup.bat`):**
+```powershell
+.\machine_setup.bat             # Check/install tools, build CLI+probe, and run drex_probe
+.\machine_setup.bat --check     # Read-only toolchain & GPU/NPU DLL check (no changes)
+.\machine_setup.bat --auto      # Auto-install missing tools via winget without prompting
+.\machine_setup.bat --msvc      # Also install VS 2022 Build Tools + WinSDK (unlocks DirectML NPU/GPU)
+.\machine_setup.bat --no-build  # Check/install prerequisites only
+```
+
+**Linux / macOS / Raspberry Pi (`machine_setup.sh`):**
+```bash
+chmod +x machine_setup.sh
+./machine_setup.sh              # Check/install tools, build CLI+probe, and run drex_probe
+./machine_setup.sh --check      # Read-only toolchain & accelerator library check
+./machine_setup.sh --auto       # Auto-install missing packages without prompting
+./machine_setup.sh --with-hailo # Also install hailo-all (HailoRT NPU SDK) on Raspberry Pi OS
+./machine_setup.sh --no-build   # Check/install prerequisites only
+```
 
 ---
 
@@ -786,10 +840,18 @@ chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
   DREX_ISA=amx ./build.sh              # Intel Sapphire/Emerald/Granite Rapids
   DREX_ISA=sve2 ./build.sh             # ARMv9 Grace / Neoverse V2
   ```
-- **Dedicated Server Low-Latency Mode:**
+- **Dedicated Server OpenAI HTTP + Continuous Batching (`drex_serve`):**
   ```bash
-  DREX_NO_SLEEP=1 ./build/drex_cli --model model.gguf --profile drex_hw_profile.json
+  DREX_NO_SLEEP=1 ./build/drex_serve \
+      --model /models/qwen2.5-7b-q4_k_m.gguf \
+      --profile drex_hw_profile.json \
+      --port 8000 \
+      --max-batch 16 \
+      --max-seq 4096 \
+      --kv-blocks 2048 \
+      --hw all
   ```
+  Exposes OpenAI-compatible `POST /v1/chat/completions` (SSE `stream: true` & JSON), `POST /v1/completions`, `GET /v1/models`, `GET /health`, and Prometheus `GET /metrics`. Works identically on Windows (`build_msvc\drex_serve.exe`) and multi-GPU CUDA / AMD ROCm / Intel OpenVINO Linux servers.
 
 ---
 
@@ -822,7 +884,7 @@ chmod +x build.sh
    `[DREX Hailo NPU] Found HailoRT SDK (/usr/lib/libhailort.so) — enabling native VDevice + InferModel::run_async!`
 3. **Compile `.hef` Linear Tiles (on a host with Hailo Dataflow Compiler):**
    ```bash
-   python3 tools/hailo_export_linear_hef.py \
+   python3 scripts/hailo_export_linear_hef.py \
        --weights shard_2048x1024.npy \
        --out-dir ./hailo_hefs \
        --hw-arch hailo8l \
@@ -837,7 +899,7 @@ chmod +x build.sh
 
 ---
 
-## 6. Android (Samsung Galaxy S25 Ultra & ARM64 Phones)
+## 6. Android (Snapdragon 8 Elite / 8s Gen 4 / Mali / Xclipse)
 
 ### 6.1 Build the Signed Release APK (`dreX_AI.apk`)
 ```powershell
@@ -847,14 +909,17 @@ C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 - Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied to root `dreX_AI.apk`).
 - **What is bundled automatically:**
   - `libdrex_jni.so` compiled with `-O3 -ffast-math -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16`.
-  - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV79Skel.so`/`Stub.so` for S25 Ultra, plus V68–V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
+  - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV73Skel.so`/`Stub.so` for 8s Gen 4 / 8 Gen 2 / 8s Gen 3, `libQnnHtpV75Skel.so`/`Stub.so` for 8 Gen 3, `libQnnHtpV79Skel.so`/`Stub.so` for 8 Elite, plus V68/V69/V81/V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
   - All 9 precompiled Vulkan SPIR-V shaders (16×16 tiled GEMM, 64-thread Decode GEMV, `Q4_K`/`Q5_K`/`Q6_K`) + OpenCL `image2d_t` / tiled / GEMV / K-quant kernels.
 
-### 6.2 Optional: Enable Full Compiled Qualcomm QNN Graph Execution
-If you have downloaded the Qualcomm QAIRT SDK (containing `include/QNN/QnnInterface.h` & `QnnGraph.h`) from Qualcomm Software Center:
+### 6.2 Compiled Qualcomm QNN Graph HTP NPU Execution (`DREX_HAS_QNN_SDK=1`)
+`android/app/build.gradle.kts` and `android/app/src/main/cpp/CMakeLists.txt` automatically wire the Qualcomm QAIRT SDK when present:
+1. Checks `QNN_SDK_ROOT` environment variable, or falls back to your local QAIRT SDK folder (e.g., `C:/Users/debas/Downloads/v2.44.0.260225/qairt/2.44.0.260225`).
+2. `CMakeLists.txt` resolves both `${DREX_QNN_SDK_ROOT}/include/QNN/QnnInterface.h` and nested version directories (`*/include/QNN/QnnInterface.h`), defining `DREX_HAS_QNN_SDK=1`.
+3. To override explicitly:
 ```powershell
-# Pass DREX_QNN_SDK_ROOT into Gradle's CMake externalNativeBuild arguments:
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease -Pandroid.cmake.arguments="-DDREX_QNN_SDK_ROOT=C:/qairt/2.31.0"
+$env:QNN_SDK_ROOT = "C:/path/to/qairt/2.44.0.260225"
+C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 ```
 
 ### 6.3 Install & First-Run Workflow on Phone
@@ -862,8 +927,8 @@ C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease -Pandroid.cmake.arguments
 adb install -r dreX_AI.apk
 ```
 1. **Models Tab:** Download any GGUF model (e.g., Qwen2.5-0.5B `Q4_K_M` or `Q8_0`) and tap **Load**.
-2. **Peak Mode Tab:** Toggle **Peak Performance Mode** ON and tap **Auto Tune** once. This runs the on-device profiler across Oryon Prime/Perf cores + Adreno GPU + Hexagon HTP and saves `drex_hw_profile.json`.
-3. **Benchmark Tab:** Tap **Run Benchmark**. DREX automatically pre-warms GPU/CPU weight shards *before* starting the timer so TTFT and ITL measure pure inference speed.
+2. **Peak Mode Tab:** Toggle **Peak Performance Mode** ON and tap **Auto Tune** once. This runs the on-device profiler across CPU Prime/Perf/Eff cores + Adreno GPU (OpenCL vs Vulkan) + Hexagon HTP NPU (live `QnnGraph` compute/BW benchmarks), builds the 4-way UMA contention matrix + per-dtype rooflines + subset rooflines, and saves `drex_hw_profile.json`.
+3. **Benchmark Tab:** Tap **Run Benchmark**. DREX automatically pre-warms GPU/NPU/CPU weight shards *before* starting the timer so TTFT and ITL measure pure inference speed using the optimal placement path (`CpuOnly`, Full GPU, Full NPU, Tiered GPU/NPU/CPU, or Combined).
 4. **Chat Tab:** Offline streaming chat with full IME keyboard-aware input bar and auto-scroll.
 
 ---
@@ -879,11 +944,12 @@ adb install -r dreX_AI.apk
 | `DREX_NO_SLEEP=1/0` | `1` (server) / `0` (Android) | `1` keeps CPU workers spinning for sub-µs wakeup; `0` spins `40000` iters then parks at 0% CPU (always forced to `0` on Android for thermal safety). |
 | `DREX_DTYPE` | Model native | Selects/converts weight storage precision (`bf16`, `q8_0`, `q4_0`). |
 | `DREX_HAILO_HEF_DIR` | `./hailo_hefs` | Directory containing compiled Hailo `.hef` linear tiles (`linear_<N>x<K>.hef`). |
-| `DREX_QNN_SDK_ROOT` (CMake) | Unset | Path to Qualcomm QAIRT SDK headers to enable full `QnnGraph` MatMul execution on Hexagon HTP. |
-| `ADSP_LIBRARY_PATH` (Android) | Auto-set in `MainActivity.kt` | Points Qualcomm FastRPC (`libcdsprpc.so`) to `nativeLibraryDir` for `libQnnHtpV79Skel.so`. |
+| `DREX_QNN_SDK_ROOT` (CMake) | Auto-detected if `QNN_SDK_ROOT` / QAIRT exists | Path to Qualcomm QAIRT SDK headers (direct or parent `qairt/` dir) to compile `QnnGraph` MatMul execution on Hexagon HTP (`DREX_HAS_QNN_SDK=1`). |
+| `ADSP_LIBRARY_PATH` (Android) | Auto-set (`MainActivity.kt` + `dladdr`) | Points Qualcomm FastRPC (`libcdsprpc.so`) to `nativeLibraryDir` for `libQnnHtpV73Skel.so` / `libQnnHtpV79Skel.so`. |
 | **Speculative Decoding** | Optional | Load a small draft model via `rt->load_draft_model(path)` or rely on zero-RAM `draft_ngram_lookup` in `generate_speculative()`. |
 | **Batched Inference (`B >= 1`)** | `max_batch_size` | `prefill_batch` / `decode_batch` / `generate_batch` (C++ & C ABI) turns memory-bound decode into compute-bound GEMM across CPU+GPU+NPU. |
 | **NUMA Binding** | Auto (`numa_nodes > 1`) | Automatically binds weight pages (`row-mbind`) and KV-cache heads (`commit_by_kv_head`) to local NUMA nodes when `libnuma` is present. |
+
 
 ---
 
@@ -936,13 +1002,12 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 - **`record_timing(DeviceClass, predicted_us, actual_us)`:** Exponentially smooths per-device correction factors if live workloads experience OS scheduling noise or cache pressure.
 - **`set_thermal_headroom(float headroom)`:** Wired to Android `PowerManager.getThermalHeadroom(10)` (`0.0` = cool → `1.0` = throttling). Smoothly scales down GPU/NPU thermal derate factors before the SoC hits hard frequency throttling.
 
-### 2.5 Capacity-Tiered Placement (`GPU -> NPU -> CPU`) & Zero-Host-Sync GPU-Resident Execution (`IResidentTransformer`)
-Per-op host-synchronized GPU offload copies activations CPU ↔ GPU on every linear op (`169 ops/token` on a 24-layer transformer × ~20–33 µs launch/sync overhead = 3.4–5.6 ms of pure sync overhead). For models smaller than GPU VRAM, DREX v4.1 eliminates per-op host round-trips completely:
-- **`PlacementMode` (`hetero_planner.hpp`):** `CpuOnly`, `GpuResidentFull`, `TieredGpuNpuCpu`, and `PerOpHetero`.
-- **`plan_model_placement(ModelMemoryFootprint, gpu_free_bytes, npu_free_bytes)`:** Packs layers + KV cache + workspace into GPU VRAM first.
-  - When all layers + `lm_head` + KV cache + workspace fit in GPU VRAM, selects **`GpuResidentFull`**.
-  - When a large model (e.g., 14B–32B) exceeds VRAM, fills GPU VRAM to capacity (`gpu_layers`), overflows remaining layers to NPU (`npu_layers` up to NPU memory), and runs the residual tail (`cpu_layers`) on CPU (`TieredGpuNpuCpu`).
-- **`IResidentTransformer` & `CudaResidentTransformer` (`resident_engine.hpp`, `cuda_backend.cpp`):** Keeps all layer weights and BF16 KV caches in GPU VRAM and runs GPU RMSNorm, Fused Residual+RMSNorm, RoPE+KV-scatter, FlashAttention-2, SwiGLU, and Argmax end-to-end on `CUstream` — capturing the entire `M=1` decode forward pass into a **CUDA Graph** (`cuStreamBeginCapture_v2` / `cuGraphInstantiate_v2` / `cuGraphLaunch`) so decode incurs one single graph launch per token instead of ~169 host syncs.
+### 2.5 Multi-GPU Tensor Parallelism, Capacity-Tiered Placement & Zero-Ping-Pong Resident Execution
+- **`PlacementMode` (`hetero_planner.hpp`):** `CpuOnly`, `GpuResidentFull`, `TieredGpuNpuCpu`, `PerOpHetero`, and `NpuResidentFull`.
+- **Mixed & Multi-GPU Water-Filling (`GpuDeviceSlice[]`):** `BackendRegistry::all_for_class()` enumerates every NVIDIA (`create_all_cuda_backends()`) and AMD (`create_all_rocm_backends()`) GPU. When multiple GPUs are present, `HeterogeneousPlanner::plan_linear()` solves exact closed-form water-filling across all $G$ GPUs + optional CPU/NPU concurrently, emitting disjoint row slices (`gpu_slices[]`) and falling back per-slice to CPU if any individual GPU faults.
+- **`plan_model_placement(ModelMemoryFootprint, gpu_free_bytes, npu_free_bytes)`:** Packs layers + KV cache + workspace into `GpuResidentFull` or `NpuResidentFull` (whichever empirical tier wins and fits) or cascades `TieredGpuNpuCpu`.
+- **`IResidentTransformer` Across Every GPU Backend (`resident_engine.hpp`):** All 5 GPU backends (`CudaResidentTransformer`, `MultiGpuCudaResidentTransformer`, `OpenCLResidentTransformer`, `VulkanResidentTransformer`, `RocmResidentTransformer`, and `MetalResidentTransformer`) keep layer weights, BF16 KV caches, RMSNorm, RoPE+KV-scatter, FlashAttention-2, SwiGLU, last-row gather, and argmax completely inside device memory (`forward_greedy`, `forward_batch_greedy`, `forward_verify_greedy`, `forward_logits`, `forward_layers`), with CUDA fused `M=1` QKV/Gate+Up+SwiGLU decode kernels and bucketed CUDA Graphs (`B in {1,2,4,8,16,32}` + speculative verify).
+- **Server Serving Layer (`paged_kv_cache.hpp`, `continuous_scheduler.hpp`, `tools/drex_serve.cpp`):** `PagedKVCache` manages 16-token KV blocks with Copy-on-Write prefix sharing (`fork_sequence`); `ContinuousBatchScheduler` drives dynamic batched prefill/decode; `drex_serve` serves OpenAI SSE streaming & Prometheus `/metrics`.
 
 ---
 
@@ -950,12 +1015,14 @@ Per-op host-synchronized GPU offload copies activations CPU ↔ GPU on every lin
 
 | `BackendKind` | Class | Target Hardware | Key Kernels & Formats | Async Mechanism | Status |
 |---|---|---|---|---|---|
-| `OpenCL` | GPU | Adreno 830, Intel Iris Xe/Arc, AMD, NVIDIA | `image2d_t` BF16, 16×16 tiled BF16, 64-thread Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` + binary disk cache | `cl_event` + `clWaitForEvents` | **Live Verified (`max_err=0`)** |
-| `Vulkan` | GPU | Android (Adreno/Mali/Xclipse), Raspberry Pi 4/5 (`v3dv`), Windows/Linux | 9 AOT SPIR-V shaders: 16×16 `shared` tiled BF16, 64-thread tree-reduced Decode GEMV (`M=1`), `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` | `VkQueueSubmit` + `VkFence` | **Live Verified (`max_err=0`)** |
+| `OpenCL` | GPU | Adreno 830, Intel Iris Xe/Arc, AMD, NVIDIA | `image2d_t` BF16, 16×16 tiled BF16, 64-thread Decode GEMV (`M=1`), `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA + **`OpenCLResidentTransformer`** + binary disk cache | `cl_event` + queue resident | **Live Verified (`max_err <= 0.0059` resident)** |
+| `Vulkan` | GPU | Android (Adreno/Mali/Xclipse), Raspberry Pi 4/5 (`v3dv`), Windows/Linux | **19 AOT SPIR-V shaders**: 16×16 `shared` BF16, 64-thread GEMV (`M=1`), `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA + **`VulkanResidentTransformer`** | Single `VkCommandBuffer` + `VkFence` | **Live Verified (`max_err <= 0.0057` resident)** |
 | `DirectML` | NPU / GPU | Windows Copilot+ NPUs (`DXCore.dll` MCDM: Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` (`BF16`, `F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`) | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`Q4_K/Q5_K/Q6_K` < 1.8% FP16 rel_err)** |
-| `Metal` | GPU | Apple Silicon M1/M2/M3/M4 (UMA Zero-Copy) | MSL `BF16`, `Q8_0`, `Q4_0` on `MTLResourceStorageModeShared` | `MTLCommandBuffer` | **Implemented (macOS)** |
-| `CUDA` | GPU | NVIDIA GeForce / RTX / Hopper / Jetson | Dynamic Driver API + NVRTC `compute_89` PTX: Tensor Core `mma.sync` prefill (`M >= 8`), `Q8_1` + coalesced `dp4a` GEMV (`M <= 4`) across `BF16`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q6_K`, + `CudaResidentTransformer` | `CUstream` + **CUDA Graph** | **Live Verified (`RTX 5050 sm_120`, `max_rel <= 0.0070`)** |
-| `QnnHtp` | NPU | Qualcomm Snapdragon 8 Elite (Hexagon HTP v79, 8 MB VTCM) & 8 Gen 2/3 | Official `qnn-runtime:2.53.0` bundled in APK + complete `QnnGraph` MatMul under `DREX_HAS_QNN_SDK` | `QnnGraph_execute` + safe fallback | **Bundled + Graph Wired** |
+| `Metal` | GPU | Apple Silicon M1/M2/M3/M4 (UMA Zero-Copy) | MSL `BF16`, `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA + **`MetalResidentTransformer`** on `MTLResourceStorageModeShared` | Single `MTLCommandBuffer` | **Implemented (macOS)** |
+| `CUDA` | GPU | NVIDIA GeForce / RTX / H100 / B200 / Jetson (single & multi-GPU `0..G-1`) | Driver API + NVRTC PTX cache + cuBLAS/cuBLASLt + `mma.sync` prefill + `dp4a` GEMV + full GGUF/IQ/FP8/F16/INT8 + fused `M=1` QKV & Gate+Up+SwiGLU + **`CudaResidentTransformer`** + **`MultiGpuCudaResidentTransformer`** | `CUstream` + **Bucketed CUDA Graphs (`B=1..32` & verify)** | **Live Verified (`RTX 5050 sm_120`, `max_rel <= 0.0070`)** |
+| `ROCm` | GPU | AMD Instinct (`MI250X`/`MI300X`/`MI325X`) & Radeon `RDNA3/4` (single & multi-GPU `0..G-1`) | Zero-SDK `libamdhip64.so` + `hipRTC` HSACO cache + `rocblas_gemm_ex`, wave32/wave64 GEMV, full GGUF/IQ/FP8/F16/INT8, FlashAttention-2 + **`RocmResidentTransformer`** | `hipStream` resident | **Implemented + Compiled (`test_drex_v4_hetero` Verified)** |
+| `OpenVino` | NPU / GPU | Intel Linux Core Ultra / Xeon NPU & Data Center GPU Max | Zero-SDK `libopenvino_c.so` dynamic IR XML+BIN `MatMul` compiler + universal GGUF/BF16→FP16 shard packing + live empirical micro-benchmarks | `ov_infer_request_start_async` | **Implemented + Registered (`test_drex_v4_hetero` Verified)** |
+| `QnnHtp` | NPU | Qualcomm Snapdragon 8 Elite (HTP `v79`, 8 MB VTCM), **8s Gen 4 (HTP `v73`, 8 MB VTCM)**, 8 Gen 3 (`v75`), 8 Elite Gen 2 (`v81`) | Official `qnn-runtime:2.53.0` bundled in APK + **QAIRT SDK `2.44.0` (`DREX_HAS_QNN_SDK=1`)** live `QnnGraph` `W8A16` MatMul (`BF16`/`F16`/`F32` + all GGUF `Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`), `dladdr` FastRPC `ADSP_LIBRARY_PATH` setup, SELinux-safe `__system_property_get` + `libcdsprpc.so` probe, live HTP compute/BW profiling | `QnnGraph_execute` + safe CPU fallback | **Active (QAIRT SDK 2.44.0 Compiled)** |
 | `Hailo` | NPU | Raspberry Pi 5 AI HAT+ (Hailo-8L 13T / Hailo-8 26T / Hailo-10H 40T) & PCIe | Native HailoRT `VDevice` + `ConfiguredInferModel::run_async` over `.hef` tiles + zero-SDK sysfs probe | `hailort::AsyncInferJob` | **Implemented + Roofline Verified** |
 
 ---
@@ -984,6 +1051,8 @@ Verified directly on Windows host (Intel Core + Iris Xe Graphics) and synthetic 
    - **Greedy Parity (`--temp 0`):** GPU-resident (`315.58 tok/s` decode) matches CPU-only `--no-hetero` (`284.79 tok/s` prefill / `58.83 tok/s` decode) bit-for-bit across 10 generated tokens (`9707 0 2585 646 358 7789 498 3351 30 151645`).
    - **Roofline View:** At `3.10–3.47 ms/tok` (`288–323 tok/s`), decode reaches **~44–49% of the raw `1.48 ms` GPU DRAM streaming floor** (~391.86 MB decode weights at 258.8 GB/s).
 5. **Fault-Tolerance Verification:** Simulated `DeviceLost` on both GPU and NPU transparently recovered on CPU with exact parity (`max_err < 1e-3`).
+6. **Live Non-CUDA Resident Parity (`test_drex_v4_hetero.cpp` Test 9, Intel Iris Xe):** `OpenCLResidentTransformer` and `VulkanResidentTransformer` passed end-to-end across `BF16` and `GGUF_Q4_0` (`forward_logits` `max_err <= 0.0059`, greedy decode, batched decode, speculative `forward_verify_greedy`, and `forward_layers`).
+
 
 ---
 
@@ -1010,17 +1079,18 @@ DREX v4.0 solves this cleanly with **per-device, per-shard lazy packing and cach
 
 | Hardware / Backend | Needs Separate Packing? | Packed Format / Layout | Where Packing Happens | Zero-Copy Possible? |
 |---|---|---|---|---|
-| **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` | None (direct mmap read) | Yes (100% mmap) |
+| **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `F16`, `F32`, `GGUF_*`, `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4` | None (direct mmap read) | Yes (100% mmap) |
 | **CPU — `Pack-B` (`BF16`/`FP32`)** | **Yes** | `NR`-wide contiguous row panels (`[N/NR, K, NR]`) | `pack_b.hpp` (`convert_and_pack_weight`) & `WeightShardCache::get_or_pack_cpu_shard` | No (1× load-time reorder) |
 | **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` / `vbfmmlaq_f32` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
-| **CPU — `Q8_VNNI4`** | **Yes** | 4 `int8` quads along `K` (`[N/NR, K/4, NR, 4]`) + per-row/block scales (+ `XOR 0x80` on x86 `vpdpbusd`) | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
-| **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q*_K`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel = 8B/pixel, width `K/4`, height `N_slice`) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
-| **Vulkan Compute GPU** | No | Raw row-sliced `BF16` / `Q8_0` / `Q4_0` / `Q4_K` / `Q5_K` / `Q6_K` in 16-byte aligned `VK_BUFFER_USAGE_STORAGE_BUFFER_BIT`; 16×16 `shared` tiling happens on-chip inside the shader | `VulkanBackend::upload_weight_shard` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
-| **Apple Metal GPU (M1–M4)** | No | Raw row-sliced `BF16` / `Q8_0` / `Q4_0` in `MTLResourceStorageModeShared` | `MetalBackend::upload_weight_shard` | **Yes** (100% UMA shared pages) |
-| **NVIDIA CUDA GPU** | No (VRAM copy) | Contiguous row-sliced `BF16` / `Q8_0` / `Q4_0` uploaded once to device VRAM via `cuMemcpyHtoD` | `CudaBackend::upload_weight_shard` | No (discrete PCIe VRAM; cached once) |
+| **CPU — `Q8_VNNI4` & `Q4_VNNI4`** | **Yes** | 4-elem interleaved quads along `K` (`Q8_VNNI4`: `int8` + scales; `Q4_VNNI4`: 24B/32-elem packed 4-bit `(d, m, quad nibbles)` from `Q4_0`/`Q4_K`) | `pack_b.hpp` (`pack_b_q4_vnni4_from_q4_0`) & `WeightShardCache` | No (1× load-time reorder) |
+| **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q5_0`/`Q*_K`/`F16`/`FP8`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` & `OpenCLResidentTransformer` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
+| **Vulkan Compute GPU** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in 16B-aligned `STORAGE_BUFFER`; 16×16 `shared` tiling runs on-chip inside the shader | `VulkanBackend::upload_weight_shard` & `VulkanResidentTransformer` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
+| **Apple Metal GPU (M1–M4)** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in `MTLResourceStorageModeShared` | `MetalBackend::upload_weight_shard` & `MetalResidentTransformer` | **Yes** (100% UMA shared pages) |
+| **NVIDIA CUDA GPU** | No (VRAM copy) | Contiguous row-sliced `BF16`/`F16`/`FP8`/`INT8`/`GGUF_*`/`IQ*` uploaded once to device VRAM via `cuMemcpyHtoD` | `CudaBackend::upload_weight_shard` & `(MultiGpu)CudaResidentTransformer` | No (discrete PCIe VRAM / P2P NVLink; cached once) |
+| **AMD ROCm GPU** | No (VRAM copy) | Contiguous row-sliced `BF16`/`F16`/`FP8`/`INT8`/`GGUF_*`/`IQ*` uploaded once to HBM via `hipMemcpyHtoDAsync` | `RocmBackend::upload_weight_shard` & `RocmResidentTransformer` | No (discrete VRAM; cached once) |
 | **Windows DirectML (NPU / GPU)** | **Yes** | Converted once from `BF16` (or dequantized) to **IEEE `FP16`** (`uint16_t`, `DML_TENSOR_DATA_TYPE_FLOAT16`) for `DML_OPERATOR_GEMM` | `DirectMLBackend::upload_weight_shard` (`db.is_fp16 = true`) | Upload heap once, stays resident |
 | **Qualcomm Hexagon HTP NPU** | **Yes** | Per-tensor symmetric **`INT8` static weight tensor** (`QNN_DATATYPE_SFIXED_POINT_8`) + scale baked into finalized `QnnGraph` | `QnnHtpBackend::upload_weight_shard` (under `DREX_HAS_QNN_SDK`) | UMA `AHardwareBuffer` for activations |
-| **Hailo-8 / 8L / 10H NPU** | **Yes (Offline AOT)** | Pre-compiled **`.hef` (Hailo Executable Format)** binary dataflow tiles in `DREX_HAILO_HEF_DIR` | Offline via `tools/hailo_export_linear_hef.py` + Hailo DFC; loaded once by `HailoBackend` | No (PCIe DMA host buffers) |
+| **Hailo-8 / 8L / 10H NPU** | **Yes (Offline AOT)** | Pre-compiled **`.hef` (Hailo Executable Format)** binary dataflow tiles in `DREX_HAILO_HEF_DIR` | Offline via `scripts/hailo_export_linear_hef.py` + Hailo DFC; loaded once by `HailoBackend` | No (PCIe DMA host buffers) |
 
 ---
 
@@ -1045,13 +1115,14 @@ Pack-B (NR = 4):
    ^-- single sequential cache-line stream for the hardware prefetcher!
 ```
 
-### 2.3 How `BF16_VNNI2` & `Q8_VNNI4` Unlock Single-Instruction Dot Products
+### 2.3 How `BF16_VNNI2`, `Q8_VNNI4` & `Q4_VNNI4` Unlock Single-Instruction Dot Products
 Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps` on AVX-512 BF16, `vbfmmlaq_f32` on ARM64) or **4 `int8` elements** (`vpdpbusd` on x86 VNNI, `vdotq_s32` / `vmmlaq_s32` on ARM64 DotProd/I8MM) per lane in a single instruction:
 - **`BF16_VNNI2` Layout:** Interleaves pairs `(k, k+1)` across `NR` rows so one 512-bit load fills 16 lanes of `[bf16_a, bf16_b]` pairs ready for `_mm512_dpbf16_ps`.
 - **`Q8_VNNI4` Layout & The `XOR 0x80` Trick:**
   - On x86, `vpdpbusd` multiplies **unsigned `uint8` activations** by **signed `int8` weights** (`u8 × s8 → s32`).
   - Rather than forcing unsigned quantization on activations (which hurts accuracy), DREX dynamically quantizes activations to signed `int8` (`VnniActBlockQ8`), flips bit 7 (`x ^ 0x80` = `x + 128`, converting `[-128, 127]` → `[0, 255]`), runs `vpdpbusd`, and subtracts the precomputed `128 * sum(w_row)` bias stored inside each packed weight block!
   - On ARM64 (`sdot` / `smmla`), hardware supports native `s8 × s8 → s32`, so no `XOR 0x80` bias correction is required.
+- **`Q4_VNNI4` & Stage 8 Probe Coverage:** Packs `GGUF_Q4_0` weights online (`pack_b_q4_vnni4_from_q4_0`) into interleaved `[ceil(N/NR), K/32, NR*24B]` 4-bit panels, while `drex_probe` Stage 8 sweeps **every dtype including `GGUF_Q5_K` on GPU**.
 
 ### 2.4 Per-Shard CPU Packing in Heterogeneous Mode (`WeightShardCache`)
 When DREX splits a `4096`-row weight matrix across NPU (`[0..2048)`), GPU (`[2048..3584)`), and CPU (`[3584..4096)`), the CPU only ever touches rows `[3584..4096)`.
@@ -1100,9 +1171,71 @@ On Unified Memory Architecture (UMA) devices — **Android SoCs (Snapdragon 8 El
 > **Design Rule:** Weight packing, GPU/NPU shard upload, OpenCL JIT compilation, and DirectML operator initialization are **load-time operations** — they MUST NEVER pollute inference latency (TTFT or ITL) benchmarks.
 
 How DREX enforces this:
-1. **OpenCL Disk Binary Cache:** Compiled GPU kernels are written to `<temp>/drex_ocl_<hash>.bin` on first run and reloaded via `clCreateProgramWithBinary` on every subsequent run.
+1. **OpenCL Disk Binary Cache & NPU Binary Persistence:** Compiled GPU kernels write to `<temp>/drex_ocl_<hash>.bin` (`clCreateProgramWithBinary`), NVRTC writes PTX cache, ROCm writes HSACO cache, OpenVINO sets `"CACHE_DIR"`, and Hexagon HTP writes `.qnnbin` serialized contexts (`NpuBinaryCache` in `include/drex/hal/npu_cache.hpp`).
 2. **Persistent `WeightShardCache`:** Owned by `DrexRuntime`; once a layer's `(weight_ptr, backend, row_begin, row_count)` shard is uploaded/packed on the first call, every subsequent token reuses the resident handle in $O(1)$ hash-map lookup time.
 3. **Android Benchmark Pre-Warm (`android/app/src/main/cpp/drex_jni.cpp`):** Inside `nativeRunBenchmark`, DREX executes a 2-token silent warmup pass (`prefill` + `decode`) and resets the KV cache **before** starting `t0` (`steady_clock::now()`), ensuring TTFT and ITL reflect pure steady-state compute + memory speed.
 
 ---
+
+# Book 13: Supported Models, Dtypes & Hardware Execution Path Matrix (Steps 3–5 Runtime Complete)
+
+> **Source Files Covered:** `src/models/qwen2.cpp`, `include/drex/models/{qwen2.hpp,qwen_image.hpp}`, `include/drex/components/{model_config.hpp,mla_attention.hpp,kv_cache.hpp,moe_ffn.hpp,gated_deltanet.hpp,vision_encoder.hpp,vae_qwen_image.hpp}`, `include/drex/core/quant_weights.hpp`, `include/drex/hal/{npu_cache.hpp,resident_engine.hpp,hetero_planner.hpp}`, `include/drex/runtime/{paged_kv_cache.hpp,continuous_scheduler.hpp}`, `tools/drex_serve.cpp`
+
+## 1. Steps 3–5 Core Advances Integrated Into `dreX_AI`
+
+1. **Step 3 — Long-Context Attention, KV Quantization & Serving Squeeze (`--kv-dtype`, `DREX_KV_DTYPE`):**
+   - **KV-Cache Quantization (`kv_cache.hpp`, `kernels.hpp`, `cuda_backend.cpp`):** Supports `BF16` (default), `INT8` (2× memory reduction), `FP8_E4M3` (2× memory reduction via 256-entry L1 LUT), and `Q4_0` (4× memory reduction) across both CPU (`ops::flash_gqa_quant_kv`) and `CudaResidentTransformer` (`drex_kv_scatter_int8` / `drex_kv_scatter_q4_0` / `drex_flash_gqa_resident_quant`).
+   - **Split-KV FlashDecoding:** At decode (`M == 1`) with long context (`kv_len >= 256` on CPU, `drex_flash_decoding_split_kv` + `drex_flash_decoding_reduce` + split-bucketed CUDA Graphs on CUDA), sequence length is partitioned across parallel workers/SMs and recombined with online log-sum-exp rescaling.
+   - **True PagedAttention & Iteration-Level Continuous Batching:** `PagedKVCache` (16-token blocks + CoW `fork_sequence`) is wired directly into `GqaAttention::forward_paged()` (`ops::flash_gqa_paged_bf16`) on CPU and `CudaResidentTransformer::forward_paged_greedy()` on GPU inside `ContinuousBatchScheduler::paged_worker_loop` and `tools/drex_serve.cpp`.
+2. **Step 4 — Universal Model Families & Hybrid/Multimodal Offload:**
+   - **Grouped-GEMM MoE (`moe_ffn.hpp`):** Buckets tokens by expert for `M > 1` with `hetero_fn` GPU/NPU offload and DeepSeek sigmoid routing (`routing_bias` / `routed_scaling_factor`).
+   - **GPU/NPU `hetero_fn` Offload Everywhere:** Wired into `GatedDeltaNet` (`gated_deltanet.hpp`), `GeluFfn` (`gelu_ffn.hpp`), `VisionEncoder` (`vision_encoder.hpp`), and Qwen-Image VAE `conv2d_bf16_f32` (`vae_qwen_image.hpp` + parallel `vae_channel_rmsnorm_silu` + `set_flash_gqa_hook` in `qwen_image.cpp`).
+   - **Partial Dense-Prefix Resident Offload:** For hybrid/MoE models (e.g., Qwen 3.5/3.6/3.8), `Qwen2Model::ensure_resident_ready()` keeps contiguous dense prefix layers in `IResidentTransformer` and runs hybrid/MoE blocks on `MultiDeviceDispatcher`.
+3. **Step 5 — Mobile & Edge NPU Next-Level Squeeze (`npu_cache.hpp`, `qnn_htp_backend.cpp`):**
+   - **Hexagon HTP Native Precision (`DREX_QNN_ACT`):** Switches activations from `FLOAT_32` to native `FLOAT_16` (`fp16`, default) or dynamic asymmetric `UFIXED_POINT_16` (`u16`), pairs 4-bit weights with **`W4A16` (`QNN_DATATYPE_SFIXED_POINT_4`)** and dense/8-bit weights with **`W8A16` (`SFIXED_POINT_8`)**, and configures `QnnHtpGraph_CustomConfig_t` (8 MB VTCM + opt level 3 + FP16).
+   - **VTCM Resident Block Fusion (`QnnHtpResidentTransformer`):** Fuses `RMSNorm -> QKV` (`drex_qkv_l{l}`) and `Residual -> RMSNorm -> SwiGLU -> Residual` (`drex_ffn_l{l}`) inside 8 MB VTCM SRAM.
+   - **Zero-Compile Binary Cache (`DREX_NPU_CACHE_DIR`):** `NpuBinaryCache` serializes compiled `QnnContext`s into `.qnnbin` files (`contextGetBinary` / `contextCreateFromBinary`), `OpenVinoBackend` wires `"CACHE_DIR"`, and `DirectMLBackend` universally supports all GGUF/IQ/SafeTensors formats via `dequantize_row_to_bf16` -> `FP16`.
+
+---
+
+## 2. Supported Model Families (`ModelRegistry` — 35 Registered `model_type` Keys + `qwen_image`)
+
+| Family | Registered `model_type` Keys | Attention & Position | FFN / Routing | Execution & Offload Behavior |
+|---|---|---|---|---|
+| **Qwen 2 / 2.5 / 3** | `qwen2`, `qwen2.5`, `qwen3` | GQA (+ QKV bias on Qwen2, QK-Norm on Qwen3), YaRN/Dynamic RoPE | SwiGLU | Full `IResidentTransformer` on CUDA (single & Multi-GPU TP), ROCm, OpenCL, Vulkan, Metal & `QnnHtpResidentTransformer` |
+| **Qwen VL** | `qwen2_vl`, `qwen2_5_vl`, `qwen3_vl`, `qwen3_vl_moe` | 3D M-RoPE + ViT 2D RoPE + QK-Norm | SwiGLU / Top-K MoE | `VisionEncoder` offloads via `hetero_fn`; dense decoder runs resident |
+| **Qwen 2 / 3 MoE** | `qwen2_moe`, `qwen3_moe` | GQA (+ QK-Norm) | Grouped-GEMM Top-K + shared `MoeFfn` | `MoeFfn` buckets tokens (`M > 1`) & offloads expert projections via `hetero_fn` |
+| **Qwen 3.5 / 3.6 / 3.8 Hybrid & MoE** | `qwen3_5`, `qwen3_5_text`, `qwen3_5_moe`, `qwen3_5_moe_text`, `qwen3_6`, `qwen3_6_text`, `qwen3_6_moe`, `qwen3_6_moe_text`, `qwen3_8`, `qwen3_8_text`, `qwen3_8_moe`, `qwen3_8_moe_text` | 3:1 Gated DeltaNet recurrent + Output-Gated GQA | SwiGLU / Grouped-GEMM MoE | `GatedDeltaNet` offloads projections via `hetero_fn`; CUDA resident supports `has_output_gate`; partial dense prefix resident |
+| **Llama 3 / 3.1 / 3.2 / 3.3 / 4** | `llama`, `llama3`, `llama4`, `llama4_text` | GQA + `llama3` piecewise RoPE scaling + iRoPE | SwiGLU / MoE | 100% resident on GPU/NPU for dense models |
+| **Mistral / Mixtral** | `mistral`, `mixtral` | Sliding-Window GQA | SwiGLU / Top-K MoE | Sliding window supported natively in CPU `flash_gqa` and CUDA Resident |
+| **Gemma 1 / 2 / 3** | `gemma`, `gemma2`, `gemma3`, `gemma3_text` | Zero-centered RMSNorm, local/global sliding window, Dual RoPE, attention & final logit soft-capping, `attn_scale_override` | GeGLU (`use_geglu`) + 4-Norm Sandwich | Supported natively in both CPU and `CudaResidentTransformer` |
+| **Phi-3 / Phi-4** | `phi3`, `phi4` | GQA + `longrope` scaling | SwiGLU | Zero-copy `QuantLinearWeight::slice_rows` splits fused `qkv_proj`/`gate_up_proj` without RAM duplication -> full resident offload |
+| **DeepSeek-V2 / V3 / R1** | `deepseek_v2`, `deepseek_v3` | **Multi-Head Latent Attention (`MlaAttention` + compressed `MlaCache`)** | Sigmoid router (`routing_bias`, `routed_scaling_factor`) + Shared/Routed `MoeFfn` | Compresses KV into `(c_kv, k_pe)`; offloads projections via `MultiDeviceDispatcher` |
+| **Qwen-Image (DiT + VAE)** | `qwen_image` (`QwenImagePipeline`) | MMDiT 2D/3D RoPE + FlashGQA | Parallel `GeluFfn` + 3D Causal Conv VAE | DiT linears + `GeluFfn` + VAE `conv2d_bf16_f32` via `hetero_fn`; parallel `vae_channel_rmsnorm_silu` + GPU FlashGQA hook |
+
+---
+
+## 3. Complete Dtype & Quantization Support (`WeightFormat`, `KvCacheDtype`, `NpuActMode`)
+
+- **Dense & Scaled Weights (`quant_weights.hpp`):** `BF16`, `F16`, `F32`, `FP8_E4M3` (E4M3FN Tensor Cores on CUDA + 1 KB L1 LUT on CPU + native OpenCL/Vulkan/Metal/ROCm), `INT8_SCALED`.
+- **CPU Packed Panels:** `BF16_PACKED`, `BF16_VNNI2`, `F32_PACKED`, `Q8_VNNI4` (XOR-`0x80` on x86, native `s8*s8` on ARM), `Q4_VNNI4`.
+- **GGUF Quantization:** `GGUF_Q8_0`, `GGUF_Q4_0`, `GGUF_Q4_1`, `GGUF_Q5_0`, `GGUF_Q5_1`, `GGUF_Q2_K`, `GGUF_Q3_K`, `GGUF_Q4_K`, `GGUF_Q5_K`, `GGUF_Q6_K`, `GGUF_IQ4_NL`, `GGUF_IQ4_XS`, `GGUF_IQ3_XXS`, `GGUF_IQ2_XXS`.
+  - CUDA & ROCm execute all legacy + K-quant + IQ4 formats natively; OpenCL / Vulkan / Metal execute `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `FP8_E4M3`, `INT8_SCALED` natively; CPU executes AVX2/AVX-512-VNNI & ARM NEON `sdot`/`smmla` integer `dot4` kernels on `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`; Hexagon HTP maps 4-bit formats to **`W4A16`** (`SFIXED_POINT_4`) and others to **`W8A16`** (`SFIXED_POINT_8`); DirectML & OpenVINO universally pack all formats to **`FP16`**.
+- **SafeTensors 4-bit Weights:** `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4`.
+- **KV-Cache (`--kv-dtype` / `DREX_KV_DTYPE`):** `bf16` (2 B), `int8` (1 B + scale), `fp8` (`fp8_e4m3`, 1 B + LUT), `q4_0` (0.5 B + scale) across CPU and `CudaResidentTransformer`.
+- **Hexagon HTP Activations (`DREX_QNN_ACT`):** `fp16` (`FLOAT_16`, default), `u16` (`UFIXED_POINT_16`), `fp32` (`FLOAT_32`).
+
+---
+
+## 4. Hardware Execution Path Matrix (Mobiles, Laptops, Servers, Raspberry Pi & Edge)
+
+| Platform Class | Example Hardware | Primary Execution Path Selected Dynamically |
+|---|---|---|
+| **Android Flagship** | Snapdragon 8 Elite (`SM8750` HTP `v79` + Adreno 830 + Oryon) / 8s Gen 4 (`v73`) / 8 Gen 3 (`v75`) | **Full `OpenCLResidentTransformer`** (via `UnifiedSlab` `AHardwareBuffer`) or **Hexagon `QnnHtpResidentTransformer`** (8 MB VTCM fused QKV/FFN + `.qnnbin` cache) when model fits; large prefill ops water-fill **Hexagon NPU + Adreno GPU + Oryon CPU**; Mali/Xclipse run **`VulkanResidentTransformer`**; closed-loop `PowerManager.getThermalHeadroom(10)` derates before throttling |
+| **Windows Laptop (Discrete)** | NVIDIA RTX 4050–5090 + Intel/AMD Hybrid CPU | **`CudaResidentTransformer`** (`GpuResidentFull`: `mma.sync` prefill + fused `M=1` QKV/SwiGLU + `dp4a` + Split-KV + bucketed CUDA Graphs `B=1..32`); overflow models spill to DirectML NPU + AVX2/AVX-512-VNNI Pack-B CPU (`TieredGpuNpuCpu`) |
+| **Windows Copilot+ / iGPU Laptop** | Intel Core Ultra / AMD Ryzen AI / Snapdragon X | **`OpenCLResidentTransformer` / `VulkanResidentTransformer`** (stage-8 empirically picked winner) + **`DirectMLBackend`** MCDM NPU (`DML_OPERATOR_GEMM` FP16) + P/E-weighted CPU |
+| **macOS Laptop / Desktop** | Apple Silicon M1 / M2 / M3 / M4 | **`MetalResidentTransformer`** on `MTLResourceStorageModeShared` (100% zero-copy UMA in 1 `MTLCommandBuffer`) + `neon_i8mm` (`smmla`/`bfmmla`) CPU |
+| **Linux / Windows AI Server** | Single or `2×–8×` NVIDIA H100/B200/RTX (even mixed GPUs), AMD MI250X/MI300X, Intel Xeon AMX + GPU Max, ARMv9 Grace SVE2 | Uniform Multi-GPU: **`MultiGpuCudaResidentTransformer` TP** (`cuMemcpyPeerAsync` NVLink/P2P AllReduce) or `RocmResidentTransformer`; Mixed Multi-GPU: $O(1)$ water-filling; `drex_serve` runs **True PagedAttention** + `--kv-dtype` + Split-KV FlashDecoding + OpenAI SSE + Prometheus `/metrics`; Intel servers add `OpenVinoBackend` (`CACHE_DIR`) & `libnuma` `commit_by_kv_head` |
+| **Raspberry Pi 4 / 5 + Edge** | Pi 5 (Cortex-A76 + VideoCore VII) ± Hailo-8/8L/10H AI HAT+; Pi 4 (Cortex-A72 + VideoCore VI) | Auto-ISA compiles `neon_dotprod` (Pi 5) or `neon` (Pi 4); VideoCore runs **`VulkanResidentTransformer`** (Mesa `v3dv`); Hailo PCIe Gen3 x1 avoids `M=1` small decode tax and executes **3-way CPU + VideoCore GPU + Hailo NPU** sharding during compute-bound prefill (`DREX_HAILO_HEF_DIR`) |
+
 

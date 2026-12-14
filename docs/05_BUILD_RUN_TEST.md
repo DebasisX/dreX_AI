@@ -87,7 +87,7 @@ Benchmarking rules: warm up once; fix `--temp 0`; use identical prompts; run 3+ 
 
 ## 5.7 Shared library and Python
 
-`lib/drex_lib.dll` (Windows) / `lib/libdrex_lib.so` (Linux) / `lib/libdrex_lib.dylib` (macOS) is the single canonical shared library output location and exports the C ABI in `runtime/c_api.h` (`drex_create_v2`, `drex_set_hw_mask`, `drex_sampling_default`, `drex_generate_stream`, `drex_generate_speculative`, `drex_forward_logits`, `drex_generate_batch_ex`, `drex_image_create_ex`). Python SDK [`python/drex.py`](../python/drex.py) (with `python/drex_v3.py` compatibility shim):
+`lib/drex_lib.dll` (Windows) / `lib/libdrex_lib.so` (Linux) / `lib/libdrex_lib.dylib` (macOS) is the single canonical shared library output location and exports the C ABI in `runtime/c_api.h` (`drex_create_v2`, `drex_set_hw_mask`, `drex_sampling_default`, `drex_generate_stream`, `drex_generate_speculative`, `drex_forward_logits`, `drex_generate_batch_ex`, `drex_image_create_ex`). Python SDK [`python/drex.py`](../python/drex.py):
 
 ```python
 from python.drex import DrexRuntime, SamplingParams, HW_CPU, HW_ALL, compiled_config

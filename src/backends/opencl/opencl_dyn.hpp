@@ -112,6 +112,7 @@ using pfn_clCreateImage = cl_mem (DREX_CL_API_CALL*)(cl_context, cl_mem_flags, c
 using pfn_clReleaseMemObject = cl_int (DREX_CL_API_CALL*)(cl_mem);
 using pfn_clEnqueueWriteBuffer = cl_int (DREX_CL_API_CALL*)(cl_command_queue, cl_mem, cl_bool, std::size_t, std::size_t, const void*, cl_uint, const cl_event*, cl_event*);
 using pfn_clEnqueueReadBuffer = cl_int (DREX_CL_API_CALL*)(cl_command_queue, cl_mem, cl_bool, std::size_t, std::size_t, void*, cl_uint, const cl_event*, cl_event*);
+using pfn_clEnqueueCopyBuffer = cl_int (DREX_CL_API_CALL*)(cl_command_queue, cl_mem, cl_mem, std::size_t, std::size_t, std::size_t, cl_uint, const cl_event*, cl_event*);
 using pfn_clCreateProgramWithSource = cl_program (DREX_CL_API_CALL*)(cl_context, cl_uint, const char**, const std::size_t*, cl_int*);
 using pfn_clCreateProgramWithBinary = cl_program (DREX_CL_API_CALL*)(cl_context, cl_uint, const cl_device_id*, const std::size_t*, const unsigned char**, cl_int*, cl_int*);
 using pfn_clGetProgramInfo = cl_int (DREX_CL_API_CALL*)(cl_program, cl_program_info, std::size_t, void*, std::size_t*);
@@ -141,6 +142,7 @@ struct OpenCLLib {
     pfn_clReleaseMemObject        clReleaseMemObject = nullptr;
     pfn_clEnqueueWriteBuffer      clEnqueueWriteBuffer = nullptr;
     pfn_clEnqueueReadBuffer       clEnqueueReadBuffer = nullptr;
+    pfn_clEnqueueCopyBuffer       clEnqueueCopyBuffer = nullptr;
     pfn_clCreateProgramWithSource clCreateProgramWithSource = nullptr;
     pfn_clCreateProgramWithBinary clCreateProgramWithBinary = nullptr;
     pfn_clGetProgramInfo          clGetProgramInfo = nullptr;
@@ -202,6 +204,7 @@ struct OpenCLLib {
         DREX_LOAD_CL(clReleaseMemObject);
         DREX_LOAD_CL(clEnqueueWriteBuffer);
         DREX_LOAD_CL(clEnqueueReadBuffer);
+        clEnqueueCopyBuffer       = reinterpret_cast<pfn_clEnqueueCopyBuffer>(sym("clEnqueueCopyBuffer"));
         DREX_LOAD_CL(clCreateProgramWithSource);
         clCreateProgramWithBinary = reinterpret_cast<pfn_clCreateProgramWithBinary>(sym("clCreateProgramWithBinary"));
         clGetProgramInfo          = reinterpret_cast<pfn_clGetProgramInfo>(sym("clGetProgramInfo"));

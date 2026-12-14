@@ -25,10 +25,6 @@ enum class ErrorCode {
 struct Error {
     ErrorCode code = ErrorCode::InternalError;
     std::string message;
-
-    static Error make(ErrorCode c, std::string msg) {
-        return Error{c, std::move(msg)};
-    }
 };
 
 template <typename T>

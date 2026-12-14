@@ -4,12 +4,13 @@
 #include "drex/core/numa_mem.hpp"
 #include "drex/core/status.hpp"
 
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <span>
 #include <string>
+#include <string_view>
 
 #if defined(_WIN32)
 #ifndef _WIN32_WINNT
@@ -134,7 +135,11 @@ public:
 #endif
         {
             const char* nv = std::getenv("DREX_NUMA");
-            const bool use_numa = nv ? (nv[0] == '1') : cfg::kNumaAware;
+            bool use_numa = cfg::kNumaAware;
+            if (nv && nv[0] != '\0') {
+                std::string_view sv(nv);
+                use_numa = (sv == "1" || sv == "true" || sv == "TRUE" || sv == "on" || sv == "ON" || sv == "yes" || sv == "YES");
+            }
             if (use_numa) numa::advise_interleave(mapped, f.size_);
         }
         if (prefetch) {
@@ -160,7 +165,6 @@ public:
 
     const std::uint8_t* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
-    std::span<const std::uint8_t> bytes() const noexcept { return {data_, size_}; }
     bool valid() const noexcept { return data_ != nullptr && size_ > 0; }
 
 private:

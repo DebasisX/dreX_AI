@@ -428,7 +428,6 @@ int main(int argc, char** argv) {
             return sec > 0.0 ? (2.0 * static_cast<double>(QM) * static_cast<double>(QN) * static_cast<double>(QK) / sec) / 1e9 : 0.0;
         };
 
-        std::vector<hal::IComputeBackend*> probed_backends;
         hal::IComputeBackend* best_gpu = nullptr;
         hal::AcceleratorProfile best_gpu_prof{};
         hal::IComputeBackend* best_npu = nullptr;
@@ -467,14 +466,13 @@ int main(int argc, char** argv) {
                         best_npu_prof = *ap;
                     }
                 }
-                std::cout << " BF16=" << ap->peak_fp32_gflops << " GF/s"
+                std::cout << " Peak=" << std::max({ap->peak_fp32_gflops, ap->peak_fp16_gflops, ap->peak_bf16_gflops}) << " GF/s"
                           << ", Q8=" << ap->peak_int8_gops << " GOPS"
                           << ", Q4=" << ap->peak_int4_gops << " GOPS"
                           << ", BW=" << ap->mem_bw_gbps << " GB/s"
                           << ", launch=" << ap->launch_latency_us << " us"
                           << (ap->use_image2d ? " [image2d]" : "") << "\n";
                 hw.accelerators.push_back(std::move(*ap));
-                probed_backends.push_back(b);
             } else {
                 std::cout << " skipped (" << ap.error().message << ")\n";
             }
@@ -489,18 +487,28 @@ int main(int argc, char** argv) {
             aligned_vector<bf16> cC(CM * CN);
 
             double cpu_conc_gf = 0.0, gpu_conc_gf = 0.0;
+            std::atomic<int> ready_comp{0};
             std::thread gpu_comp_thr([&]() {
+                ready_comp.fetch_add(1, std::memory_order_release);
+                while (ready_comp.load(std::memory_order_acquire) < 2) {}
                 auto r = best_gpu->bench_compute_gflops(CM, CN, CK, quick ? 3 : 6);
                 if (r) gpu_conc_gf = *r;
             });
+            ready_comp.fetch_add(1, std::memory_order_release);
+            while (ready_comp.load(std::memory_order_acquire) < 2) {}
             cpu_conc_gf = bench_gemm_config(hw, contention_pool, CM, CN, CK, cA, cW, cC, quick ? 3 : 6);
             gpu_comp_thr.join();
 
             double cpu_conc_bw = 0.0, gpu_conc_bw = 0.0;
+            std::atomic<int> ready_bw{0};
             std::thread gpu_bw_thr([&]() {
+                ready_bw.fetch_add(1, std::memory_order_release);
+                while (ready_bw.load(std::memory_order_acquire) < 2) {}
                 auto r = best_gpu->bench_bandwidth_gbps(4096, 1536, quick ? 2 : 4);
                 if (r) gpu_conc_bw = *r;
             });
+            ready_bw.fetch_add(1, std::memory_order_release);
+            while (ready_bw.load(std::memory_order_acquire) < 2) {}
             cpu_conc_bw = bench_gemv_config(hw, contention_pool, n_gemv, K, A1, W_big, C1, quick ? 2 : 4);
             gpu_bw_thr.join();
 
@@ -689,7 +697,7 @@ int main(int argc, char** argv) {
                 const auto& sp = specs[idx];
                 auto& entry = hw.dtype_rooflines[idx];
                 if (sp.fmt == WeightFormat::F32 || sp.fmt == WeightFormat::BF16_VNNI2 ||
-                    sp.fmt == WeightFormat::Q8_VNNI4 || sp.fmt == WeightFormat::GGUF_Q5_K) {
+                    sp.fmt == WeightFormat::Q8_VNNI4) {
                     continue;
                 }
                 if (sp.fmt == WeightFormat::BF16) {

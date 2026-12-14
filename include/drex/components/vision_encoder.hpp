@@ -8,6 +8,7 @@
 #include "drex/core/kernels.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
+#include "drex/core/quant_weights.hpp"
 #include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
 
@@ -67,7 +68,7 @@ public:
         const std::size_t D  = cfg_.hidden_size;
         const std::size_t NH = cfg_.num_heads;
         const std::size_t HD = cfg_.head_dim();
-        const std::size_t sm = cfg_.spatial_merge_size;
+        const std::size_t sm = std::max<std::size_t>(1, cfg_.spatial_merge_size);
 
         aligned_vector<bf16> hidden(N * D);
         aligned_vector<bf16> normed(N * D);
@@ -76,17 +77,39 @@ public:
         aligned_vector<bf16> delta(N * D);
         FfnScratch ffn_scratch;
 
-        // 1. 3D Patch Embedding (zero-copy linear projection!)
-        ops::linear_bf16_out(mdspan2d<bf16>(hidden.data(), N, D),
-                             patches, w_.patch_embed_w, nullptr, planner, pool);
+        // Helper: route ViT projections to GPU/NPU when hetero backend is active
+        auto linear_vision = [&](mdspan2d<bf16> out_m, mdspan2d<const bf16> in_m,
+                                 mdspan2d<const bf16> w_m, const float* b_p) {
+            if (planner.hetero_fn() != nullptr) {
+                ops::linear_quant_bf16_out(out_m, in_m, QuantLinearWeight::from_bf16(w_m), b_p, planner, pool);
+            } else {
+                ops::linear_bf16_out(out_m, in_m, w_m, b_p, planner, pool);
+            }
+        };
 
-        // Precompute 2D Vision RoPE angles for (h, w) coordinates
+        // 1. 3D Patch Embedding (zero-copy linear projection!)
+        linear_vision(mdspan2d<bf16>(hidden.data(), N, D), patches, w_.patch_embed_w, nullptr);
+
+        // Precompute 2D Vision RoPE cos/sin tables ONCE for all grid positions (eliminates depth * 2 * NH redundant trig calls!)
+        const std::size_t grid_h = grid_thw[1], grid_w = grid_thw[2];
+        if (N == 0 || HD == 0 || NH == 0 || grid_h == 0 || grid_w == 0) return {};
         const std::size_t half_head = HD / 2;
         const std::size_t quarter   = half_head / 2;
-        const std::size_t grid_t = grid_thw[0], grid_h = grid_thw[1], grid_w = grid_thw[2];
-        aligned_vector<float> inv_freq(quarter);
+        const std::size_t hw_total  = grid_h * grid_w;
+        aligned_vector<float> cos_h(hw_total * quarter), sin_h(hw_total * quarter);
+        aligned_vector<float> cos_w(hw_total * quarter), sin_w(hw_total * quarter);
         for (std::size_t i = 0; i < quarter; ++i) {
-            inv_freq[i] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(half_head));
+            const float inv_f = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(half_head));
+            for (std::size_t hw = 0; hw < hw_total; ++hw) {
+                const std::size_t ph = hw / grid_w;
+                const std::size_t pw = hw % grid_w;
+                const float ah = static_cast<float>(ph) * inv_f;
+                const float aw = static_cast<float>(pw) * inv_f;
+                cos_h[hw * quarter + i] = std::cos(ah);
+                sin_h[hw * quarter + i] = std::sin(ah);
+                cos_w[hw * quarter + i] = std::cos(aw);
+                sin_w[hw * quarter + i] = std::sin(aw);
+            }
         }
 
         // 2. ViT Transformer Blocks
@@ -95,30 +118,30 @@ public:
                               mdspan2d<bf16>(normed.data(), N, D), planner, pool);
 
             // Fused QKV projection
-            ops::linear_bf16_out(mdspan2d<bf16>(qkv.data(), N, 3 * D),
-                                 mdspan2d<const bf16>(normed.data(), N, D),
-                                 blk.qkv_w, blk.qkv_b, planner, pool);
+            linear_vision(mdspan2d<bf16>(qkv.data(), N, 3 * D),
+                          mdspan2d<const bf16>(normed.data(), N, D),
+                          blk.qkv_w, blk.qkv_b);
 
-            // Apply 2D Vision RoPE to Q and K
+            // Apply 2D Vision RoPE to Q and K (using precomputed cos/sin tables)
             for (std::size_t idx = 0; idx < N; ++idx) {
-                std::size_t hw_idx = idx % (grid_h * grid_w);
-                std::size_t ph = hw_idx / grid_w;
-                std::size_t pw = hw_idx % grid_w;
+                const std::size_t hw = idx % hw_total;
+                const float* chp = cos_h.data() + hw * quarter;
+                const float* shp = sin_h.data() + hw * quarter;
+                const float* cwp = cos_w.data() + hw * quarter;
+                const float* swp = sin_w.data() + hw * quarter;
                 for (std::size_t qk = 0; qk < 2; ++qk) {
                     bf16* base = qkv.data() + idx * 3 * D + qk * D;
                     for (std::size_t h = 0; h < NH; ++h) {
                         bf16* hp = base + h * HD;
                         for (std::size_t i = 0; i < quarter; ++i) {
-                            float ah = static_cast<float>(ph) * inv_freq[i];
-                            float ch = std::cos(ah), sh = std::sin(ah);
-                            float x0 = hp[i].to_float(), x1 = hp[i + half_head].to_float();
+                            const float ch = chp[i], sh = shp[i];
+                            const float x0 = hp[i].to_float(), x1 = hp[i + half_head].to_float();
                             hp[i]             = bf16::from_float(x0 * ch - x1 * sh);
                             hp[i + half_head] = bf16::from_float(x1 * ch + x0 * sh);
 
-                            float aw = static_cast<float>(pw) * inv_freq[i];
-                            float cw = std::cos(aw), sw = std::sin(aw);
-                            std::size_t j = quarter + i;
-                            float y0 = hp[j].to_float(), y1 = hp[j + half_head].to_float();
+                            const float cw = cwp[i], sw = swp[i];
+                            const std::size_t j = quarter + i;
+                            const float y0 = hp[j].to_float(), y1 = hp[j + half_head].to_float();
                             hp[j]             = bf16::from_float(y0 * cw - y1 * sw);
                             hp[j + half_head] = bf16::from_float(y1 * cw + y0 * sw);
                         }
@@ -158,9 +181,9 @@ public:
                 });
 
             // Output projection + Fused Residual + Norm2
-            ops::linear_bf16_out(mdspan2d<bf16>(delta.data(), N, D),
-                                 mdspan2d<const bf16>(attn_out.data(), N, D),
-                                 blk.proj_w, blk.proj_b, planner, pool);
+            linear_vision(mdspan2d<bf16>(delta.data(), N, D),
+                          mdspan2d<const bf16>(attn_out.data(), N, D),
+                          blk.proj_w, blk.proj_b);
             blk.norm2.forward_fused_residual(mdspan2d<bf16>(hidden.data(), N, D),
                                              mdspan2d<const bf16>(delta.data(), N, D),
                                              mdspan2d<bf16>(normed.data(), N, D), planner, pool);
@@ -189,14 +212,13 @@ public:
         aligned_vector<bf16> mid(num_merged * merged_dim);
         aligned_vector<bf16> visual_tokens(num_merged * cfg_.out_hidden_size);
 
-        ops::linear_bf16_out(mdspan2d<bf16>(mid.data(), num_merged, merged_dim),
-                             mdspan2d<const bf16>(normed.data(), num_merged, merged_dim),
-                             w_.merger_mlp0_w, w_.merger_mlp0_b, planner, pool);
+        linear_vision(mdspan2d<bf16>(mid.data(), num_merged, merged_dim),
+                      mdspan2d<const bf16>(normed.data(), num_merged, merged_dim),
+                      w_.merger_mlp0_w, w_.merger_mlp0_b);
         ops::gelu_tanh_bf16(mdspan2d<bf16>(mid.data(), num_merged, merged_dim), planner, pool);
-        ops::linear_bf16_out(mdspan2d<bf16>(visual_tokens.data(), num_merged, cfg_.out_hidden_size),
-                             mdspan2d<const bf16>(mid.data(), num_merged, merged_dim),
-                             w_.merger_mlp2_w, w_.merger_mlp2_b, planner, pool);
-        (void)grid_t;
+        linear_vision(mdspan2d<bf16>(visual_tokens.data(), num_merged, cfg_.out_hidden_size),
+                      mdspan2d<const bf16>(mid.data(), num_merged, merged_dim),
+                      w_.merger_mlp2_w, w_.merger_mlp2_b);
         return visual_tokens;
     }
 

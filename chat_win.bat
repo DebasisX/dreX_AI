@@ -69,4 +69,5 @@ if "%FORCE_BUILD%"=="1" (
 
 echo.
 "%CLI_EXE%" --mode %MODE% --profile "%PROFILE%" %EXTRA_ARGS%
-endlocal
+set "CLI_ERR=%errorlevel%"
+endlocal & exit /b %CLI_ERR%

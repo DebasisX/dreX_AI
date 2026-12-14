@@ -1,7 +1,5 @@
 #pragma once
 
-#include "drex/core/gemm.hpp"
-#include "drex/core/kernels.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/quant_weights.hpp"
@@ -81,7 +79,7 @@ public:
         mdspan2d<bf16> out,
         DeltaNetState& state,
         const RuntimePlanner& planner,
-        ThreadPool& pool) const noexcept
+        ThreadPool& pool) const
     {
         DeltaNetState* ptr = &state;
         std::size_t seq = x.extent(0);
@@ -97,25 +95,43 @@ public:
         std::span<DeltaNetState*> states,
         std::span<const std::size_t> seq_lens,
         const RuntimePlanner& planner,
-        ThreadPool& pool) const noexcept
+        ThreadPool& pool) const
     {
         const std::size_t total_seq = x.extent(0);
+        if (total_seq == 0 || states.empty() || seq_lens.empty()) return;
         const std::size_t key_dim   = num_k_heads_ * k_dim_;
         const std::size_t val_dim   = num_v_heads_ * v_dim_;
         const std::size_t conv_dim  = 2 * key_dim + val_dim;
         const std::size_t hist_len  = conv_kernel_ > 1 ? conv_kernel_ - 1 : 0;
 
-        aligned_vector<float> qkv_buf(total_seq * conv_dim);
-        aligned_vector<float> z_buf(total_seq * val_dim);
-        aligned_vector<float> a_buf(total_seq * num_v_heads_);
-        aligned_vector<float> b_buf(total_seq * num_v_heads_);
-        aligned_vector<bf16>  y_bf16(total_seq * val_dim);
+        static thread_local aligned_vector<float> qkv_buf, z_buf, a_buf, b_buf;
+        static thread_local aligned_vector<bf16>  y_bf16, qkv_bf16, z_bf16, a_bf16, b_bf16;
+        if (qkv_buf.size() < total_seq * conv_dim)     qkv_buf.resize(total_seq * conv_dim);
+        if (z_buf.size()   < total_seq * val_dim)      z_buf.resize(total_seq * val_dim);
+        if (a_buf.size()   < total_seq * num_v_heads_) a_buf.resize(total_seq * num_v_heads_);
+        if (b_buf.size()   < total_seq * num_v_heads_) b_buf.resize(total_seq * num_v_heads_);
+        if (y_bf16.size()  < total_seq * val_dim)      y_bf16.resize(total_seq * val_dim);
 
-        // 1. Batched Input projections (zero-copy BF16, Packed, or Quantized!)
-        ops::linear_quant_f32_out(mdspan2d<float>(qkv_buf.data(), total_seq, conv_dim),     x, w_.in_proj_qkv, nullptr, planner, pool);
-        ops::linear_quant_f32_out(mdspan2d<float>(z_buf.data(),   total_seq, val_dim),      x, w_.in_proj_z,   nullptr, planner, pool);
-        ops::linear_quant_f32_out(mdspan2d<float>(a_buf.data(),   total_seq, num_v_heads_), x, w_.in_proj_a,   nullptr, planner, pool);
-        ops::linear_quant_f32_out(mdspan2d<float>(b_buf.data(),   total_seq, num_v_heads_), x, w_.in_proj_b,   nullptr, planner, pool);
+        // 1. Batched Input projections (GPU/NPU offloaded via MultiDeviceDispatcher when active)
+        if (planner.hetero_fn() != nullptr) {
+            if (qkv_bf16.size() < total_seq * conv_dim)     qkv_bf16.resize(total_seq * conv_dim);
+            if (z_bf16.size()   < total_seq * val_dim)      z_bf16.resize(total_seq * val_dim);
+            if (a_bf16.size()   < total_seq * num_v_heads_) a_bf16.resize(total_seq * num_v_heads_);
+            if (b_bf16.size()   < total_seq * num_v_heads_) b_bf16.resize(total_seq * num_v_heads_);
+            ops::linear_quant_bf16_out(mdspan2d<bf16>(qkv_bf16.data(), total_seq, conv_dim),     x, w_.in_proj_qkv, nullptr, planner, pool);
+            ops::linear_quant_bf16_out(mdspan2d<bf16>(z_bf16.data(),   total_seq, val_dim),      x, w_.in_proj_z,   nullptr, planner, pool);
+            ops::linear_quant_bf16_out(mdspan2d<bf16>(a_bf16.data(),   total_seq, num_v_heads_), x, w_.in_proj_a,   nullptr, planner, pool);
+            ops::linear_quant_bf16_out(mdspan2d<bf16>(b_bf16.data(),   total_seq, num_v_heads_), x, w_.in_proj_b,   nullptr, planner, pool);
+            simd::bf16_to_f32_row(qkv_bf16.data(), qkv_buf.data(), total_seq * conv_dim);
+            simd::bf16_to_f32_row(z_bf16.data(),   z_buf.data(),   total_seq * val_dim);
+            simd::bf16_to_f32_row(a_bf16.data(),   a_buf.data(),   total_seq * num_v_heads_);
+            simd::bf16_to_f32_row(b_bf16.data(),   b_buf.data(),   total_seq * num_v_heads_);
+        } else {
+            ops::linear_quant_f32_out(mdspan2d<float>(qkv_buf.data(), total_seq, conv_dim),     x, w_.in_proj_qkv, nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(z_buf.data(),   total_seq, val_dim),      x, w_.in_proj_z,   nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(a_buf.data(),   total_seq, num_v_heads_), x, w_.in_proj_a,   nullptr, planner, pool);
+            ops::linear_quant_f32_out(mdspan2d<float>(b_buf.data(),   total_seq, num_v_heads_), x, w_.in_proj_b,   nullptr, planner, pool);
+        }
 
         const std::size_t v_per_k = std::max<std::size_t>(1, num_v_heads_ / std::max<std::size_t>(1, num_k_heads_));
         const float q_scale = 1.0f / std::sqrt(static_cast<float>(k_dim_));
@@ -213,9 +229,13 @@ public:
                 const float* a_t = a_buf.data() + t * num_v_heads_;
                 const float* b_t = b_buf.data() + t * num_v_heads_;
                 bf16*        y_t = y_bf16.data() + t * val_dim;
-                pool.parallel_for(num_v_heads_, 1, planner.plan_attention(num_v_heads_, 1).num_threads,
+                pool.parallel_for(num_v_heads_, 1, planner.plan_attention(num_v_heads_, std::max<std::size_t>(256, k_dim_ * v_dim_)).num_threads,
                     [&](std::size_t h0, std::size_t h1, std::size_t) {
-                        aligned_vector<float> qn(k_dim_), kn(k_dim_), o_head(v_dim_), readout(v_dim_);
+                        static thread_local aligned_vector<float> qn, kn, o_head, readout;
+                        if (qn.size()      < k_dim_) qn.resize(k_dim_);
+                        if (kn.size()      < k_dim_) kn.resize(k_dim_);
+                        if (o_head.size()  < v_dim_) o_head.resize(v_dim_);
+                        if (readout.size() < v_dim_) readout.resize(v_dim_);
                         for (std::size_t vh = h0; vh < h1; ++vh) {
                             run_head(vh, state, q_t, k_t, v_t, z_t, a_t, b_t, y_t,
                                      qn.data(), kn.data(), o_head.data(), readout.data());
@@ -224,26 +244,36 @@ public:
             }
         } else {
             // Compute sequence start offsets and parallelize across batch items!
+            // Capture caller's thread_local buffers before entering worker threads.
+            float*       qkv_base = qkv_buf.data();
+            const float* z_base   = z_buf.data();
+            const float* a_base   = a_buf.data();
+            const float* b_base   = b_buf.data();
+            bf16*        y_base   = y_bf16.data();
             std::vector<std::size_t> offsets(B, 0);
             for (std::size_t b = 1; b < B; ++b) offsets[b] = offsets[b - 1] + seq_lens[b - 1];
             pool.parallel_for(B, 1, std::min(B, pool.num_workers()),
                 [&](std::size_t b0, std::size_t b1, std::size_t) {
-                    aligned_vector<float> qn(k_dim_), kn(k_dim_), o_head(v_dim_), readout(v_dim_);
+                    static thread_local aligned_vector<float> qn, kn, o_head, readout;
+                    if (qn.size()      < k_dim_) qn.resize(k_dim_);
+                    if (kn.size()      < k_dim_) kn.resize(k_dim_);
+                    if (o_head.size()  < v_dim_) o_head.resize(v_dim_);
+                    if (readout.size() < v_dim_) readout.resize(v_dim_);
                     for (std::size_t b = b0; b < b1; ++b) {
                         DeltaNetState& state = *states[b];
                         const std::size_t off = offsets[b];
                         const std::size_t seq_b = seq_lens[b];
                         for (std::size_t t = 0; t < seq_b; ++t) {
                             const std::size_t gt = off + t;
-                            float* qkv_t = qkv_buf.data() + gt * conv_dim;
+                            float* qkv_t = qkv_base + gt * conv_dim;
                             run_conv_slot(state, qkv_t);
                             const float* q_t = qkv_t;
                             const float* k_t = qkv_t + key_dim;
                             const float* v_t = qkv_t + 2 * key_dim;
-                            const float* z_t = z_buf.data() + gt * val_dim;
-                            const float* a_t = a_buf.data() + gt * num_v_heads_;
-                            const float* b_t = b_buf.data() + gt * num_v_heads_;
-                            bf16*        y_t = y_bf16.data() + gt * val_dim;
+                            const float* z_t = z_base + gt * val_dim;
+                            const float* a_t = a_base + gt * num_v_heads_;
+                            const float* b_t = b_base + gt * num_v_heads_;
+                            bf16*        y_t = y_base + gt * val_dim;
                             for (std::size_t vh = 0; vh < num_v_heads_; ++vh) {
                                 run_head(vh, state, q_t, k_t, v_t, z_t, a_t, b_t, y_t,
                                          qn.data(), kn.data(), o_head.data(), readout.data());
@@ -259,6 +289,8 @@ public:
             mdspan2d<const bf16>(y_bf16.data(), total_seq, val_dim),
             w_.out_proj, nullptr, planner, pool);
     }
+
+    const DeltaNetWeights& weights() const noexcept { return w_; }
 
 private:
     std::size_t num_k_heads_ = 0;

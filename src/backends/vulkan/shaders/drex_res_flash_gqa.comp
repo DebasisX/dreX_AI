@@ -1,0 +1,128 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf  { uint Q[]; };
+layout(std430, binding = 1) readonly buffer KCB   { uint K_cache[]; };
+layout(std430, binding = 2) readonly buffer VCB   { uint V_cache[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { uint Out[]; };
+layout(std430, binding = 4) readonly buffer MTB   { uint meta_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint  B;
+    uint  total_tok;
+    uint  num_heads;
+    uint  num_kv_heads;
+    uint  head_dim;
+    uint  max_seq;
+    uint  layer_idx;
+    uint  num_layers;
+    float scale;
+} pc;
+
+shared float smem[64];
+shared float tile_scores[32];
+shared float tile_meta[4];
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+void main() {
+    uint h   = gl_WorkGroupID.x;
+    uint gt  = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (h >= pc.num_heads || gt >= pc.total_tok) return;
+
+    uint b = 0u, past = 0u, qi = gt;
+    if (pc.B == 1u) {
+        b = 0u; past = meta_u32[0]; qi = gt;
+    } else {
+        for (uint bi = 0u; bi < pc.B; ++bi) {
+            uint off = meta_u32[pc.B + bi];
+            uint sl  = meta_u32[2u * pc.B + bi];
+            if (gt >= off && gt < off + sl) { b = bi; past = meta_u32[bi]; qi = gt - off; break; }
+        }
+    }
+    uint kvh    = h / (pc.num_heads / pc.num_kv_heads);
+    uint kv_len = min(pc.max_seq, past + qi + 1u);
+
+    uint hd_p    = pc.head_dim >> 1u;
+    uint q_off_p = (gt * pc.num_heads + h) * hd_p;
+    uint l_str   = pc.num_kv_heads * pc.max_seq * hd_p;
+    uint b_str   = pc.num_layers * l_str;
+    uint kv_p    = b * b_str + pc.layer_idx * l_str + kvh * pc.max_seq * hd_p;
+
+    vec2 q_reg[2];
+    vec2 acc_reg[2];
+    for (uint r = 0u; r < 2u; ++r) {
+        uint p = lid + r * 64u;
+        q_reg[r]   = (p < hd_p) ? unpack_bf16x2(Q[q_off_p + p]) : vec2(0.0);
+        acc_reg[r] = vec2(0.0);
+    }
+
+    if (lid == 0u) { tile_meta[0] = -3.402823466e+38; tile_meta[1] = 0.0; }
+    barrier();
+
+    for (uint t0 = 0u; t0 < kv_len; t0 += 32u) {
+        uint tile_len = min(32u, kv_len - t0);
+        for (uint j = 0u; j < tile_len; ++j) {
+            uint k_row = kv_p + (t0 + j) * hd_p;
+            float psum = 0.0;
+            for (uint r = 0u; r < 2u; ++r) {
+                uint p = lid + r * 64u;
+                if (p < hd_p) {
+                    vec2 kv = unpack_bf16x2(K_cache[k_row + p]);
+                    psum = fma(q_reg[r].x, kv.x, psum);
+                    psum = fma(q_reg[r].y, kv.y, psum);
+                }
+            }
+            smem[lid] = psum;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) { if (lid < s) smem[lid] += smem[lid + s]; barrier(); }
+            if (lid == 0u) tile_scores[j] = smem[0] * pc.scale;
+            barrier();
+        }
+        if (lid == 0u) {
+            float m_tile = -3.402823466e+38;
+            for (uint j = 0u; j < tile_len; ++j) m_tile = max(m_tile, tile_scores[j]);
+            float m_old = tile_meta[0], l_old = tile_meta[1];
+            float m_new = max(m_old, m_tile);
+            float rescale = (l_old > 0.0) ? exp(m_old - m_new) : 0.0;
+            float l_new = l_old * rescale;
+            for (uint j = 0u; j < tile_len; ++j) {
+                float pr = exp(tile_scores[j] - m_new);
+                tile_scores[j] = pr;
+                l_new += pr;
+            }
+            tile_meta[0] = m_new; tile_meta[1] = l_new; tile_meta[2] = rescale;
+        }
+        barrier();
+        float rescale = tile_meta[2];
+        for (uint r = 0u; r < 2u; ++r) acc_reg[r] *= rescale;
+        for (uint j = 0u; j < tile_len; ++j) {
+            float prob = tile_scores[j];
+            uint v_row = kv_p + (t0 + j) * hd_p;
+            for (uint r = 0u; r < 2u; ++r) {
+                uint p = lid + r * 64u;
+                if (p < hd_p) acc_reg[r] += prob * unpack_bf16x2(V_cache[v_row + p]);
+            }
+        }
+        barrier();
+    }
+
+    float inv_l = (tile_meta[1] > 0.0) ? (1.0 / tile_meta[1]) : 0.0;
+    for (uint r = 0u; r < 2u; ++r) {
+        uint p = lid + r * 64u;
+        if (p < hd_p) Out[q_off_p + p] = pack_bf16x2(acc_reg[r] * inv_l);
+    }
+}

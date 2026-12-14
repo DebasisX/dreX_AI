@@ -18,7 +18,6 @@ struct TimestepEmbedWeights {
     const float*      bias_1 = nullptr;
     QuantLinearWeight linear_2; // [inner_dim, inner_dim]
     const float*      bias_2 = nullptr;
-    std::size_t       freq_dim = 256;
 };
 
 class TimestepEmbedder {

@@ -1,0 +1,64 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer Buf0          { uint buf0[]; };
+layout(std430, binding = 1) readonly buffer Buf1 { uint buf1[]; };
+layout(std430, binding = 2) readonly buffer IdxB { uint idx_buf[]; };
+layout(std430, binding = 3) writeonly buffer B3  { uint buf3[]; };
+
+layout(push_constant) uniform PC {
+    uint n_items;
+    uint param1;
+    uint mode; // 0=res_add, 1=swiglu, 2=gather_last, 3=f32_to_bf16, 4=bf16_to_f32
+} pc;
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+float silu_f32(float x) {
+    if (x < -80.0) return 0.0;
+    return x / (1.0 + exp(-x));
+}
+
+void main() {
+    if (pc.mode == 2u) {
+        uint p  = gl_GlobalInvocationID.x;
+        uint b  = gl_GlobalInvocationID.y;
+        uint hp = pc.param1 >> 1u;
+        if (b < pc.n_items && p < hp) {
+            uint row = idx_buf[b];
+            buf3[b * hp + p] = buf1[row * hp + p];
+        }
+        return;
+    }
+
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= pc.n_items) return;
+
+    if (pc.mode == 0u) {
+        buf0[gid] = pack_bf16x2(unpack_bf16x2(buf0[gid]) + unpack_bf16x2(buf1[gid]));
+    } else if (pc.mode == 1u) {
+        vec2 g = unpack_bf16x2(buf0[gid]);
+        vec2 u = unpack_bf16x2(buf1[gid]);
+        buf0[gid] = pack_bf16x2(vec2(silu_f32(g.x) * u.x, silu_f32(g.y) * u.y));
+    } else if (pc.mode == 3u) {
+        float f0 = uintBitsToFloat(buf1[gid * 2u]);
+        float f1 = uintBitsToFloat(buf1[gid * 2u + 1u]);
+        buf3[gid] = pack_bf16x2(vec2(f0, f1));
+    } else if (pc.mode == 4u) {
+        uint w = buf1[gid >> 1u];
+        uint bits = ((gid & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+        buf3[gid] = bits << 16u;
+    }
+}

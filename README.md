@@ -79,7 +79,8 @@ drex_AI/
 │   │   ├── json_lite.hpp            # Lightweight in-place JSON parser
 │   │   ├── mmap_file.hpp            # Zero-copy POSIX/Windows file mmap
 │   │   ├── safetensors.hpp          # Zero-copy Safetensors loader (+ F16 fallback conversion)
-│   │   └── gguf.hpp                 # Zero-copy GGUF v2/v3 archive
+│   │   ├── gguf.hpp                 # Zero-copy GGUF v2/v3 archive
+│   │   └── image_io.hpp             # PPM/PAM/Pillow image loader & saver
 │   ├── components/
 │   │   ├── model_config.hpp         # Auto-detect HF config.json or GGUF metadata
 │   │   ├── kv_cache.hpp             # Batched KVCache [B, layers, kv_heads, max_seq, head_dim] + rewind()
@@ -88,7 +89,7 @@ drex_AI/
 │   │   ├── vision_encoder.hpp       # ViT + 2D RoPE + 2x2 Spatial Patch Merger
 │   │   ├── vae_qwen_image.hpp       # AutoencoderKLQwenImage (RGBA <-> packed latents)
 │   │   ├── moe_ffn.hpp / swiglu_ffn.hpp / gelu_ffn.hpp / adaln_norm.hpp
-│   │   └── embedding.hpp / rms_norm.hpp / rope.hpp / nd_rope.hpp / timestep_embed.hpp / flow_euler_scheduler.hpp / image_io.hpp / lm_head.hpp
+│   │   └── embedding.hpp / rms_norm.hpp / rope.hpp / nd_rope.hpp / timestep_embed.hpp / flow_euler_scheduler.hpp / lm_head.hpp
 │   ├── models/
 │   │   ├── model_base.hpp           # IModel interface (single & batch prefill/decode, resident placement hook)
 │   │   ├── qwen2.hpp                # Unified Dense / MoE / Hybrid DeltaNet / VL model + GPU-resident fast paths
@@ -112,12 +113,11 @@ drex_AI/
 │       ├── qwen2.cpp                # Unified Qwen LLM/VLM loader, GPU-resident & tiered layer execution
 │       └── qwen_image.cpp           # Qwen-Image-2.1 DiT, T2I/I2I/OmniEdit & batched denoising
 ├── python/
-│   ├── drex.py                      # Canonical zero-dependency ctypes SDK (DrexRuntime, SamplingParams, HW masks, DrexImagePipeline)
-│   └── drex_v3.py                   # Backward-compatible re-export shim for python.drex
+│   └── drex.py                      # Canonical zero-dependency ctypes SDK (DrexRuntime, SamplingParams, HW masks, DrexImagePipeline)
 ├── scripts/
-│   ├── synth_models.py              # Pure-Python deterministic Safetensors test/bench generator (all 5 families)
+│   ├── synth_models.py              # Pure-Python deterministic Safetensors test/bench generator
 │   ├── bench_models.py              # Shared-library benchmark runner (--dtype, --batch, --hw-*, sampling)
-│   ├── probe_hardware.py            # Probe wrapper
+│   ├── hailo_export_linear_hef.py   # Offline Hailo-8/8L/10H .hef linear tile exporter
 │   ├── drex_io_helper.py             # HuggingFace tokenizer & Pillow bridge
 │   └── quantize_to_gguf.py          # Offline HF Safetensors -> GGUF (Q4_0 / Q4_K / Q8_0) converter
 ├── tools/
@@ -300,7 +300,7 @@ Exported with `DREX_API` (`__declspec(dllexport)` / `__attribute__((visibility("
   - `drex_image_t2i_batch(...)`, `drex_image_destroy(handle)`, `drex_image_last_error(handle)`
 
 ### 8.2 Python SDK ([`python/drex.py`](python/drex.py))
-Zero external dependencies (uses standard library `ctypes`; `python/drex_v3.py` remains as a compatibility shim):
+Zero external dependencies (uses standard library `ctypes`):
 
 ```python
 from python.drex import DrexRuntime, SamplingParams, HW_CPU, HW_GPU, HW_ALL, compiled_config

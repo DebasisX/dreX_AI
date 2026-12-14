@@ -3,13 +3,13 @@
 #include "drex/components/kv_cache.hpp"
 #include "drex/components/rms_norm.hpp"
 #include "drex/components/rope.hpp"
-#include "drex/core/gemm.hpp"
 #include "drex/core/kernels.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
+#include "drex/runtime/paged_kv_cache.hpp"
 
 #include <array>
 #include <cstddef>
@@ -45,7 +45,10 @@ struct GqaWeights {
 
     RMSNorm q_norm; // optional per-head QK-Norm (Qwen3 / Qwen3.5 / Qwen3.6 / Qwen3.8)
     RMSNorm k_norm;
-    bool    has_output_gate = false; // Qwen3.5 / Qwen3.6 Gated Attention
+    bool    has_output_gate = false; // Qwen3.5 / 3.6 Gated Attention
+    std::size_t sliding_window = 0;  // Gemma 2/3 & Mistral sliding window (0 = full causal)
+    float   logit_softcap  = 0.0f;   // Gemma 2/3 attention logit softcapping (0 = disabled)
+    float   scale_override = 0.0f;   // Gemma 2 query_pre_attn_scalar^(-0.5) (0 = 1/sqrt(head_dim))
 };
 
 class GqaAttention {
@@ -64,7 +67,7 @@ public:
         GqaScratch& scratch,
         const RuntimePlanner& planner,
         ThreadPool& pool,
-        std::span<const std::array<std::size_t, 3>> pos3d = {}) const noexcept
+        std::span<const std::array<std::size_t, 3>> pos3d = {}) const
     {
         const std::size_t seq_q      = x.extent(0);
         const std::size_t q_dim      = num_heads_ * head_dim_;
@@ -107,9 +110,8 @@ public:
         mdspan2d<bf16> Q(scratch.q_buf.data(), seq_q, q_dim);
 
         // 2. Optional QK-Norm + RoPE / 3D M-RoPE + KV Cache scatter
-        auto k_layer = kv_cache.k_layer(kv_layer_idx);
-        auto v_layer = kv_cache.v_layer(kv_layer_idx);
-        const std::size_t max_seq = k_layer.extent(1);
+        const std::size_t max_seq = kv_cache.max_seq_len();
+        const bool is_bf16_kv = (kv_cache.dtype() == KvCacheDtype::BF16);
 
         auto prep_tokens = [&](std::size_t t0, std::size_t t1) {
             for (std::size_t t = t0; t < t1; ++t) {
@@ -128,10 +130,9 @@ public:
                     if (use_3d) rope.apply_head_3d(kh, pos3d[t]);
                     else        rope.apply_head(kh, pos);
 
-                    bf16* k_dst = k_layer.data_handle() + (kvh * max_seq + pos) * head_dim_;
-                    bf16* v_dst = v_layer.data_handle() + (kvh * max_seq + pos) * head_dim_;
-                    std::memcpy(k_dst, kh.data(), head_dim_ * sizeof(bf16));
-                    std::memcpy(v_dst, V.data_handle() + t * kv_dim + kvh * head_dim_, head_dim_ * sizeof(bf16));
+                    kv_cache.store_kv_token(
+                        kv_layer_idx, 0, kvh, pos,
+                        kh.data(), V.data_handle() + t * kv_dim + kvh * head_dim_);
                 }
             }
         };
@@ -143,14 +144,28 @@ public:
                 [&](std::size_t t0, std::size_t t1, std::size_t) { prep_tokens(t0, t1); });
         }
 
-        // 3. Online-Softmax Flash-GQA
-        ops::flash_gqa_bf16(
-            A,
-            mdspan2d<const bf16>(Q.data_handle(), seq_q, q_dim),
-            kv_cache.k_layer_const(kv_layer_idx),
-            kv_cache.v_layer_const(kv_layer_idx),
-            past, num_heads_, num_kv_heads_, head_dim_,
-            planner, pool);
+        // 3. Online-Softmax Flash-GQA (BF16 or Quantized INT8 / FP8_E4M3 / Q4_0)
+        if (is_bf16_kv) {
+            ops::flash_gqa_bf16(
+                A,
+                mdspan2d<const bf16>(Q.data_handle(), seq_q, q_dim),
+                kv_cache.k_layer_const(kv_layer_idx),
+                kv_cache.v_layer_const(kv_layer_idx),
+                past, num_heads_, num_kv_heads_, head_dim_,
+                planner, pool, w_.sliding_window, w_.logit_softcap, w_.scale_override);
+        } else {
+            ops::flash_gqa_quant_kv(
+                A,
+                mdspan2d<const bf16>(Q.data_handle(), seq_q, q_dim),
+                kv_cache.k_q_layer(kv_layer_idx),
+                kv_cache.v_q_layer(kv_layer_idx),
+                kv_cache.k_scale_layer(kv_layer_idx),
+                kv_cache.v_scale_layer(kv_layer_idx),
+                kv_cache.q_row_bytes(),
+                static_cast<int>(kv_cache.dtype()),
+                max_seq, past, num_heads_, num_kv_heads_, head_dim_,
+                planner, pool, w_.sliding_window, w_.logit_softcap, w_.scale_override);
+        }
 
         // 4. Optional Qwen3.5/3.6 Gated Attention output gate: A *= sigmoid(gate)
         if (gated) {
@@ -183,7 +198,7 @@ public:
         const RuntimePlanner& planner,
         ThreadPool& pool,
         std::span<const std::size_t> seq_lens,
-        std::span<const std::array<std::size_t, 3>> pos3d = {}) const noexcept
+        std::span<const std::array<std::size_t, 3>> pos3d = {}) const
     {
         if (seq_lens.size() <= 1) {
             forward(x, out, kv_layer_idx, kv_cache, rope, scratch, planner, pool, pos3d);
@@ -231,12 +246,11 @@ public:
 
         // 2. Per-batch QK-Norm, RoPE, KV scatter, and Flash-GQA
         std::size_t offset = 0;
+        const std::size_t max_seq = kv_cache.max_seq_len();
+        const bool is_bf16_kv = (kv_cache.dtype() == KvCacheDtype::BF16);
         for (std::size_t b = 0; b < B; ++b) {
             const std::size_t seq_b = seq_lens[b];
             const std::size_t past  = kv_cache.seq_len(b);
-            auto k_layer = kv_cache.k_layer(kv_layer_idx, b);
-            auto v_layer = kv_cache.v_layer(kv_layer_idx, b);
-            const std::size_t max_seq = k_layer.extent(1);
 
             for (std::size_t t = 0; t < seq_b; ++t) {
                 const std::size_t gt  = offset + t;
@@ -255,20 +269,33 @@ public:
                     if (use_3d) rope.apply_head_3d(kh, pos3d[gt]);
                     else        rope.apply_head(kh, pos);
 
-                    bf16* k_dst = k_layer.data_handle() + (kvh * max_seq + pos) * head_dim_;
-                    bf16* v_dst = v_layer.data_handle() + (kvh * max_seq + pos) * head_dim_;
-                    std::memcpy(k_dst, kh.data(), head_dim_ * sizeof(bf16));
-                    std::memcpy(v_dst, V.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_ * sizeof(bf16));
+                    kv_cache.store_kv_token(
+                        kv_layer_idx, b, kvh, pos,
+                        kh.data(), V.data_handle() + gt * kv_dim + kvh * head_dim_);
                 }
             }
 
-            ops::flash_gqa_bf16(
-                mdspan2d<bf16>(A.data_handle() + offset * q_dim, seq_b, q_dim),
-                mdspan2d<const bf16>(Q.data_handle() + offset * q_dim, seq_b, q_dim),
-                kv_cache.k_layer_const(kv_layer_idx, b),
-                kv_cache.v_layer_const(kv_layer_idx, b),
-                past, num_heads_, num_kv_heads_, head_dim_,
-                planner, pool);
+            if (is_bf16_kv) {
+                ops::flash_gqa_bf16(
+                    mdspan2d<bf16>(A.data_handle() + offset * q_dim, seq_b, q_dim),
+                    mdspan2d<const bf16>(Q.data_handle() + offset * q_dim, seq_b, q_dim),
+                    kv_cache.k_layer_const(kv_layer_idx, b),
+                    kv_cache.v_layer_const(kv_layer_idx, b),
+                    past, num_heads_, num_kv_heads_, head_dim_,
+                    planner, pool, w_.sliding_window, w_.logit_softcap, w_.scale_override);
+            } else {
+                ops::flash_gqa_quant_kv(
+                    mdspan2d<bf16>(A.data_handle() + offset * q_dim, seq_b, q_dim),
+                    mdspan2d<const bf16>(Q.data_handle() + offset * q_dim, seq_b, q_dim),
+                    kv_cache.k_q_layer(kv_layer_idx, b),
+                    kv_cache.v_q_layer(kv_layer_idx, b),
+                    kv_cache.k_scale_layer(kv_layer_idx, b),
+                    kv_cache.v_scale_layer(kv_layer_idx, b),
+                    kv_cache.q_row_bytes(),
+                    static_cast<int>(kv_cache.dtype()),
+                    max_seq, past, num_heads_, num_kv_heads_, head_dim_,
+                    planner, pool, w_.sliding_window, w_.logit_softcap, w_.scale_override);
+            }
 
             offset += seq_b;
         }
@@ -285,6 +312,120 @@ public:
         }
 
         // 3. Batched Output projection: out = A * Wo^T
+        ops::linear_quant_bf16_out(
+            out,
+            mdspan2d<const bf16>(A.data_handle(), total_tok, q_dim),
+            w_.wo, nullptr, planner, pool);
+    }
+
+    // True PagedAttention GQA over non-contiguous physical KV blocks (`PagedKVCache`)
+    void forward_paged(
+        mdspan2d<const bf16> x,
+        mdspan2d<bf16> out,
+        std::size_t kv_layer_idx,
+        PagedKVCache& paged_kv,
+        const RotaryEmbedding& rope,
+        GqaScratch& scratch,
+        const RuntimePlanner& planner,
+        ThreadPool& pool,
+        std::span<const std::size_t> seq_lens,
+        std::span<const std::size_t> past_lens,
+        std::span<const std::uint32_t> block_tables,
+        std::size_t max_blocks_per_seq) const
+    {
+        const std::size_t B          = seq_lens.size();
+        const std::size_t total_tok  = x.extent(0);
+        if (B == 0 || total_tok == 0) return;
+
+        const std::size_t q_dim      = num_heads_ * head_dim_;
+        const std::size_t q_proj_dim = w_.wq.rows;
+        const std::size_t kv_dim     = num_kv_heads_ * head_dim_;
+        const bool gated             = w_.has_output_gate && (q_proj_dim == 2 * q_dim);
+        const std::size_t bsize      = paged_kv.block_size();
+
+        scratch.ensure(total_tok, q_proj_dim, q_dim, kv_dim);
+        mdspan2d<bf16> Q_raw(scratch.q_buf.data(), total_tok, q_proj_dim);
+        mdspan2d<bf16> K(scratch.k_buf.data(), total_tok, kv_dim);
+        mdspan2d<bf16> V(scratch.v_buf.data(), total_tok, kv_dim);
+        mdspan2d<bf16> A(scratch.attn_out.data(), total_tok, q_dim);
+
+        if (planner.hetero_fn() != nullptr) {
+            ops::linear_quant_bf16_out(Q_raw, x, w_.wq, w_.bq, planner, pool);
+            ops::linear_quant_bf16_out(K,     x, w_.wk, w_.bk, planner, pool);
+            ops::linear_quant_bf16_out(V,     x, w_.wv, w_.bv, planner, pool);
+        } else {
+            ops::fused_qkv_quant_bf16_out(Q_raw, K, V, x,
+                                          w_.wq, w_.bq, w_.wk, w_.bk, w_.wv, w_.bv,
+                                          planner, pool);
+        }
+
+        static thread_local aligned_vector<bf16> gate_buf;
+        if (gated) {
+            if (gate_buf.size() < total_tok * q_dim) gate_buf.resize(total_tok * q_dim);
+            for (std::size_t t = 0; t < total_tok; ++t) {
+                const bf16* src = Q_raw.data_handle() + t * q_proj_dim;
+                bf16* q_dst = scratch.q_buf.data() + t * q_dim;
+                bf16* g_dst = gate_buf.data() + t * q_dim;
+                for (std::size_t h = 0; h < num_heads_; ++h) {
+                    std::memcpy(g_dst + h * head_dim_, src + (2 * h + 1) * head_dim_, head_dim_ * sizeof(bf16));
+                    std::memmove(q_dst + h * head_dim_, src + (2 * h) * head_dim_, head_dim_ * sizeof(bf16));
+                }
+            }
+        }
+        mdspan2d<bf16> Q(scratch.q_buf.data(), total_tok, q_dim);
+
+        std::size_t offset = 0;
+        for (std::size_t b = 0; b < B; ++b) {
+            const std::size_t seq_b = seq_lens[b];
+            const std::size_t past  = past_lens[b];
+            const std::uint32_t* bt = block_tables.data() + b * max_blocks_per_seq;
+            for (std::size_t t = 0; t < seq_b; ++t) {
+                const std::size_t gt   = offset + t;
+                const std::size_t pos  = past + t;
+                const std::uint32_t blk = bt[pos / bsize];
+                const std::size_t boff = pos % bsize;
+
+                for (std::size_t h = 0; h < num_heads_; ++h) {
+                    std::span<bf16> qh(Q.data_handle() + gt * q_dim + h * head_dim_, head_dim_);
+                    if (w_.q_norm.valid()) w_.q_norm.apply_in_place(qh);
+                    rope.apply_head(qh, pos);
+                }
+                for (std::size_t kvh = 0; kvh < num_kv_heads_; ++kvh) {
+                    std::span<bf16> kh(K.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_);
+                    if (w_.k_norm.valid()) w_.k_norm.apply_in_place(kh);
+                    rope.apply_head(kh, pos);
+
+                    std::memcpy(paged_kv.k_slot(blk, kv_layer_idx, kvh, boff), kh.data(), head_dim_ * sizeof(bf16));
+                    std::memcpy(paged_kv.v_slot(blk, kv_layer_idx, kvh, boff),
+                                V.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_ * sizeof(bf16));
+                }
+            }
+            offset += seq_b;
+        }
+
+        ops::flash_gqa_paged_bf16(
+            A,
+            mdspan2d<const bf16>(Q.data_handle(), total_tok, q_dim),
+            paged_kv.k_pool_data(),
+            paged_kv.v_pool_data(),
+            kv_layer_idx,
+            paged_kv.num_layers(),
+            bsize,
+            seq_lens, past_lens, block_tables, max_blocks_per_seq,
+            num_heads_, num_kv_heads_, head_dim_, planner, pool,
+            w_.sliding_window, w_.logit_softcap, w_.scale_override);
+
+        if (gated) {
+            bf16* ap = A.data_handle();
+            const bf16* gp = gate_buf.data();
+            const std::size_t total = total_tok * q_dim;
+            for (std::size_t i = 0; i < total; ++i) {
+                float g = gp[i].to_float();
+                float sig = 1.0f / (1.0f + simd::fast_exp_scalar(-g));
+                ap[i] = bf16::from_float(ap[i].to_float() * sig);
+            }
+        }
+
         ops::linear_quant_bf16_out(
             out,
             mdspan2d<const bf16>(A.data_handle(), total_tok, q_dim),

@@ -5,22 +5,23 @@
 
 ---
 
-## The 12-Book Master Series (DREX v4.0)
+## The 13-Book Master Series (DREX v4.1)
 
 | Book | File | Topics Covered |
 |---:|---|---|
 | **1** | [BOOK_01_THEORY.md](BOOK_01_THEORY.md) | LLM math, tokens, attention, KV cache, quantization, memory vs. compute roofline theory |
 | **2** | [BOOK_02_END_TO_END_FLOW.md](BOOK_02_END_TO_END_FLOW.md) | Complete lifecycle of a prompt & generated token from disk mmap to output text |
-| **3** | [BOOK_03_IMPLEMENTATION.md](BOOK_03_IMPLEMENTATION.md) | C++23 codebase structure, models (`Qwen2`, `Qwen3-MoE`, `Qwen3.5 Hybrid`, `Qwen2-VL`, `Qwen-Image`), runtime classes |
+| **3** | [BOOK_03_IMPLEMENTATION.md](BOOK_03_IMPLEMENTATION.md) | C++23 codebase structure, universal `ModelRegistry` (Qwen 2/2.5/3/3.5/3.6/3.8 + VL + MoE, Llama 3/4, Mistral/Mixtral, Gemma 2/3, Phi-3/4, DeepSeek MLA, Qwen-Image), runtime, PagedKV & `drex_serve` |
 | **4** | [BOOK_04_HARDWARE_PROFILING.md](BOOK_04_HARDWARE_PROFILING.md) | `profile.bat/.sh` (`drex_probe`), per-dtype roofline & efficiency tables (`drex_hw_profile.json` v5), Auto-ISA (`best_isa`), Stage 4 contention matrix, `--hw-*` subset ceilings & compiled headers |
-| **5** | [BOOK_05_KERNELS.md](BOOK_05_KERNELS.md) | CPU SIMD/AMX/NEON/SVE2 microkernels (incl. AVX2-VNNI4 `Q5_0`/`Q4_K`/`Q6_K`), OpenCL (`image2d_t` + 64-thread GEMV + K-quants), Vulkan SPIR-V, Metal, CUDA (`mma.sync` Tensor Core prefill + `dp4a` decode + CUDA Graph resident pass), DirectML, QNN HTP, HailoRT |
-| **6** | [BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md](BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md) | Capacity-tiered `GPU -> NPU -> CPU` + CUDA Graph execution path decision tree + per-platform optimization guides (Windows, macOS Apple Silicon, Android S25 Ultra, Raspberry Pi 4/5 + Hailo, Servers) |
+| **5** | [BOOK_05_KERNELS.md](BOOK_05_KERNELS.md) | CPU SIMD/AMX/NEON/SVE2 microkernels, OpenCL/Vulkan/Metal/ROCm/CUDA (`mma.sync`, `dp4a`, Split-KV FlashDecoding, PagedAttention), Grouped-GEMM MoE, MLA, DirectML, OpenVINO, QNN HTP VTCM fused blocks, HailoRT |
+| **6** | [BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md](BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md) | Capacity-tiered `GPU -> NPU -> CPU` + Resident GPU/NPU + PagedAttention continuous batching + per-platform optimization guides (Windows, macOS Apple Silicon, Android S25 Ultra / 8s Gen 4, Raspberry Pi 4/5 + Hailo, Servers) |
 | **7** | [BOOK_07_PARALLELIZATION.md](BOOK_07_PARALLELIZATION.md) | Lock-free work-stealing `ThreadPool`, P/E-core weighting, caller-thread pinning, Android spin-then-park, NUMA |
 | **8** | [BOOK_08_LOADERS_APIS_RUNTIME.md](BOOK_08_LOADERS_APIS_RUNTIME.md) | Zero-copy GGUF & SafeTensors mmap loaders, on-load dtype conversion, C++ Runtime, expanded C ABI (`c_api.h` v2, full sampling, streaming, speculative, HW masks) & Python SDK (`python/drex.py`) |
 | **9** | [BOOK_09_EXTENDING_AND_STANDARDS.md](BOOK_09_EXTENDING_AND_STANDARDS.md) | How to add new models, quant formats, CPU/GPU/NPU backends, and coding standards |
-| **10** | [BOOK_10_SETUP_BUILD_AND_RUN.md](BOOK_10_SETUP_BUILD_AND_RUN.md) | Lean setup → `profile.bat/.sh` → `build_lib.bat/.sh` → `bench.bat/.sh` → `chat_win.bat`/`chat_linux.sh` guides + `--hw-*` flags & env var reference |
-| **11** | [BOOK_11_HETEROGENEOUS_V4.md](BOOK_11_HETEROGENEOUS_V4.md) | DREX v4.1 HAL, capacity-tiered `GPU -> NPU -> CPU` placement, zero-host-sync GPU-resident `IResidentTransformer` + CUDA Graphs, $O(1)$ Roofline water-filling solver, 7-backend matrix, live RTX 5050 Tensor Core/`dp4a` benchmarks |
-| **12** | [BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md](BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md) | Per-device weight packing (`Pack-B`, `BF16_VNNI2`, `Q8_VNNI4` XOR-0x80, OpenCL `image2d_t`, DirectML `FP16`, QNN W8A16, Hailo `.hef`), `UnifiedSlab` UMA zero-copy, and load-time `WeightShardCache` pre-warming |
+| **10** | [BOOK_10_SETUP_BUILD_AND_RUN.md](BOOK_10_SETUP_BUILD_AND_RUN.md) | Lean setup → `profile.bat/.sh` → `build_lib.bat/.sh` → `bench.bat/.sh` → `chat_win.bat`/`chat_linux.sh` → `drex_serve` guides + `--hw-*` / `--kv-dtype` flags & env var reference |
+| **11** | [BOOK_11_HETEROGENEOUS_V4.md](BOOK_11_HETEROGENEOUS_V4.md) | DREX v4.1 HAL, capacity-tiered `GPU -> NPU -> CPU` & `NpuResidentFull`, zero-host-sync GPU/NPU resident engines + CUDA Graphs, Multi-GPU TP, $O(1)$ Roofline water-filling solver, 9-backend matrix & benchmarks |
+| **12** | [BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md](BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md) | Per-device weight packing (`Pack-B`, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4`, OpenCL `image2d_t`, DirectML `FP16`, QNN W4A16/W8A16, Hailo `.hef`), `UnifiedSlab` UMA zero-copy, and load-time `WeightShardCache` / NPU `.qnnbin` caching |
+| **13** | [BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md](BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md) | **Complete Reference Matrix:** All supported models, 22+ weight / 4 KV-cache / NPU activation dtypes, and exact execution paths on Android Mobiles, Laptops, Servers, and Raspberry Pi / Edge |
 
 ---
 

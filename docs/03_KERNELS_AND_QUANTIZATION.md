@@ -71,17 +71,19 @@ Benefits: one sequential stream per panel, a single wide load feeds a dot-produc
 A tiny descriptor: `{format, ptr, rows, cols, pack_nr, tensor_scale, row_scales}`. Factories: `from_bf16`, `from_safetensors`, `from_gguf`, `from_q8_vnni4`. Helper `is_pure_bf16()` lets code take the fast BF16 path; `row_bytes()` feeds the planner.
 
 ### `WeightFormat` enum
-`BF16, F16, F32, INT8/FP8 (+scales), GGUF_Q8_0, GGUF_Q4_0, GGUF_Q5_0, GGUF_Q4_K, GGUF_Q5_K, GGUF_Q6_K, BF16_PACKED, F32_PACKED, BF16_VNNI2, Q8_VNNI4, Empty`.
+`BF16, F16, F32, INT8_SCALED, FP8_E4M3, GGUF_Q8_0, GGUF_Q4_0, GGUF_Q4_1, GGUF_Q5_0, GGUF_Q5_1, GGUF_Q2_K, GGUF_Q3_K, GGUF_Q4_K, GGUF_Q5_K, GGUF_Q6_K, GGUF_IQ4_NL, GGUF_IQ4_XS, GGUF_IQ3_XXS, GGUF_IQ2_XXS, ST_AWQ_INT4, ST_GPTQ_INT4, ST_MXFP4, BF16_PACKED, F32_PACKED, BF16_VNNI2, Q8_VNNI4, Q4_VNNI4, Empty`.
 
 ### Block layouts (bytes)
 | Format | Block | Layout |
 |---|---|---|
 | Q8_0 | 32 weights = **34 B** | `fp16 d` + `int8 qs[32]` |
-| Q4_0 | 32 weights = **18 B** | `fp16 d` + `uint8 qs[16]` (low nibble = elems 0–15, high = 16–31, values biased by 8) |
-| Q5_0 | 32 weights = **22 B** | `fp16 d` (2B) + `uint32 qh` (4B, 5th bit) + `uint8 qs[16]` (4-bit nibbles, offset `-16`) |
-| Q4_K | 256 weights = **144 B** | `fp16 d, fp16 dmin, 12B packed 6-bit scales/mins, 128B nibbles` |
-| Q5_K | 256 = **176 B** | adds 32 B of high bits |
-| Q6_K | 256 = **210 B** | 128B low nibbles + 64B high 2-bits + 16 int8 scales + fp16 d |
+| Q4_0 / Q4_1 | 32 weights = **18 B / 20 B** | `fp16 d` (+ `fp16 m` for Q4_1) + `uint8 qs[16]` |
+| Q5_0 / Q5_1 | 32 weights = **22 B / 24 B** | `fp16 d` (+ `fp16 m` for Q5_1) + `uint32 qh` + `uint8 qs[16]` |
+| Q2_K / Q3_K | 256 weights = **84 B / 110 B** | Low 2-bit/3-bit quants + packed scales/high-bits |
+| Q4_K / Q5_K | 256 weights = **144 B / 176 B** | `fp16 d, fp16 dmin, 12B packed 6-bit scales/mins, 128B nibbles` (+ `32B qh` for Q5_K) |
+| Q6_K | 256 weights = **210 B** | 128B low nibbles + 64B high 2-bits + 16 int8 scales + fp16 d |
+| IQ4_NL / IQ4_XS / IQ3_XXS / IQ2_XXS | 32 / 256 = **18 B / 136 B / 98 B / 66 B** | Non-linear LUT / ultra-compact codebook GGUF blocks |
+| `ST_AWQ_INT4` / `ST_GPTQ_INT4` / `ST_MXFP4` | group (`128` / `32`) | Zero-copy Safetensors `uint32` packed INT4 (`+ qzeros`) or OCP `E2M1` + `E8M0` scales |
 
 Q4_K scale/min unpacking is `detail::unpack_q4k_scale_min` (6-bit values squeezed into 12 bytes).
 
@@ -97,7 +99,7 @@ The universal load-time converter:
 For int8 dot kernels the activation row is quantized per 32 block: `d = amax/127`, `qs = round(x/d)`, plus `d_sum8 = d*8*Σqs` (Q4_0 zero-point correction) and `d_sum128 = d*128*Σqs` (VNNI +128 offset correction).
 
 ### Dispatch inside the ops
-`ops::detail::compute_quant_rows_bf16` / `compute_quant_m_by_4_f32` / `dot_f32_quant_row` switch on `W.format`. Per-format kernels exist as: AVX-512 (`gemm_q8_0_mr_nr4`, `gemm_q4_0_mr_nr4`, Q4_K/Q6_K block), **AVX2 / AVX-VNNI** (`dpbusd256_u8s8` 4-row + 1-row kernels: `dot4_q4_0_act_q8`, `dot4_q8_0_act_q8`, `dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q6_k_act_q8` plus `dot1_*` tails), NEON (`dot4_q4_0_act_q8`, `dot4_q8_0_act_q8` using `vdotq`/`vusdotq`), and scalar fallbacks. On NVIDIA CUDA GPUs (`cuda_backend.cpp`), prefill (`M >= 8`) dispatches Tensor Core `mma.sync.aligned.m16n8k16` kernels (`drex_tc_gemm_{bf16,q8_0,q4_0,q5_0,q4_k,q6_k}`) while decode (`M <= 4`) dispatches `drex_quantize_x_q8_1` + coalesced `dp4a` GEMV kernels (`drex_gemv_{q8_0,q4_0,q5_0,q4_k,q6_k}_dp4a`). K-quants without a vectorized path (e.g., `Q5_K` on CPU) fall back to the scalar/AVX2 reference path.
+`ops::detail::compute_quant_rows_bf16` / `compute_quant_m_by_4_f32` / `dot_f32_quant_row` switch on `W.format`. Integer dot-product fast paths exist across **AVX2 / AVX-VNNI** (`dpbusd256_u8s8` `dot4_{q4_0,q8_0,q5_0,q4_k,q5_k,q6_k}_act_q8` + `dot1_*` tails) and **ARM64 NEON DotProd/I8MM** (`vdotq_s32`/`vusdotq` `dot4_{q4_0,q8_0,q5_0,q4_k,q5_k,q6_k}_act_q8` + `dot1_*`), plus `Q4_VNNI4` online 4-bit Pack-B panels and scalar fallbacks for `IQ*` / `AWQ` / `GPTQ` / `MXFP4`. Across GPUs, **all 5 backends** (`CUDA`, `ROCm`, `OpenCL`, `Vulkan`, `Metal`) support `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q5_0`, and K-quants AND provide zero-host-sync `IResidentTransformer` engines (`CudaResidentTransformer` + fused decode + bucketed graphs + `MultiGpuCudaResidentTransformer`, `OpenCLResidentTransformer`, `VulkanResidentTransformer`, `RocmResidentTransformer`, `MetalResidentTransformer`).
 
 > **Rule:** *every* format must have a scalar reference path. Fast paths are tested against it (and FP64 / CPU reference) in `tests/test_drex_v3.cpp` and `tests/test_drex_v4_hetero.cpp`.
 

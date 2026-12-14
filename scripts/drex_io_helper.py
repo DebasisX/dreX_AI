@@ -6,7 +6,7 @@ Invoked automatically by `drex_cli` when plain-text `--prompt` / `--neg-prompt`
 or compressed images (`.png`, `.jpg`, `.webp`, `.bmp`) are supplied.
 
 Subcommands:
-  encode-prompt  --tokenizer <path_or_id> --prompt <str> [--chat] [--num-vis-tokens N] [--image-token-id ID]
+  encode-prompt  --tokenizer <path_or_id> --prompt <str> [--chat] [--num-vis-tokens N]
   decode-tokens  --tokenizer <path_or_id> --tokens <id1,id2,...>
   img-to-pam     --input <img_path> --output <out.pam>
   pam-to-img     --input <in.pam>   --output <img_path>

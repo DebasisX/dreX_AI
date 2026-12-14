@@ -28,7 +28,7 @@ drex_AI/
 ├── tools/           drex_probe (autotuner), drex_cli (command line + --mode bench)
 ├── tests/           test_drex_v3.cpp (C++ core), test_drex_v4_hetero.cpp (HAL & parity), test_python_shared.py (via shared lib)
 ├── scripts/         Python helpers: tokenizer bridge, synthetic model generator, benchmark runner, GGUF quantizer
-├── python/          drex.py ctypes SDK (plus backward-compat drex_v3.py shim)
+├── python/          drex.py ctypes SDK
 ├── android/         dreX_AI Android app (Kotlin + Jetpack Compose + JNI)
 └── docs/            This manual
 ```
@@ -37,7 +37,7 @@ drex_AI/
 
 ```
 ┌───────────────────────────────────────────────────────────────────┐
-│ Apps:  drex_cli | Python (drex_v3.py) | Android app (dreX_AI)     │
+│ Apps:  drex_cli | Python (drex.py) | Android app (dreX_AI)        │
 ├───────────────────────────────────────────────────────────────────┤
 │ Runtime API:  DrexRuntime (runtime.hpp)   |  C ABI (c_api.h)      │
 ├───────────────────────────────────────────────────────────────────┤

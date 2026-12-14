@@ -1,5 +1,6 @@
 #include "drex/models/qwen_image.hpp"
 #include "drex/core/kernels.hpp"
+#include "drex/hal/backend.hpp"
 #include "drex/loader/json_lite.hpp"
 
 #include <algorithm>
@@ -34,7 +35,6 @@ Result<QwenImageDiTConfig> QwenImageDiTConfig::from_json_file(const std::filesys
     else if (auto* v = r.get("joint_attention_dim")) c.context_in_dim = v->as_size(c.context_in_dim);
     if (auto* v = r.get("mlp_ratio"))           c.mlp_ratio = static_cast<float>(v->as_double(c.mlp_ratio));
     if (auto* v = r.get("eps"))                 c.eps = static_cast<float>(v->as_double(c.eps));
-    if (auto* v = r.get("causal_condition"))    c.causal_condition = v->as_bool(c.causal_condition);
     if (auto* v = r.get("axes_dims_rope"); v && v->is_array() && v->as_array().size() == 3) {
         for (std::size_t i = 0; i < 3; ++i) c.axes_dims_rope[i] = v->as_array()[i].as_size();
     }
@@ -103,11 +103,8 @@ void QwenImageDiT::apply_quant_and_pack(WeightFormat target_fmt, bool pack_b, Th
     cp(proj_out_w_);
     for (auto& b : blocks_) {
         cp(b.img_mod_w);
-        cp(b.txt_mod_w);
         cp(b.to_q_w); cp(b.to_k_w); cp(b.to_v_w); cp(b.to_out_w);
-        cp(b.add_q_w); cp(b.add_k_w); cp(b.add_v_w); cp(b.to_add_out_w);
         cp(b.mlp_gate_w); cp(b.mlp_up_w); cp(b.mlp_down_w);
-        cp(b.txt_mlp_fc1_w); cp(b.txt_mlp_fc2_w);
     }
 }
 
@@ -146,7 +143,6 @@ Result<void> QwenImageDiT::bind_from_safetensors() {
     tw.bias_1   = opt_bias_st(a, tp + "linear_1.bias");
     tw.linear_2 = *t2;
     tw.bias_2   = opt_bias_st(a, tp + "linear_2.bias");
-    tw.freq_dim = tw.linear_1.cols;
     time_embed_ = TimestepEmbedder(tw);
 
     // 3. Transformer blocks
@@ -288,7 +284,7 @@ Result<void> QwenImageDiT::bind_from_gguf() {
     auto t1 = req_lin(tp + "linear_1.weight");
     auto t2 = req_lin(tp + "linear_2.weight");
     if (!t1 || !t2) return fail(ErrorCode::InvalidArgument, "Missing timestep_embedder in GGUF");
-    TimestepEmbedWeights tw{*t1, opt_bias(tp + "linear_1.bias"), *t2, opt_bias(tp + "linear_2.bias"), t1->cols};
+    TimestepEmbedWeights tw{*t1, opt_bias(tp + "linear_1.bias"), *t2, opt_bias(tp + "linear_2.bias")};
     time_embed_ = TimestepEmbedder(tw);
 
     blocks_.reserve(cfg_.num_layers);
@@ -314,20 +310,31 @@ Result<void> QwenImageDiT::bind_from_gguf() {
 
         if (g.contains(bp + "img_mlp.gate_layer.weight")) {
             blk.mlp_kind = QwenImageDiTBlock::MlpKind::SplitSwiGLU;
-            blk.mlp_gate_w = *req_lin(bp + "img_mlp.gate_layer.weight");
-            blk.mlp_up_w   = *req_lin(bp + "img_mlp.proj.weight");
-            blk.mlp_down_w = *req_lin(bp + "img_mlp.out.weight");
+            auto wg = req_lin(bp + "img_mlp.gate_layer.weight");
+            auto wu = req_lin(bp + "img_mlp.proj.weight");
+            auto wd = req_lin(bp + "img_mlp.out.weight");
+            if (!wg || !wu || !wd) return fail(ErrorCode::InvalidArgument, "Incomplete GGUF SplitSwiGLU in " + bp);
+            blk.mlp_gate_w = *wg;
+            blk.mlp_up_w   = *wu;
+            blk.mlp_down_w = *wd;
         } else {
             blk.mlp_kind = QwenImageDiTBlock::MlpKind::FusedSwiGLU;
-            blk.mlp_gate_w = *req_lin(bp + "img_mlp.gate_up.weight");
-            blk.mlp_down_w = *req_lin(bp + "img_mlp.out.weight");
+            auto wgu = req_lin(bp + "img_mlp.gate_up.weight");
+            auto wd  = req_lin(bp + "img_mlp.out.weight");
+            if (!wgu || !wd) return fail(ErrorCode::InvalidArgument, "Incomplete GGUF FusedSwiGLU in " + bp);
+            blk.mlp_gate_w = *wgu;
+            blk.mlp_down_w = *wd;
         }
         blocks_.push_back(std::move(blk));
     }
 
     std::string no_k = g.contains("norm_out.linear.weight") ? "norm_out.linear" : "norm_out";
-    norm_out_mod_w_ = *req_lin(no_k + ".weight"); norm_out_mod_b_ = opt_bias(no_k + ".bias");
-    proj_out_w_     = *req_lin("proj_out.weight"); proj_out_b_     = opt_bias("proj_out.bias");
+    auto nom = req_lin(no_k + ".weight");
+    auto po  = req_lin("proj_out.weight");
+    if (!nom) return std::unexpected(nom.error());
+    if (!po)  return std::unexpected(po.error());
+    norm_out_mod_w_ = *nom; norm_out_mod_b_ = opt_bias(no_k + ".bias");
+    proj_out_w_     = *po;  proj_out_b_     = opt_bias("proj_out.bias");
     return {};
 }
 
@@ -822,9 +829,32 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
     if (opts_.hw_mask != hal::kMaskCPU && !hw.accelerators.empty()) {
         auto& reg = hal::BackendRegistry::instance();
         reg.discover_all();
+        int best_gpu_tier = -1;
+        double best_gpu_score = -1.0;
+        hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
+        bool found_gpu = false;
+        for (const auto& ap : hw.accelerators) {
+            if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
+            if (!reg.get(ap.caps.backend)) continue;
+            int tier = (ap.caps.backend == hal::BackendKind::CUDA) ? 2 : (!ap.caps.is_uma ? 1 : 0);
+            double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
+            if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
+                best_gpu_tier  = tier;
+                best_gpu_score = score;
+                best_gpu_kind  = ap.caps.backend;
+                found_gpu      = true;
+            }
+        }
+        if (found_gpu) {
+            reg.set_preferred_backend(hal::DeviceClass::GPU, best_gpu_kind);
+        }
+
         hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
         hetero_planner_->set_allowed_mask(opts_.hw_mask);
         if (hetero_planner_->gpu_allowed() || hetero_planner_->npu_allowed()) {
+            if (!hal::is_cpu_packed_format(opts_.runtime_quant)) {
+                opts_.pack_b = false;
+            }
             shard_cache_ = std::make_unique<hal::WeightShardCache>();
             hetero_ctx_.planner = hetero_planner_.get();
             hetero_ctx_.cache   = shard_cache_.get();
@@ -841,6 +871,33 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
                     hal::MultiDeviceDispatcher::execute_linear_bf16_out(
                         *C, *A, *W, bias, pl, *p, ctx->planner, nullptr, nullptr, nullptr, ctx->cache);
                 });
+
+            if (hetero_planner_->gpu_allowed()) {
+                planner_->set_flash_gqa_hook(
+                    &hetero_ctx_,
+                    [](void* vctx, void* vout, const void* vq, const void* vk, const void* vv,
+                       std::size_t seq_q, std::size_t past_len, std::size_t max_seq,
+                       std::size_t num_heads, std::size_t num_kv_heads, std::size_t head_dim) -> bool {
+                        if (head_dim > 256 || seq_q == 0 || num_heads == 0 || num_kv_heads == 0) return false;
+                        auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                        if (!ctx || !ctx->planner || !ctx->planner->gpu_allowed()) return false;
+                        auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
+                        if (!gpu || !gpu->is_available()) return false;
+
+                        hal::FlashGqaDesc fd;
+                        fd.Out          = static_cast<bf16*>(vout);
+                        fd.Q            = static_cast<const bf16*>(vq);
+                        fd.K_cache      = static_cast<const bf16*>(vk);
+                        fd.V_cache      = static_cast<const bf16*>(vv);
+                        fd.seq_q        = seq_q;
+                        fd.past_len     = past_len;
+                        fd.max_seq      = max_seq;
+                        fd.num_heads    = num_heads;
+                        fd.num_kv_heads = num_kv_heads;
+                        fd.head_dim     = head_dim;
+                        return static_cast<bool>(gpu->execute_flash_gqa(fd));
+                    });
+            }
         }
     }
 }
@@ -860,14 +917,17 @@ Status QwenImagePipeline::load_pipeline(const std::filesystem::path& root_dir) {
 
     // Check if there is a .gguf file in transformer/ or root_dir
     fs::path dit_weights = dit_dir;
+    bool found_gguf = false;
     for (const auto& dir_cand : {dit_dir, root_dir}) {
         if (!fs::is_directory(dir_cand)) continue;
         for (const auto& entry : fs::directory_iterator(dir_cand)) {
             if (entry.is_regular_file() && entry.path().extension() == ".gguf") {
                 dit_weights = entry.path();
+                found_gguf = true;
                 break;
             }
         }
+        if (found_gguf) break;
     }
 
     // Parse VAE config.json
@@ -910,6 +970,7 @@ Status QwenImagePipeline::load_components(
     const std::filesystem::path& vae_weights_path,
     const std::filesystem::path& text_encoder_dir)
 {
+    if (shard_cache_) shard_cache_->clear();
     WeightFormat eff_q = (opts_.runtime_quant != WeightFormat::Empty)
         ? opts_.runtime_quant
         : default_compiled_weight_format();
@@ -1015,6 +1076,9 @@ Result<std::vector<ImageBuffer>> QwenImagePipeline::generate_batch(
     const std::size_t cdim     = dit_->config().context_in_dim;
     const std::size_t pack     = dit_->config().vae_pack_size * dit_->config().patch_size;
     const std::size_t vae_ds   = vae_.config().spatial_downsample_factor() * pack;
+    if (cdim == 0 || vae_ds == 0 || dit_->config().in_channels == 0 || req.num_inference_steps == 0) {
+        return fail(ErrorCode::InvalidArgument, "Invalid DiT/VAE dimensions or num_inference_steps");
+    }
     const std::size_t target_h = std::max<std::size_t>(vae_ds, (req.height / vae_ds) * vae_ds);
     const std::size_t target_w = std::max<std::size_t>(vae_ds, (req.width  / vae_ds) * vae_ds);
     const std::size_t grid_h   = target_h / vae_ds;

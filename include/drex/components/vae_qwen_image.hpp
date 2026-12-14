@@ -1,9 +1,10 @@
 #pragma once
 
-#include "drex/components/image_io.hpp"
+#include "drex/loader/image_io.hpp"
 #include "drex/core/gemm.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
+#include "drex/core/quant_weights.hpp"
 #include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
 #include "drex/loader/safetensors.hpp"
@@ -47,6 +48,12 @@ struct Conv2dWeights {
     const float*         bias = nullptr;
     std::size_t out_c = 0, in_c = 0, kh = 1, kw = 1, stride = 1, pad = 0;
 
+    Conv2dWeights() = default;
+    Conv2dWeights(Conv2dWeights&&) noexcept = default;
+    Conv2dWeights& operator=(Conv2dWeights&&) noexcept = default;
+    Conv2dWeights(const Conv2dWeights&) = delete;
+    Conv2dWeights& operator=(const Conv2dWeights&) = delete;
+
     bool valid() const noexcept { return weight_gemm.data_handle() != nullptr; }
 };
 
@@ -59,6 +66,10 @@ inline void conv2d_bf16_f32(
     const Conv2dWeights& conv,
     const RuntimePlanner& planner, ThreadPool& pool)
 {
+    if (conv.stride == 0 || conv.out_c == 0 || in_c == 0 || in_h + 2 * conv.pad < conv.kh || in_w + 2 * conv.pad < conv.kw) {
+        out.clear(); out_h = 0; out_w = 0;
+        return;
+    }
     out_h = (in_h + 2 * conv.pad - conv.kh) / conv.stride + 1;
     out_w = (in_w + 2 * conv.pad - conv.kw) / conv.stride + 1;
     const std::size_t M = out_h * out_w;
@@ -72,7 +83,7 @@ inline void conv2d_bf16_f32(
     const float* in_ptr = in.data();
 
     pool.parallel_for(M, 16, planner.plan_elementwise(M, K).num_threads,
-        [=](std::size_t m0, std::size_t m1, std::size_t) {
+        [&conv, col_ptr, in_ptr, out_w, in_c, in_h, in_w, K](std::size_t m0, std::size_t m1, std::size_t) {
             for (std::size_t m = m0; m < m1; ++m) {
                 std::size_t oy = m / out_w;
                 std::size_t ox = m % out_w;
@@ -95,7 +106,29 @@ inline void conv2d_bf16_f32(
             }
         });
 
-    // Compute [M, N] = col[M, K] * W[N, K]^T + bias using autotuned SIMD GEMM!
+    // Compute [M, N] = col[M, K] * W[N, K]^T + bias using GPU/NPU Roofline offload or SIMD GEMM!
+    out.resize(N * M);
+    if (planner.hetero_fn() != nullptr) {
+        static thread_local aligned_vector<bf16> gemm_bf16;
+        if (gemm_bf16.size() < M * N) gemm_bf16.resize(M * N);
+        QuantLinearWeight w_view = QuantLinearWeight::from_bf16(conv.weight_gemm);
+        ops::linear_quant_bf16_out(
+            mdspan2d<bf16>(gemm_bf16.data(), M, N),
+            mdspan2d<const bf16>(col_ptr, M, K),
+            w_view, conv.bias, planner, pool);
+
+        const bf16* gp = gemm_bf16.data();
+        float* op = out.data();
+        pool.parallel_for(N, 4, planner.plan_elementwise(N, M).num_threads,
+            [=](std::size_t n0, std::size_t n1, std::size_t) {
+                for (std::size_t n = n0; n < n1; ++n) {
+                    float* dst_c = op + n * M;
+                    for (std::size_t m = 0; m < M; ++m) dst_c[m] = gp[m * N + n].to_float();
+                }
+            });
+        return;
+    }
+
     static thread_local aligned_vector<float> gemm_out;
     if (gemm_out.size() < M * N) gemm_out.resize(M * N);
     ops::linear_f32_out(
@@ -104,7 +137,6 @@ inline void conv2d_bf16_f32(
         conv.weight_gemm, conv.bias, planner, pool);
 
     // Transpose [M, N] -> planar [N, M] ([out_c, out_h, out_w])
-    out.resize(N * M);
     for (std::size_t m = 0; m < M; ++m) {
         const float* r = gemm_out.data() + m * N;
         for (std::size_t n = 0; n < N; ++n) {
@@ -118,22 +150,34 @@ inline void vae_channel_rmsnorm_silu(
     aligned_vector<float>& dst,
     const aligned_vector<float>& src,
     std::size_t C, std::size_t H, std::size_t W,
-    const bf16* gamma, float eps) noexcept
+    const bf16* gamma, float eps,
+    ThreadPool* pool = nullptr)
 {
     const std::size_t HW = H * W;
     dst.resize(C * HW);
-    for (std::size_t p = 0; p < HW; ++p) {
-        float sq = 0.0f;
-        for (std::size_t c = 0; c < C; ++c) {
-            float v = src[c * HW + p];
-            sq += v * v;
+    if (C == 0 || HW == 0) return;
+    float* dp = dst.data();
+    const float* sp = src.data();
+    auto run_range = [=](std::size_t p0, std::size_t p1) noexcept {
+        for (std::size_t p = p0; p < p1; ++p) {
+            float sq = 0.0f;
+            for (std::size_t c = 0; c < C; ++c) {
+                float v = sp[c * HW + p];
+                sq += v * v;
+            }
+            float inv = 1.0f / std::sqrt(sq / static_cast<float>(C) + eps);
+            for (std::size_t c = 0; c < C; ++c) {
+                float g = gamma ? gamma[c].to_float() : 1.0f;
+                float x = sp[c * HW + p] * inv * g;
+                dp[c * HW + p] = x / (1.0f + simd::fast_exp_scalar(-x)); // SiLU
+            }
         }
-        float inv = 1.0f / std::sqrt(sq / static_cast<float>(C) + eps);
-        for (std::size_t c = 0; c < C; ++c) {
-            float g = gamma ? gamma[c].to_float() : 1.0f;
-            float x = src[c * HW + p] * inv * g;
-            dst[c * HW + p] = x / (1.0f + simd::fast_exp_scalar(-x)); // SiLU
-        }
+    };
+    if (pool && HW >= 256 && pool->num_workers() > 1) {
+        pool->parallel_for(HW, 64, pool->num_workers(),
+            [=](std::size_t p0, std::size_t p1, std::size_t) { run_range(p0, p1); });
+    } else {
+        run_range(0, HW);
     }
 }
 
@@ -151,10 +195,10 @@ struct VaeResBlock {
     {
         aligned_vector<float> h_buf, c1_out, c2_out;
         std::size_t oh = h, ow = w;
-        detail::vae_channel_rmsnorm_silu(h_buf, x, c, h, w, norm1_gamma, eps);
+        detail::vae_channel_rmsnorm_silu(h_buf, x, c, h, w, norm1_gamma, eps, &pool);
         detail::conv2d_bf16_f32(c1_out, oh, ow, h_buf, c, h, w, conv1, planner, pool);
 
-        detail::vae_channel_rmsnorm_silu(h_buf, c1_out, conv1.out_c, oh, ow, norm2_gamma, eps);
+        detail::vae_channel_rmsnorm_silu(h_buf, c1_out, conv1.out_c, oh, ow, norm2_gamma, eps, &pool);
         detail::conv2d_bf16_f32(c2_out, oh, ow, h_buf, conv1.out_c, oh, ow, conv2, planner, pool);
 
         if (shortcut.valid()) {
@@ -163,7 +207,8 @@ struct VaeResBlock {
             x = std::move(sc_out);
         }
         c = conv2.out_c;
-        for (std::size_t i = 0; i < x.size(); ++i) x[i] += c2_out[i];
+        const std::size_t n_elem = std::min(x.size(), c2_out.size());
+        for (std::size_t i = 0; i < n_elem; ++i) x[i] += c2_out[i];
     }
 };
 
@@ -382,21 +427,23 @@ public:
         }
 
         aligned_vector<float> normed, conv_out;
-        detail::vae_channel_rmsnorm_silu(normed, h_buf, ch, h, w, enc_norm_out_, cfg_.norm_eps);
+        detail::vae_channel_rmsnorm_silu(normed, h_buf, ch, h, w, enc_norm_out_, cfg_.norm_eps, &pool);
         detail::conv2d_bf16_f32(conv_out, h, w, normed, ch, h, w, enc_conv_out_, planner, pool);
         // Take mean half [0 .. z_dim) of [2 * z_dim, h, w] and normalize by latents_mean / latents_std
         const std::size_t Z = cfg_.z_dim;
+        const std::size_t ps = std::max<std::size_t>(1, patch_size);
         for (std::size_t z = 0; z < Z; ++z) {
             float m = (z < cfg_.latents_mean.size()) ? cfg_.latents_mean[z] : cfg_.shift_factor;
-            float s = (z < cfg_.latents_std.size())  ? (1.0f / cfg_.latents_std[z]) : cfg_.scaling_factor;
+            float s = (z < cfg_.latents_std.size() && cfg_.latents_std[z] != 0.0f)
+                ? (1.0f / cfg_.latents_std[z]) : cfg_.scaling_factor;
             float* zr = conv_out.data() + z * h * w;
             for (std::size_t i = 0; i < h * w; ++i) zr[i] = (zr[i] - m) * s;
         }
 
         // Pack into [grid_h * grid_w, Z * patch_size * patch_size] BF16 tokens
-        out_grid_h = h / patch_size;
-        out_grid_w = w / patch_size;
-        const std::size_t tok_dim = Z * patch_size * patch_size;
+        out_grid_h = h / ps;
+        out_grid_w = w / ps;
+        const std::size_t tok_dim = Z * ps * ps;
         aligned_vector<bf16> patches(out_grid_h * out_grid_w * tok_dim);
 
         for (std::size_t gy = 0; gy < out_grid_h; ++gy) {
@@ -404,9 +451,9 @@ public:
                 bf16* dst = patches.data() + (gy * out_grid_w + gx) * tok_dim;
                 std::size_t idx = 0;
                 for (std::size_t z = 0; z < Z; ++z) {
-                    for (std::size_t py = 0; py < patch_size; ++py) {
-                        for (std::size_t px = 0; px < patch_size; ++px) {
-                            float v = conv_out[z * h * w + (gy * patch_size + py) * w + (gx * patch_size + px)];
+                    for (std::size_t py = 0; py < ps; ++py) {
+                        for (std::size_t px = 0; px < ps; ++px) {
+                            float v = conv_out[z * h * w + (gy * ps + py) * w + (gx * ps + px)];
                             dst[idx++] = bf16::from_float(v);
                         }
                     }
@@ -426,9 +473,11 @@ public:
         ThreadPool& pool) const
     {
         const std::size_t Z  = cfg_.z_dim;
-        std::size_t h = grid_h * patch_size;
-        std::size_t w = grid_w * patch_size;
-        const std::size_t tok_dim = Z * patch_size * patch_size;
+        const std::size_t ps = std::max<std::size_t>(1, patch_size);
+        std::size_t h = grid_h * ps;
+        std::size_t w = grid_w * ps;
+        const std::size_t tok_dim = Z * ps * ps;
+        const float safe_sf = (cfg_.scaling_factor != 0.0f) ? cfg_.scaling_factor : 1.0f;
 
         // Unpatchify + un-normalize latents
         aligned_vector<float> z_planar(Z * h * w);
@@ -438,11 +487,11 @@ public:
                 std::size_t idx = 0;
                 for (std::size_t z = 0; z < Z; ++z) {
                     float m = (z < cfg_.latents_mean.size()) ? cfg_.latents_mean[z] : cfg_.shift_factor;
-                    float s = (z < cfg_.latents_std.size())  ? cfg_.latents_std[z] : (1.0f / cfg_.scaling_factor);
-                    for (std::size_t py = 0; py < patch_size; ++py) {
-                        for (std::size_t px = 0; px < patch_size; ++px) {
+                    float s = (z < cfg_.latents_std.size())  ? cfg_.latents_std[z] : (1.0f / safe_sf);
+                    for (std::size_t py = 0; py < ps; ++py) {
+                        for (std::size_t px = 0; px < ps; ++px) {
                             float val = src[idx++].to_float() * s + m;
-                            z_planar[z * h * w + (gy * patch_size + py) * w + (gx * patch_size + px)] = val;
+                            z_planar[z * h * w + (gy * ps + py) * w + (gx * ps + px)] = val;
                         }
                     }
                 }
@@ -475,7 +524,7 @@ public:
         }
 
         aligned_vector<float> normed;
-        detail::vae_channel_rmsnorm_silu(normed, h_buf, ch, h, w, dec_norm_out_, cfg_.norm_eps);
+        detail::vae_channel_rmsnorm_silu(normed, h_buf, ch, h, w, dec_norm_out_, cfg_.norm_eps, &pool);
 
         ImageBuffer out_img;
         detail::conv2d_bf16_f32(out_img.data, out_img.height, out_img.width,

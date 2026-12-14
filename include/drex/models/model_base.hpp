@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drex/components/kv_cache.hpp"
 #include "drex/components/lm_head.hpp"
 #include "drex/components/model_config.hpp"
 #include "drex/core/parallel.hpp"
@@ -7,6 +8,7 @@
 #include "drex/core/status.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/safetensors.hpp"
+#include "drex/runtime/paged_kv_cache.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -130,6 +132,27 @@ public:
 
     virtual void reset() noexcept = 0;
     virtual void invalidate_placement() noexcept {}
+    virtual void set_kv_dtype(KvCacheDtype dt) { (void)dt; }
+    virtual KvCacheDtype kv_dtype() const noexcept { return KvCacheDtype::BF16; }
+    virtual bool supports_paged_attention() const noexcept { return false; }
+
+    virtual Result<std::vector<std::size_t>> forward_paged_batch(
+        std::span<const std::size_t> tokens_packed,
+        std::span<const std::size_t> seq_lens,
+        std::span<const std::size_t> past_lens,
+        std::span<const std::uint32_t> block_tables,
+        std::size_t max_blocks_per_seq,
+        PagedKVCache& paged_kv,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool)
+    {
+        (void)tokens_packed; (void)seq_lens; (void)past_lens;
+        (void)block_tables; (void)max_blocks_per_seq; (void)paged_kv;
+        (void)sampling; (void)planner; (void)pool;
+        return fail(ErrorCode::UnsupportedModel, "PagedAttention not implemented for this model");
+    }
+
     virtual bool is_eos(std::size_t token_id) const noexcept = 0;
     virtual std::size_t kv_seq_len() const noexcept = 0;
     virtual std::string placement_summary(const RuntimePlanner* = nullptr) const { return "CPU-Only"; }
@@ -164,6 +187,10 @@ public:
     void register_model(std::string model_type, ModelFactoryFn fn, GgufModelFactoryFn gguf_fn = nullptr) {
         if (gguf_fn) gguf_factories_[model_type] = std::move(gguf_fn);
         factories_[std::move(model_type)] = std::move(fn);
+    }
+
+    bool supports(const std::string& model_type) const noexcept {
+        return factories_.contains(model_type) || gguf_factories_.contains(model_type);
     }
 
     Result<std::unique_ptr<IModel>> create(

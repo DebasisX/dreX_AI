@@ -4,10 +4,8 @@
 #include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 
 namespace drex::micro {
 
@@ -48,7 +46,7 @@ inline void gemm_nt_micro_f32_bf16(
         }
         __m512bh wv[NR];
         for (std::size_t n = 0; n < NR; ++n) {
-            wv[n] = reinterpret_cast<__m512bh>(_mm512_loadu_si512(w_ptr + n * ldw + k));
+            wv[n] = (__m512bh)(_mm512_loadu_si512(w_ptr + n * ldw + k));
         }
         for (std::size_t m = 0; m < MR; ++m) {
             __m512bh av = _mm512_cvtne2ps_pbh(
@@ -59,7 +57,7 @@ inline void gemm_nt_micro_f32_bf16(
             }
         }
     }
-#  endif
+#  else
     if constexpr (K_UNROLL >= 2) {
         for (; k + 32 <= K; k += 32) {
             if (prefetch_elems > 0 && k + prefetch_elems < K) {
@@ -81,6 +79,7 @@ inline void gemm_nt_micro_f32_bf16(
             }
         }
     }
+#  endif
     for (; k + 16 <= K; k += 16) {
         if (prefetch_elems > 0 && k + prefetch_elems < K) {
             for (std::size_t n = 0; n < NR; ++n)
@@ -552,35 +551,6 @@ inline void dispatch_gemm_nt_tile(
     for (; m + 4 <= M; m += 4) run_row_strip(std::integral_constant<std::size_t, 4>{}, m);
     for (; m + 2 <= M; m += 2) run_row_strip(std::integral_constant<std::size_t, 2>{}, m);
     for (; m < M; ++m)         run_row_strip(std::integral_constant<std::size_t, 1>{}, m);
-}
-
-// ============================================================================
-// Optional INT8 AVX-VNNI / AVX2 dot-product microkernel (for future quantized models)
-// ============================================================================
-inline std::int32_t dot_u8s8_vnni(const std::uint8_t* a, const std::int8_t* b, std::size_t K) noexcept {
-    std::size_t k = 0;
-    std::int32_t sum = 0;
-#if defined(__AVX2__)
-    __m256i acc = _mm256_setzero_si256();
-#if !defined(__AVXVNNI__) && !defined(__AVX512VNNI__)
-    const __m256i ones = _mm256_set1_epi16(1);
-#endif
-    for (; k + 32 <= K; k += 32) {
-        __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + k));
-        __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + k));
-#if defined(__AVXVNNI__) || defined(__AVX512VNNI__)
-        acc = _mm256_dpbusd_epi32(acc, va, vb);
-#else
-        __m256i prod = _mm256_maddubs_epi16(va, vb);
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(prod, ones));
-#endif
-    }
-    alignas(32) std::int32_t tmp[8];
-    _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), acc);
-    for (int i = 0; i < 8; ++i) sum += tmp[i];
-#endif
-    for (; k < K; ++k) sum += static_cast<std::int32_t>(a[k]) * static_cast<std::int32_t>(b[k]);
-    return sum;
 }
 
 } // namespace drex::micro

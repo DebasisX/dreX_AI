@@ -1,4 +1,4 @@
-#include "drex/components/image_io.hpp"
+#include "drex/loader/image_io.hpp"
 #include "drex/hal/backend.hpp"
 #include "drex/loader/bpe_tokenizer.hpp"
 #include "drex/loader/gguf.hpp"
@@ -23,6 +23,8 @@
 #    define NOMINMAX
 #  endif
 #  include <windows.h>
+#else
+#  include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -36,15 +38,70 @@ std::string normalize_exe_path(std::string exe) {
     return exe;
 }
 
+int run_shell_command(const std::string& inner_cmd) {
+#if defined(_WIN32)
+    // Wrap in outer quotes so cmd.exe /c preserves quoted executable + script paths with spaces
+    std::string wrapped = "\"" + inner_cmd + "\"";
+    return std::system(wrapped.c_str());
+#else
+    return std::system(inner_cmd.c_str());
+#endif
+}
+
+std::string quote_exe(const std::string& exe) {
+    if (exe.find(' ') != std::string::npos || exe.find('\\') != std::string::npos || exe.find('/') != std::string::npos) {
+        return "\"" + exe + "\"";
+    }
+    return exe;
+}
+
+unsigned long long current_pid() noexcept {
+#if defined(_WIN32)
+    return static_cast<unsigned long long>(GetCurrentProcessId());
+#else
+    return static_cast<unsigned long long>(getpid());
+#endif
+}
+
 std::string detect_python_exe() {
     for (const char* cand : {".\\env\\Scripts\\python.exe", "python", "python3", "C:\\Python310\\python.exe"}) {
-        std::string cmd = std::string(cand) + " --version >nul 2>&1";
-#if !defined(_WIN32)
-        cmd = std::string(cand) + " --version >/dev/null 2>&1";
+        std::string qcand = quote_exe(cand);
+#if defined(_WIN32)
+        std::string cmd = qcand + " --version >nul 2>&1";
+#else
+        std::string cmd = qcand + " --version >/dev/null 2>&1";
 #endif
-        if (std::system(cmd.c_str()) == 0) return cand;
+        if (run_shell_command(cmd) == 0) return cand;
     }
     return "python3";
+}
+
+bool parse_u64_strict(const char* s, std::size_t& out) noexcept {
+    if (!s || !*s) return false;
+    try {
+        std::size_t pos = 0;
+        std::string str(s);
+        unsigned long long v = std::stoull(str, &pos, 10);
+        if (pos != str.size()) return false;
+        out = static_cast<std::size_t>(v);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool parse_f32_strict(const char* s, float& out) noexcept {
+    if (!s || !*s) return false;
+    try {
+        std::size_t pos = 0;
+        std::string str(s);
+        float v = std::stof(str, &pos);
+        if (pos != str.size()) return false;
+        out = v;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 fs::path find_helper_script(const char* argv0) {
@@ -77,21 +134,23 @@ drex::Result<std::vector<std::size_t>> tokenize_with_python(
     bool chat_template,
     std::size_t num_vis_tokens = 0)
 {
-    fs::path tmp_in  = fs::temp_directory_path() / "drex_v3_prompt_in.txt";
-    fs::path tmp_out = fs::temp_directory_path() / "drex_v3_prompt_ids.txt";
+    const unsigned long long pid = current_pid();
+    const long long ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    fs::path tmp_in  = fs::temp_directory_path() / ("drex_prompt_in_" + std::to_string(pid) + "_" + std::to_string(ts) + ".txt");
+    fs::path tmp_out = fs::temp_directory_path() / ("drex_prompt_ids_" + std::to_string(pid) + "_" + std::to_string(ts) + ".txt");
     {
         std::ofstream pf(tmp_in, std::ios::binary);
         pf.write(prompt_text.data(), static_cast<std::streamsize>(prompt_text.size()));
     }
     std::ostringstream cmd;
-    cmd << python_exe << " \"" << helper_script.string() << "\" encode-prompt"
+    cmd << quote_exe(python_exe) << " \"" << helper_script.string() << "\" encode-prompt"
         << " --tokenizer \"" << tokenizer_path << "\""
         << " --prompt-file \"" << tmp_in.string() << "\""
         << " --output \"" << tmp_out.string() << "\""
         << " --num-vis-tokens " << num_vis_tokens;
     if (chat_template) cmd << " --chat";
 
-    int rc = std::system(cmd.str().c_str());
+    int rc = run_shell_command(cmd.str());
     fs::remove(tmp_in);
     if (rc != 0) {
         return drex::fail(drex::ErrorCode::IoError,
@@ -118,11 +177,11 @@ void decode_with_python(
         csv << ids[i];
     }
     std::ostringstream cmd;
-    cmd << python_exe << " \"" << helper_script.string() << "\" decode-tokens"
+    cmd << quote_exe(python_exe) << " \"" << helper_script.string() << "\" decode-tokens"
         << " --tokenizer \"" << tokenizer_path << "\""
         << " --tokens \"" << csv.str() << "\"";
-    std::cout << "\n[DREX v3] Response:\n";
-    (void)std::system(cmd.str().c_str());
+    std::cout << "\n[DREX] Response:\n";
+    (void)run_shell_command(cmd.str());
 }
 
 void print_usage() {
@@ -168,6 +227,7 @@ void print_usage() {
         "  --tokens <id1,id2,...>   Raw token IDs (bypasses Python tokenizer)\n"
         "  --max-tokens <N>         Max new tokens to generate (default: 64)\n"
         "  --max-seq <N>            KV cache capacity (default: 2048)\n"
+        "  --kv-dtype <fmt>         KV cache precision (bf16, int8, fp8, q4_0; default: bf16)\n"
         "  --temp <T>               Sampling temperature (0.0 = greedy argmax)\n"
         "  --top-k <K>              Top-K sampling cutoff (default: 40)\n"
         "  --top-p <P>              Top-P nucleus sampling cutoff (default: 0.9)\n"
@@ -192,7 +252,7 @@ std::vector<fs::path> discover_local_models(const fs::path& root) {
             if (ec) { ec.clear(); continue; }
             if (it.depth() > depth) { it.disable_recursion_pending(); continue; }
             std::string name = it->path().filename().string();
-            if (it->is_directory(ec) && (name == ".git" || name == "build" || name == "build-v4" || name == "android" || name == "env")) {
+            if (it->is_directory(ec) && (name == ".git" || name.rfind("build", 0) == 0 || name == "android" || name == "env")) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -388,7 +448,7 @@ bool run_auto_tune_probe(const char* argv0, const std::string& profile_path) {
     }
     std::string cmd = "\"" + probe_exe.string() + "\" --output \"" + profile_path + "\"";
     std::cout << "[TUNE] Running hardware profiler: " << cmd << "\n" << std::flush;
-    return std::system(cmd.c_str()) == 0;
+    return run_shell_command(cmd) == 0;
 }
 
 } // namespace
@@ -406,7 +466,11 @@ int main(int argc, char** argv) {
     std::string neg_tokens_csv;
     std::vector<std::string> image_paths;
     std::string out_image_path = "drex_output.png";
-    std::string python_exe   = detect_python_exe();
+    std::string python_exe;
+    auto get_python_exe = [&]() -> const std::string& {
+        if (python_exe.empty()) python_exe = detect_python_exe();
+        return python_exe;
+    };
 
     std::size_t width   = 512;
     std::size_t height  = 512;
@@ -430,6 +494,7 @@ int main(int argc, char** argv) {
     std::uint8_t hw_mask_cli = 0;
     std::size_t draft_k      = 4;
     std::string quant_str;
+    std::string kv_dtype_str;
 
 #if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
@@ -478,7 +543,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(a, "--speculative") == 0) {
             speculative = true;
         } else if (std::strcmp(a, "--draft-k") == 0 && i + 1 < argc) {
-            draft_k = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], draft_k)) { std::cerr << "Invalid --draft-k\n"; return 1; }
         } else if ((std::strcmp(a, "--quant") == 0 || std::strcmp(a, "--dtype") == 0) && i + 1 < argc) {
             quant_str = argv[++i];
         } else if (std::strcmp(a, "--pack-b") == 0) {
@@ -486,36 +551,42 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(a, "--no-pack-b") == 0) {
             pack_b_cli = 0;
         } else if (std::strcmp(a, "--batch") == 0 && i + 1 < argc) {
-            batch_size = std::max<std::size_t>(1, std::stoull(argv[++i]));
+            std::size_t v = 1;
+            if (!parse_u64_strict(argv[++i], v)) { std::cerr << "Invalid --batch\n"; return 1; }
+            batch_size = std::max<std::size_t>(1, v);
         } else if (std::strcmp(a, "--width") == 0 && i + 1 < argc) {
-            width = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], width)) { std::cerr << "Invalid --width\n"; return 1; }
         } else if (std::strcmp(a, "--height") == 0 && i + 1 < argc) {
-            height = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], height)) { std::cerr << "Invalid --height\n"; return 1; }
         } else if (std::strcmp(a, "--steps") == 0 && i + 1 < argc) {
-            steps = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], steps)) { std::cerr << "Invalid --steps\n"; return 1; }
         } else if (std::strcmp(a, "--cfg") == 0 && i + 1 < argc) {
-            cfg_scale = std::stof(argv[++i]);
+            if (!parse_f32_strict(argv[++i], cfg_scale)) { std::cerr << "Invalid --cfg\n"; return 1; }
         } else if (std::strcmp(a, "--strength") == 0 && i + 1 < argc) {
-            strength = std::stof(argv[++i]);
+            if (!parse_f32_strict(argv[++i], strength)) { std::cerr << "Invalid --strength\n"; return 1; }
         } else if (std::strcmp(a, "--seed") == 0 && i + 1 < argc) {
-            seed = std::stoull(argv[++i]);
+            std::size_t sv = 0;
+            if (!parse_u64_strict(argv[++i], sv)) { std::cerr << "Invalid --seed\n"; return 1; }
+            seed = static_cast<std::uint64_t>(sv);
             sp_cli.seed = seed;
         } else if (std::strcmp(a, "--max-tokens") == 0 && i + 1 < argc) {
-            max_new = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], max_new)) { std::cerr << "Invalid --max-tokens\n"; return 1; }
         } else if (std::strcmp(a, "--max-seq") == 0 && i + 1 < argc) {
-            max_seq = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], max_seq)) { std::cerr << "Invalid --max-seq\n"; return 1; }
+        } else if (std::strcmp(a, "--kv-dtype") == 0 && i + 1 < argc) {
+            kv_dtype_str = argv[++i];
         } else if (std::strcmp(a, "--temp") == 0 && i + 1 < argc) {
-            sp_cli.temperature = std::stof(argv[++i]);
+            if (!parse_f32_strict(argv[++i], sp_cli.temperature)) { std::cerr << "Invalid --temp\n"; return 1; }
         } else if (std::strcmp(a, "--top-k") == 0 && i + 1 < argc) {
-            sp_cli.top_k = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], sp_cli.top_k)) { std::cerr << "Invalid --top-k\n"; return 1; }
         } else if (std::strcmp(a, "--top-p") == 0 && i + 1 < argc) {
-            sp_cli.top_p = std::stof(argv[++i]);
+            if (!parse_f32_strict(argv[++i], sp_cli.top_p)) { std::cerr << "Invalid --top-p\n"; return 1; }
         } else if (std::strcmp(a, "--min-p") == 0 && i + 1 < argc) {
-            sp_cli.min_p = std::stof(argv[++i]);
+            if (!parse_f32_strict(argv[++i], sp_cli.min_p)) { std::cerr << "Invalid --min-p\n"; return 1; }
         } else if (std::strcmp(a, "--repeat-penalty") == 0 && i + 1 < argc) {
-            sp_cli.repeat_penalty = std::stof(argv[++i]);
+            if (!parse_f32_strict(argv[++i], sp_cli.repeat_penalty)) { std::cerr << "Invalid --repeat-penalty\n"; return 1; }
         } else if (std::strcmp(a, "--repeat-last-n") == 0 && i + 1 < argc) {
-            sp_cli.repeat_last_n = std::stoull(argv[++i]);
+            if (!parse_u64_strict(argv[++i], sp_cli.repeat_last_n)) { std::cerr << "Invalid --repeat-last-n\n"; return 1; }
         } else if (std::strcmp(a, "--hw-cpu") == 0) {
             hw_flag_seen = true;
             hw_mask_cli |= drex::hal::kMaskCPU;
@@ -534,6 +605,10 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(a, "--no-hetero") == 0) {
             hw_flag_seen = true;
             hw_mask_cli = drex::hal::kMaskCPU;
+        } else {
+            std::cerr << "Unknown or incomplete option: " << a << "\n";
+            print_usage();
+            return 1;
         }
     }
 
@@ -567,6 +642,7 @@ int main(int argc, char** argv) {
     opts.max_batch_size  = batch_size;
     opts.hw_mask         = eff_hw_mask;
     opts.enable_hetero   = (eff_hw_mask != drex::hal::kMaskCPU);
+    if (!kv_dtype_str.empty()) opts.kv_dtype = drex::parse_kv_dtype(kv_dtype_str);
     if (pack_b_cli >= 0) opts.pack_b = (pack_b_cli != 0);
     if (!quant_str.empty()) {
         std::string ql = quant_str;
@@ -615,10 +691,14 @@ int main(int argc, char** argv) {
         req.strength            = strength;
         req.seed                = seed;
 
+        if (!pipe.vae() || !pipe.vae()->valid()) {
+            std::cerr << "[DREX Image] Invalid or uninitialized VAE\n";
+            return 1;
+        }
         // Load input / reference image(s)
         const std::size_t want_ch = pipe.vae()->config().in_channels;
         for (const auto& ip : image_paths) {
-            auto img = drex::ImageBuffer::load_any(ip, want_ch, python_exe);
+            auto img = drex::ImageBuffer::load_any(ip, want_ch, get_python_exe());
             if (!img) {
                 std::cerr << "[DREX v3 Image] Failed to load image " << ip << ": " << img.error().message << "\n";
                 return 1;
@@ -649,9 +729,9 @@ int main(int argc, char** argv) {
                 std::size_t gw = std::max<std::size_t>(2, (req.images[0].width  / 14 / 2) * 2);
                 vis_toks = (gh / 2) * (gw / 2);
             }
-            auto ids = tokenize_with_python(python_exe, helper_script, tokenizer_path, prompt_text, false, vis_toks);
+            auto ids = tokenize_with_python(get_python_exe(), helper_script, tokenizer_path, prompt_text, false, vis_toks);
             if (!ids) {
-                std::cerr << "[DREX v3 Image] " << ids.error().message << "\n";
+                std::cerr << "[DREX Image] " << ids.error().message << "\n";
                 return 1;
             }
             req.prompt_tokens = std::move(*ids);
@@ -664,7 +744,7 @@ int main(int argc, char** argv) {
                 // Note: Qwen-Image-2.1 requires non-empty negative prompt (e.g. " ") to keep True CFG active!
                 std::string np = neg_prompt_set ? neg_prompt_text : std::string(" ");
                 if (!np.empty()) {
-                    auto nids = tokenize_with_python(python_exe, helper_script, tokenizer_path, np, false, 0);
+                    auto nids = tokenize_with_python(get_python_exe(), helper_script, tokenizer_path, np, false, 0);
                     if (nids) req.negative_prompt_tokens = std::move(*nids);
                 }
             }
@@ -685,15 +765,16 @@ int main(int argc, char** argv) {
 
         for (std::size_t b = 0; b < out_imgs->size(); ++b) {
             fs::path op(out_image_path);
-            std::string save_p = (out_imgs->size() == 1)
-                ? out_image_path
-                : (op.stem().string() + "_" + std::to_string(b) + op.extension().string());
-            auto save_st = (*out_imgs)[b].save_any(save_p, python_exe);
+            fs::path numbered = op.has_parent_path()
+                ? (op.parent_path() / (op.stem().string() + "_" + std::to_string(b) + op.extension().string()))
+                : fs::path(op.stem().string() + "_" + std::to_string(b) + op.extension().string());
+            std::string save_p = (out_imgs->size() == 1) ? out_image_path : numbered.string();
+            auto save_st = (*out_imgs)[b].save_any(save_p, get_python_exe());
             if (!save_st) {
-                std::cerr << "[DREX v3 Image] Save error: " << save_st.error().message << "\n";
+                std::cerr << "[DREX Image] Save error: " << save_st.error().message << "\n";
                 return 1;
             }
-            std::cout << "[DREX v3 Image] Saved -> " << save_p << "\n";
+            std::cout << "[DREX Image] Saved -> " << save_p << "\n";
         }
         std::cout << "  Cond Encode : " << stats.cond_encode_ms << " ms\n"
                   << "  VAE Encode  : " << stats.vae_encode_ms << " ms\n"
@@ -798,6 +879,7 @@ int main(int argc, char** argv) {
                     rt = std::make_unique<drex::DrexRuntime>(opts);
                     history.clear();
                     load_active_model(model_dir);
+                    if (!draft_model_path.empty()) (void)rt->load_draft_model(draft_model_path);
                     print_peak_telemetry(*rt, opts, model_dir);
                 }
                 continue;
@@ -847,7 +929,7 @@ int main(int argc, char** argv) {
             if (tok.is_loaded()) {
                 prompt_ids = tok.encode(chat.str());
             } else {
-                auto py_ids = tokenize_with_python(python_exe, helper_script, tokenizer_path, line, true, 0);
+                auto py_ids = tokenize_with_python(get_python_exe(), helper_script, tokenizer_path, line, true, 0);
                 if (!py_ids) { std::cerr << "[Error] " << py_ids.error().message << "\n"; continue; }
                 prompt_ids = std::move(*py_ids);
             }
@@ -940,7 +1022,7 @@ int main(int argc, char** argv) {
 
     if (!image_paths.empty() && rt.model()->config().vision.enabled) {
         const auto& vc = rt.model()->config().vision;
-        auto img = drex::ImageBuffer::load_any(image_paths[0], vc.in_channels, python_exe);
+        auto img = drex::ImageBuffer::load_any(image_paths[0], vc.in_channels, get_python_exe());
         if (!img) {
             std::cerr << "[DREX v3] Image load failed: " << img.error().message << "\n";
             return 1;
@@ -967,19 +1049,42 @@ int main(int argc, char** argv) {
         vlm_vis_tokens = (gh / vc.spatial_merge_size) * (gw / vc.spatial_merge_size);
     }
 
+    drex::BpeTokenizer native_tok;
+    const bool has_native_tok = load_native_tokenizer(native_tok, model_dir, tokenizer_path);
+
     std::vector<std::size_t> prompt;
     if (!tokens_csv.empty()) {
         prompt = parse_tokens_csv(tokens_csv);
     } else if (!prompt_text.empty()) {
-        auto ids = tokenize_with_python(python_exe, helper_script, tokenizer_path, prompt_text, true, vlm_vis_tokens);
-        if (!ids) {
-            std::cerr << "[DREX v3] " << ids.error().message << "\n";
-            return 1;
+        if (has_native_tok && vlm_vis_tokens == 0) {
+            std::string chatml = "<|im_start|>user\n" + prompt_text + "<|im_end|>\n<|im_start|>assistant\n";
+            prompt = native_tok.encode(chatml);
+        } else {
+            auto ids = tokenize_with_python(get_python_exe(), helper_script, tokenizer_path, prompt_text, true, vlm_vis_tokens);
+            if (!ids) {
+                std::cerr << "[DREX] " << ids.error().message << "\n";
+                return 1;
+            }
+            prompt = std::move(*ids);
         }
-        prompt = std::move(*ids);
     } else {
         prompt = parse_tokens_csv("151644,8948,198,2610,525,264,10950,17847,13,151645,198,151644,872,198,9707,151645,198,151644,77091,198");
     }
+
+    auto print_decoded = [&](const std::vector<std::size_t>& ids) {
+        if (has_native_tok) {
+            drex::BpeTokenizer::StreamDecoder dec;
+            std::string out;
+            for (std::size_t id : ids) {
+                if (native_tok.is_stop_token(id)) break;
+                out += dec.push(native_tok, id);
+            }
+            out += dec.flush();
+            std::cout << "\n[DREX] Response:\n" << out << "\n";
+        } else {
+            decode_with_python(get_python_exe(), helper_script, tokenizer_path, ids);
+        }
+    };
 
     drex::SamplingParams sp = sp_cli;
     sp.seed = seed;
@@ -990,7 +1095,7 @@ int main(int argc, char** argv) {
             drex::mdspan2d<const drex::bf16>(vlm_patches.data(), vlm_grid[1] * vlm_grid[2], rt.model()->config().vision.patch_volume()),
             vlm_grid, sp);
         if (!first) {
-            std::cerr << "[DREX v3] Multimodal prefill error: " << first.error().message << "\n";
+            std::cerr << "[DREX] Multimodal prefill error: " << first.error().message << "\n";
             return 1;
         }
         std::vector<std::size_t> gen_ids = {*first};
@@ -1001,7 +1106,7 @@ int main(int argc, char** argv) {
             tok = *nxt;
             gen_ids.push_back(tok);
         }
-        if (!prompt_text.empty()) decode_with_python(python_exe, helper_script, tokenizer_path, gen_ids);
+        if (!prompt_text.empty()) print_decoded(gen_ids);
         return 0;
     }
 
@@ -1010,17 +1115,17 @@ int main(int argc, char** argv) {
         std::vector<std::span<const std::size_t>> batch_prompts(batch_size, prompt);
         auto bgen = rt.generate_batch(batch_prompts, max_new, sp, &stats);
         if (!bgen) {
-            std::cerr << "[DREX v3] Batched generation error: " << bgen.error().message << "\n";
+            std::cerr << "[DREX] Batched generation error: " << bgen.error().message << "\n";
             return 1;
         }
-        std::cout << "[DREX v3] Batch (" << batch_size << ") Sample[0] tokens: ";
+        std::cout << "[DREX] Batch (" << batch_size << ") Sample[0] tokens: ";
         for (std::size_t id : (*bgen)[0]) std::cout << id << " ";
         std::cout << "\n";
         if (!prompt_text.empty()) {
-            decode_with_python(python_exe, helper_script, tokenizer_path, (*bgen)[0]);
+            print_decoded((*bgen)[0]);
         }
     } else {
-        std::cout << "[DREX v3] Generated token IDs: ";
+        std::cout << "[DREX] Generated token IDs: ";
         auto on_tok = [](std::size_t id) { std::cout << id << " " << std::flush; };
         drex::Result<std::vector<std::size_t>> gen = speculative
             ? rt.generate_speculative(prompt, max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
@@ -1028,17 +1133,17 @@ int main(int argc, char** argv) {
         std::cout << "\n";
 
         if (!gen) {
-            std::cerr << "[DREX v3] Generation error: " << gen.error().message << "\n";
+            std::cerr << "[DREX] Generation error: " << gen.error().message << "\n";
             return 1;
         }
         if (!prompt_text.empty()) {
-            decode_with_python(python_exe, helper_script, tokenizer_path, *gen);
+            print_decoded(*gen);
         }
     }
 
-    std::cout << "[DREX v3] Prefill: " << stats.prompt_tokens << " tok in " << stats.prefill_ms
+    std::cout << "[DREX] Prefill: " << stats.prompt_tokens << " tok in " << stats.prefill_ms
               << " ms (" << stats.prefill_tok_per_sec() << " tok/s)\n";
-    std::cout << "[DREX v3] Decode : " << stats.generated_tokens << " tok in " << stats.decode_ms
+    std::cout << "[DREX] Decode : " << stats.generated_tokens << " tok in " << stats.decode_ms
               << " ms (" << stats.decode_tok_per_sec() << " tok/s)";
     if (stats.draft_proposed > 0) {
         std::cout << " | Speculative accepted: " << stats.draft_accepted << "/" << stats.draft_proposed

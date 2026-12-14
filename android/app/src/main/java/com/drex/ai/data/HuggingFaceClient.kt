@@ -1,6 +1,8 @@
 package com.drex.ai.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -117,10 +119,14 @@ class HuggingFaceClient(private val modelsDir: File) {
         file: HfModelFile,
         onProgress: (DownloadProgress) -> Unit
     ): Result<DownloadedModel> = withContext(Dispatchers.IO) {
-        runCatching {
-            val safeName = file.filename.substringAfterLast("/")
-            val targetFile = File(modelsDir, safeName)
-            val partFile = File(modelsDir, "$safeName.part")
+        val safeName = file.filename.substringAfterLast("/")
+        val targetFile = File(modelsDir, safeName)
+        val partFile = File(modelsDir, "$safeName.part")
+        var call: okhttp3.Call? = null
+        val jobHandle = coroutineContext[Job]?.invokeOnCompletion {
+            call?.cancel()
+        }
+        try {
             if (partFile.exists()) partFile.delete()
 
             val req = Request.Builder()
@@ -128,7 +134,9 @@ class HuggingFaceClient(private val modelsDir: File) {
                 .header("User-Agent", "dreX_AI/1.0 Android")
                 .build()
 
-            client.newCall(req).execute().use { resp ->
+            val activeCall = client.newCall(req)
+            call = activeCall
+            activeCall.execute().use { resp ->
                 if (!resp.isSuccessful) error("Download failed (HTTP ${resp.code})")
                 val body = resp.body ?: error("Empty download body")
                 val total = if (body.contentLength() > 0) body.contentLength() else file.sizeBytes
@@ -175,20 +183,35 @@ class HuggingFaceClient(private val modelsDir: File) {
             }
 
             val metaFile = File(modelsDir, "$safeName.meta.json")
-            metaFile.writeText(JSONObject().apply {
+            val metaTmp = File(modelsDir, "$safeName.meta.json.tmp")
+            metaTmp.writeText(JSONObject().apply {
                 put("repoId", file.repoId)
                 put("quantTag", file.quantTag)
                 put("downloadedAtMs", System.currentTimeMillis())
             }.toString())
+            if (!metaTmp.renameTo(metaFile)) {
+                metaFile.writeText(metaTmp.readText())
+                metaTmp.delete()
+            }
 
-            DownloadedModel(
-                name = safeName,
-                repoId = file.repoId,
-                filePath = targetFile.absolutePath,
-                sizeBytes = targetFile.length(),
-                quantTag = file.quantTag,
-                downloadedAtMs = System.currentTimeMillis()
+            Result.success(
+                DownloadedModel(
+                    name = safeName,
+                    repoId = file.repoId,
+                    filePath = targetFile.absolutePath,
+                    sizeBytes = targetFile.length(),
+                    quantTag = file.quantTag,
+                    downloadedAtMs = System.currentTimeMillis()
+                )
             )
+        } catch (ce: CancellationException) {
+            partFile.delete()
+            throw ce
+        } catch (t: Throwable) {
+            partFile.delete()
+            Result.failure(t)
+        } finally {
+            jobHandle?.dispose()
         }
     }
 
@@ -217,15 +240,18 @@ class HuggingFaceClient(private val modelsDir: File) {
     companion object {
         fun extractQuantTag(filename: String): String {
             val upper = filename.uppercase()
-            val regex = Regex("(Q[2-8]_[0-9A-Z_]+|BF16|F16|FP16|F32)")
+            val regex = Regex("(IQ[1-4]_[0-9A-Z_]+|Q[2-8]_[0-9A-Z_]+|BF16|F16|FP16|F32)")
             return regex.find(upper)?.value ?: "GGUF"
         }
 
         fun isEngineSupportedQuant(quant: String): Boolean {
             val q = quant.uppercase()
-            return q.startsWith("Q4_0") || q.startsWith("Q4_K") ||
-                   q.startsWith("Q5_K") || q.startsWith("Q6_K") ||
-                   q.startsWith("Q8_0") || q == "BF16" || q == "F16" || q == "FP16" || q == "F32"
+            return q.startsWith("Q2_K") || q.startsWith("Q3_K") ||
+                   q.startsWith("Q4_0") || q.startsWith("Q4_1") || q.startsWith("Q4_K") ||
+                   q.startsWith("Q5_0") || q.startsWith("Q5_1") || q.startsWith("Q5_K") ||
+                   q.startsWith("Q6_K") || q.startsWith("Q8_0") ||
+                   q.startsWith("IQ4_NL") || q.startsWith("IQ4_XS") ||
+                   q == "BF16" || q == "F16" || q == "FP16" || q == "F32"
         }
     }
 }

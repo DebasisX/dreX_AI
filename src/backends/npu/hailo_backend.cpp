@@ -58,15 +58,14 @@ struct HailoCachedHef {
     hailort::ConfiguredInferModel                   configured;
     std::size_t                                     in_bytes  = 0;
     std::size_t                                     out_bytes = 0;
-    std::size_t                                     hef_rows  = 0; // M per frame (usually 1)
     bool                                            valid     = false;
 };
 
 struct HailoTicketState {
-    std::vector<float>                    x_f32;
-    std::vector<float>                    y_f32;
-    hailort::ConfiguredInferModel::Bindings bindings;
-    std::vector<hailort::AsyncInferJob>   jobs;
+    std::vector<float>                                      x_f32;
+    std::vector<float>                                      y_f32;
+    std::vector<hailort::ConfiguredInferModel::Bindings>    bindings_vec;
+    std::vector<hailort::AsyncInferJob>                     jobs;
     bf16*                                 dst_y     = nullptr;
     const float*                          bias_f32  = nullptr;
     const bf16*                           bias_bf16 = nullptr;
@@ -153,8 +152,8 @@ public:
             std::filesystem::path dev_node = "/dev/hailo" + std::to_string(idx);
             if (!std::filesystem::exists(dev_node)) continue;
             ++dev_count;
-            if (idx == 0) {
-                std::filesystem::path sys_dev = "/sys/class/hailo_chardev/hailo0/device";
+            if (detected_chip.empty()) {
+                std::filesystem::path sys_dev = "/sys/class/hailo_chardev/hailo" + std::to_string(idx) + "/device";
                 std::string pci_dev_id = read_trimmed_text(sys_dev / "device");
                 std::string link_spd   = read_trimmed_text(sys_dev / "current_link_speed");
                 std::string link_wid   = read_trimmed_text(sys_dev / "current_link_width");
@@ -338,6 +337,9 @@ public:
         const DeviceBuffer* cached_weight_shard) override
     {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "Hailo NPU not available");
+        if (!desc.input_x || !desc.output_y || desc.M == 0 || desc.K == 0 || desc.row_count == 0) {
+            return fail(ErrorCode::InvalidArgument, "Invalid LinearOpDesc for Hailo NPU");
+        }
 #if defined(DREX_HAS_HAILORT)
         std::lock_guard<std::mutex> lk(mu_);
         HailoCachedHef* hef = nullptr;
@@ -370,23 +372,28 @@ public:
             st->x_f32[i] = desc.input_x[i].to_float();
         }
 
-        auto bind_exp = hef->configured.create_bindings();
-        if (!bind_exp) {
-            return fail(ErrorCode::InternalError, "Hailo ConfiguredInferModel::create_bindings failed");
-        }
-        st->bindings = bind_exp.release();
+        st->bindings_vec.reserve(num_frames);
         st->jobs.reserve(num_frames);
 
         for (std::size_t f = 0; f < num_frames; ++f) {
+            auto bind_exp = hef->configured.create_bindings();
+            if (!bind_exp) {
+                for (auto& j : st->jobs) (void)j.wait(std::chrono::milliseconds(5000));
+                return fail(ErrorCode::InternalError, "Hailo ConfiguredInferModel::create_bindings failed");
+            }
+            st->bindings_vec.push_back(bind_exp.release());
+            auto& bnd = st->bindings_vec.back();
             float* in_ptr  = st->x_f32.data() + f * expected_in_floats;
             float* out_ptr = st->y_f32.data() + f * expected_out_floats;
-            if (st->bindings.input()->set_buffer(hailort::MemoryView(in_ptr, hef->in_bytes)) != HAILO_SUCCESS ||
-                st->bindings.output()->set_buffer(hailort::MemoryView(out_ptr, hef->out_bytes)) != HAILO_SUCCESS) {
+            if (bnd.input()->set_buffer(hailort::MemoryView(in_ptr, hef->in_bytes)) != HAILO_SUCCESS ||
+                bnd.output()->set_buffer(hailort::MemoryView(out_ptr, hef->out_bytes)) != HAILO_SUCCESS) {
+                for (auto& j : st->jobs) (void)j.wait(std::chrono::milliseconds(5000));
                 return fail(ErrorCode::InternalError, "Hailo set_buffer failed");
             }
             auto job_exp = hef->configured.run_async(
-                st->bindings, [](const hailort::AsyncInferCompletionInfo&) {});
+                bnd, [](const hailort::AsyncInferCompletionInfo&) {});
             if (!job_exp) {
+                for (auto& j : st->jobs) (void)j.wait(std::chrono::milliseconds(5000));
                 return fail(ErrorCode::DeviceLost, "Hailo ConfiguredInferModel::run_async failed");
             }
             st->jobs.push_back(job_exp.release());
@@ -518,7 +525,6 @@ private:
             cfg_exp.release(),
             im->input()->get_frame_size(),
             im->output()->get_frame_size(),
-            1,
             true
         });
         auto* raw = entry.get();

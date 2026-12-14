@@ -340,7 +340,7 @@ def generate_model(name: str, out_root: Path) -> Path:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="all")
-    p.add_argument("--out-dir", default="build-intel/synth_models")
+    p.add_argument("--out-dir", default="build/synth_models")
     args = p.parse_args()
     out_root = Path(args.out_dir)
     names = ["qwen2-dense-fp32", "qwen2-dense-bf16", "qwen3-moe", "qwen3.5-hybrid", "qwen2-vl", "qwen-image-2.1"] if args.model == "all" else [args.model]

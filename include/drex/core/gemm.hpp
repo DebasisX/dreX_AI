@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
-#include <optional>
 #include <span>
 
 namespace drex::ops {
@@ -40,11 +39,19 @@ inline void linear_f32_out(
     mdspan2d<const bf16> W,
     const float* bias, // nullptr if no bias
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
     const std::size_t N = W.extent(0);
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        for (std::size_t m = 0; m < M; ++m) {
+            float* crow = C.data_handle() + m * N;
+            for (std::size_t n = 0; n < N; ++n) crow[n] = bias ? bias[n] : 0.0f;
+        }
+        return;
+    }
     const OpPlan plan = planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
@@ -127,11 +134,19 @@ inline void linear_bf16_out(
     mdspan2d<const bf16> W,
     const float* bias,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
     const std::size_t N = W.extent(0);
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        for (std::size_t m = 0; m < M; ++m) {
+            bf16* crow = C.data_handle() + m * N;
+            for (std::size_t n = 0; n < N; ++n) crow[n] = bias ? bf16::from_float(bias[n]) : bf16{0};
+        }
+        return;
+    }
     const OpPlan plan = planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
@@ -208,6 +223,50 @@ inline void linear_bf16_out(
         });
 }
 
+inline void apply_swiglu_f32_to_bf16(
+    const float* __restrict g, const float* __restrict u,
+    bf16* __restrict dst, std::size_t len) noexcept
+{
+    std::size_t i = 0;
+#if defined(__AVX512F__)
+    const __m512 one  = _mm512_set1_ps(1.0f);
+    const __m512 zero = _mm512_setzero_ps();
+    for (; i + 16 <= len; i += 16) {
+        __m512 gx = _mm512_loadu_ps(g + i);
+        __m512 ux = _mm512_loadu_ps(u + i);
+        __m512 num = _mm512_mul_ps(gx, ux);
+        __m512 den = _mm512_add_ps(one, simd::fast_exp_avx512(_mm512_sub_ps(zero, gx)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), simd::f32_to_bf16_16(_mm512_div_ps(num, den)));
+    }
+#elif defined(__AVX2__)
+    const __m256 one  = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    for (; i + 8 <= len; i += 8) {
+        __m256 gx = _mm256_loadu_ps(g + i);
+        __m256 ux = _mm256_loadu_ps(u + i);
+        __m256 num = _mm256_mul_ps(gx, ux);
+        __m256 den = _mm256_add_ps(one, simd::fast_exp_avx2(_mm256_sub_ps(zero, gx)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), simd::f32_to_bf16_8(_mm256_div_ps(num, den)));
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t one  = vdupq_n_f32(1.0f);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (; i + 4 <= len; i += 4) {
+        float32x4_t gx = vld1q_f32(g + i);
+        float32x4_t ux = vld1q_f32(u + i);
+        float32x4_t num = vmulq_f32(gx, ux);
+        float32x4_t den = vaddq_f32(one, simd::fast_exp_neon(vsubq_f32(zero, gx)));
+        vst1_u16(reinterpret_cast<std::uint16_t*>(dst + i), simd::f32_to_bf16_4(vdivq_f32(num, den)));
+    }
+#endif
+    for (; i < len; ++i) {
+        float x = g[i];
+        float y = u[i];
+        float val = (x * y) / (1.0f + simd::fast_exp_scalar(-x));
+        dst[i] = bf16::from_float(val);
+    }
+}
+
 // ============================================================================
 // Fused Gate + Up + SwiGLU: out[M, N] = silu(A * W_gate^T) * (A * W_up^T)
 // Computes both projections in-tile and immediately fuses SwiGLU while hot in L1!
@@ -219,44 +278,22 @@ inline void fused_gate_up_swiglu_bf16(
     mdspan2d<const bf16> W_gate,
     mdspan2d<const bf16> W_up,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
     const std::size_t N = W_gate.extent(0);
+    if (M == 0 || N == 0) return;
+    if (K == 0) {
+        std::fill_n(out.data_handle(), M * N, bf16{0});
+        return;
+    }
     const OpPlan plan = planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
     auto apply_swiglu_row = [](const float* __restrict g, const float* __restrict u,
                                bf16* __restrict dst, std::size_t len) noexcept {
-        std::size_t i = 0;
-#if defined(__AVX512F__)
-        const __m512 one  = _mm512_set1_ps(1.0f);
-        const __m512 zero = _mm512_setzero_ps();
-        for (; i + 16 <= len; i += 16) {
-            __m512 gx = _mm512_loadu_ps(g + i);
-            __m512 ux = _mm512_loadu_ps(u + i);
-            __m512 num = _mm512_mul_ps(gx, ux);
-            __m512 den = _mm512_add_ps(one, simd::fast_exp_avx512(_mm512_sub_ps(zero, gx)));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), simd::f32_to_bf16_16(_mm512_div_ps(num, den)));
-        }
-#elif defined(__AVX2__)
-        const __m256 one  = _mm256_set1_ps(1.0f);
-        const __m256 zero = _mm256_setzero_ps();
-        for (; i + 8 <= len; i += 8) {
-            __m256 gx = _mm256_loadu_ps(g + i);
-            __m256 ux = _mm256_loadu_ps(u + i);
-            __m256 num = _mm256_mul_ps(gx, ux);
-            __m256 den = _mm256_add_ps(one, simd::fast_exp_avx2(_mm256_sub_ps(zero, gx)));
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), simd::f32_to_bf16_8(_mm256_div_ps(num, den)));
-        }
-#endif
-        for (; i < len; ++i) {
-            float x = g[i];
-            float y = u[i];
-            float val = (x * y) / (1.0f + simd::fast_exp_scalar(-x));
-            dst[i] = bf16::from_float(val);
-        }
+        apply_swiglu_f32_to_bf16(g, u, dst, len);
     };
 
     if (M == 1) {
@@ -334,10 +371,11 @@ inline std::size_t linear_argmax_bf16(
     std::span<const bf16> hidden_row,
     mdspan2d<const bf16> W_vocab,
     const RuntimePlanner& planner,
-    ThreadPool& pool) noexcept
+    ThreadPool& pool)
 {
     const std::size_t V = W_vocab.extent(0);
     const std::size_t K = W_vocab.extent(1);
+    if (V == 0) return 0;
     const OpPlan plan = planner.plan_gemv(V, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
@@ -350,8 +388,14 @@ inline std::size_t linear_argmax_bf16(
         float val = -std::numeric_limits<float>::max();
         std::size_t idx = 0;
     };
-    const std::size_t nw = pool.num_workers();
-    std::vector<LocalBest> bests(nw);
+    const std::size_t nw = std::max<std::size_t>(1, pool.num_workers());
+    LocalBest stack_bests[64];
+    static thread_local std::vector<LocalBest> heap_bests;
+    LocalBest* bests = stack_bests;
+    if (nw > 64) {
+        heap_bests.assign(nw, LocalBest{});
+        bests = heap_bests.data();
+    }
 
     pool.parallel_for_static(V, plan.nr, plan.num_threads,
         [&](std::size_t n0, std::size_t n1, std::size_t wid) {
@@ -379,8 +423,8 @@ inline std::size_t linear_argmax_bf16(
         });
 
     LocalBest global_best;
-    for (const auto& lb : bests) {
-        if (lb.val > global_best.val) global_best = lb;
+    for (std::size_t w = 0; w < nw; ++w) {
+        if (bests[w].val > global_best.val) global_best = bests[w];
     }
     return global_best.idx;
 }

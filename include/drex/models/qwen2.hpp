@@ -5,6 +5,7 @@
 #include "drex/components/gqa_attention.hpp"
 #include "drex/components/kv_cache.hpp"
 #include "drex/components/lm_head.hpp"
+#include "drex/components/mla_attention.hpp"
 #include "drex/components/model_config.hpp"
 #include "drex/components/moe_ffn.hpp"
 #include "drex/components/rms_norm.hpp"
@@ -17,23 +18,29 @@
 #include "drex/models/model_base.hpp"
 
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <random>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace drex {
 
 struct QwenLayer {
     LayerAttnType attn_type = LayerAttnType::FullAttention;
-    std::size_t   kv_layer_idx = 0; // Index into KVCache (only for FullAttention layers -> saves 75% KV RAM on Qwen3.5+!)
-    std::size_t   dn_layer_idx = 0; // Index into DeltaNet states (only for LinearAttention layers)
+    std::size_t   kv_layer_idx  = 0; // Index into KVCache (only for FullAttention layers -> saves 75% KV RAM on Qwen3.5+!)
+    std::size_t   dn_layer_idx  = 0; // Index into DeltaNet states (only for LinearAttention layers)
+    std::size_t   mla_layer_idx = 0; // Index into MlaCache (only for MlaAttention layers)
 
     RMSNorm input_norm;
     GqaAttention  full_attn;
     GatedDeltaNet linear_attn;
+    MlaAttention  mla_attn;
 
     RMSNorm post_attn_norm;
+    RMSNorm pre_ffn_norm;   // Optional Gemma 2/3 pre-feedforward RMSNorm
+    RMSNorm post_ffn_norm;  // Optional Gemma 2/3 post-feedforward RMSNorm
     bool is_moe = false;
     SwigluFfn dense_ffn;
     MoeFfn    moe_ffn;
@@ -107,10 +114,11 @@ public:
         const RuntimePlanner& planner,
         ThreadPool& pool) override;
 
-    bool supports_speculative() const noexcept override { return dn_states_.empty(); }
+    bool supports_speculative() const noexcept override { return dn_states_.empty() && num_mla_layers_ == 0; }
 
     void rewind(std::size_t new_seq_len) noexcept override {
         kv_cache_.rewind(new_seq_len);
+        mla_cache_.rewind(new_seq_len);
         if (resident_) resident_->rewind(new_seq_len);
     }
 
@@ -131,8 +139,30 @@ public:
     void invalidate_placement() noexcept override {
         resident_.reset();
         resident_attempted_ = false;
+        gpu_paged_kv_ready_ = false;
+        paged_kv_on_gpu_    = false;
+        cpu_kv_only_seq_    = false;
+        paged_recent_tokens_.clear();
         placement_ = hal::ModelPlacementPlan{};
     }
+    void set_kv_dtype(KvCacheDtype dt) override {
+        if (kv_cache_.dtype() == dt) return;
+        kv_cache_.set_dtype(dt);
+        invalidate_placement();
+    }
+    KvCacheDtype kv_dtype() const noexcept override { return kv_cache_.dtype(); }
+    bool supports_paged_attention() const noexcept override { return dn_states_.empty() && num_mla_layers_ == 0; }
+
+    Result<std::vector<std::size_t>> forward_paged_batch(
+        std::span<const std::size_t> tokens_packed,
+        std::span<const std::size_t> seq_lens,
+        std::span<const std::size_t> past_lens,
+        std::span<const std::uint32_t> block_tables,
+        std::size_t max_blocks_per_seq,
+        PagedKVCache& paged_kv,
+        const SamplingParams& sampling,
+        const RuntimePlanner& planner,
+        ThreadPool& pool) override;
     bool is_eos(std::size_t token_id) const noexcept override {
         return cfg_.eos_token_ids.contains(token_id);
     }
@@ -143,14 +173,16 @@ public:
 private:
     Qwen2Model() = default;
 
-    bool ensure_resident_ready(const RuntimePlanner& planner) noexcept;
+    bool ensure_resident_ready(const RuntimePlanner& planner);
     void run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
-                    std::span<const std::array<std::size_t, 3>> pos3d = {}) noexcept;
+                    std::span<const std::array<std::size_t, 3>> pos3d = {});
     void run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
-                          ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d = {}) noexcept;
+                          ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d = {});
     void ensure_hidden_scratch(std::size_t seq_len);
     void ensure_batch_capacity(std::size_t batch_size);
     void record_recent_token(std::size_t slot, std::size_t tok);
+    void maybe_scale_embeddings(std::size_t num_tokens) noexcept;
+    void apply_final_softcap(std::span<float> logits) const noexcept;
 
     ModelConfig cfg_;
     SafetensorsArchive archive_;      // Keeps safetensors mmap pages alive!
@@ -165,9 +197,12 @@ private:
     RMSNorm         final_norm_;
     LmHead          lm_head_;
     RotaryEmbedding rope_;
+    std::optional<RotaryEmbedding> rope_local_; // Optional Gemma 3 local sliding-window RoPE
     KVCache         kv_cache_;
     std::size_t     num_dn_layers_ = 0;
     std::vector<DeltaNetState> dn_states_; // [batch_idx * num_dn_layers_ + dn_layer_idx]
+    std::size_t     num_mla_layers_ = 0;
+    MlaCache        mla_cache_;
 
     // Shared reusable activation scratch buffers
     aligned_vector<bf16> hidden_;
@@ -178,10 +213,14 @@ private:
     aligned_vector<float> logits_scratch_;
     std::mt19937_64 rng_{42};
     std::vector<std::vector<std::size_t>> recent_tokens_;
+    std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_recent_tokens_;
 
     std::unique_ptr<hal::IResidentTransformer> resident_;
     hal::ModelPlacementPlan                    placement_;
     bool                                       resident_attempted_ = false;
+    bool                                       gpu_paged_kv_ready_ = false;
+    bool                                       paged_kv_on_gpu_    = false;
+    bool                                       cpu_kv_only_seq_    = false;
 };
 
 using QwenModel = Qwen2Model;

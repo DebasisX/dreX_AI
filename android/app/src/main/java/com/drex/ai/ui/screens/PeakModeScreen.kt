@@ -48,7 +48,7 @@ fun PeakModeScreen(
             Text("Peak Performance Mode", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                "DREX v3 Hardware Profiler analyzes your SoC caches, P/E core throughput, DRAM bandwidth & Pack-B kernels to squeeze peak inference speed.",
+                "DREX v4 Hardware Profiler analyzes your SoC caches, P/E core throughput, DRAM bandwidth & Pack-B kernels to squeeze peak inference speed.",
                 style = MaterialTheme.typography.bodyMedium
             )
         }
@@ -158,7 +158,7 @@ fun PeakModeScreen(
                     )
                     TelemetryRow(
                         "NPU Accelerator",
-                        if (dev.npuVtcmKb > 0) "${dev.npuName} (${dev.npuVtcmKb / 1024}MB VTCM)"
+                        if (dev.npuVtcmKb > 0) "${dev.npuName} (${dev.npuVtcmKb / 1024}MB VTCM • ${if (dev.npuAvailable) "Active" else "Detected"})"
                         else dev.npuName
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(top = 2.dp)) {
@@ -166,8 +166,9 @@ fun PeakModeScreen(
                         if (dev.hasDotProd) BadgePill("DOTPROD", DrexColors.CyanPrimary)
                         if (dev.hasI8mm) BadgePill("I8MM", DrexColors.EmeraldGood)
                         if (dev.hasBf16) BadgePill("BF16", DrexColors.IndigoAccent)
-                        if (dev.gpuAvailable) BadgePill("OPENCL", DrexColors.EmeraldGood)
+                        if (dev.gpuAvailable) BadgePill(dev.gpuBackend.uppercase(), DrexColors.EmeraldGood)
                         if (dev.npuAvailable) BadgePill("HTP NPU", DrexColors.IndigoAccent)
+                        else if (dev.npuVtcmKb > 0) BadgePill("NPU READY", DrexColors.IndigoAccent)
                     }
                 }
             }

@@ -35,6 +35,7 @@ CLI_BIN="$BUILD_DIR/drex_cli"
 
 if [[ "$FORCE_TUNE" -eq 1 || ! -f "$PROFILE" ]]; then
     "$ROOT_DIR/profile.sh"
+    FORCE_BUILD=1
 fi
 
 if [[ "$FORCE_BUILD" -eq 1 || ! -x "$CLI_BIN" ]]; then

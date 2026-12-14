@@ -1,0 +1,44 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Logits { uint logits_u32[]; };
+layout(std430, binding = 1) writeonly buffer Out   { uint out_ids[]; };
+
+layout(push_constant) uniform PC {
+    uint B;
+    uint V;
+} pc;
+
+shared float sv[64];
+shared uint  si[64];
+
+float load_bf16(uint idx) {
+    uint w = logits_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+void main() {
+    uint b   = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (b >= pc.B) return;
+
+    uint base = b * pc.V;
+    float bv = -3.402823466e+38;
+    uint  bi = 0u;
+    for (uint i = tid; i < pc.V; i += 64u) {
+        float v = load_bf16(base + i);
+        if (v > bv) { bv = v; bi = i; }
+    }
+    sv[tid] = bv;
+    si[tid] = bi;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) {
+            sv[tid] = sv[tid + s];
+            si[tid] = si[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) out_ids[b] = si[0];
+}

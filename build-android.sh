@@ -25,12 +25,13 @@ cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DDREX_BUILD_SHARED=ON \
     -DDREX_NATIVE_ARCH=OFF \
+    -DDREX_LIB_DIR="$BUILD_DIR/lib" \
     -DDREX_ISA="$DREX_ISA"
 
 if [ "$TARGET" = "shared" ]; then
-    cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_v3_shared
+    cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_lib
 else
     cmake --build "$BUILD_DIR" -j"$JOBS"
 fi
 
-echo "[DREX v3 Android] Done! Push binaries/libdrex_v3.so to /data/local/tmp/drex_v3 via adb."
+echo "[DREX v4 Android] Done! Push binaries and $BUILD_DIR/lib/libdrex_lib.so to /data/local/tmp/drex via adb."
