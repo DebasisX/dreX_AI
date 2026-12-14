@@ -67,7 +67,7 @@ drex_AI/
 │   ├── backends/                    # cuda/, rocm/, opencl/, vulkan/, metal/, npu/ (directml, qnn_htp, openvino, hailo)
 │   └── models/                      # qwen2.cpp, qwen_image.cpp (+ runtime.cpp, hw_profile.cpp, parallel.cpp)
 ├── tools/                           # drex_probe.cpp, drex_cli.cpp, drex_serve.cpp
-├── tests/                           # test_drex_v3.cpp (test_drex_core), test_drex_v4_hetero.cpp (test_drex_hetero), test_python_shared.py
+├── tests/                           # core/ models/ hardware/ devices/ suites + run_all.py (see tests/README.md), legacy test_drex_core/test_drex_hetero/test_python_shared
 ├── scripts/                         # win_env.bat, persist_win_env.ps1, install_qnn_libs.bat, synth_models.py, bench_models.py, hailo_export_linear_hef.py
 ├── python/                          # Zero-dependency ctypes SDK (drex.py)
 ├── android/                         # Jetpack Compose + Kotlin app, JNI bridge, & Qualcomm QAIRT/Vulkan integration
@@ -148,8 +148,22 @@ with DrexRuntime(max_seq_len=2048, max_batch_size=4, dtype="auto", hw_mask=HW_AL
 
 ## Verification & Benchmarks
 
+### Test Suite (`tests/`)
+A layered suite checks DREX against **independent references** (HuggingFace `transformers`, `gguf-py` dequantisers, llama.cpp reference vocabularies, FP64 loops), from single kernels up to whole models, on every device profile (Android, laptops, x86/ARM servers, Raspberry Pi):
+```bash
+python3 tests/run_all.py                                   # fixtures + every device profile this host can run
+python3 tests/run_all.py --profiles laptop-avx2 --no-fixtures
+```
+- **`drex_test_kernels`:** all 22 GGUF formats, fused ops, on-load packing, RoPE, norms, attention, sampling. Includes **bitwise batch-invariance** checks: every weight format must give identical rows for M ∈ {1,2,3,4,5,8,17}.
+- **`drex_test_tokenizer`:** llama.cpp reference vocabularies, pre-tokenizer fuzzing, chat templates, streaming UTF-8.
+- **`drex_test_models`:** 14 model families vs HuggingFace logits/greedy tokens for BF16, Pack-B and every quant; batched decode must match single-sequence decode token-for-token.
+- **`drex_test_hardware`:** GPU/NPU backend start-up and parity (Vulkan/OpenCL run on software drivers in CI).
+- Results go to `tests/results/REPORT.md`; the full write-up of what passes and what is untested is in [`tests/TEST_REPORT.md`](tests/TEST_REPORT.md).
+
+**Reproducibility:** on a given build and CPU, decode is bit-identical at any batch size for every weight format (BF16 included). Results are not bit-identical across ISAs (AVX2 vs AVX-512 vs AMX vs NEON).
+
 ### Automated Verification (`ctest`)
-Every commit is validated end-to-end across synthetic and quantized workloads:
+`ctest` runs the suites above plus the legacy suites:
 ```powershell
 ctest --test-dir build --output-on-failure -V
 ```

@@ -78,6 +78,7 @@
 3. Test with an **unquantized** (bf16) model to separate kernel bugs from quantization error.
 4. Disable packing (`DREX_PACK_B=0`) and force scalar ISA (`DREX_ISA=scalar`) to isolate a fast-path bug.
 5. Check `max_seq_len` and context trimming (answers degrade when the system prompt is trimmed off).
+6. **Batched output differs from single-sequence output** on the same CPU: this is a bug (decode is batch-invariant by design). Run `./build/tests/drex_test_kernels --filter batch` to find the format/kernel; usual causes are a K-split, a GEMV with a different accumulator count than the GEMM, a thread grain that is not a multiple of `pack_nr`, or a scalar tail that GCC cloned per call site (mark it `DREX_NOINLINE`).
 
 ### Performance problems
 1. `drex_get_compiled_config` / `nativeReadProfile` — is a profile applied? Is `pack_b` chosen?
@@ -97,6 +98,7 @@
 6. **Tiny models are fragile**: 0.5B with Q4 can end early or ramble; use Q8_0 for demos and lower temperature (≈0.2–0.4).
 7. **Auto-scroll UX**: user drag must override auto-scroll; re-enable only at bottom or on send.
 8. **Gradle/NDK versions** must be pinned consistently (`ndkVersion`, CMake 3.22.1, AGP 8.7.2).
+9. **Batch invariance needs the same reduction order everywhere**: `-ffast-math` lets the compiler reorder sums, so the GEMV, GEMM, fused and packed paths must share one microkernel/accumulator scheme, and shared scalar fallbacks must be `noinline, noipa` (GCC IPA-CP otherwise clones them with different rounding). Otherwise BF16 models pick a different token when two candidates are nearly tied.
 
 ## 8.5 Where to read the code first (suggested order)
 1. `core/types.hpp` → `core/status.hpp`

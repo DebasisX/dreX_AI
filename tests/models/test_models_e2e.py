@@ -124,11 +124,10 @@ def run_variant(fx: Path, meta: dict, model_path: Path, dtype: str, pack_b: Opti
             res["checks"]["greedy"] = {"match_prefix": match, "of": len(oracle["greedy"]), "required": need, "got": out[:12],
                                        "ref": oracle["greedy"][:12], "ok": match >= need}
 
-            # B=2 decode must reproduce B=1 decode. Quantised weights ("gguf" tier) use the same per-row kernels at any
-            # batch size, so all 12 tokens must be bit-identical; BF16/F32 weights use different GEMV vs GEMM kernels
-            # and only need to agree up to the first step where the oracle itself is ambiguous.
-            strict = tol_key == "gguf"
-            n_new = 12 if strict else 6
+            # B=2 decode must reproduce B=1 decode bit for bit, for every weight format: every kernel reduces each
+            # output in the same order at any batch size, so all 12 greedy tokens must match, near-ties included.
+            strict = True
+            n_new = 12
             rt.reset()
             b2 = rt.generate_batch([p, meta["prompt"][3:9]], max_new_tokens=n_new, temperature=0.0)
             rt.reset()

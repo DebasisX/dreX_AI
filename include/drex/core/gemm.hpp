@@ -8,14 +8,19 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <span>
 
+// DREX_NOINLINE: one compiled body shared by every caller. GCC's `noipa` also forbids per-call-site clones
+// (constant-propagated / specialised copies), which -ffast-math could otherwise round differently.
 #ifndef DREX_NOINLINE
 #  if defined(_MSC_VER) && !defined(__clang__)
 #    define DREX_NOINLINE __declspec(noinline)
-#  else
+#  elif defined(__clang__)
 #    define DREX_NOINLINE __attribute__((noinline))
+#  else
+#    define DREX_NOINLINE __attribute__((noinline, noipa))
 #  endif
 #endif
 
@@ -32,6 +37,12 @@ inline aligned_vector<float>& tls_c_scratch(std::size_t min_size) {
     static thread_local aligned_vector<float> buf;
     if (buf.size() < min_size) buf.resize(min_size);
     return buf;
+}
+// BF16 GEMMs never split K (see "Batch-invariant BF16 dot products" in microkernels.hpp): each output is reduced
+// over the whole K exactly like the GEMV does. Rows per widened A panel are capped so the panel stays ~1 MiB.
+inline std::size_t bf16_gemm_mc(std::size_t plan_mc, std::size_t K) noexcept {
+    const std::size_t cap = std::max<std::size_t>(6, (std::size_t{1} << 18) / std::max<std::size_t>(K, 1));
+    return std::max<std::size_t>(1, std::min(plan_mc, cap));
 }
 } // namespace detail
 
@@ -102,8 +113,8 @@ inline void linear_f32_out(
 
     pool.parallel_for(N, plan.min_grain, plan.num_threads,
         [=](std::size_t n0, std::size_t n1, std::size_t) {
-            const std::size_t MC = plan.mc;
-            const std::size_t KC = plan.kc;
+            const std::size_t MC = detail::bf16_gemm_mc(plan.mc, K);
+            const std::size_t KC = K;  // never split K: batch-invariant reduction order
             auto& a_panel = detail::tls_a_scratch(MC * KC);
 
             for (std::size_t m0 = 0; m0 < M; m0 += MC) {
@@ -200,8 +211,8 @@ inline void linear_bf16_out(
     pool.parallel_for(N, plan.min_grain, plan.num_threads,
         [=](std::size_t n0, std::size_t n1, std::size_t) {
             const std::size_t nb = n1 - n0;
-            const std::size_t MC = plan.mc;
-            const std::size_t KC = plan.kc;
+            const std::size_t MC = detail::bf16_gemm_mc(plan.mc, K);
+            const std::size_t KC = K;  // never split K: batch-invariant reduction order
             auto& a_panel = detail::tls_a_scratch(MC * KC);
             auto& c_tile  = detail::tls_c_scratch(MC * nb);
 
@@ -231,9 +242,10 @@ inline void linear_bf16_out(
         });
 }
 
-// Kept out of line on purpose: the library is built with -ffast-math, and when this helper (whose 4-wide calls take
-// the scalar tail) is inlined into different callers the compiler may lower its division/exp differently, so the
-// same row could round differently at batch size 1 vs >1 and greedy decode would depend on batch composition.
+// Kept out of line on purpose, and every element (including a ragged tail) goes through the same vector code: the
+// library is built with -ffast-math, and callers pass different lengths (8 / 4 / 1 per GEMV micro-tile at batch size
+// 1, whole rows at batch size > 1). A scalar tail or call-site-specific inlining would round the same element
+// differently, so greedy decode would depend on batch composition.
 DREX_NOINLINE inline void apply_swiglu_f32_to_bf16(
     const float* __restrict g, const float* __restrict u,
     bf16* __restrict dst, std::size_t len) noexcept
@@ -242,40 +254,64 @@ DREX_NOINLINE inline void apply_swiglu_f32_to_bf16(
 #if defined(__AVX512F__)
     const __m512 one  = _mm512_set1_ps(1.0f);
     const __m512 zero = _mm512_setzero_ps();
-    for (; i + 16 <= len; i += 16) {
-        __m512 gx = _mm512_loadu_ps(g + i);
-        __m512 ux = _mm512_loadu_ps(u + i);
+    auto step = [&](__m512 gx, __m512 ux) {
         __m512 num = _mm512_mul_ps(gx, ux);
         __m512 den = _mm512_add_ps(one, simd::fast_exp_avx512(_mm512_sub_ps(zero, gx)));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), simd::f32_to_bf16_16(_mm512_div_ps(num, den)));
+        return simd::f32_to_bf16_16(_mm512_div_ps(num, den));
+    };
+    for (; i + 16 <= len; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), step(_mm512_loadu_ps(g + i), _mm512_loadu_ps(u + i)));
+    }
+    if (i < len) {
+        const __mmask16 mk = static_cast<__mmask16>((1u << (len - i)) - 1u);
+        alignas(32) bf16 ot[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ot), step(_mm512_maskz_loadu_ps(mk, g + i), _mm512_maskz_loadu_ps(mk, u + i)));
+        for (std::size_t j = 0; j < len - i; ++j) dst[i + j] = ot[j];
     }
 #elif defined(__AVX2__)
     const __m256 one  = _mm256_set1_ps(1.0f);
     const __m256 zero = _mm256_setzero_ps();
-    for (; i + 8 <= len; i += 8) {
-        __m256 gx = _mm256_loadu_ps(g + i);
-        __m256 ux = _mm256_loadu_ps(u + i);
+    auto step = [&](__m256 gx, __m256 ux) {
         __m256 num = _mm256_mul_ps(gx, ux);
         __m256 den = _mm256_add_ps(one, simd::fast_exp_avx2(_mm256_sub_ps(zero, gx)));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), simd::f32_to_bf16_8(_mm256_div_ps(num, den)));
+        return simd::f32_to_bf16_8(_mm256_div_ps(num, den));
+    };
+    for (; i + 8 <= len; i += 8) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), step(_mm256_loadu_ps(g + i), _mm256_loadu_ps(u + i)));
+    }
+    if (i < len) {
+        alignas(32) float gt[8] = {}, ut[8] = {};
+        alignas(16) bf16 ot[8];
+        for (std::size_t j = 0; j < len - i; ++j) { gt[j] = g[i + j]; ut[j] = u[i + j]; }
+        _mm_store_si128(reinterpret_cast<__m128i*>(ot), step(_mm256_load_ps(gt), _mm256_load_ps(ut)));
+        for (std::size_t j = 0; j < len - i; ++j) dst[i + j] = ot[j];
     }
 #elif defined(__ARM_NEON) || defined(__aarch64__)
     const float32x4_t one  = vdupq_n_f32(1.0f);
     const float32x4_t zero = vdupq_n_f32(0.0f);
-    for (; i + 4 <= len; i += 4) {
-        float32x4_t gx = vld1q_f32(g + i);
-        float32x4_t ux = vld1q_f32(u + i);
+    auto step = [&](float32x4_t gx, float32x4_t ux) {
         float32x4_t num = vmulq_f32(gx, ux);
         float32x4_t den = vaddq_f32(one, simd::fast_exp_neon(vsubq_f32(zero, gx)));
-        vst1_u16(reinterpret_cast<std::uint16_t*>(dst + i), simd::f32_to_bf16_4(vdivq_f32(num, den)));
+        return simd::f32_to_bf16_4(vdivq_f32(num, den));
+    };
+    for (; i + 4 <= len; i += 4) {
+        vst1_u16(reinterpret_cast<std::uint16_t*>(dst + i), step(vld1q_f32(g + i), vld1q_f32(u + i)));
     }
-#endif
+    if (i < len) {
+        float gt[4] = {}, ut[4] = {};
+        std::uint16_t ot[4];
+        for (std::size_t j = 0; j < len - i; ++j) { gt[j] = g[i + j]; ut[j] = u[i + j]; }
+        vst1_u16(ot, step(vld1q_f32(gt), vld1q_f32(ut)));
+        for (std::size_t j = 0; j < len - i; ++j) std::memcpy(&dst[i + j], &ot[j], sizeof(std::uint16_t));
+    }
+#else
     for (; i < len; ++i) {
         float x = g[i];
         float y = u[i];
         float val = (x * y) / (1.0f + simd::fast_exp_scalar(-x));
         dst[i] = bf16::from_float(val);
     }
+#endif
 }
 
 // ============================================================================
@@ -348,8 +384,8 @@ inline void fused_gate_up_swiglu_bf16(
     pool.parallel_for(N, plan.min_grain, plan.num_threads,
         [=](std::size_t n0, std::size_t n1, std::size_t) {
             const std::size_t nb = n1 - n0;
-            const std::size_t MC = plan.mc;
-            const std::size_t KC = plan.kc;
+            const std::size_t MC = detail::bf16_gemm_mc(plan.mc, K);
+            const std::size_t KC = K;  // never split K: batch-invariant reduction order
             auto& a_panel = detail::tls_a_scratch(MC * KC);
             auto& c_both  = detail::tls_c_scratch(2 * MC * nb);
             float* g_tile = c_both.data();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drex/core/amx_kernels.hpp"
+#include "drex/core/microkernels.hpp"  // DREX_NOINLINE
 #include "drex/core/compiled_config.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/simd_ops.hpp"
@@ -10,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace drex::pack {
 
@@ -108,6 +110,22 @@ inline void pack_b_f32(
     }
 }
 
+inline std::vector<float>& detail_packed_scratch(std::size_t n) {
+    static thread_local std::vector<float> buf;
+    if (buf.size() < n) buf.resize(n);
+    return buf;
+}
+
+// True when gemm_bf16_vnni2_panel will run every row through AMX (see eval_bf16_vnni2_rows).
+inline bool vnni2_amx_rows_ok(std::size_t nr, std::size_t K, const bf16* a_bf16) noexcept {
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__)
+    return nr == 16 && a_bf16 != nullptr && (K % 32) == 0 && amx::os_amx_available();
+#else
+    (void)nr; (void)K; (void)a_bf16;
+    return false;
+#endif
+}
+
 // ============================================================================
 // Packed-B Vector-Matrix / Matrix-Matrix Microkernels (M = 1..MR, width NR)
 // B panel layout: `b_panel[k * NR + n]` -> sequential unit-stride along N for each k!
@@ -154,61 +172,30 @@ inline void gemv_packed_bf16_micro(
 
 #if defined(__AVX2__)
     if constexpr (NR == 8) {
-        __m256 acc0 = _mm256_setzero_ps();
-        __m256 acc1 = _mm256_setzero_ps();
-        std::size_t k = 0;
-        if constexpr (K_UNROLL >= 4) {
-            __m256 acc2 = _mm256_setzero_ps();
-            __m256 acc3 = _mm256_setzero_ps();
-            for (; k + 4 <= K; k += 4) {
-                if constexpr (kPfElems > 0) {
-                    if (k * 8 + kPfElems < K * 8) simd::prefetch_t0(b_panel + k * 8 + kPfElems);
-                }
-                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k]),     simd::widen_bf16_8(b_panel + k * 8),      acc0);
-                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 1]), simd::widen_bf16_8(b_panel + (k + 1) * 8), acc1);
-                acc2 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 2]), simd::widen_bf16_8(b_panel + (k + 2) * 8), acc2);
-                acc3 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 3]), simd::widen_bf16_8(b_panel + (k + 3) * 8), acc3);
+        // One accumulator, K in order: the per-output reduction of gemm_packed_bf16_panel's 4-row kernel.
+        __m256 sum = _mm256_setzero_ps();
+        for (std::size_t k = 0; k < K; ++k) {
+            if constexpr (kPfElems > 0) {
+                if ((k & 7) == 0 && k * 8 + kPfElems < K * 8) simd::prefetch_t0(b_panel + k * 8 + kPfElems);
             }
-            acc0 = _mm256_add_ps(acc0, acc2);
-            acc1 = _mm256_add_ps(acc1, acc3);
-        } else if constexpr (K_UNROLL >= 2) {
-            for (; k + 2 <= K; k += 2) {
-                if constexpr (kPfElems > 0) {
-                    if (k * 8 + kPfElems < K * 8) simd::prefetch_t0(b_panel + k * 8 + kPfElems);
-                }
-                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k]),     simd::widen_bf16_8(b_panel + k * 8),      acc0);
-                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 1]), simd::widen_bf16_8(b_panel + (k + 1) * 8), acc1);
-            }
+            sum = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k]), simd::widen_bf16_8(b_panel + k * 8), sum);
         }
-        for (; k < K; ++k) {
-            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k]), simd::widen_bf16_8(b_panel + k * 8), acc0);
-        }
-        __m256 sum = _mm256_add_ps(acc0, acc1);
         if (bias) sum = _mm256_add_ps(sum, _mm256_loadu_ps(bias));
         _mm256_storeu_ps(out, sum);
         return;
     }
     if constexpr (NR == 4) {
-        __m128 acc0 = _mm_setzero_ps();
-        __m128 acc1 = _mm_setzero_ps();
         auto load_bf16_4 = [](const bf16* p) noexcept -> __m128 {
             __m128i v16 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
             return _mm_castsi128_ps(_mm_slli_epi32(_mm_cvtepu16_epi32(v16), 16));
         };
-        std::size_t k = 0;
-        if constexpr (K_UNROLL >= 2) {
-            for (; k + 2 <= K; k += 2) {
-                if constexpr (kPfElems > 0) {
-                    if (k * 4 + kPfElems < K * 4) simd::prefetch_t0(b_panel + k * 4 + kPfElems);
-                }
-                acc0 = _mm_fmadd_ps(_mm_set1_ps(a_vec[k]),     load_bf16_4(b_panel + k * 4),      acc0);
-                acc1 = _mm_fmadd_ps(_mm_set1_ps(a_vec[k + 1]), load_bf16_4(b_panel + (k + 1) * 4), acc1);
+        __m128 sum = _mm_setzero_ps();  // same per-output reduction as the 4-row panel kernel
+        for (std::size_t k = 0; k < K; ++k) {
+            if constexpr (kPfElems > 0) {
+                if ((k & 15) == 0 && k * 4 + kPfElems < K * 4) simd::prefetch_t0(b_panel + k * 4 + kPfElems);
             }
+            sum = _mm_fmadd_ps(_mm_set1_ps(a_vec[k]), load_bf16_4(b_panel + k * 4), sum);
         }
-        for (; k < K; ++k) {
-            acc0 = _mm_fmadd_ps(_mm_set1_ps(a_vec[k]), load_bf16_4(b_panel + k * 4), acc0);
-        }
-        __m128 sum = _mm_add_ps(acc0, acc1);
         if (bias) sum = _mm_add_ps(sum, _mm_loadu_ps(bias));
         _mm_storeu_ps(out, sum);
         return;
@@ -507,14 +494,15 @@ inline void eval_packed_bf16_rows(
             else if (nr == 8) gemm_packed_bf16_panel<8>(c_slice + col, ldc, a_ptr, K, b_panel, M, valid_n, K, bptr);
             else              gemm_packed_bf16_panel<4>(c_slice + col, ldc, a_ptr, K, b_panel, M, valid_n, K, bptr);
         } else {
-            for (std::size_t m = 0; m < M; ++m) {
-                for (std::size_t r = 0; r < valid_n; ++r) {
-                    float sum = 0.0f;
-                    const float* ar = a_ptr + m * K;
-                    for (std::size_t k = 0; k < K; ++k) sum += ar[k] * b_panel[k * nr + off + r].to_float();
-                    c_slice[m * ldc + col + r] = sum + (bptr ? bptr[r] : 0.0f);
-                }
-            }
+            // Range starts inside a panel: run the same panel kernel on the whole panel, keep the needed columns,
+            // so a column's value never depends on how the thread ranges were cut.
+            auto& full = detail_packed_scratch(M * nr);
+            if (nr == 16)     gemm_packed_bf16_panel<16>(full.data(), nr, a_ptr, K, b_panel, M, nr, K, nullptr);
+            else if (nr == 8) gemm_packed_bf16_panel<8>(full.data(), nr, a_ptr, K, b_panel, M, nr, K, nullptr);
+            else              gemm_packed_bf16_panel<4>(full.data(), nr, a_ptr, K, b_panel, M, nr, K, nullptr);
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t r = 0; r < valid_n; ++r)
+                    c_slice[m * ldc + col + r] = full[m * nr + off + r] + (bptr ? bptr[r] : 0.0f);
         }
         n += valid_n;
     }
@@ -640,103 +628,62 @@ inline void gemv_bf16_vnni2_micro(
     constexpr std::size_t kPfElems = PREFETCH_BYTES / sizeof(bf16);
 
 #if defined(__AVX512F__)
+    // Every variant below reduces each output with ONE accumulator over k = 0..K-1 in order (pairs for dpbf16, then
+    // the odd tail): exactly the per-row reduction of gemm_bf16_vnni2_panel, so batched and single-sequence decode
+    // produce identical logits.
     if constexpr (NR == 16) {
-#  if defined(__AVX512BF16__)
-        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+        __m512 sum = _mm512_setzero_ps();
         std::size_t k = 0;
-        for (; k + 4 <= K; k += 4) {
-            const std::size_t kp = k / 2;
-            if constexpr (kPfElems > 0) {
-                if (kp * 32 + kPfElems < ((K + 1) / 2) * 32) simd::prefetch_t0(b_panel + kp * 32 + kPfElems);
-            }
-            __m512bh b0 = (__m512bh)(_mm512_loadu_si512(b_panel + kp * 32));
-            __m512bh b1 = (__m512bh)(_mm512_loadu_si512(b_panel + (kp + 1) * 32));
-            std::uint32_t ap0 = (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 0]).bits)) |
-                                (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 1]).bits) << 16);
-            std::uint32_t ap1 = (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 2]).bits)) |
-                                (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 3]).bits) << 16);
-            acc0 = _mm512_dpbf16_ps(acc0, (__m512bh)(_mm512_set1_epi32(static_cast<int>(ap0))), b0);
-            acc1 = _mm512_dpbf16_ps(acc1, (__m512bh)(_mm512_set1_epi32(static_cast<int>(ap1))), b1);
-        }
-        __m512 sum = _mm512_add_ps(acc0, acc1);
+#  if defined(__AVX512BF16__)
         for (; k + 2 <= K; k += 2) {
             const std::size_t kp = k / 2;
+            if constexpr (kPfElems > 0) {
+                if ((kp & 3) == 0 && kp * 32 + kPfElems < ((K + 1) / 2) * 32) simd::prefetch_t0(b_panel + kp * 32 + kPfElems);
+            }
             __m512bh b0 = (__m512bh)(_mm512_loadu_si512(b_panel + kp * 32));
-            std::uint32_t ap0 = (static_cast<std::uint32_t>(bf16::from_float(a_vec[k]).bits)) |
+            std::uint32_t ap0 = (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 0]).bits)) |
                                 (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 1]).bits) << 16);
             sum = _mm512_dpbf16_ps(sum, (__m512bh)(_mm512_set1_epi32(static_cast<int>(ap0))), b0);
         }
-        if (k < K) {
-            __m512i v = _mm512_loadu_si512(b_panel + (k / 2) * 32);
-            __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(v, 16));
-            sum = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k]), w0, sum);
-        }
-        if (bias) sum = _mm512_add_ps(sum, _mm512_loadu_ps(bias));
-        _mm512_storeu_ps(out, sum);
-        return;
 #  else
         const __m512i mask_hi = _mm512_set1_epi32(static_cast<int>(0xFFFF0000u));
-        __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-        std::size_t k = 0;
-        if constexpr (K_UNROLL >= 2) {
-            for (; k + 4 <= K; k += 4) {
-                const std::size_t kp = k / 2;
-                if constexpr (kPfElems > 0) {
-                    if (kp * 32 + kPfElems < ((K + 1) / 2) * 32) simd::prefetch_t0(b_panel + kp * 32 + kPfElems);
-                }
-                __m512i v0 = _mm512_loadu_si512(b_panel + kp * 32);
-                __m512i v1 = _mm512_loadu_si512(b_panel + (kp + 1) * 32);
-                acc0 = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 0]), _mm512_castsi512_ps(_mm512_slli_epi32(v0, 16)),      acc0);
-                acc1 = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 1]), _mm512_castsi512_ps(_mm512_and_epi32(v0, mask_hi)), acc1);
-                acc0 = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 2]), _mm512_castsi512_ps(_mm512_slli_epi32(v1, 16)),      acc0);
-                acc1 = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 3]), _mm512_castsi512_ps(_mm512_and_epi32(v1, mask_hi)), acc1);
-            }
-        }
         for (; k + 2 <= K; k += 2) {
-            __m512i v0 = _mm512_loadu_si512(b_panel + (k / 2) * 32);
-            acc0 = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 0]), _mm512_castsi512_ps(_mm512_slli_epi32(v0, 16)),      acc0);
-            acc1 = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 1]), _mm512_castsi512_ps(_mm512_and_epi32(v0, mask_hi)), acc1);
+            const std::size_t kp = k / 2;
+            if constexpr (kPfElems > 0) {
+                if ((kp & 3) == 0 && kp * 32 + kPfElems < ((K + 1) / 2) * 32) simd::prefetch_t0(b_panel + kp * 32 + kPfElems);
+            }
+            __m512i v = _mm512_loadu_si512(b_panel + kp * 32);
+            sum = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 0]), _mm512_castsi512_ps(_mm512_slli_epi32(v, 16)), sum);
+            sum = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k + 1]), _mm512_castsi512_ps(_mm512_and_epi32(v, mask_hi)), sum);
         }
-        __m512 sum = _mm512_add_ps(acc0, acc1);
+#  endif
         if (k < K) {
-            __m512i v0 = _mm512_loadu_si512(b_panel + (k / 2) * 32);
-            sum = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k]), _mm512_castsi512_ps(_mm512_slli_epi32(v0, 16)), sum);
+            __m512i v = _mm512_loadu_si512(b_panel + (k / 2) * 32);
+            sum = _mm512_fmadd_ps(_mm512_set1_ps(a_vec[k]), _mm512_castsi512_ps(_mm512_slli_epi32(v, 16)), sum);
         }
         if (bias) sum = _mm512_add_ps(sum, _mm512_loadu_ps(bias));
         _mm512_storeu_ps(out, sum);
         return;
-#  endif
     }
 #endif
 
 #if defined(__AVX2__)
     if constexpr (NR == 8) {
         const __m256i mask_hi = _mm256_set1_epi32(static_cast<int>(0xFFFF0000u));
-        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 sum = _mm256_setzero_ps();
         std::size_t k = 0;
-        if constexpr (K_UNROLL >= 2) {
-            for (; k + 4 <= K; k += 4) {
-                const std::size_t kp = k / 2;
-                if constexpr (kPfElems > 0) {
-                    if (kp * 16 + kPfElems < ((K + 1) / 2) * 16) simd::prefetch_t0(b_panel + kp * 16 + kPfElems);
-                }
-                __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_panel + kp * 16));
-                __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_panel + (kp + 1) * 16));
-                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 0]), _mm256_castsi256_ps(_mm256_slli_epi32(v0, 16)),      acc0);
-                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 1]), _mm256_castsi256_ps(_mm256_and_si256(v0, mask_hi)), acc1);
-                acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 2]), _mm256_castsi256_ps(_mm256_slli_epi32(v1, 16)),      acc0);
-                acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 3]), _mm256_castsi256_ps(_mm256_and_si256(v1, mask_hi)), acc1);
-            }
-        }
         for (; k + 2 <= K; k += 2) {
-            __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_panel + (k / 2) * 16));
-            acc0 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 0]), _mm256_castsi256_ps(_mm256_slli_epi32(v0, 16)),      acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 1]), _mm256_castsi256_ps(_mm256_and_si256(v0, mask_hi)), acc1);
+            const std::size_t kp = k / 2;
+            if constexpr (kPfElems > 0) {
+                if ((kp & 7) == 0 && kp * 16 + kPfElems < ((K + 1) / 2) * 16) simd::prefetch_t0(b_panel + kp * 16 + kPfElems);
+            }
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_panel + kp * 16));
+            sum = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 0]), _mm256_castsi256_ps(_mm256_slli_epi32(v, 16)), sum);
+            sum = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k + 1]), _mm256_castsi256_ps(_mm256_and_si256(v, mask_hi)), sum);
         }
-        __m256 sum = _mm256_add_ps(acc0, acc1);
         if (k < K) {
-            __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_panel + (k / 2) * 16));
-            sum = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k]), _mm256_castsi256_ps(_mm256_slli_epi32(v0, 16)), sum);
+            __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_panel + (k / 2) * 16));
+            sum = _mm256_fmadd_ps(_mm256_set1_ps(a_vec[k]), _mm256_castsi256_ps(_mm256_slli_epi32(v, 16)), sum);
         }
         if (bias) sum = _mm256_add_ps(sum, _mm256_loadu_ps(bias));
         _mm256_storeu_ps(out, sum);
@@ -748,27 +695,8 @@ inline void gemv_bf16_vnni2_micro(
         const std::uint32_t* bp32 = reinterpret_cast<const std::uint32_t*>(b_panel);
         for (std::size_t r0 = 0; r0 < NR; r0 += vl) {
             svbool_t pg = svwhilelt_b32(r0, NR);
-            svfloat32_t acc0 = svdup_n_f32(0.0f), acc1 = svdup_n_f32(0.0f);
+            svfloat32_t acc = svdup_n_f32(0.0f);
             std::size_t k = 0;
-#  if defined(__ARM_FEATURE_SVE_BF16)
-            for (; k + 2 <= K; k += 2) {
-                const std::size_t kp = k / 2;
-                if constexpr (kPfElems > 0) {
-                    if (kp * NR * 2 + kPfElems < ((K + 1) / 2) * NR * 2)
-                        simd::prefetch_t0(b_panel + kp * NR * 2 + kPfElems);
-                }
-                std::uint32_t ap = static_cast<std::uint32_t>(bf16::from_float(a_vec[k]).bits) |
-                                   (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 1]).bits) << 16);
-                svbfloat16_t va = svreinterpret_bf16_u32(svdup_n_u32(ap));
-                svbfloat16_t vw = svreinterpret_bf16_u32(svld1_u32(pg, bp32 + kp * NR + r0));
-                acc0 = svbfdot_f32(acc0, va, vw);
-            }
-            if (k < K) {
-                svuint32_t v0 = svld1_u32(pg, bp32 + (k / 2) * NR + r0);
-                svfloat32_t w0 = svreinterpret_f32_u32(svlsl_n_u32_x(pg, v0, 16));
-                acc0 = svmla_f32_m(pg, acc0, svdup_n_f32(a_vec[k]), w0);
-            }
-#  else
             for (; k + 2 <= K; k += 2) {
                 const std::size_t kp = k / 2;
                 if constexpr (kPfElems > 0) {
@@ -776,20 +704,15 @@ inline void gemv_bf16_vnni2_micro(
                         simd::prefetch_t0(b_panel + kp * NR * 2 + kPfElems);
                 }
                 svuint32_t v0 = svld1_u32(pg, bp32 + kp * NR + r0);
-                svfloat32_t w0 = svreinterpret_f32_u32(svlsl_n_u32_x(pg, v0, 16));
-                svfloat32_t w1 = svreinterpret_f32_u32(svand_n_u32_x(pg, v0, 0xFFFF0000u));
-                acc0 = svmla_f32_m(pg, acc0, svdup_n_f32(a_vec[k + 0]), w0);
-                acc1 = svmla_f32_m(pg, acc1, svdup_n_f32(a_vec[k + 1]), w1);
+                acc = svmla_f32_m(pg, acc, svdup_n_f32(a_vec[k + 0]), svreinterpret_f32_u32(svlsl_n_u32_x(pg, v0, 16)));
+                acc = svmla_f32_m(pg, acc, svdup_n_f32(a_vec[k + 1]), svreinterpret_f32_u32(svand_n_u32_x(pg, v0, 0xFFFF0000u)));
             }
             if (k < K) {
                 svuint32_t v0 = svld1_u32(pg, bp32 + (k / 2) * NR + r0);
-                svfloat32_t w0 = svreinterpret_f32_u32(svlsl_n_u32_x(pg, v0, 16));
-                acc0 = svmla_f32_m(pg, acc0, svdup_n_f32(a_vec[k]), w0);
+                acc = svmla_f32_m(pg, acc, svdup_n_f32(a_vec[k]), svreinterpret_f32_u32(svlsl_n_u32_x(pg, v0, 16)));
             }
-#  endif
-            svfloat32_t sum = svadd_f32_x(pg, acc0, acc1);
-            if (bias) sum = svadd_f32_m(pg, sum, svld1_f32(pg, bias + r0));
-            svst1_f32(pg, out + r0, sum);
+            if (bias) acc = svadd_f32_m(pg, acc, svld1_f32(pg, bias + r0));
+            svst1_f32(pg, out + r0, acc);
         }
         return;
     }
@@ -798,38 +721,20 @@ inline void gemv_bf16_vnni2_micro(
         const std::uint32_t* bp32 = reinterpret_cast<const std::uint32_t*>(b_panel);
         const uint32x4_t mask_hi = vdupq_n_u32(0xFFFF0000u);
         for (std::size_t r0 = 0; r0 < NR; r0 += 4) {
-            float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+            float32x4_t acc = vdupq_n_f32(0.0f);
             std::size_t k = 0;
-#  if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC)
-            for (; k + 2 <= K; k += 2) {
-                const std::size_t kp = k / 2;
-                std::uint32_t ap = static_cast<std::uint32_t>(bf16::from_float(a_vec[k]).bits) |
-                                   (static_cast<std::uint32_t>(bf16::from_float(a_vec[k + 1]).bits) << 16);
-                bfloat16x8_t va = vreinterpretq_bf16_u32(vdupq_n_u32(ap));
-                bfloat16x8_t vw = vreinterpretq_bf16_u32(vld1q_u32(bp32 + kp * NR + r0));
-                acc0 = vbfdotq_f32(acc0, va, vw);
-            }
-            if (k < K) {
-                uint32x4_t v0 = vld1q_u32(bp32 + (k / 2) * NR + r0);
-                acc0 = vfmaq_f32(acc0, vdupq_n_f32(a_vec[k]), vreinterpretq_f32_u32(vshlq_n_u32(v0, 16)));
-            }
-#  else
             for (; k + 2 <= K; k += 2) {
                 const std::size_t kp = k / 2;
                 uint32x4_t v0 = vld1q_u32(bp32 + kp * NR + r0);
-                float32x4_t w0 = vreinterpretq_f32_u32(vshlq_n_u32(v0, 16));
-                float32x4_t w1 = vreinterpretq_f32_u32(vandq_u32(v0, mask_hi));
-                acc0 = vfmaq_f32(acc0, vdupq_n_f32(a_vec[k + 0]), w0);
-                acc1 = vfmaq_f32(acc1, vdupq_n_f32(a_vec[k + 1]), w1);
+                acc = vfmaq_f32(acc, vdupq_n_f32(a_vec[k + 0]), vreinterpretq_f32_u32(vshlq_n_u32(v0, 16)));
+                acc = vfmaq_f32(acc, vdupq_n_f32(a_vec[k + 1]), vreinterpretq_f32_u32(vandq_u32(v0, mask_hi)));
             }
             if (k < K) {
                 uint32x4_t v0 = vld1q_u32(bp32 + (k / 2) * NR + r0);
-                acc0 = vfmaq_f32(acc0, vdupq_n_f32(a_vec[k]), vreinterpretq_f32_u32(vshlq_n_u32(v0, 16)));
+                acc = vfmaq_f32(acc, vdupq_n_f32(a_vec[k]), vreinterpretq_f32_u32(vshlq_n_u32(v0, 16)));
             }
-#  endif
-            float32x4_t sum = vaddq_f32(acc0, acc1);
-            if (bias) sum = vaddq_f32(sum, vld1q_f32(bias + r0));
-            vst1q_f32(out + r0, sum);
+            if (bias) acc = vaddq_f32(acc, vld1q_f32(bias + r0));
+            vst1q_f32(out + r0, acc);
         }
         return;
     }
@@ -864,32 +769,22 @@ inline void gemm_bf16_vnni2_panel(
 
 #if defined(__AMX_TILE__) && defined(__AMX_BF16__)
     if constexpr (NR == 16) {
-        if (a_bf16 != nullptr && (K % 32) == 0 && M >= 8 && amx::os_amx_available()) {
+        if (a_bf16 != nullptr && (K % 32) == 0 && amx::os_amx_available()) {
             alignas(64) float tile_c[16 * 16];
-            for (; m + 16 <= M; m += 16) {
-                if (amx::gemm_bf16_16x16_tile(tile_c, 16, a_bf16 + m * lda_bf16, lda_bf16,
-                                              b_panel, 16, 16, K, false)) {
-                    for (std::size_t i = 0; i < 16; ++i) {
-                        float* crow = c_panel + (m + i) * ldc;
-                        for (std::size_t r = 0; r < valid_n; ++r)
-                            crow[r] = tile_c[i * 16 + r] + (bias ? bias[r] : 0.0f);
-                    }
-                } else {
+            bool ok = true;
+            for (; m < M; m += 16) {
+                const std::size_t rows = std::min<std::size_t>(16, M - m);
+                if (!amx::gemm_bf16_16x16_tile(tile_c, 16, a_bf16 + m * lda_bf16, lda_bf16, b_panel, rows, 16, K, false)) {
+                    ok = false;
                     break;
                 }
-            }
-            if (M - m >= 8 && M - m < 16) {
-                const std::size_t rem = M - m;
-                if (amx::gemm_bf16_16x16_tile(tile_c, 16, a_bf16 + m * lda_bf16, lda_bf16,
-                                              b_panel, rem, 16, K, false)) {
-                    for (std::size_t i = 0; i < rem; ++i) {
-                        float* crow = c_panel + (m + i) * ldc;
-                        for (std::size_t r = 0; r < valid_n; ++r)
-                            crow[r] = tile_c[i * 16 + r] + (bias ? bias[r] : 0.0f);
-                    }
-                    return;
+                for (std::size_t i = 0; i < rows; ++i) {
+                    float* crow = c_panel + (m + i) * ldc;
+                    for (std::size_t r = 0; r < valid_n; ++r)
+                        crow[r] = tile_c[i * 16 + r] + (bias ? bias[r] : 0.0f);
                 }
             }
+            if (ok) return;
         }
     }
 #else
@@ -1128,6 +1023,13 @@ inline void eval_bf16_vnni2_rows(
     const std::size_t nr = (pack_nr == 16 || pack_nr == 8) ? pack_nr : 8;
     const std::size_t k_pairs = (K + 1) / 2;
     const std::size_t panel_elems = k_pairs * nr * 2;
+    // With AMX, gemm_bf16_vnni2_panel sends EVERY row (any M, including decode's M = 1) through the AMX tile, whose
+    // per-element result does not depend on how many rows share the tile; never mix it with the AVX-512 GEMV.
+    const bool amx_rows = vnni2_amx_rows_ok(nr, K, a_bf16);
+    auto panel = [&](float* c, std::size_t ld, const bf16* bp, std::size_t vn, const float* bias) {
+        if (nr == 16) gemm_bf16_vnni2_panel<16>(c, ld, a_ptr, K, a_bf16, lda_bf16, bp, M, vn, K, bias);
+        else          gemm_bf16_vnni2_panel<8>(c, ld, a_ptr, K, a_bf16, lda_bf16, bp, M, vn, K, bias);
+    };
     std::size_t n = n0;
     while (n < n1) {
         const std::size_t p       = n / nr;
@@ -1137,28 +1039,20 @@ inline void eval_bf16_vnni2_rows(
         const bf16* b_panel = packed_b + p * panel_elems;
         const float* bptr   = bias_full ? (bias_full + n) : nullptr;
 
-        if (off == 0 && valid_n == nr && M == 1) {
+        if (off == 0 && valid_n == nr && M == 1 && !amx_rows) {
             alignas(64) float tmp[16];
             if (nr == 16) gemv_bf16_vnni2_micro<16>(tmp, a_ptr, b_panel, K, bptr);
             else          gemv_bf16_vnni2_micro<8>(tmp, a_ptr, b_panel, K, bptr);
             std::memcpy(c_slice + col, tmp, nr * sizeof(float));
         } else if (off == 0) {
-            if (nr == 16) gemm_bf16_vnni2_panel<16>(c_slice + col, ldc, a_ptr, K, a_bf16, lda_bf16, b_panel, M, valid_n, K, bptr);
-            else          gemm_bf16_vnni2_panel<8>(c_slice + col, ldc, a_ptr, K, a_bf16, lda_bf16, b_panel, M, valid_n, K, bptr);
+            panel(c_slice + col, ldc, b_panel, valid_n, bptr);
         } else {
-            for (std::size_t m = 0; m < M; ++m) {
-                const float* ar = a_ptr + m * K;
-                for (std::size_t r = 0; r < valid_n; ++r) {
-                    float sum = 0.0f;
-                    for (std::size_t kp = 0; kp < k_pairs; ++kp) {
-                        const std::size_t k0 = kp * 2;
-                        const bf16* bp = b_panel + kp * (nr * 2) + (off + r) * 2;
-                        sum += ar[k0] * bp[0].to_float();
-                        if (k0 + 1 < K) sum += ar[k0 + 1] * bp[1].to_float();
-                    }
-                    c_slice[m * ldc + col + r] = sum + (bptr ? bptr[r] : 0.0f);
-                }
-            }
+            // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
+            auto& full = detail_packed_scratch(M * nr);
+            panel(full.data(), nr, b_panel, nr, nullptr);
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t r = 0; r < valid_n; ++r)
+                    c_slice[m * ldc + col + r] = full[m * nr + off + r] + (bptr ? bptr[r] : 0.0f);
         }
         n += valid_n;
     }
@@ -1242,6 +1136,35 @@ inline void pack_b_q8_vnni4_from_q8_0(
     } else {
         for (std::size_t p = 0; p < panels; ++p) pack_panel(p);
     }
+}
+
+// Portable fallback, out of line: under -ffast-math an inlined copy could be contracted / reassociated differently in
+// each caller (the M = 1 GEMV vs the panel kernel's row tail), so the same row would round differently per batch size.
+template <std::size_t NR>
+DREX_NOINLINE void gemv_q8_vnni4_scalar(float* __restrict out, const VnniActBlockQ8* __restrict a_q8,
+                         const std::uint8_t* __restrict b_panel, std::size_t nb,
+                         const float* __restrict bias) noexcept
+{
+    const std::size_t blk_bytes = q8_vnni4_block_bytes(NR);
+    float acc[NR]{};
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* bp = b_panel + b * blk_bytes;
+        const float* scales = reinterpret_cast<const float*>(bp);
+        const std::uint8_t* qs = bp + NR * sizeof(float);
+        std::int32_t isum[NR]{};
+        for (std::size_t q = 0; q < 8; ++q) {
+            const std::uint8_t* qb = qs + q * (NR * 4);
+            for (std::size_t r = 0; r < NR; ++r) {
+                for (std::size_t j = 0; j < 4; ++j) {
+                    isum[r] += (static_cast<int>(qb[r * 4 + j]) - 128) * static_cast<int>(a_q8[b].qs[q * 4 + j]);
+                }
+            }
+        }
+        for (std::size_t r = 0; r < NR; ++r) {
+            acc[r] += scales[r] * a_q8[b].d * static_cast<float>(isum[r]);
+        }
+    }
+    for (std::size_t r = 0; r < NR; ++r) out[r] = acc[r] + (bias ? bias[r] : 0.0f);
 }
 
 template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
@@ -1391,25 +1314,7 @@ inline void gemv_q8_vnni4_micro(
 #  endif
 #endif
 
-    float acc[NR]{};
-    for (std::size_t b = 0; b < nb; ++b) {
-        const std::uint8_t* bp = b_panel + b * blk_bytes;
-        const float* scales = reinterpret_cast<const float*>(bp);
-        const std::uint8_t* qs = bp + NR * sizeof(float);
-        std::int32_t isum[NR]{};
-        for (std::size_t q = 0; q < 8; ++q) {
-            const std::uint8_t* qb = qs + q * (NR * 4);
-            for (std::size_t r = 0; r < NR; ++r) {
-                for (std::size_t j = 0; j < 4; ++j) {
-                    isum[r] += (static_cast<int>(qb[r * 4 + j]) - 128) * static_cast<int>(a_q8[b].qs[q * 4 + j]);
-                }
-            }
-        }
-        for (std::size_t r = 0; r < NR; ++r) {
-            acc[r] += scales[r] * a_q8[b].d * static_cast<float>(isum[r]);
-        }
-    }
-    for (std::size_t r = 0; r < NR; ++r) out[r] = acc[r] + (bias ? bias[r] : 0.0f);
+    gemv_q8_vnni4_scalar<NR>(out, a_q8, b_panel, nb, bias);
 }
 
 template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
@@ -1686,26 +1591,13 @@ inline void eval_q8_vnni4_rows(
             if (nr == 16) gemm_q8_vnni4_panel<16>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
             else          gemm_q8_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
         } else {
-            for (std::size_t m = 0; m < M; ++m) {
-                const VnniActBlockQ8* am = a_q8 + m * nb;
-                for (std::size_t r = 0; r < valid_n; ++r) {
-                    float sum = 0.0f;
-                    for (std::size_t b = 0; b < nb; ++b) {
-                        const std::uint8_t* bp = b_panel + b * blk_bytes;
-                        const float dw = reinterpret_cast<const float*>(bp)[off + r];
-                        const std::uint8_t* qs = bp + nr * sizeof(float);
-                        std::int32_t isum = 0;
-                        for (std::size_t q = 0; q < 8; ++q) {
-                            const std::uint8_t* qb = qs + q * (nr * 4) + (off + r) * 4;
-                            for (std::size_t j = 0; j < 4; ++j) {
-                                isum += (static_cast<int>(qb[j]) - 128) * static_cast<int>(am[b].qs[q * 4 + j]);
-                            }
-                        }
-                        sum += dw * am[b].d * static_cast<float>(isum);
-                    }
-                    c_slice[m * ldc + col + r] = sum + (bptr ? bptr[r] : 0.0f);
-                }
-            }
+            // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
+            auto& full = detail_packed_scratch(M * nr);
+            if (nr == 16) gemm_q8_vnni4_panel<16>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+            else          gemm_q8_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t r = 0; r < valid_n; ++r)
+                    c_slice[m * ldc + col + r] = full[m * nr + off + r] + (bptr ? bptr[r] : 0.0f);
         }
         n += valid_n;
     }
@@ -1869,6 +1761,39 @@ inline void pack_b_q4_vnni4_from_q4_k(
     }
 }
 
+// Portable fallback, out of line: under -ffast-math an inlined copy could be contracted / reassociated differently in
+// each caller (the M = 1 GEMV vs the panel kernel's row tail), so the same row would round differently per batch size.
+template <std::size_t NR>
+DREX_NOINLINE void gemv_q4_vnni4_scalar(float* __restrict out, const VnniActBlockQ8* __restrict a_q8,
+                         const std::uint8_t* __restrict b_panel, std::size_t nb,
+                         const float* __restrict bias) noexcept
+{
+    const std::size_t blk_bytes = q4_vnni4_block_bytes(NR);
+    float acc[NR]{};
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* bp = b_panel + b * blk_bytes;
+        const float* scales = reinterpret_cast<const float*>(bp);
+        const float* mins   = scales + NR;
+        const std::uint8_t* qs = bp + NR * sizeof(float) * 2;
+        std::int32_t isum[NR]{};
+        for (std::size_t q = 0; q < 4; ++q) {
+            const std::uint8_t* qb = qs + q * (NR * 4);
+            for (std::size_t r = 0; r < NR; ++r) {
+                for (std::size_t j = 0; j < 4; ++j) {
+                    const std::uint8_t bv = qb[r * 4 + j];
+                    isum[r] += static_cast<int>(bv & 0x0Fu) * static_cast<int>(a_q8[b].qs[q * 4 + j]);
+                    isum[r] += static_cast<int>(bv >> 4)    * static_cast<int>(a_q8[b].qs[16 + q * 4 + j]);
+                }
+            }
+        }
+        const float dsum1 = a_q8[b].d_sum8 * 0.125f;
+        for (std::size_t r = 0; r < NR; ++r) {
+            acc[r] += scales[r] * a_q8[b].d * static_cast<float>(isum[r]) + mins[r] * dsum1;
+        }
+    }
+    for (std::size_t r = 0; r < NR; ++r) out[r] = acc[r] + (bias ? bias[r] : 0.0f);
+}
+
 template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
 inline void gemv_q4_vnni4_micro(
     float* __restrict out,
@@ -1998,29 +1923,7 @@ inline void gemv_q4_vnni4_micro(
 #  endif
 #endif
 
-    float acc[NR]{};
-    for (std::size_t b = 0; b < nb; ++b) {
-        const std::uint8_t* bp = b_panel + b * blk_bytes;
-        const float* scales = reinterpret_cast<const float*>(bp);
-        const float* mins   = scales + NR;
-        const std::uint8_t* qs = bp + NR * sizeof(float) * 2;
-        std::int32_t isum[NR]{};
-        for (std::size_t q = 0; q < 4; ++q) {
-            const std::uint8_t* qb = qs + q * (NR * 4);
-            for (std::size_t r = 0; r < NR; ++r) {
-                for (std::size_t j = 0; j < 4; ++j) {
-                    const std::uint8_t bv = qb[r * 4 + j];
-                    isum[r] += static_cast<int>(bv & 0x0Fu) * static_cast<int>(a_q8[b].qs[q * 4 + j]);
-                    isum[r] += static_cast<int>(bv >> 4)    * static_cast<int>(a_q8[b].qs[16 + q * 4 + j]);
-                }
-            }
-        }
-        const float dsum1 = a_q8[b].d_sum8 * 0.125f;
-        for (std::size_t r = 0; r < NR; ++r) {
-            acc[r] += scales[r] * a_q8[b].d * static_cast<float>(isum[r]) + mins[r] * dsum1;
-        }
-    }
-    for (std::size_t r = 0; r < NR; ++r) out[r] = acc[r] + (bias ? bias[r] : 0.0f);
+    gemv_q4_vnni4_scalar<NR>(out, a_q8, b_panel, nb, bias);
 }
 
 template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
@@ -2263,31 +2166,13 @@ inline void eval_q4_vnni4_rows(
             if (nr == 16) gemm_q4_vnni4_panel<16>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
             else          gemm_q4_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
         } else {
-            for (std::size_t m = 0; m < M; ++m) {
-                const VnniActBlockQ8* am = a_q8 + m * nb;
-                for (std::size_t r = 0; r < valid_n; ++r) {
-                    float sum = 0.0f;
-                    for (std::size_t b = 0; b < nb; ++b) {
-                        const std::uint8_t* bp = b_panel + b * blk_bytes;
-                        const float* scales = reinterpret_cast<const float*>(bp);
-                        const float* mins   = scales + nr;
-                        const float dw = scales[off + r];
-                        const float dm = mins[off + r];
-                        const std::uint8_t* qs = bp + nr * sizeof(float) * 2;
-                        std::int32_t isum = 0;
-                        for (std::size_t q = 0; q < 4; ++q) {
-                            const std::uint8_t* qb = qs + q * (nr * 4) + (off + r) * 4;
-                            for (std::size_t j = 0; j < 4; ++j) {
-                                const std::uint8_t bv = qb[j];
-                                isum += static_cast<int>(bv & 0x0Fu) * static_cast<int>(am[b].qs[q * 4 + j]);
-                                isum += static_cast<int>(bv >> 4)    * static_cast<int>(am[b].qs[16 + q * 4 + j]);
-                            }
-                        }
-                        sum += dw * am[b].d * static_cast<float>(isum) + dm * (am[b].d_sum8 * 0.125f);
-                    }
-                    c_slice[m * ldc + col + r] = sum + (bptr ? bptr[r] : 0.0f);
-                }
-            }
+            // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
+            auto& full = detail_packed_scratch(M * nr);
+            if (nr == 16) gemm_q4_vnni4_panel<16>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+            else          gemm_q4_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t r = 0; r < valid_n; ++r)
+                    c_slice[m * ldc + col + r] = full[m * nr + off + r] + (bptr ? bptr[r] : 0.0f);
         }
         n += valid_n;
     }

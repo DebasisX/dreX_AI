@@ -170,11 +170,11 @@ void run_variant(drex_test::Ctx& t, const Variant& v, const json::Value& meta) {
     t.expect(match >= need, "greedy tokens match oracle for " + std::to_string(match) + "/" +
                                 std::to_string(v.greedy.size()) + " (need " + std::to_string(need) + ")");
 
-    // batch: B=max_b decode must reproduce B=1 decode. Quantised weights ("gguf" tier) run the same integer / per-row
-    // kernels at any batch size, so their greedy decode must be bit-identical for all 12 tokens. BF16/F32 weights use
-    // different (faster) GEMV vs GEMM kernels, so they only need to agree up to the first ambiguous oracle step.
-    const bool strict_batch = v.tier_name == "gguf";
-    const std::size_t batch_new = strict_batch ? 12 : 6;
+    // batch: B=max_b decode must reproduce B=1 decode bit for bit, for every weight format (BF16, F32, on-load and
+    // GGUF quantisations, Pack-B): every kernel reduces each output in the same order at any batch size, so all 12
+    // greedy tokens must match, near-ties included.
+    const bool strict_batch = true;
+    const std::size_t batch_new = 12;
     std::vector<std::vector<std::size_t>> prompts(max_b);
     std::vector<std::span<const std::size_t>> spans;
     for (std::size_t b = 0; b < max_b; ++b) {

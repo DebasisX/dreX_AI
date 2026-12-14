@@ -65,6 +65,24 @@ Also includes [`tools/drex_serve.cpp`](../tools/drex_serve.cpp) for continuous-b
 
 ## 5.5 Tests
 
+The full suite lives in `tests/` (see `tests/README.md`, results write-up in `tests/TEST_REPORT.md`):
+
+```bash
+python3 tests/run_all.py                                   # build + run every device profile this host can run
+python3 tests/run_all.py --profiles server-x86-amx --no-fixtures
+./build/tests/drex_test_kernels --filter batch                    # one suite, filtered (--list shows names)
+```
+| Binary | What it checks |
+|---|---|
+| `drex_test_kernels` | 22 GGUF formats, fused ops, packing, RoPE, norms, FlashGQA, sampling; bitwise batch invariance for M ∈ {1,2,3,4,5,8,17} |
+| `drex_test_tokenizer` | llama.cpp reference vocabs, pre-tokenizer fuzz vs Python `regex`, chat templates |
+| `drex_test_models` | 14 families vs HuggingFace for BF16/Pack-B/quants; batched == single decode for 12 tokens |
+| `drex_test_hardware` | GPU/NPU backend init/teardown and parity |
+
+Device profiles (`tests/devices/profiles.json`): `laptop-avx2`, `laptop-avx2-vnni`, `laptop-avx512`, `server-x86-amx`, `android-arm64-i8mm`, Raspberry Pi 4/5 and an SVE2 ARM server (AArch64 profiles cross-compile and run under QEMU, or on a phone with `--adb`).
+
+Legacy suites (still run by `ctest`):
+
 ```powershell
 ctest --test-dir build --output-on-failure -V          # Runs test_drex_core, test_drex_hetero, and test_python_shared
 .\build\test_drex_core.exe                             # 25 core CPU/ISA/model/tokenizer tests

@@ -265,6 +265,7 @@ echo ===========================================================================
 echo   Interactive Chat : .\chat_win.bat
 echo   Benchmark        : .\chat_win.bat --bench
 echo   OpenAI HTTP Srv  : .\build\drex_serve.exe --model ^<model.gguf^> --port 8080
+echo   Test suites      : ctest --test-dir build -L core   (models / hardware labels too; run_all.py needs Linux, macOS or WSL)
 echo   Android APK      : .\build-android.bat apk
 echo   Open a new terminal anytime - PATH and SDK env vars are now persisted.
 exit /b 0

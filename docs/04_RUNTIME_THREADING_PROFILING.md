@@ -27,7 +27,7 @@ A micro-benchmark suite that fills the profile. Steps (each measured empirically
 
 1. **GEMM microkernel shape**: try `(MR,NR)` in `{4x3, 4x4, 6x4, 4x6}` on a Qwen-sized problem (`M=64,N=1536,K=1536`), keep the fastest.
 2. **K-unroll**: run the raw 4x4 microkernel with unroll 1, 2, 4.
-3. **Cache blocking**: sweep `KC ∈ {128,256,512}` × `MC ∈ {32,64}`.
+3. **Cache blocking**: sweep `KC ∈ {128,256,512}` × `MC ∈ {32,64}`. `KC` is used by attention and the quantized paths; BF16 GEMMs always run the full K (no K split) so batched and single-row results stay bit-identical, and cap `MC` so the A panel stays ≈1 MiB.
 4. **P/E ratio**: pin a single worker to one P core and one E core, compare GFLOP/s -> `e_to_p_ratio` (clamped 0.15–1.0).
 5. **Cold-DRAM GEMV**: use a matrix > 8x L3 (≥128 MB; 64 MB with `--quick`) so DRAM, not cache, is measured. Sweep `gemv_nr ∈ {4,8}` and thread count (powers/evens up to physical cores), then **prefetch distance** `{0,128,256,512}`.
 6. **Pack-B vs unpacked**: enable `pack_b` only if packed bandwidth > 1.03× unpacked.

@@ -134,6 +134,27 @@ std::vector<double> drex_linear_bf16(const QuantLinearWeight& W, const std::vect
 
 const std::size_t kMs[] = {1, 2, 3, 4, 5, 8, 17};
 
+// Number of elements whose bits differ (batch invariance is exact: no tolerance).
+std::size_t n_diff(const std::vector<double>& a, const std::vector<double>& b) {
+    std::size_t d = 0;
+    for (std::size_t i = 0; i < std::min(a.size(), b.size()); ++i) d += (a[i] != b[i]);
+    return d + (a.size() > b.size() ? a.size() - b.size() : b.size() - a.size());
+}
+
+// Every row of an M-row linear must be bit-identical to the same row computed alone (M = 1), for the FP32- and
+// BF16-output kernels. Returns the number of differing outputs.
+std::size_t batch_rows_vs_single(const QuantLinearWeight& W, const std::vector<bf16>& xb, std::size_t M, std::size_t K) {
+    std::size_t d = 0;
+    const auto bat = drex_linear(W, xb, M), bat16 = drex_linear_bf16(W, xb, M);
+    for (std::size_t m = 0; m < M; ++m) {
+        std::vector<bf16> xr(xb.begin() + m * K, xb.begin() + (m + 1) * K);
+        const auto one = drex_linear(W, xr, 1), one16 = drex_linear_bf16(W, xr, 1);
+        d += n_diff(one, std::vector<double>(bat.begin() + m * W.rows, bat.begin() + (m + 1) * W.rows));
+        d += n_diff(one16, std::vector<double>(bat16.begin() + m * W.rows, bat16.begin() + (m + 1) * W.rows));
+    }
+    return d;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -184,22 +205,17 @@ DREX_TEST(quant_linear_all_formats_all_M_vs_fp64, "core,quant,gemm,gemv") {
 // Batched decode (M=B) must agree with single-sequence decode (M=1) row by row; otherwise B>1 generations
 // silently diverge from B=1 (the B=1 vs B=2 greedy mismatch seen for IQ3_XXS / IQ4_XS models).
 DREX_TEST(quant_linear_batch_rows_match_single_row, "core,quant,batching") {
+    // Batched decode / prefill run M > 1 rows through these kernels and single-sequence decode runs M = 1: a token's
+    // outputs must be bit-identical either way, or greedy decode would depend on what else shares the batch.
     auto& v = vectors(t);
     const float* x = f32_tensor(v, "x");
     for (const auto& fmt : v.formats) {
         auto W = QuantLinearWeight::from_gguf(*v.g->get("w." + fmt));
         if (!W) continue;
-        const std::size_t M = v.M_MAX;
-        auto xb = to_bf16(x, M * v.K);
-        const auto batched = drex_linear(*W, xb, M);
-        double max_rel = 0.0;
-        for (std::size_t m = 0; m < M; ++m) {
-            std::vector<bf16> xr(xb.begin() + m * v.K, xb.begin() + (m + 1) * v.K);
-            const auto single = drex_linear(*W, xr, 1);
-            std::vector<double> b(batched.begin() + m * v.N, batched.begin() + (m + 1) * v.N);
-            max_rel = std::max(max_rel, rel_l2(single, b));
+        for (std::size_t M : kMs) {
+            const std::size_t d = batch_rows_vs_single(*W, to_bf16(x, M * v.K), M, v.K);
+            t.expect(d == 0, fmt + ": M=" + std::to_string(M) + " rows vs M=1: " + std::to_string(d) + " outputs differ");
         }
-        t.expect(max_rel <= 1e-4, fmt + ": batched row vs single row rel_l2=" + std::to_string(max_rel));
     }
 }
 
@@ -232,7 +248,7 @@ DREX_TEST(fused_gate_up_swiglu_and_qkv_all_formats, "core,quant,fused,batching")
             if (M == v.M_MAX) full_gu = got;
             else {
                 std::vector<double> sub(full_gu.begin(), full_gu.begin() + M * half);
-                worst_m = std::max(worst_m, rel_l2(sub, got));
+                worst_m += static_cast<double>(n_diff(sub, got));
             }
             std::vector<bf16> q(M * 20), k(M * 8), vv(M * 8);
             ops::fused_qkv_quant_bf16_out(mdspan2d<bf16>(q.data(), M, 20), mdspan2d<bf16>(k.data(), M, 8),
@@ -247,12 +263,12 @@ DREX_TEST(fused_gate_up_swiglu_and_qkv_all_formats, "core,quant,fused,batching")
             if (M == v.M_MAX) full_qkv = cat;
             else {
                 std::vector<double> sub(full_qkv.begin(), full_qkv.begin() + cat.size());
-                worst_qkv = std::max(worst_qkv, rel_l2(sub, cat));
+                worst_qkv += static_cast<double>(n_diff(sub, cat));
             }
         }
         t.expect(worst_ref <= 1.5e-2, fmt + ": fused gate/up vs unfused rel_l2=" + std::to_string(worst_ref));
-        t.expect(worst_m <= 1e-4, fmt + ": fused gate/up M=1..5 vs M=17 rows rel_l2=" + std::to_string(worst_m));
-        t.expect(worst_qkv <= 1e-4, fmt + ": fused qkv M=1..5 vs M=17 rows rel_l2=" + std::to_string(worst_qkv));
+        t.expect(worst_m == 0, fmt + ": fused gate/up M=1..5 vs M=17 rows: " + std::to_string(worst_m) + " outputs differ");
+        t.expect(worst_qkv == 0, fmt + ": fused qkv M=1..5 vs M=17 rows: " + std::to_string(worst_qkv) + " outputs differ");
     }
 }
 
@@ -316,6 +332,8 @@ DREX_TEST(convert_and_pack_all_runtime_formats, "core,quant,pack_b,vnni") {
     const Case cases[] = {
         {"bf16", WeightFormat::BF16, false, 0, 6e-3},          {"bf16_packed_nr4", WeightFormat::BF16, true, 4, 6e-3},
         {"bf16_packed_nr8", WeightFormat::BF16, true, 8, 6e-3}, {"bf16_vnni2", WeightFormat::BF16_VNNI2, true, 0, 6e-3},
+        {"bf16_packed_nr16", WeightFormat::BF16, true, 16, 6e-3}, {"bf16_vnni2_nr8", WeightFormat::BF16_VNNI2, true, 8, 6e-3},
+        {"bf16_vnni2_nr16", WeightFormat::BF16_VNNI2, true, 16, 6e-3}, {"f32", WeightFormat::F32, false, 0, 4e-3},
         {"f32_packed_nr8", WeightFormat::F32, true, 8, 4e-3},   {"q8_0", WeightFormat::GGUF_Q8_0, false, 0, 1.5e-2},
         {"q8_vnni4", WeightFormat::Q8_VNNI4, true, 0, 1.5e-2},  {"q4_0", WeightFormat::GGUF_Q4_0, false, 0, 1.0e-1},
         {"q4_vnni4", WeightFormat::Q4_VNNI4, true, 0, 1.0e-1},
@@ -327,15 +345,20 @@ DREX_TEST(convert_and_pack_all_runtime_formats, "core,quant,pack_b,vnni") {
         // every M must still agree with the M_MAX result row-for-row (checked in the batch test).
         auto xb = to_bf16(x, v.M_MAX * v.K);
         const double err = rel_l2(ref_linear(xb, wsrc, v.M_MAX, v.N, v.K), drex_linear(W, xb, v.M_MAX));
-        double worst_m = 0.0;
-        for (std::size_t M : kMs) {
-            auto xm = to_bf16(x, M * v.K);
-            std::vector<double> sub(drex_linear(W, xb, v.M_MAX));
-            sub.resize(M * v.N);
-            worst_m = std::max(worst_m, rel_l2(sub, drex_linear(W, xm, M)));
+        std::size_t ndiff = 0;
+        for (std::size_t M : kMs) ndiff += batch_rows_vs_single(W, to_bf16(x, M * v.K), M, v.K);
+        // gate/up SwiGLU and QKV through the same packed weight must be M-consistent too
+        std::vector<bf16> xb17 = to_bf16(x, v.M_MAX * v.K);
+        std::vector<bf16> o17(v.M_MAX * W.rows), o1(W.rows);
+        ops::fused_gate_up_swiglu_quant_bf16(mdspan2d<bf16>(o17.data(), v.M_MAX, W.rows),
+                                             mdspan2d<const bf16>(xb17.data(), v.M_MAX, v.K), W, W, env().planner, env().pool);
+        for (std::size_t m = 0; m < v.M_MAX; ++m) {
+            ops::fused_gate_up_swiglu_quant_bf16(mdspan2d<bf16>(o1.data(), 1, W.rows),
+                                                 mdspan2d<const bf16>(xb17.data() + m * v.K, 1, v.K), W, W, env().planner, env().pool);
+            for (std::size_t i = 0; i < W.rows; ++i) ndiff += (o1[i].bits != o17[m * W.rows + i].bits);
         }
-        t.expect(err <= c.tol && worst_m <= 1e-4, std::string(c.name) + ": rel_l2=" + std::to_string(err) +
-                                                       " M-consistency=" + std::to_string(worst_m));
+        t.expect(err <= c.tol && ndiff == 0, std::string(c.name) + ": rel_l2=" + std::to_string(err) +
+                                                  " M=1 vs batched rows: " + std::to_string(ndiff) + " outputs differ");
     }
 }
 

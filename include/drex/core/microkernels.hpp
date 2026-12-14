@@ -7,7 +7,36 @@
 #include <cstddef>
 #include <cstdint>
 
+// DREX_NOINLINE: one compiled body shared by every caller. GCC's `noipa` also forbids per-call-site clones
+// (constant-propagated / specialised copies), which -ffast-math could otherwise round differently.
+#ifndef DREX_NOINLINE
+#  if defined(_MSC_VER) && !defined(__clang__)
+#    define DREX_NOINLINE __declspec(noinline)
+#  elif defined(__clang__)
+#    define DREX_NOINLINE __attribute__((noinline))
+#  else
+#    define DREX_NOINLINE __attribute__((noinline, noipa))
+#  endif
+#endif
+
 namespace drex::micro {
+
+// ============================================================================
+// Batch-invariant BF16 dot products
+//
+// Every BF16-weight output element, whether computed by the GEMV (decode, M = 1) or the GEMM (batched decode /
+// prefill, M > 1) path, is reduced in exactly the same order: one vector accumulator per output, K walked from 0 to
+// K in vector steps (AVX-512 BF16: 32-wide dpbf16 steps, then one 16-wide FMA step; otherwise FMA steps of the
+// vector width), one horizontal sum, then the scalar tail below. No caller splits K into blocks. A token's logits
+// therefore do not depend on how many other sequences share the batch.
+// ============================================================================
+
+// Scalar K tail, out of line so that -ffast-math cannot vectorise / reassociate it differently per call site.
+DREX_NOINLINE inline float bf16_dot_tail(float sum, const float* __restrict a, const bf16* __restrict w,
+                                         std::size_t k, std::size_t K) noexcept {
+    for (; k < K; ++k) sum += a[k] * w[k].to_float();
+    return sum;
+}
 
 // ============================================================================
 // ZERO-COPY A * W^T Microkernels
@@ -100,9 +129,7 @@ inline void gemm_nt_micro_f32_bf16(
     for (std::size_t m = 0; m < MR; ++m) {
         for (std::size_t n = 0; n < NR; ++n) {
             float sum = simd::hsum_avx512(acc[m][n]);
-            for (std::size_t kt = k; kt < K; ++kt) {
-                sum += a_panel[m * lda + kt] * w_ptr[n * ldw + kt].to_float();
-            }
+            sum = bf16_dot_tail(sum, a_panel + m * lda, w_ptr + n * ldw, k, K);
             if (accumulate) c_ptr[m * ldc + n] += sum;
             else            c_ptr[m * ldc + n]  = sum;
         }
@@ -135,9 +162,7 @@ inline void gemm_nt_micro_f32_bf16(
     for (std::size_t m = 0; m < MR; ++m) {
         for (std::size_t n = 0; n < NR; ++n) {
             float sum = simd::hsum_avx2(acc[m][n]);
-            for (std::size_t kt = k; kt < K; ++kt) {
-                sum += a_panel[m * lda + kt] * w_ptr[n * ldw + kt].to_float();
-            }
+            sum = bf16_dot_tail(sum, a_panel + m * lda, w_ptr + n * ldw, k, K);
             if (accumulate) c_ptr[m * ldc + n] += sum;
             else            c_ptr[m * ldc + n]  = sum;
         }
@@ -214,9 +239,7 @@ inline void gemm_nt_micro_f32_bf16(
     for (std::size_t m = 0; m < MR; ++m) {
         for (std::size_t n = 0; n < NR; ++n) {
             float sum = simd::hsum_neon(acc[m][n]);
-            for (std::size_t kt = k; kt < K; ++kt) {
-                sum += a_panel[m * lda + kt] * w_ptr[n * ldw + kt].to_float();
-            }
+            sum = bf16_dot_tail(sum, a_panel + m * lda, w_ptr + n * ldw, k, K);
             if (accumulate) c_ptr[m * ldc + n] += sum;
             else            c_ptr[m * ldc + n]  = sum;
         }
@@ -225,12 +248,7 @@ inline void gemm_nt_micro_f32_bf16(
 #else
     for (std::size_t m = 0; m < MR; ++m) {
         for (std::size_t n = 0; n < NR; ++n) {
-            float sum = 0.0f;
-            const float* ar = a_panel + m * lda;
-            const bf16*  wr = w_ptr + n * ldw;
-            for (std::size_t k = 0; k < K; ++k) {
-                sum += ar[k] * wr[k].to_float();
-            }
+            const float sum = bf16_dot_tail(0.0f, a_panel + m * lda, w_ptr + n * ldw, 0, K);
             if (accumulate) c_ptr[m * ldc + n] += sum;
             else            c_ptr[m * ldc + n]  = sum;
         }
@@ -239,8 +257,8 @@ inline void gemm_nt_micro_f32_bf16(
 }
 
 // ============================================================================
-// High-bandwidth GEMV (M = 1) Microkernel: out[0..NR-1] = dot(a[K], W[0..NR-1, K])
-// Unrolls K by 2x to saturate dual FMA ports and hide L2/DRAM latency.
+// GEMV (M = 1) Microkernel: out[0..NR-1] = dot(a[K], W[0..NR-1, K]) (+ bias)
+// NR independent accumulators per K step keep both FMA ports busy; the per-output reduction order is the GEMM's.
 // ============================================================================
 template <std::size_t NR, std::size_t K_UNROLL = cfg::kUnroll>
 inline void gemv_nt_micro_f32_bf16(
@@ -250,111 +268,7 @@ inline void gemv_nt_micro_f32_bf16(
     std::size_t K, const float* __restrict bias, bool accumulate,
     std::size_t prefetch_elems = cfg::kPrefetchBytes / sizeof(bf16)) noexcept
 {
-#if defined(__AVX512F__)
-    __m512 acc0[NR];
-    __m512 acc1[NR];
-    for (std::size_t n = 0; n < NR; ++n) {
-        acc0[n] = _mm512_setzero_ps();
-        acc1[n] = _mm512_setzero_ps();
-    }
-
-    std::size_t k = 0;
-    if constexpr (K_UNROLL >= 4) {
-        __m512 acc2[NR], acc3[NR];
-        for (std::size_t n = 0; n < NR; ++n) {
-            acc2[n] = _mm512_setzero_ps();
-            acc3[n] = _mm512_setzero_ps();
-        }
-        for (; k + 64 <= K; k += 64) {
-            if (prefetch_elems > 0 && k + prefetch_elems < K) {
-                for (std::size_t n = 0; n < NR; ++n)
-                    simd::prefetch_t0(w_ptr + n * ldw + k + prefetch_elems);
-            }
-            __m512 a0 = _mm512_loadu_ps(a_vec + k);
-            __m512 a1 = _mm512_loadu_ps(a_vec + k + 16);
-            __m512 a2 = _mm512_loadu_ps(a_vec + k + 32);
-            __m512 a3 = _mm512_loadu_ps(a_vec + k + 48);
-            for (std::size_t n = 0; n < NR; ++n) {
-                const bf16* wr = w_ptr + n * ldw + k;
-                acc0[n] = _mm512_fmadd_ps(a0, simd::widen_bf16_16(wr),      acc0[n]);
-                acc1[n] = _mm512_fmadd_ps(a1, simd::widen_bf16_16(wr + 16), acc1[n]);
-                acc2[n] = _mm512_fmadd_ps(a2, simd::widen_bf16_16(wr + 32), acc2[n]);
-                acc3[n] = _mm512_fmadd_ps(a3, simd::widen_bf16_16(wr + 48), acc3[n]);
-            }
-        }
-        for (std::size_t n = 0; n < NR; ++n) {
-            acc0[n] = _mm512_add_ps(acc0[n], acc2[n]);
-            acc1[n] = _mm512_add_ps(acc1[n], acc3[n]);
-        }
-    }
-    if constexpr (K_UNROLL >= 2) {
-        for (; k + 32 <= K; k += 32) {
-            if (prefetch_elems > 0 && k + prefetch_elems < K) {
-                for (std::size_t n = 0; n < NR; ++n)
-                    simd::prefetch_t0(w_ptr + n * ldw + k + prefetch_elems);
-            }
-            __m512 a0 = _mm512_loadu_ps(a_vec + k);
-            __m512 a1 = _mm512_loadu_ps(a_vec + k + 16);
-            for (std::size_t n = 0; n < NR; ++n) {
-                const bf16* wr = w_ptr + n * ldw + k;
-                acc0[n] = _mm512_fmadd_ps(a0, simd::widen_bf16_16(wr),      acc0[n]);
-                acc1[n] = _mm512_fmadd_ps(a1, simd::widen_bf16_16(wr + 16), acc1[n]);
-            }
-        }
-    }
-    for (; k + 16 <= K; k += 16) {
-        __m512 a0 = _mm512_loadu_ps(a_vec + k);
-        for (std::size_t n = 0; n < NR; ++n) {
-            acc0[n] = _mm512_fmadd_ps(a0, simd::widen_bf16_16(w_ptr + n * ldw + k), acc0[n]);
-        }
-    }
-    for (std::size_t n = 0; n < NR; ++n) {
-        float sum = simd::hsum_avx512(_mm512_add_ps(acc0[n], acc1[n]));
-        for (std::size_t kt = k; kt < K; ++kt) {
-            sum += a_vec[kt] * w_ptr[n * ldw + kt].to_float();
-        }
-        if (accumulate) out[n] += sum;
-        else            out[n]  = bias ? (sum + bias[n]) : sum;
-    }
-
-#elif defined(__AVX2__)
-    __m256 acc0[NR];
-    __m256 acc1[NR];
-    for (std::size_t n = 0; n < NR; ++n) {
-        acc0[n] = _mm256_setzero_ps();
-        acc1[n] = _mm256_setzero_ps();
-    }
-
-    std::size_t k = 0;
-    for (; k + 16 <= K; k += 16) {
-        if (prefetch_elems > 0 && k + prefetch_elems < K) {
-            for (std::size_t n = 0; n < NR; ++n)
-                simd::prefetch_t0(w_ptr + n * ldw + k + prefetch_elems);
-        }
-        __m256 a0 = _mm256_loadu_ps(a_vec + k);
-        __m256 a1 = _mm256_loadu_ps(a_vec + k + 8);
-        for (std::size_t n = 0; n < NR; ++n) {
-            const bf16* wr = w_ptr + n * ldw + k;
-            acc0[n] = _mm256_fmadd_ps(a0, simd::widen_bf16_8(wr),     acc0[n]);
-            acc1[n] = _mm256_fmadd_ps(a1, simd::widen_bf16_8(wr + 8), acc1[n]);
-        }
-    }
-    for (; k + 8 <= K; k += 8) {
-        __m256 a0 = _mm256_loadu_ps(a_vec + k);
-        for (std::size_t n = 0; n < NR; ++n) {
-            acc0[n] = _mm256_fmadd_ps(a0, simd::widen_bf16_8(w_ptr + n * ldw + k), acc0[n]);
-        }
-    }
-    for (std::size_t n = 0; n < NR; ++n) {
-        float sum = simd::hsum_avx2(_mm256_add_ps(acc0[n], acc1[n]));
-        for (std::size_t kt = k; kt < K; ++kt) {
-            sum += a_vec[kt] * w_ptr[n * ldw + kt].to_float();
-        }
-        if (accumulate) out[n] += sum;
-        else            out[n]  = bias ? (sum + bias[n]) : sum;
-    }
-
-#elif defined(__ARM_FEATURE_SVE)
+#if defined(__ARM_FEATURE_SVE) && !defined(__AVX512F__) && !defined(__AVX2__)
     const std::size_t vl = svcntw();
     const svbool_t pg_all = svptrue_b32();
     if constexpr (NR == 8) {
@@ -451,48 +365,11 @@ inline void gemv_nt_micro_f32_bf16(
         else            out[n]  = bias ? (sum + bias[n]) : sum;
     }
 
-#elif defined(__ARM_NEON) || defined(__aarch64__)
-    float32x4_t acc0[NR], acc1[NR];
-    for (std::size_t n = 0; n < NR; ++n) {
-        acc0[n] = vdupq_n_f32(0.0f);
-        acc1[n] = vdupq_n_f32(0.0f);
-    }
-    std::size_t k = 0;
-    for (; k + 8 <= K; k += 8) {
-        if (prefetch_elems > 0 && k + prefetch_elems < K) {
-            for (std::size_t n = 0; n < NR; ++n)
-                simd::prefetch_t0(w_ptr + n * ldw + k + prefetch_elems);
-        }
-        float32x4_t a0 = vld1q_f32(a_vec + k);
-        float32x4_t a1 = vld1q_f32(a_vec + k + 4);
-        for (std::size_t n = 0; n < NR; ++n) {
-            const bf16* wr = w_ptr + n * ldw + k;
-            acc0[n] = vfmaq_f32(acc0[n], a0, simd::widen_bf16_4(wr));
-            acc1[n] = vfmaq_f32(acc1[n], a1, simd::widen_bf16_4(wr + 4));
-        }
-    }
-    for (; k + 4 <= K; k += 4) {
-        float32x4_t a0 = vld1q_f32(a_vec + k);
-        for (std::size_t n = 0; n < NR; ++n) {
-            acc0[n] = vfmaq_f32(acc0[n], a0, simd::widen_bf16_4(w_ptr + n * ldw + k));
-        }
-    }
-    for (std::size_t n = 0; n < NR; ++n) {
-        float sum = simd::hsum_neon(vaddq_f32(acc0[n], acc1[n]));
-        for (std::size_t kt = k; kt < K; ++kt) {
-            sum += a_vec[kt] * w_ptr[n * ldw + kt].to_float();
-        }
-        if (accumulate) out[n] += sum;
-        else            out[n]  = bias ? (sum + bias[n]) : sum;
-    }
-
 #else
-    for (std::size_t n = 0; n < NR; ++n) {
-        float sum = 0.0f;
-        const bf16* wr = w_ptr + n * ldw;
-        for (std::size_t k = 0; k < K; ++k) sum += a_vec[k] * wr[k].to_float();
-        if (accumulate) out[n] += sum;
-        else            out[n]  = bias ? (sum + bias[n]) : sum;
+    // Same per-output reduction as the GEMM microkernel (see "Batch-invariant BF16 dot products" above).
+    gemm_nt_micro_f32_bf16<1, NR, K_UNROLL>(out, NR, a_vec, K, w_ptr, ldw, K, accumulate, prefetch_elems);
+    if (!accumulate && bias) {
+        for (std::size_t n = 0; n < NR; ++n) out[n] += bias[n];
     }
 #endif
 }
