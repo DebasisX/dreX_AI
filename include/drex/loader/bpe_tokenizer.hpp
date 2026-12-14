@@ -2,6 +2,7 @@
 
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/json_lite.hpp"
+#include "drex/loader/pretokenizer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <queue>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -47,7 +49,7 @@ public:
     }
 
     ChatTemplateKind detect_chat_template() const noexcept {
-        if (token_to_id_.contains("<|start_of_header_id|>") && token_to_id_.contains("<|eot_id|>")) {
+        if (token_to_id_.contains("<|start_header_id|>") && token_to_id_.contains("<|eot_id|>")) {
             return ChatTemplateKind::Llama3;
         }
         if (token_to_id_.contains("<|user|>") && token_to_id_.contains("<|end|>")) {
@@ -92,24 +94,26 @@ public:
             case ChatTemplateKind::Llama3: {
                 if (token_to_id_.contains("<|begin_of_text|>")) ss << "<|begin_of_text|>";
                 if (!eff_sys.empty()) {
-                    ss << "<|start_of_header_id|>system<|end_of_header_id|>\n\n" << eff_sys << "<|eot_id|>";
+                    ss << "<|start_header_id|>system<|end_header_id|>\n\n" << eff_sys << "<|eot_id|>";
                 }
                 for (const auto& m : msgs) {
                     if (m.role == "system") continue;
                     std::string r = m.role.empty() ? "user" : m.role;
-                    ss << "<|start_of_header_id|>" << r << "<|end_of_header_id|>\n\n" << m.content << "<|eot_id|>";
+                    ss << "<|start_header_id|>" << r << "<|end_header_id|>\n\n" << m.content << "<|eot_id|>";
                 }
-                ss << "<|start_of_header_id|>assistant<|end_of_header_id|>\n\n";
+                ss << "<|start_header_id|>assistant<|end_header_id|>\n\n";
                 break;
             }
             case ChatTemplateKind::Phi: {
-                if (!eff_sys.empty()) ss << "<|system|>" << eff_sys << "<|end|>";
+                // Phi-3 (SentencePiece vocab) puts a newline after every tag; Phi-4 / Phi-4-mini (o200k BPE) does not.
+                const char* nl = is_sentencepiece_ ? "\n" : "";
+                if (!eff_sys.empty()) ss << "<|system|>" << nl << eff_sys << "<|end|>" << nl;
                 for (const auto& m : msgs) {
                     if (m.role == "system") continue;
                     const char* tag = (m.role == "assistant") ? "<|assistant|>" : "<|user|>";
-                    ss << tag << m.content << "<|end|>";
+                    ss << tag << nl << m.content << "<|end|>" << nl;
                 }
-                ss << "<|assistant|>";
+                ss << "<|assistant|>" << nl;
                 break;
             }
             case ChatTemplateKind::Gemma: {
@@ -200,11 +204,19 @@ public:
             }
         }
 
-        const std::string pre = arch.get_str("tokenizer.ggml.pre");
-        if (pre == "llama-bpe" || pre == "llama3" || pre == "llama-v3" ||
-            pre == "deepseek-llm" || pre == "deepseek3" || pre == "gpt-4o" ||
-            pre == "o200k" || pre == "phi4") {
-            digit_group_max_ = 3;
+        pre_name_ = arch.get_str("tokenizer.ggml.pre");
+        if (!is_sentencepiece_) {
+            pretok_ = unicode::PreTokenizer(unicode::PreTokenizer::patterns_for_pre(pre_name_));
+        }
+        // HF `ignore_merges`: whole pre-token pieces already in the vocab skip BPE (Llama 3 / Tekken families)
+        ignore_merges_ = unicode::PreTokenizer::ignores_merges(pre_name_);
+        if (arch.has_f32_array("tokenizer.ggml.scores")) {
+            scores_ = arch.get_f32_array("tokenizer.ggml.scores");
+        }
+        // llama.cpp: SPM vocabs prepend a dummy space unless `tokenizer.ggml.add_space_prefix` says otherwise (Gemma)
+        add_space_prefix_ = is_sentencepiece_;
+        if (arch.has_u64("tokenizer.ggml.add_space_prefix")) {
+            add_space_prefix_ = arch.get_u64("tokenizer.ggml.add_space_prefix", 1) != 0;
         }
 
         bool has_explicit_eos = arch.has_u64("tokenizer.ggml.eos_token_id");
@@ -286,6 +298,7 @@ public:
             }
         }
 
+        if (const auto* im = model->get("ignore_merges")) ignore_merges_ = im->as_bool(false);
         if (const auto* merges = model->get("merges"); merges && merges->is_array()) {
             const auto& arr = merges->as_array();
             merges_.reserve(arr.size() * 2);
@@ -301,6 +314,57 @@ public:
             }
         }
         finalize_specials(false);
+
+        // Pre-tokenizer: Split(Regex) entries (possibly inside a Sequence), ByteLevel(use_regex) -> GPT-2 regex
+        std::vector<std::string> patterns;
+        bool byte_level_regex = false, metaspace_prefix = false;
+        auto visit = [&](const json::Value* pt, auto&& self) -> void {
+            if (!pt || !pt->is_object()) return;
+            const auto* type = pt->get("type");
+            const std::string t = (type && type->is_string()) ? type->as_string() : "";
+            if (t == "Sequence") {
+                if (const auto* arr = pt->get("pretokenizers"); arr && arr->is_array()) {
+                    for (const auto& item : arr->as_array()) self(&item, self);
+                }
+            } else if (t == "Split") {
+                if (const auto* pat = pt->get("pattern"); pat && pat->is_object()) {
+                    if (const auto* rx = pat->get("Regex"); rx && rx->is_string()) patterns.push_back(rx->as_string());
+                }
+            } else if (t == "ByteLevel") {
+                const auto* ur = pt->get("use_regex");
+                byte_level_regex = !ur || ur->as_bool(true);
+            } else if (t == "Metaspace") {
+                const auto* ps = pt->get("prepend_scheme");
+                const auto* ap = pt->get("add_prefix_space");
+                metaspace_prefix = (ps && ps->is_string()) ? (ps->as_string() != "never") : (ap ? ap->as_bool(true) : true);
+            }
+        };
+        visit(parsed->get("pre_tokenizer"), visit);
+        if (const auto* norm = parsed->get("normalizer"); norm && norm->is_object()) {
+            auto has_prepend = [&](const json::Value* n, auto&& self) -> bool {
+                if (!n || !n->is_object()) return false;
+                const auto* type = n->get("type");
+                if (type && type->is_string() && type->as_string() == "Prepend") return true;
+                if (const auto* arr = n->get("normalizers"); arr && arr->is_array()) {
+                    for (const auto& item : arr->as_array()) if (self(&item, self)) return true;
+                }
+                return false;
+            };
+            metaspace_prefix = metaspace_prefix || has_prepend(norm, has_prepend);
+        }
+        if (byte_level_regex) patterns.push_back(unicode::PreTokenizer::patterns_for_pre("gpt-2")[0]);
+        if (!is_sentencepiece_ && !patterns.empty()) {
+            try {
+                pretok_ = unicode::PreTokenizer(patterns);
+            } catch (const std::exception&) {
+                pretok_ = unicode::PreTokenizer(unicode::PreTokenizer::patterns_for_pre("gpt-2"));
+            }
+        } else if (!is_sentencepiece_) {
+            pretok_ = unicode::PreTokenizer(unicode::PreTokenizer::patterns_for_pre("gpt-2"));
+        }
+        // No normalizer / pre_tokenizer section at all: fall back to SentencePiece's default add_dummy_prefix=true
+        const bool no_pipeline_info = !parsed->get("normalizer") && !parsed->get("pre_tokenizer");
+        add_space_prefix_ = is_sentencepiece_ && (metaspace_prefix || no_pipeline_info);
         return !id_to_token_.empty();
     }
 
@@ -309,6 +373,7 @@ public:
         if (text.empty() || id_to_token_.empty()) return out;
 
         std::size_t pos = 0;
+        bool sp_prepend = add_space_prefix_;
         while (pos < text.size()) {
             // Check for special token match at current offset
             std::size_t matched_len = 0;
@@ -326,6 +391,7 @@ public:
             if (matched_len > 0) {
                 out.push_back(matched_id);
                 pos += matched_len;
+                sp_prepend = add_space_prefix_;
                 continue;
             }
 
@@ -351,7 +417,8 @@ public:
             }
 
             if (is_sentencepiece_) {
-                encode_sentencepiece_chunk(text.substr(pos, next_sp - pos), pos == 0, out);
+                encode_sentencepiece_chunk(text.substr(pos, next_sp - pos), sp_prepend, out);
+                sp_prepend = false;
             } else {
                 encode_plain_chunk(text.substr(pos, next_sp - pos), out);
             }
@@ -432,8 +499,12 @@ private:
     std::size_t eot_id_          = kInvalidToken;
     std::unordered_set<std::size_t> stop_ids_;
     std::size_t max_tok_bytes_   = 32;
-    std::size_t digit_group_max_ = 1;
     bool        is_sentencepiece_ = false;
+    bool        add_space_prefix_ = false;
+    bool        ignore_merges_ = false;
+    std::string pre_name_;
+    std::vector<float> scores_;
+    unicode::PreTokenizer pretok_;
 
     static std::string cp_to_utf8(std::uint32_t cp) {
         std::string s;
@@ -479,8 +550,12 @@ private:
         eot_id_          = kInvalidToken;
         stop_ids_.clear();
         max_tok_bytes_   = 32;
-        digit_group_max_ = 1;
         is_sentencepiece_ = false;
+        add_space_prefix_ = false;
+        ignore_merges_ = false;
+        pre_name_.clear();
+        scores_.clear();
+        pretok_ = unicode::PreTokenizer();
     }
 
     void register_special(const std::string& tok, std::size_t id) {
@@ -556,10 +631,6 @@ private:
             if (auto it = token_to_id_.find(st); it != token_to_id_.end()) {
                 stop_ids_.insert(it->second);
             }
-        }
-        if (digit_group_max_ == 1 && !is_sentencepiece_ &&
-            (merges_.contains("1 2") || merges_.contains("1 0"))) {
-            digit_group_max_ = 3;
         }
     }
 
@@ -667,94 +738,13 @@ private:
         return 0;
     }
 
-    // Qwen2 regex-equivalent pre-tokenizer:
-    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    // Model-specific regex pre-tokenization (see pretokenizer.hpp) followed by byte-level BPE per piece.
     void encode_plain_chunk(std::string_view s, std::vector<std::size_t>& out) const {
-        std::size_t i = 0;
-        const std::size_t n = s.size();
-        while (i < n) {
-            // 1. Contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-            if (std::size_t clen = match_contraction(s, i); clen > 0) {
-                bpe_encode_piece(s.substr(i, clen), out);
-                i += clen;
-                continue;
-            }
-
-            unsigned char c = static_cast<unsigned char>(s[i]);
-
-            // 2a. \p{L}+
-            if (is_letter_or_utf8(c)) {
-                std::size_t j = i + 1;
-                while (j < n && is_letter_or_utf8(static_cast<unsigned char>(s[j]))) ++j;
-                bpe_encode_piece(s.substr(i, j - i), out);
-                i = j;
-                continue;
-            }
-
-            // 2b. [^\r\n\p{L}\p{N}]\p{L}+
-            if (c != '\r' && c != '\n' && !is_ascii_digit(c) &&
-                i + 1 < n && is_letter_or_utf8(static_cast<unsigned char>(s[i + 1]))) {
-                std::size_t j = i + 2;
-                while (j < n && is_letter_or_utf8(static_cast<unsigned char>(s[j]))) ++j;
-                bpe_encode_piece(s.substr(i, j - i), out);
-                i = j;
-                continue;
-            }
-
-            // 3. \p{N}{1,digit_group_max_} (1 digit for Qwen2/GPT2, up to 3 digits for Llama 3 / GPT-4o / Phi-4)
-            if (is_ascii_digit(c)) {
-                std::size_t j = i + 1;
-                while (j < n && (j - i) < digit_group_max_ &&
-                       is_ascii_digit(static_cast<unsigned char>(s[j]))) {
-                    ++j;
-                }
-                bpe_encode_piece(s.substr(i, j - i), out);
-                i = j;
-                continue;
-            }
-
-            // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
-            if (is_punct_or_sym(c) ||
-                (c == ' ' && i + 1 < n && is_punct_or_sym(static_cast<unsigned char>(s[i + 1])))) {
-                std::size_t j = (c == ' ') ? (i + 2) : (i + 1);
-                while (j < n && is_punct_or_sym(static_cast<unsigned char>(s[j]))) ++j;
-                while (j < n && (s[j] == '\r' || s[j] == '\n')) ++j;
-                bpe_encode_piece(s.substr(i, j - i), out);
-                i = j;
-                continue;
-            }
-
-            // 5. \s*[\r\n]+
-            {
-                std::size_t j = i;
-                std::size_t last_nl = std::string_view::npos;
-                while (j < n && is_ws(static_cast<unsigned char>(s[j]))) {
-                    if (s[j] == '\r' || s[j] == '\n') last_nl = j;
-                    ++j;
-                }
-                if (last_nl != std::string_view::npos) {
-                    bpe_encode_piece(s.substr(i, last_nl + 1 - i), out);
-                    i = last_nl + 1;
-                    continue;
-                }
-            }
-
-            // 6. \s+(?!\S)|\s+
-            if (is_ws(c)) {
-                std::size_t j = i + 1;
-                while (j < n && is_ws(static_cast<unsigned char>(s[j]))) ++j;
-                if (j < n && (j - i) > 1) {
-                    --j; // leave single space for next token
-                }
-                bpe_encode_piece(s.substr(i, j - i), out);
-                i = j;
-                continue;
-            }
-
-            // Fallback single byte
-            bpe_encode_piece(s.substr(i, 1), out);
-            ++i;
+        if (pretok_.empty()) {
+            bpe_encode_piece(s, out);
+            return;
         }
+        for (std::string_view piece : pretok_.split(s)) bpe_encode_piece(piece, out);
     }
 
     void run_bpe_merges(std::vector<std::string>& word) const {
@@ -791,65 +781,127 @@ private:
         }
     }
 
-    void encode_sentencepiece_chunk(std::string_view chunk, bool at_start, std::vector<std::size_t>& out) const {
+    void encode_sentencepiece_chunk(std::string_view chunk, bool prepend, std::vector<std::size_t>& out) const {
         if (chunk.empty()) return;
         std::string norm;
         norm.reserve(chunk.size() * 2 + 3);
-        if (at_start && chunk[0] != ' ') {
-            norm.append("\xe2\x96\x81");
-        }
+        if (prepend) norm.append("\xe2\x96\x81");
         for (char c : chunk) {
-            if (c == ' ') {
-                norm.append("\xe2\x96\x81");
-            } else {
-                norm.push_back(c);
-            }
+            if (c == ' ') norm.append("\xe2\x96\x81");
+            else norm.push_back(c);
         }
-
-        if (!merges_.empty()) {
-            std::vector<std::string> word;
-            for (std::size_t i = 0; i < norm.size();) {
-                unsigned char c = static_cast<unsigned char>(norm[i]);
-                std::size_t len = 1;
-                if ((c & 0xE0) == 0xC0) len = 2;
-                else if ((c & 0xF0) == 0xE0) len = 3;
-                else if ((c & 0xF8) == 0xF0) len = 4;
-                len = std::min(len, norm.size() - i);
-                word.emplace_back(norm.substr(i, len));
-                i += len;
-            }
-            run_bpe_merges(word);
-            for (const auto& sym : word) {
-                if (auto it = token_to_id_.find(sym); it != token_to_id_.end()) {
-                    out.push_back(it->second);
-                } else {
-                    for (unsigned char b : sym) emit_sp_byte_fallback(b, out);
-                }
-            }
+        if (!scores_.empty()) {
+            spm_score_merge(norm, out);
             return;
         }
-
-        // Greedy longest-prefix match when SentencePiece vocab has no merge list (standard GGUF SP)
+        std::vector<std::string> word;
         for (std::size_t i = 0; i < norm.size();) {
-            std::size_t max_len = std::min(max_tok_bytes_, norm.size() - i);
-            bool matched = false;
-            for (std::size_t len = max_len; len >= 1; --len) {
-                if (auto it = token_to_id_.find(norm.substr(i, len)); it != token_to_id_.end()) {
-                    out.push_back(it->second);
-                    i += len;
-                    matched = true;
-                    break;
+            const std::size_t len = std::min(utf8_len(static_cast<unsigned char>(norm[i])), norm.size() - i);
+            word.emplace_back(norm.substr(i, len));
+            i += len;
+        }
+        if (!merges_.empty()) {
+            run_bpe_merges(word);
+        } else {
+            // no scores and no merges: greedy longest-prefix match
+            word.clear();
+            for (std::size_t i = 0; i < norm.size();) {
+                std::size_t best = 0;
+                for (std::size_t len = std::min(max_tok_bytes_, norm.size() - i); len >= 1; --len) {
+                    if (token_to_id_.contains(norm.substr(i, len))) { best = len; break; }
                 }
+                if (best == 0) best = std::min(utf8_len(static_cast<unsigned char>(norm[i])), norm.size() - i);
+                word.emplace_back(norm.substr(i, best));
+                i += best;
             }
-            if (!matched) {
-                emit_sp_byte_fallback(static_cast<unsigned char>(norm[i]), out);
-                ++i;
+        }
+        for (const auto& sym : word) {
+            if (auto it = token_to_id_.find(sym); it != token_to_id_.end()) {
+                out.push_back(it->second);
+            } else {
+                for (unsigned char b : sym) emit_sp_byte_fallback(b, out);
+            }
+        }
+    }
+
+    static std::size_t utf8_len(unsigned char c) noexcept {
+        if (c < 0x80) return 1;
+        if ((c >> 5) == 0x6) return 2;
+        if ((c >> 4) == 0xE) return 3;
+        if ((c >> 3) == 0x1E) return 4;
+        return 1;
+    }
+
+    // llama.cpp llm_tokenizer_spm_session: repeatedly merge the adjacent pair whose merged string is a vocab token
+    // with the highest score (ties -> leftmost), then re-segment unknown symbols into byte tokens.
+    void spm_score_merge(const std::string& text, std::vector<std::size_t>& out) const {
+        struct Sym { std::size_t off, n; int prev, next; };
+        std::vector<Sym> syms;
+        for (std::size_t off = 0; off < text.size();) {
+            const std::size_t n = std::min(utf8_len(static_cast<unsigned char>(text[off])), text.size() - off);
+            const int idx = static_cast<int>(syms.size());
+            syms.push_back({off, n, idx - 1, off + n == text.size() ? -1 : idx + 1});
+            off += n;
+        }
+        struct Bigram { int left, right; float score; std::size_t size; };
+        auto cmp = [](const Bigram& l, const Bigram& r) {
+            return (l.score < r.score) || (l.score == r.score && l.left > r.left);
+        };
+        std::priority_queue<Bigram, std::vector<Bigram>, decltype(cmp)> q(cmp);
+        std::unordered_map<std::string, std::pair<int, int>> rev_merge;
+        auto try_add = [&](int l, int r) {
+            if (l < 0 || r < 0) return;
+            std::string merged = text.substr(syms[l].off, syms[l].n + syms[r].n);
+            auto it = token_to_id_.find(merged);
+            if (it == token_to_id_.end() || it->second >= scores_.size()) return;
+            q.push({l, r, scores_[it->second], merged.size()});
+            rev_merge[merged] = {l, r};
+        };
+        for (int i = 1; i < static_cast<int>(syms.size()); ++i) try_add(i - 1, i);
+        while (!q.empty()) {
+            const Bigram bg = q.top();
+            q.pop();
+            Sym& L = syms[bg.left];
+            Sym& R = syms[bg.right];
+            if (L.n == 0 || R.n == 0 || L.n + R.n != bg.size) continue;
+            L.n += R.n;
+            R.n = 0;
+            L.next = R.next;
+            if (R.next >= 0) syms[R.next].prev = bg.left;
+            try_add(L.prev, bg.left);
+            try_add(bg.left, L.next);
+        }
+        for (int i = syms.empty() ? -1 : 0; i != -1; i = syms[i].next) {
+            std::vector<std::pair<std::size_t, std::size_t>> todo{{syms[i].off, syms[i].n}};
+            while (!todo.empty()) {
+                const auto [off, n] = todo.back();
+                todo.pop_back();
+                const std::string piece = text.substr(off, n);
+                if (auto it = token_to_id_.find(piece); it != token_to_id_.end()) {
+                    out.push_back(it->second);
+                    continue;
+                }
+                auto rm = rev_merge.find(piece);
+                if (rm == rev_merge.end()) {
+                    for (unsigned char b : piece) emit_sp_byte_fallback(b, out);
+                    continue;
+                }
+                todo.push_back({syms[rm->second.second].off, n - syms[rm->second.first].n});
+                todo.push_back({syms[rm->second.first].off, syms[rm->second.first].n});
             }
         }
     }
 
     void bpe_encode_piece(std::string_view piece, std::vector<std::size_t>& out) const {
         if (piece.empty()) return;
+        if (ignore_merges_) {
+            std::string whole;
+            for (unsigned char b : piece) whole += byte_to_gpt2_[b];
+            if (auto it = token_to_id_.find(whole); it != token_to_id_.end()) {
+                out.push_back(it->second);
+                return;
+            }
+        }
 
         std::vector<std::string> word;
         word.reserve(piece.size());

@@ -280,6 +280,9 @@ if(DREX_BUILD_TESTS)
             set_tests_properties(test_python_shared PROPERTIES ENVIRONMENT "DREX_SHARED_LIB=$<TARGET_FILE:drex_lib>")
         endif()
     endif()
+
+    # Layered test suite (core / models / devices / hardware): see tests/README.md
+    add_subdirectory(tests)
 endif()
 
 # ---------------------------------------------------------------------------

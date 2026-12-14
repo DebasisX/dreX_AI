@@ -1646,7 +1646,15 @@ int main() {
               "NpuBinaryCache::load recovered tensor IDs and context binary");
 
         // 12e. Host safety: construct & lifecycle-check QNN HTP, DirectML, OpenVINO NPU backends
-        for (auto fn : {create_qnn_htp_backend, create_directml_backend, create_openvino_backend}) {
+        using BackendFactory = std::unique_ptr<IComputeBackend> (*)();
+        std::vector<BackendFactory> npu_factories{create_qnn_htp_backend};
+#if defined(_WIN32)
+        npu_factories.push_back(create_directml_backend); // DirectML is compiled only on Windows
+#endif
+#if !defined(__ANDROID__) && !defined(__APPLE__)
+        npu_factories.push_back(create_openvino_backend);
+#endif
+        for (auto fn : npu_factories) {
             auto bk = fn();
             if (bk) {
                 (void)bk->initialize();

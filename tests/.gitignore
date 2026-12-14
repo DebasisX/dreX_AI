@@ -1,0 +1,5 @@
+# Generated test fixtures (rebuild with the generator scripts; see tests/README.md)
+fixtures/
+*/fixtures/
+results/
+__pycache__/

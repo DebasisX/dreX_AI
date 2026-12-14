@@ -132,6 +132,9 @@ Result<MoeWeights> load_moe_weights(const ModelConfig& cfg, SafetensorsArchive& 
     mw.router_gate = *rg;
     mw.use_sigmoid_router = cfg.moe_use_sigmoid_router;
     mw.routed_scaling_factor = cfg.routed_scaling_factor;
+    mw.n_group               = cfg.moe_n_group;
+    mw.topk_group            = cfg.moe_topk_group;
+    mw.group_score_top2      = cfg.moe_group_score_top2;
 
     if (arch.contains(lp + "mlp.gate.e_score_correction_bias")) {
         auto rb = arch.get_f32_1d(lp + "mlp.gate.e_score_correction_bias");
@@ -561,6 +564,7 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
             layer.mla_attn = MlaAttention(
                 cfg.num_attention_heads, cfg.q_lora_rank, cfg.kv_lora_rank,
                 cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim, mw_attn);
+            layer.mla_attn.set_softmax_mscale(cfg.attn_softmax_mscale());
         } else {
             layer.kv_layer_idx = num_full_attn_layers++;
             GqaWeights gw;
@@ -664,14 +668,7 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create(
 
     const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
     const std::size_t eff_rope_dim = cfg.is_mla() ? cfg.qk_rope_head_dim : cfg.rotary_dim();
-    RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
-                          cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
-    rsc.interleaved = cfg.rope_interleaved;
-    if (eff_max_seq > cfg.rope_orig_max_pos && !cfg.rope_long_factors.empty()) {
-        rsc.freq_factors = cfg.rope_long_factors;
-    } else if (!cfg.rope_short_factors.empty()) {
-        rsc.freq_factors = cfg.rope_short_factors;
-    }
+    const RopeScalingConfig rsc = cfg.make_rope_scaling(eff_max_seq);
     model->rope_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_theta,
                                    cfg.has_mrope, cfg.mrope_section, rsc);
     if (cfg.rope_local_base_freq > 0.0f && cfg.sliding_window_pattern > 0 && !cfg.is_mla()) {
@@ -899,6 +896,7 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
             layer.mla_attn = MlaAttention(
                 cfg.num_attention_heads, cfg.q_lora_rank, cfg.kv_lora_rank,
                 cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.v_head_dim, mw_attn);
+            layer.mla_attn.set_softmax_mscale(cfg.attn_softmax_mscale());
         } else {
             layer.attn_type    = LayerAttnType::FullAttention;
             layer.kv_layer_idx = num_full_attn_layers++;
@@ -959,6 +957,9 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
             mw.router_gate = *rg;
             mw.use_sigmoid_router    = cfg.moe_use_sigmoid_router;
             mw.routed_scaling_factor = cfg.routed_scaling_factor;
+            mw.n_group               = cfg.moe_n_group;
+            mw.topk_group            = cfg.moe_topk_group;
+            mw.group_score_top2      = cfg.moe_group_score_top2;
             mw.routing_bias          = opt_bias(gp + "ffn_exp_probs_bias.bias");
 
             auto load_exps_raw = [&](const std::string& name) -> Result<QuantLinearWeight> {
@@ -967,8 +968,9 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
                 auto qw = QuantLinearWeight::from_gguf(*tv);
                 if (!qw) return std::unexpected(qw.error());
                 if (tv->shape.size() == 3) {
-                    qw->rows = tv->shape[1] * tv->shape[2];
-                    qw->cols = tv->shape[0];
+                    // GgufArchive reverses ggml ne[] into row-major order: [n_expert, rows_per_expert, cols]
+                    qw->rows = tv->shape[0] * tv->shape[1];
+                    qw->cols = tv->shape[2];
                 }
                 return qw;
             };
@@ -1008,6 +1010,25 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
                 if (!su) return std::unexpected(su.error());
                 if (!sd) return std::unexpected(sd.error());
                 mw.shared_expert = SwigluWeights{*sg, *su, *sd, cfg.use_geglu};
+                // Qwen2-MoE sigmoid shared-expert gate: llama.cpp stores it as a 1-D [n_embd] tensor
+                if (g.contains(gp + "ffn_gate_inp_shexp.weight")) {
+                    auto tv = g.get(gp + "ffn_gate_inp_shexp.weight");
+                    if (tv && tv->type == GgmlType::F32 && tv->numel() == cfg.hidden_size) {
+                        QuantLinearWeight sgw;
+                        sgw.ptr    = tv->ptr;
+                        sgw.rows   = 1;
+                        sgw.cols   = cfg.hidden_size;
+                        sgw.format = WeightFormat::F32;
+                        mw.shared_expert_gate = sgw;
+                    } else if (tv && tv->shape.size() >= 2) {
+                        auto sgq = QuantLinearWeight::from_gguf(*tv);
+                        if (sgq) {
+                            sgq->rows = 1;
+                            sgq->cols = cfg.hidden_size;
+                            mw.shared_expert_gate = *sgq;
+                        }
+                    }
+                }
             }
             layer.moe_ffn = MoeFfn(cfg.num_experts_per_tok, cfg.norm_topk_prob, std::move(mw));
         } else if (!g.contains(gp + "ffn_gate.weight") && !g.contains(hp + "mlp.gate_proj.weight") &&
@@ -1058,16 +1079,18 @@ Result<std::unique_ptr<Qwen2Model>> Qwen2Model::create_from_gguf(
 
     const std::size_t eff_batch = std::max<std::size_t>(1, max_batch_size);
     const std::size_t eff_rope_dim = cfg.is_mla() ? cfg.qk_rope_head_dim : cfg.rotary_dim();
-    RopeScalingConfig rsc{cfg.rope_scaling_type, cfg.rope_scaling_factor,
-                          cfg.rope_low_freq_factor, cfg.rope_high_freq_factor, cfg.rope_orig_max_pos};
-    rsc.interleaved = cfg.rope_interleaved;
-    if (g.contains("rope_freqs.weight")) {
-        rsc.freq_factors = get_gguf_f32_vec("rope_freqs.weight");
-    } else if (eff_max_seq > cfg.rope_orig_max_pos && g.contains("rope_factors_long.weight")) {
-        rsc.freq_factors = get_gguf_f32_vec("rope_factors_long.weight");
-    } else if (g.contains("rope_factors_short.weight")) {
-        rsc.freq_factors = get_gguf_f32_vec("rope_factors_short.weight");
+    {
+        // GGUF stores RoPE frequency factors as tensors: rope_freqs (Llama 3) or rope_factors_{short,long} (Phi-3/4).
+        ModelConfig& mcfg = model->cfg_;
+        if (g.contains("rope_freqs.weight")) {
+            mcfg.rope_short_factors = get_gguf_f32_vec("rope_freqs.weight");
+            mcfg.rope_long_factors.clear();
+        } else {
+            if (g.contains("rope_factors_short.weight")) mcfg.rope_short_factors = get_gguf_f32_vec("rope_factors_short.weight");
+            if (g.contains("rope_factors_long.weight"))  mcfg.rope_long_factors  = get_gguf_f32_vec("rope_factors_long.weight");
+        }
     }
+    const RopeScalingConfig rsc = model->cfg_.make_rope_scaling(eff_max_seq);
     model->rope_ = RotaryEmbedding(eff_max_seq, eff_rope_dim, cfg.rope_theta,
                                    cfg.has_mrope, cfg.mrope_section, rsc);
     if (cfg.rope_local_base_freq > 0.0f && cfg.sliding_window_pattern > 0 && !cfg.is_mla()) {

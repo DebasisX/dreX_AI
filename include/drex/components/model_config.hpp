@@ -1,11 +1,13 @@
 #pragma once
 
+#include "drex/components/rope.hpp"
 #include "drex/core/status.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/json_lite.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -92,10 +94,19 @@ struct ModelConfig {
     bool               rope_interleaved       = false;  // GGUF LLAMA_ROPE_TYPE_NORM (llama, mistral, mixtral, deepseek2)
     std::vector<float> rope_short_factors;              // HF rope_scaling.short_factor / GGUF rope_factors_short.weight
     std::vector<float> rope_long_factors;               // HF rope_scaling.long_factor / GGUF rope_factors_long.weight
+    float              rope_attn_factor       = 0.0f;   // cos/sin post-scale (LongRoPE / YaRN); 0 = derive
+    float              rope_beta_fast         = 32.0f;  // YaRN
+    float              rope_beta_slow         = 1.0f;   // YaRN
+    bool               rope_yarn_truncate     = true;   // YaRN (HF `truncate`)
+    float              rope_mscale            = 0.0f;   // YaRN mscale (DeepSeek)
+    float              rope_mscale_all_dim    = 0.0f;   // YaRN mscale_all_dim (DeepSeek softmax scale)
+    bool               rope_orig_from_top     = false;  // original_max_position_embeddings given at config top level (Phi-3/4)
+    bool               rope_orig_in_scaling   = false;  // original_max_position_embeddings given inside rope_scaling (YaRN)
 
     // Gemma 2/3 & Mistral (Sliding Window Attention, Soft-Capping, GeGLU)
     std::size_t sliding_window         = 0;
     std::size_t sliding_window_pattern = 0; // Gemma 2 = 2, Gemma 3 = 6; 0 = all layers
+    std::vector<std::uint8_t> layer_is_sliding; // explicit HF `layer_types` ("sliding_attention"), overrides the pattern
     float       attn_logit_softcapping = 0.0f;
     float       final_logit_softcapping = 0.0f;
     float       query_pre_attn_scalar  = 0.0f;
@@ -120,6 +131,9 @@ struct ModelConfig {
     bool        moe_use_sigmoid_router          = false;
     std::size_t moe_layer_step                  = 1;
     bool        norm_topk_prob                  = true;
+    std::size_t moe_n_group                     = 1;     // DeepSeek group-limited routing
+    std::size_t moe_topk_group                  = 1;
+    bool        moe_group_score_top2            = false; // V3 (noaux_tc): group score = sum of top-2
 
     // Vision Encoder (Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, Qwen3.6)
     VisionConfig vision;
@@ -138,6 +152,80 @@ struct ModelConfig {
         }
         std::size_t rd = static_cast<std::size_t>(static_cast<float>(head_dim) * partial_rotary_factor);
         return (rd / 2) * 2;
+    }
+
+    static float yarn_get_mscale(float scale, float mscale = 1.0f) noexcept {
+        if (scale <= 1.0f) return 1.0f;
+        return 0.1f * mscale * std::log(scale) + 1.0f;
+    }
+
+    // Effective scaling factor: HF recomputes factor = max_position_embeddings / original_max_position_embeddings
+    // for LongRoPE (top-level original) and YaRN (rope_scaling.original_max_position_embeddings).
+    float rope_effective_factor() const noexcept {
+        const bool longrope = (rope_scaling_type == "longrope" || rope_scaling_type == "su");
+        if (((longrope && rope_orig_from_top) || (rope_scaling_type == "yarn" && rope_orig_in_scaling)) &&
+            rope_orig_max_pos > 0) {
+            return static_cast<float>(max_position_embeddings) / static_cast<float>(rope_orig_max_pos);
+        }
+        return rope_scaling_factor;
+    }
+
+    // "original" context used by LongRoPE / YaRN (HF falls back to max_position_embeddings).
+    std::size_t rope_effective_orig() const noexcept {
+        const bool longrope = (rope_scaling_type == "longrope" || rope_scaling_type == "su");
+        if ((longrope && !rope_orig_from_top) || (rope_scaling_type == "yarn" && !rope_orig_in_scaling)) {
+            return max_position_embeddings;
+        }
+        return rope_orig_max_pos;
+    }
+
+    // Post-scale applied to cos/sin exactly as HF `attention_scaling`.
+    float rope_cos_sin_scale() const noexcept {
+        if (rope_attn_factor > 0.0f) return rope_attn_factor;
+        const float f = rope_effective_factor();
+        if (rope_scaling_type == "longrope" || rope_scaling_type == "su") {
+            const std::size_t orig = rope_effective_orig();
+            if (f <= 1.0f || orig <= 1) return 1.0f;
+            return std::sqrt(1.0f + std::log(f) / std::log(static_cast<float>(orig)));
+        }
+        if (rope_scaling_type == "yarn") {
+            if (rope_mscale > 0.0f && rope_mscale_all_dim > 0.0f) {
+                return yarn_get_mscale(f, rope_mscale) / yarn_get_mscale(f, rope_mscale_all_dim);
+            }
+            return yarn_get_mscale(f);
+        }
+        return 1.0f;
+    }
+
+    // Extra softmax scale multiplier (DeepSeek-V2/V3 YaRN: softmax_scale *= mscale(factor, mscale_all_dim)^2).
+    float attn_softmax_mscale() const noexcept {
+        if (rope_scaling_type == "yarn" && is_mla() && rope_mscale_all_dim > 0.0f) {
+            const float m = yarn_get_mscale(rope_effective_factor(), rope_mscale_all_dim);
+            return m * m;
+        }
+        return 1.0f;
+    }
+
+    // Single source of truth for the RotaryEmbedding scaling parameters (safetensors and GGUF loaders).
+    // `max_seq` selects LongRoPE long vs short factors (llama.cpp semantics: long when n_ctx > n_ctx_orig).
+    RopeScalingConfig make_rope_scaling(std::size_t max_seq) const {
+        RopeScalingConfig r;
+        r.type             = rope_scaling_type;
+        r.factor           = rope_effective_factor();
+        r.low_freq_factor  = rope_low_freq_factor;
+        r.high_freq_factor = rope_high_freq_factor;
+        r.orig_max_pos     = (rope_scaling_type == "llama3") ? rope_orig_max_pos : rope_effective_orig();
+        r.interleaved      = rope_interleaved;
+        r.beta_fast        = rope_beta_fast;
+        r.beta_slow        = rope_beta_slow;
+        r.yarn_truncate    = rope_yarn_truncate;
+        r.attn_factor      = rope_cos_sin_scale();
+        if (max_seq > rope_effective_orig() && !rope_long_factors.empty()) {
+            r.freq_factors = rope_long_factors;
+        } else if (!rope_short_factors.empty()) {
+            r.freq_factors = rope_short_factors;
+        }
+        return r;
     }
 
     LayerAttnType layer_type(std::size_t idx) const noexcept {
@@ -162,6 +250,7 @@ struct ModelConfig {
 
     std::size_t layer_sliding_window(std::size_t idx) const noexcept {
         if (sliding_window == 0) return 0;
+        if (idx < layer_is_sliding.size()) return layer_is_sliding[idx] ? sliding_window : 0;
         if (sliding_window_pattern == 2) {
             return (idx % 2 == 0) ? sliding_window : 0;
         }
@@ -209,6 +298,10 @@ struct ModelConfig {
         if (auto* v = get_val("rms_norm_eps"))            cfg.rms_norm_eps = static_cast<float>(v->as_double(cfg.rms_norm_eps));
         if (auto* v = get_val("rope_theta"))              cfg.rope_theta = static_cast<float>(v->as_double(cfg.rope_theta));
         if (auto* v = get_val("partial_rotary_factor"))   cfg.partial_rotary_factor = static_cast<float>(v->as_double(1.0));
+        if (auto* v = get_val("original_max_position_embeddings")) {
+            cfg.rope_orig_max_pos  = v->as_size(cfg.rope_orig_max_pos);
+            cfg.rope_orig_from_top = true;
+        }
 
         // Model-family defaults
         const bool is_qwen2_fam = (cfg.model_type.starts_with("qwen2"));
@@ -268,7 +361,16 @@ struct ModelConfig {
             if (auto* rf = rs->get("factor"))           cfg.rope_scaling_factor = static_cast<float>(rf->as_double(1.0));
             if (auto* lf = rs->get("low_freq_factor"))  cfg.rope_low_freq_factor = static_cast<float>(lf->as_double(1.0));
             if (auto* hf = rs->get("high_freq_factor")) cfg.rope_high_freq_factor = static_cast<float>(hf->as_double(4.0));
-            if (auto* om = rs->get("original_max_position_embeddings")) cfg.rope_orig_max_pos = om->as_size(8192);
+            if (auto* om = rs->get("original_max_position_embeddings")) {
+                cfg.rope_orig_max_pos    = om->as_size(8192);
+                cfg.rope_orig_in_scaling = true;
+            }
+            if (auto* af = rs->get("attention_factor"); af && af->is_number()) cfg.rope_attn_factor = static_cast<float>(af->as_double(0.0));
+            if (auto* bf = rs->get("beta_fast"); bf && bf->is_number()) cfg.rope_beta_fast = static_cast<float>(bf->as_double(32.0));
+            if (auto* bs = rs->get("beta_slow"); bs && bs->is_number()) cfg.rope_beta_slow = static_cast<float>(bs->as_double(1.0));
+            if (auto* tr = rs->get("truncate"))  cfg.rope_yarn_truncate = tr->as_bool(true);
+            if (auto* ms = rs->get("mscale"); ms && ms->is_number()) cfg.rope_mscale = static_cast<float>(ms->as_double(0.0));
+            if (auto* md = rs->get("mscale_all_dim"); md && md->is_number()) cfg.rope_mscale_all_dim = static_cast<float>(md->as_double(0.0));
             if (auto* ms = rs->get("mrope_section"); ms && ms->is_array() && ms->as_array().size() == 3) {
                 cfg.has_mrope = true;
                 for (std::size_t i = 0; i < 3; ++i) cfg.mrope_section[i] = ms->as_array()[i].as_size();
@@ -302,17 +404,31 @@ struct ModelConfig {
         // Layer types (Qwen3.5 / 3.6 / 3.8 hybrid Gated DeltaNet + Full Attention)
         if (auto* lt = get_val("layer_types"); lt && lt->is_array()) {
             cfg.layer_types.clear();
+            cfg.layer_is_sliding.clear();
+            bool any_sliding = false;
             for (const auto& item : lt->as_array()) {
                 auto s = item.as_string_or("full_attention");
                 cfg.layer_types.push_back(s == "linear_attention" ? LayerAttnType::LinearAttention
                                                                   : LayerAttnType::FullAttention);
+                const bool sl = (s == "sliding_attention");
+                any_sliding = any_sliding || sl;
+                cfg.layer_is_sliding.push_back(sl ? 1 : 0);
             }
+            if (!any_sliding) cfg.layer_is_sliding.clear();
         }
         if (auto* v = get_val("linear_num_key_heads"))   cfg.linear_num_key_heads = v->as_size(cfg.linear_num_key_heads);
         if (auto* v = get_val("linear_num_value_heads")) cfg.linear_num_value_heads = v->as_size(cfg.linear_num_value_heads);
         if (auto* v = get_val("linear_key_head_dim"))    cfg.linear_key_head_dim = v->as_size(cfg.linear_key_head_dim);
         if (auto* v = get_val("linear_value_head_dim"))  cfg.linear_value_head_dim = v->as_size(cfg.linear_value_head_dim);
         if (auto* v = get_val("linear_conv_kernel_dim")) cfg.linear_conv_kernel_dim = v->as_size(cfg.linear_conv_kernel_dim);
+
+        // DeepSeek-V2 (complex-number RoPE) and V3 (`rope_interleave`, default true) rotate adjacent (2i, 2i+1)
+        // pairs of q_pe / k_pe, i.e. the GGUF "NORM" layout rather than the NeoX half-split.
+        if (cfg.model_type == "deepseek_v2") cfg.rope_interleaved = true;
+        if (cfg.model_type == "deepseek_v3") {
+            cfg.rope_interleaved = true;
+            if (auto* v = get_val("rope_interleave")) cfg.rope_interleaved = v->as_bool(true);
+        }
 
         // DeepSeek-V2 / V3 / R1 MLA config
         if (auto* v = get_val("kv_lora_rank"))     cfg.kv_lora_rank = v->as_size(0);
@@ -331,8 +447,21 @@ struct ModelConfig {
         if (auto* v = get_val("first_k_dense_replace"))           cfg.first_k_dense_replace = v->as_size(0);
         if (auto* v = get_val("n_shared_experts"))                cfg.n_shared_experts = v->as_size(0);
         if (auto* v = get_val("routed_scaling_factor"))           cfg.routed_scaling_factor = static_cast<float>(v->as_double(1.0));
+        // HF DeepseekV3 hardcodes sigmoid scoring + noaux_tc group routing; transformers-saved configs omit
+        // `scoring_func`, so default it from the model type and let an explicit key override.
+        if (cfg.model_type == "deepseek_v3") {
+            cfg.moe_use_sigmoid_router = true;
+            cfg.moe_group_score_top2   = true;
+        }
         if (auto* v = get_val("scoring_func"); v && v->is_string()) {
             cfg.moe_use_sigmoid_router = (v->as_string() == "sigmoid");
+        }
+        if (auto* v = get_val("n_group"))    cfg.moe_n_group    = std::max<std::size_t>(1, v->as_size(1));
+        if (auto* v = get_val("topk_group")) cfg.moe_topk_group = std::max<std::size_t>(1, v->as_size(1));
+        if (auto* v = get_val("topk_method"); v && v->is_string()) {
+            const auto& tm = v->as_string();
+            if (tm == "greedy") cfg.moe_n_group = 1; // V2-Lite: plain top-k regardless of n_group
+            if (tm == "noaux_tc") cfg.moe_group_score_top2 = true;
         }
         if (auto* v = get_val("interleave_moe_layer_step"))       cfg.moe_layer_step = std::max<std::size_t>(1, v->as_size(1));
         if (auto* v = get_val("norm_topk_prob"))                  cfg.norm_topk_prob = v->as_bool(true);
@@ -398,7 +527,9 @@ struct ModelConfig {
 
         const bool is_gemma_arch = (cfg.model_type == "gemma" || cfg.model_type == "gemma2" || cfg.model_type == "gemma3");
         if (is_gemma_arch) {
-            cfg.rms_norm_zero_centered  = true;
+            // llama.cpp's converter already folds Gemma's (1 + w) into the stored norm weights
+            // (`norm_shift`), so GGUF Gemma norms are plain RMSNorm weights.
+            cfg.rms_norm_zero_centered  = false;
             cfg.scale_embeddings_sqrt_d = true;
             cfg.use_geglu               = true;
             if (cfg.model_type == "gemma2") cfg.sliding_window_pattern = 2;
@@ -428,7 +559,22 @@ struct ModelConfig {
             cfg.rope_scaling_factor = g.get_f32(p + "rope.scaling.factor", 1.0f);
         }
         if (g.has_u64(p + "rope.scaling.original_context_length")) {
-            cfg.rope_orig_max_pos = g.get_u64(p + "rope.scaling.original_context_length", cfg.rope_orig_max_pos);
+            cfg.rope_orig_max_pos    = g.get_u64(p + "rope.scaling.original_context_length", cfg.rope_orig_max_pos);
+            cfg.rope_orig_in_scaling = true;
+            cfg.rope_orig_from_top   = true;
+        }
+        if (g.has_f32(p + "rope.scaling.attn_factor")) {
+            cfg.rope_attn_factor = g.get_f32(p + "rope.scaling.attn_factor", 0.0f);
+        }
+        if (g.has_f32(p + "rope.scaling.yarn_log_multiplier")) {
+            // llama.cpp stores 0.1 * mscale_all_dim (DeepSeek-V2/V3 YaRN)
+            cfg.rope_mscale_all_dim = g.get_f32(p + "rope.scaling.yarn_log_multiplier", 0.0f) / 0.1f;
+            cfg.rope_mscale         = cfg.rope_mscale_all_dim;
+        }
+        if (g.has_f32(p + "rope.scaling.yarn_beta_fast")) cfg.rope_beta_fast = g.get_f32(p + "rope.scaling.yarn_beta_fast", 32.0f);
+        if (g.has_f32(p + "rope.scaling.yarn_beta_slow")) cfg.rope_beta_slow = g.get_f32(p + "rope.scaling.yarn_beta_slow", 1.0f);
+        if (g.contains("rope_factors_long.weight") || g.contains("rope_factors_short.weight")) {
+            cfg.rope_scaling_type = "longrope"; // Phi-3 / Phi-4 LongRoPE (factor arrays are read by the model loader)
         }
         // llama.cpp permutes Q/K weights to interleaved (2i, 2i+1) for LLAMA_ROPE_TYPE_NORM architectures;
         // qwen*, gemma*, phi3/phi4 keep NeoX half-split (i, i + half).
@@ -456,8 +602,14 @@ struct ModelConfig {
         cfg.first_k_dense_replace           = g.get_u64(p + "leading_dense_block_count", 0);
         cfg.n_shared_experts                = g.get_u64(p + "expert_shared_count", 0);
         cfg.routed_scaling_factor           = g.get_f32(p + "expert_weights_scale", 1.0f);
+        // llama.cpp: qwen2moe never renormalises the top-k weights; qwen3moe / mixtral do; deepseek2 says so explicitly
+        cfg.norm_topk_prob = (arch != "qwen2moe");
+        if (g.has_u64(p + "expert_weights_norm")) cfg.norm_topk_prob = (g.get_u64(p + "expert_weights_norm", 1) != 0);
+        cfg.moe_n_group    = std::max<std::size_t>(1, g.get_u64(p + "expert_group_count", 1));
+        cfg.moe_topk_group = std::max<std::size_t>(1, g.get_u64(p + "expert_group_used_count", cfg.moe_n_group));
         if (g.has_u64(p + "expert_gating_func")) {
             cfg.moe_use_sigmoid_router = (g.get_u64(p + "expert_gating_func", 1) == 2);
+            cfg.moe_group_score_top2   = cfg.moe_use_sigmoid_router; // llama.cpp: sigmoid gating == DeepSeek-V3 noaux_tc
         }
 
         // Infer vocab_size & tied embeddings directly from GGUF tensor descriptors

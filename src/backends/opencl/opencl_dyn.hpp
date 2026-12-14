@@ -69,6 +69,7 @@ inline constexpr cl_int         CL_SUCCESS                     = 0;
 inline constexpr cl_bool        CL_FALSE                       = 0;
 inline constexpr cl_bool        CL_TRUE                        = 1;
 inline constexpr cl_device_type CL_DEVICE_TYPE_GPU             = (1ULL << 2);
+inline constexpr cl_device_type CL_DEVICE_TYPE_CPU             = (1ULL << 1);
 inline constexpr cl_device_type CL_DEVICE_TYPE_ACCELERATOR     = (1ULL << 3);
 
 inline constexpr cl_platform_info CL_PLATFORM_NAME             = 0x0902;

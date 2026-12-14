@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <vector>
 
 namespace drex {
@@ -37,6 +38,13 @@ struct MoeWeights {
     const float* routing_bias = nullptr; // optional [num_experts] e_score_correction_bias
     bool use_sigmoid_router = false;
     float routed_scaling_factor = 1.0f;
+
+    // Group-limited routing (DeepSeek-V2 `group_limited_greedy`, DeepSeek-V3 `noaux_tc`):
+    // experts are split into n_group groups; only the best topk_group groups are eligible.
+    // Group score = max expert score (V2) or sum of the top-2 expert scores (V3).
+    std::size_t n_group        = 1;
+    std::size_t topk_group     = 1;
+    bool        group_score_top2 = false;
 };
 
 class MoeFfn {
@@ -120,6 +128,27 @@ public:
                 }
             }
 
+            if (w_.n_group > 1 && w_.topk_group < w_.n_group && E % w_.n_group == 0) {
+                // Mask out experts outside the best `topk_group` groups (selection scores include the bias).
+                const std::size_t per = E / w_.n_group;
+                std::vector<std::pair<float, std::size_t>> gsc(w_.n_group);
+                for (std::size_t gi = 0; gi < w_.n_group; ++gi) {
+                    float b1 = -std::numeric_limits<float>::infinity(), b2 = b1;
+                    for (std::size_t e = gi * per; e < (gi + 1) * per; ++e) {
+                        const float v = scores[e].first;
+                        if (v > b1) { b2 = b1; b1 = v; } else if (v > b2) { b2 = v; }
+                    }
+                    gsc[gi] = {w_.group_score_top2 ? (b1 + (per > 1 ? b2 : 0.0f)) : b1, gi};
+                }
+                std::partial_sort(gsc.begin(), gsc.begin() + w_.topk_group, gsc.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::vector<std::uint8_t> keep(w_.n_group, 0);
+                for (std::size_t k = 0; k < w_.topk_group; ++k) keep[gsc[k].second] = 1;
+                for (std::size_t e = 0; e < E; ++e) {
+                    // HF masks with 0.0 (scores are >= 0 for both softmax and sigmoid routers)
+                    if (!keep[e / per]) scores[e].first = 0.0f;
+                }
+            }
             std::partial_sort(scores.begin(), scores.begin() + K_sel, scores.end(),
                               [](const auto& a, const auto& b) { return a.first > b.first; });
 
