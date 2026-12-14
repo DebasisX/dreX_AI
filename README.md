@@ -27,7 +27,7 @@ Every registered model architecture runs across DREX's CPU SIMD/AMX/NEON/SVE ker
 | **Qwen2-VL / Qwen2.5-VL** | Multimodal Vision-Language | ViT + 2D RoPE + 2×2 Spatial Patch Merger + 3D M-RoPE |
 | **Llama 3 / 3.1 / 3.2 / 3.3 / 4** | Dense & scaled-RoPE LLMs | Llama-3 low-freq/smooth RoPE frequency scaling, GQA |
 | **Mistral & Mixtral** | Dense & Sparse MoE | Sliding-window attention, Top-K sparse experts |
-| **Gemma 2 & Gemma 3** | Dense & Multimodal Text Backbones | GeGLU activation, alternating sliding-window pattern, attention & final logit soft-capping |
+| **Gemma 1 / 2 / 3** | Dense & Multimodal Text Backbones | GeGLU activation + zero-centered RMSNorm (Gemma 1–3); alternating sliding-window & attention/logit soft-capping (Gemma 2–3) |
 | **Phi-3 & Phi-4** | Compact & Reasoning LLMs | LongRoPE / GQA support via unified registry |
 | **DeepSeek-V2 / V3 / R1** | **MLA (Multi-Head Latent Attention)** & DeepSeek MoE | Compressed latent KV cache (`MlaCache`), sigmoid routing + bias, decoupled `k_pe` RoPE |
 | **Qwen-Image-2.1** | Diffusion DiT + AutoencoderKL VAE | Flow-Matching Euler scheduler, **T2I, I2I, & Multi-Image OmniEdit**, prefix KV-cache, batched denoising, hooked VAE Conv2D |
@@ -41,8 +41,8 @@ Every registered model architecture runs across DREX's CPU SIMD/AMX/NEON/SVE ker
 | **GGUF (Zero-Copy `mmap`)** | `Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS`, `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `F16`, `BF16`, `F32` |
 | **Safetensors (Zero-Copy `mmap`)** | `BF16`, `F16`, `F32`, `FP8_E4M3`, `INT8_SCALED`, `ST_AWQ_INT4` (**AWQ**), `ST_GPTQ_INT4` (**GPTQ**), `ST_MXFP4` (**MXFP4**) |
 | **Online CPU Weight Packing** | `BF16_PACKED`, `F32_PACKED`, **`BF16_VNNI2`**, **`Q8_VNNI4`**, **`Q4_VNNI4`** (auto-enabled by hardware probe) |
-| **KV-Cache Dtypes (`--kv-dtype`)** | `BF16`, **`INT8`** (2× capacity), **`FP8_E4M3`** (2× capacity), **`Q4_0`** (~2.67× capacity) |
-| **Native Tokenizers** | [`BpeTokenizer`](include/drex/loader/bpe_tokenizer.hpp): **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) & **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3), plus [`drex_io_helper.py`](scripts/drex_io_helper.py) HF `AutoTokenizer` fallback |
+| **KV-Cache Dtypes (`--kv-dtype`)** | `BF16`, **`INT8`** (~1.94× smaller at `D=128`), **`FP8_E4M3`** (~1.94× smaller at `D=128`), **`Q4_0`** (~3.76× smaller at `D=128`; `0.5 B/elem + 4 B` scale/head-token) |
+| **Native Tokenizers** | [`BpeTokenizer`](include/drex/loader/bpe_tokenizer.hpp): **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) & **SentencePiece (`▁` + `<0xXX>`)** (Gemma 1–3, Mistral, Phi-3), plus [`drex_io_helper.py`](scripts/drex_io_helper.py) HF `AutoTokenizer` fallback |
 
 ---
 

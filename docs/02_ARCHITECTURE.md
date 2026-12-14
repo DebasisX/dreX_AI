@@ -129,7 +129,7 @@ After all layers: `final_norm` -> `LmHead` -> argmax/sample.
 | `GqaAttention` | `forward`, `forward_batch`, `forward_paged` | Fused QKV; QK-norm, output gate, biases, sliding-window & logit soft-capping; Split-KV `flash_gqa` & PagedAttention |
 | `MlaAttention` | `forward_batch` + `MlaCache` | DeepSeek-V2/V3/R1 Multi-Head Latent Attention (compressed `(c_kv, k_pe)` cache) |
 | `KVCache` / `PagedKVCache` | Contiguous & 16-tok COW blocks | Supports `BF16`, `INT8`, `FP8_E4M3`, and `Q4_0` KV storage (`--kv-dtype`) |
-| `SwigluFfn` | `forward(x)` | `fused_gate_up_swiglu_*` & GeGLU support (Gemma 2/3) |
+| `SwigluFfn` | `forward(x)` | `fused_gate_up_swiglu_*` & GeGLU support (Gemma 1–3) |
 | `MoeFfn` | Grouped-GEMM Top-K router + shared expert | Qwen2/3-MoE, Mixtral, DeepSeek MoE, Llama 4 MoE |
 | `GatedDeltaNet` | O(1)-state linear attention layer | Qwen3.5+ hybrid: 3 DeltaNet layers per 1 full-attention layer, so only 25% of layers need a KV cache |
 | `LmHead` | `forward_argmax`, `forward_logits`, `forward_batch_argmax`, `sample_from_logits` | Greedy path never writes the 151k-entry logits vector |

@@ -166,7 +166,7 @@ Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows S
 - **True PagedAttention Kernel (`paged_kv_cache.hpp`, `gqa_attention.hpp`, `resident_engine.hpp`):**
   - `ops::flash_gqa_paged_bf16` (CPU) and `IResidentTransformer::forward_paged_greedy` (`CudaResidentTransformer` block-table lookup over 16-token KV pages) eliminate contiguous `[max_batch, max_seq]` padding waste and feed `ContinuousBatchScheduler::paged_worker_loop`.
 - **Universal Decoder & Vision/Diffusion Kernel Extensions:**
-  - **Gemma 2 / 3 & Mistral:** `ops::flash_gqa_bf16` and `CudaResidentTransformer` support `sliding_window`, `attn_logit_softcap` (`tanh(s / cap) * cap`), `attn_scale_override`, GeGLU (`gelu_tanh(gate) * up`), and zero-centered `1 + w` RMSNorm.
+  - **Gemma 1 / 2 / 3 & Mistral:** `ops::flash_gqa_bf16` and `CudaResidentTransformer` support GeGLU (`gelu_tanh(gate) * up`) and zero-centered `1 + w` RMSNorm (Gemma 1–3), plus `sliding_window`, `attn_logit_softcap` (`tanh(s / cap) * cap`), and `attn_scale_override` (Gemma 2–3 & Mistral).
   - **DeepSeek-V2/V3/R1 (`mla_attention.hpp`):** `MlaAttention` + `MlaCache` project latent vectors `(c_kv, k_pe)` and attend directly over compressed latent state.
   - **Phi-3 / Phi-4 (`quant_weights.hpp`):** Zero-copy `QuantLinearWeight::slice_rows` splits fused `qkv_proj`/`gate_up_proj` weights without extra allocation.
   - **Vision & VAE (`vision_encoder.hpp`, `vae_qwen_image.hpp`):** Offloads ViT blocks and 2D/3D VAE `conv2d_bf16_f32` to GPU/NPU via `hetero_fn` + parallelized `vae_channel_rmsnorm_silu`.

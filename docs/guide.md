@@ -33,7 +33,7 @@ A **Large Language Model (LLM)** is a mathematical function that takes a sequenc
 - **Inference** is loading those frozen weights and executing the forward pass on your device's CPU (phone, laptop, or server) — **100% offline, zero GPU required**.
 
 ### Tokens: How AI Reads Text
-Computers operate on integers, not characters. `drex::BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3), splitting text into sub-word token IDs:
+Computers operate on integers, not characters. `drex::BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 1–3, Mistral, Phi-3), splitting text into sub-word token IDs:
 - `"Hello, world!"` → `[9707, 11, 1879, 0]`
 - Control/stop tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`) wrap multi-turn chats (e.g., **ChatML** via `ChatRepository.buildChatMlPrompt` in `android/app/src/main/java/com/drex/ai/data/ChatRepository.kt`):
   ```text
@@ -623,7 +623,7 @@ This book documents `include/drex/loader/`, `include/drex/runtime/`, and `androi
 - **`mmap_file.hpp` (`MmapFile`):** Maps `.gguf` and `.safetensors` files directly into virtual memory (`mmap` on POSIX, `CreateFileMapping` + `MapViewOfFile` on Windows) with optional `prefetch_mmap` (`madvise(MADV_WILLNEED)`).
 - **`gguf.hpp` (`GgufArchive`):** Parses GGUF v2/v3 headers, metadata key-value pairs (tokenizer vocab, merges, model type, BOS/EOS, RoPE parameters), and tensor descriptors.
 - **`safetensors.hpp` (`SafetensorsArchive`) & `json_lite.hpp`:** Parses HuggingFace `.safetensors` JSON headers and `config.json`.
-- **`bpe_tokenizer.hpp` (`BpeTokenizer`):** Shared Byte-Level BPE (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) + SentencePiece (`▁` + `<0xXX>`) (Gemma 2–3, Mistral, Phi-3) tokenizer with multi-family stop tokens (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`) and `StreamDecoder` UTF-8 buffering.
+- **`bpe_tokenizer.hpp` (`BpeTokenizer`):** Shared Byte-Level BPE (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) + SentencePiece (`▁` + `<0xXX>`) (Gemma 1–3, Mistral, Phi-3) tokenizer with multi-family stop tokens (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`) and `StreamDecoder` UTF-8 buffering.
 
 ---
 
@@ -1228,7 +1228,7 @@ How DREX enforces this:
 - **GGUF Quantization:** `GGUF_Q8_0`, `GGUF_Q4_0`, `GGUF_Q4_1`, `GGUF_Q5_0`, `GGUF_Q5_1`, `GGUF_Q2_K`, `GGUF_Q3_K`, `GGUF_Q4_K`, `GGUF_Q5_K`, `GGUF_Q6_K`, `GGUF_IQ4_NL`, `GGUF_IQ4_XS`, `GGUF_IQ3_XXS`, `GGUF_IQ2_XXS`.
   - CUDA & ROCm execute all legacy + K-quant + IQ4 formats natively; OpenCL / Vulkan / Metal execute `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `FP8_E4M3`, `INT8_SCALED` natively; CPU executes AVX2/AVX-512-VNNI & ARM NEON `sdot`/`smmla` integer `dot4` kernels on `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`; Hexagon HTP maps 4-bit formats to **`W4A16`** (`SFIXED_POINT_4`) and others to **`W8A16`** (`SFIXED_POINT_8`); DirectML & OpenVINO universally pack all formats to **`FP16`**.
 - **SafeTensors 4-bit Weights:** `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4`.
-- **KV-Cache (`--kv-dtype` / `DREX_KV_DTYPE`):** `bf16` (2 B), `int8` (1 B + scale), `fp8` (`fp8_e4m3`, 1 B + LUT), `q4_0` (0.5 B + scale) across CPU and `CudaResidentTransformer`.
+- **KV-Cache (`--kv-dtype` / `DREX_KV_DTYPE`):** `bf16` (2 B), `int8` (1 B + 4 B `fp32` scale/head-token, ~1.94× smaller at `D=128`), `fp8` (`fp8_e4m3`, 1 B + 4 B `fp32` scale/head-token, ~1.94× smaller at `D=128`), `q4_0` (0.5 B + 4 B `fp32` scale/head-token, ~3.76× smaller at `D=128`) across CPU and `CudaResidentTransformer`.
 - **Hexagon HTP Activations (`DREX_QNN_ACT`):** `fp16` (`FLOAT_16`, default), `u16` (`UFIXED_POINT_16`), `fp32` (`FLOAT_32`).
 
 ---

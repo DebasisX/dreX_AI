@@ -11,7 +11,7 @@
 |---:|---|---|
 | **1** | [BOOK_01_THEORY.md](BOOK_01_THEORY.md) | LLM math, tokens, attention, KV cache, quantization, memory vs. compute roofline theory |
 | **2** | [BOOK_02_END_TO_END_FLOW.md](BOOK_02_END_TO_END_FLOW.md) | Complete lifecycle of a prompt & generated token from disk mmap to output text |
-| **3** | [BOOK_03_IMPLEMENTATION.md](BOOK_03_IMPLEMENTATION.md) | C++23 codebase structure, universal `ModelRegistry` (Qwen 2/2.5/3/3.5/3.6/3.8 + VL + MoE, Llama 3/4, Mistral/Mixtral, Gemma 2/3, Phi-3/4, DeepSeek MLA, Qwen-Image), runtime, PagedKV & `drex_serve` |
+| **3** | [BOOK_03_IMPLEMENTATION.md](BOOK_03_IMPLEMENTATION.md) | C++23 codebase structure, universal `ModelRegistry` (Qwen 2/2.5/3/3.5/3.6/3.8 + VL + MoE, Llama 3/4, Mistral/Mixtral, Gemma 1/2/3, Phi-3/4, DeepSeek MLA, Qwen-Image), runtime, PagedKV & `drex_serve` |
 | **4** | [BOOK_04_HARDWARE_PROFILING.md](BOOK_04_HARDWARE_PROFILING.md) | `profile.bat/.sh` (`drex_probe`), per-dtype roofline & efficiency tables (`drex_hw_profile.json` v5), Auto-ISA (`best_isa`), Stage 4 contention matrix, `--hw-*` subset ceilings & compiled headers |
 | **5** | [BOOK_05_KERNELS.md](BOOK_05_KERNELS.md) | CPU SIMD/AMX/NEON/SVE2 microkernels, OpenCL/Vulkan/Metal/ROCm/CUDA (`mma.sync`, `dp4a`, Split-KV FlashDecoding, PagedAttention), Grouped-GEMM MoE, MLA, DirectML, OpenVINO, QNN HTP VTCM fused blocks, HailoRT |
 | **6** | [BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md](BOOK_06_OPTIMIZATION_AND_ARCHITECTURES.md) | Capacity-tiered `GPU -> NPU -> CPU` + Resident GPU/NPU + PagedAttention continuous batching + per-platform optimization guides (Windows, macOS Apple Silicon, Android S25 Ultra / 8s Gen 4, Raspberry Pi 4/5 + Hailo, Servers) |

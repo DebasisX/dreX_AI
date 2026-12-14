@@ -57,9 +57,9 @@ Configured via CLI `--kv-dtype <bf16|int8|fp8|q4_0>`, environment variable `DREX
 | `KvCacheDtype` | Bytes / Element | Memory vs `BF16` | Where Quantized Storage & Attention Execute |
 |---|---|---|---|
 | `bf16` (default) | 2.0 B | 1.0× | CPU (`flash_gqa_bf16` Split-KV + `flash_gqa_paged_bf16`) + GPU Resident (CUDA, ROCm, OpenCL, Vulkan, Metal) |
-| `int8` | 1.0 B + 1 `fp32` head-slice scale | **2.0× smaller** | CPU (`ops::flash_gqa_quant_kv`) + `CudaResidentTransformer` (`drex_kv_scatter_int8` / `drex_flash_gqa_resident_quant` + Split-KV) |
-| `fp8` (`fp8_e4m3`) | 1.0 B (`E4M3FN`) + LUT dequant | **2.0× smaller** | CPU (`kv_fp8_e4m3_lut`) + `CudaResidentTransformer` (`E4M3` LUT inside warp-shuffle attention) |
-| `q4_0` | 0.5 B (paired nibbles) + `fp32` scale | **4.0× smaller** | CPU (`ops::flash_gqa_quant_kv`) + `CudaResidentTransformer` (`drex_kv_scatter_q4_0` / quantized FlashGQA) |
+| `int8` | 1.0 B + 4 B `fp32` scale per head-token | **~1.94× smaller** (at `D=128`) | CPU (`ops::flash_gqa_quant_kv`) + `CudaResidentTransformer` (`drex_kv_scatter_int8` / `drex_flash_gqa_resident_quant` + Split-KV) |
+| `fp8` (`fp8_e4m3`) | 1.0 B (`E4M3FN`) + 4 B `fp32` scale per head-token | **~1.94× smaller** (at `D=128`) | CPU (`kv_fp8_e4m3_lut`) + `CudaResidentTransformer` (`E4M3` LUT inside warp-shuffle attention) |
+| `q4_0` | 0.5 B (paired nibbles) + 4 B `fp32` scale per head-token | **~3.76× smaller** (at `D=128`; ~3.8×) | CPU (`ops::flash_gqa_quant_kv`) + `CudaResidentTransformer` (`drex_kv_scatter_q4_0` / quantized FlashGQA) |
 
 > **DeepSeek MLA Note:** When running `deepseek_v2` / `deepseek_v3`, `MlaCache` compresses K & V jointly into `(c_kv, k_pe)` of dimension `kv_lora_rank + qk_rope_head_dim` (576 floats/token instead of `2 * 128 * 128`!), multiplying context capacity even further.
 

@@ -65,7 +65,7 @@ Builds a prompt of **exactly `inputTokens`** by cycling a base ChatML prompt, ru
 ## 6.4 Tokenizer (`include/drex/loader/bpe_tokenizer.hpp`)
 
 * Shared single canonical header across Desktop, CLI, HTTP Server, and Android JNI. Loads from GGUF arrays (`tokenizer.ggml.tokens` / `merges` / `model`) or HF `tokenizer.json` (`model.vocab`, `model.merges`, `added_tokens`).
-* Supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4 — GPT-2 byte tables + Qwen2 regex `encode_plain_chunk`) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3 — auto-detected from vocab or `tokenizer.ggml.model == "llama"`, supporting both merged BPE and greedy longest-prefix matching with `<0xXX>` byte fallback).
+* Supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4 — GPT-2 byte tables + Qwen2 regex `encode_plain_chunk`) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 1–3, Mistral, Phi-3 — auto-detected from vocab or `tokenizer.ggml.model == "llama"`, supporting both merged BPE and greedy longest-prefix matching with `<0xXX>` byte fallback).
 * `decode_token_raw` reverses GPT-2 symbols or SentencePiece `▁`/`<0xXX>` back to raw UTF-8 bytes; `StreamDecoder` buffers incomplete multi-byte UTF-8 sequences before emitting complete characters.
 * Stop tokens: matches `eos_id_`, `im_end_id_` (`<|im_end|>`, `<|endoftext|>`), and `eot_id_` (`<|eot_id|>`, `<end_of_turn>`, `<|end|>`), alongside `</s>` / `<eos>`.
 
