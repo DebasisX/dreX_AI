@@ -101,7 +101,7 @@ For int8 dot kernels the activation row is quantized per 32 block: `d = amax/127
 ### Dispatch inside the ops
 `ops::detail::compute_quant_rows_bf16` / `compute_quant_m_by_4_f32` / `dot_f32_quant_row` switch on `W.format`. Integer dot-product fast paths exist across **AVX2 / AVX-VNNI** (`dpbusd256_u8s8` `dot4_{q4_0,q8_0,q5_0,q4_k,q5_k,q6_k}_act_q8` + `dot1_*` tails) and **ARM64 NEON DotProd/I8MM** (`vdotq_s32`/`vusdotq` `dot4_{q4_0,q8_0,q5_0,q4_k,q5_k,q6_k}_act_q8` + `dot1_*`), plus `Q4_VNNI4` online 4-bit Pack-B panels and scalar fallbacks for `IQ*` / `AWQ` / `GPTQ` / `MXFP4`. Across GPUs, **all 5 backends** (`CUDA`, `ROCm`, `OpenCL`, `Vulkan`, `Metal`) support `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q5_0`, and K-quants AND provide zero-host-sync `IResidentTransformer` engines (`CudaResidentTransformer` + fused decode + bucketed graphs + `MultiGpuCudaResidentTransformer`, `OpenCLResidentTransformer`, `VulkanResidentTransformer`, `RocmResidentTransformer`, `MetalResidentTransformer`).
 
-> **Rule:** *every* format must have a scalar reference path. Fast paths are tested against it (and FP64 / CPU reference) in `tests/test_drex_v3.cpp` and `tests/test_drex_v4_hetero.cpp`.
+> **Rule:** *every* format must have a scalar reference path. Fast paths are tested against it (and FP64 / CPU reference) in `tests/test_drex_v3.cpp` (`test_drex_core`) and `tests/test_drex_v4_hetero.cpp` (`test_drex_hetero`).
 
 ## 3.5 Other kernels (`kernels.hpp`)
 

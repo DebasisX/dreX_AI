@@ -22,5 +22,5 @@ if errorlevel 1 exit /b !errorlevel!
 
 call "%ROOT_DIR%\scripts\win_env.bat"
 
-"%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release
+"%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --parallel
 exit /b !errorlevel!

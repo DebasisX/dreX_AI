@@ -1,6 +1,6 @@
 # Book 10: Complete Setup, Installation, Build & Run Guide
 
-This book provides exact, copy-paste setup, build, verification, and execution instructions for **dreX_AI (DREX v4.0)** across every supported platform:
+This book provides exact, copy-paste setup, build, verification, and execution instructions for **dreX_AI (DREX v4.1)** across every supported platform:
 1. **Windows 10/11 Laptops & Desktops** (CPU AVX2/AVX-512 + OpenCL + Vulkan + DirectML NPU/GPU + CUDA)
 2. **macOS Apple Silicon (M1–M4)** (CPU NEON I8MM + Metal UMA Zero-Copy GPU)
 3. **Linux x86_64 & ARM64 Laptops / Servers** (Auto-ISA AMX/AVX-512/SVE2 + NUMA + OpenCL + Vulkan + CUDA)
@@ -23,25 +23,50 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 ## 1.5 First-Time Machine Setup (`machine_setup.bat` / `machine_setup.sh`)
 
-Run the machine setup script once on any fresh machine before building or running `chat_win.bat` / `chat_linux.sh`. It checks required compilers and CMake `>= 3.25`, inspects GPU/NPU headers and runtime libraries, auto-detects NVIDIA GPUs (`nvcuda.dll` / `libcuda.so.1`) and installs/stages NVRTC (`nvidia-cuda-nvrtc-cu12`) into `lib/` so `CudaBackend` activates automatically, offers to install missing dependencies via the OS package manager (`winget`, `apt`, `dnf`, `pacman`, `brew`), builds `drex_probe` + `drex_cli` + `drex_lib`, and generates your initial `drex_hw_profile.json`.
+Run the machine setup script once on any fresh machine. It inspects the host's PCI/device silicon and driver runtimes across **all 9 supported backends**, installs and configures every compiler, build tool, SDK, runtime DLL/SO, Python dependency, and Android/Hexagon toolchain in one shot — and persists your User `PATH` and SDK environment variables (`JAVA_HOME`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME`, `QNN_SDK_ROOT`, `VULKAN_SDK`, `OPENVINO_DIR`, `CUDA_PATH`, `HIP_PATH` on Windows; `ANDROID_*`, `QNN_SDK_ROOT`, `ROCM_PATH`/`LD_LIBRARY_PATH` in `~/.bashrc`/`~/.zshrc` on Unix) so new terminals work immediately with zero manual setup:
+
+| Hardware / Backend | Auto-Detection Signal | What Setup Installs, Stages & Persists |
+|---|---|---|
+| **Core Toolchain** | Always | CMake `>= 3.25`, Ninja, Git (`Git.MinGit` portable fallback on Windows), C++23 compiler (VS 2022 Build Tools + Windows SDK by default unless `--mingw`), Python deps (`numpy`, `pillow`, `huggingface_hub`, `safetensors`, `requests`) |
+| **NVIDIA CUDA** | `nvcuda.dll` / `libcuda.so.1`, `/dev/nvidia*`, PCI `VEN_10DE` | Stages `nvrtc*`, `nvrtc-builtins*`, `cublas*`, and `cublasLt*` into `lib/` via `nvidia-cuda-nvrtc-cu12` + `nvidia-cublas-cu12`; persists `CUDA_PATH` if installed |
+| **AMD ROCm / HIP** | `/dev/kfd`, `amdhip64*`, `HIP_PATH`, PCI `VEN_1002` | Installs `mesa-opencl-icd` + distro HIP/rocBLAS packages on Linux (`libamdhip64-dev`/`rocblas`/`hip-runtime-amd`) and persists `ROCM_PATH` / `HIP_PATH` |
+| **Intel GPU / NPU (OpenVINO)** | PCI `VEN_8086`, `/dev/accel/accel*`, `--with-openvino` | Installs/extracts `openvino_c.dll` / `libopenvino_c.so` + CPU/GPU/NPU plugins into `lib/openvino/` + `intel-opencl-icd` on x86_64 Linux |
+| **Windows DirectML (NPU/GPU)** | Windows | Installs Windows SDK (`DirectML.h`, `dxcore.h`) by default and stages `DirectML.dll` into `lib/` if missing from `System32` |
+| **OpenCL & Vulkan** | `OpenCL.dll`/`vulkan-1.dll`, `libOpenCL`/`libvulkan` | Installs `libvulkan1`, `mesa-vulkan-drivers`, `vulkan-tools`, `glslang-tools`, `ocl-icd-libopencl1` on Linux; optional `KhronosGroup.VulkanSDK` on Windows |
+| **Apple Silicon Metal** | `uname -s == Darwin` | Verifies Xcode CLT (Metal + Accelerate) + installs `cmake`, `ninja`, `git`, `python` via Homebrew |
+| **Hailo-8 / 8L / 10H NPU** | `/dev/hailo*`, PCI `VEN_1E60`, `hailort.dll`, `--with-hailo` | Installs `hailo-all` on Raspberry Pi OS; persists `C:\Program Files\HailoRT\bin` on Windows |
+| **Android + Hexagon HTP** | Detected on host or `--android` (Unix) | Installs JDK 17, `adb`, Android SDK 35 + NDK `27.2.12479018` + CMake `3.22.1`, writes `android/local.properties`, auto-detects Qualcomm QAIRT (`QNN_SDK_ROOT`), stages `jniLibs/arm64-v8a`, and uses bundled Gradle `8.10.2` wrapper (`android/gradlew*`) |
+
+After installing and staging, setup configures CMake with `-G Ninja`, runs `drex_probe` to emit `drex_hw_profile.json` and `build/generated/drex_compiled_config.hpp`, builds all targets (`drex_lib`, `drex_cli`, `drex_serve`, `drex_probe`, `test_drex_core`, `test_drex_hetero`), and verifies everything via `ctest`.
 
 **Windows (`machine_setup.bat`):**
 ```powershell
-.\machine_setup.bat             # Check/install tools, build CLI+probe, and run drex_probe
-.\machine_setup.bat --check     # Read-only toolchain & GPU/NPU DLL check (no changes)
-.\machine_setup.bat --auto      # Auto-install missing tools via winget without prompting
-.\machine_setup.bat --msvc      # Also install VS 2022 Build Tools + WinSDK (unlocks DirectML NPU/GPU)
-.\machine_setup.bat --no-build  # Check/install prerequisites only
+.\machine_setup.bat                   # Interactive one-shot setup, persist env, probe, build & CTest
+.\machine_setup.bat --auto            # Non-interactive full install + persist + build + CTest
+.\machine_setup.bat --check           # Read-only toolchain, PCI vendor, SDK, DLL & Android check
+.\machine_setup.bat --no-build        # Install & persist tools/SDKs without CMake build/test
+.\machine_setup.bat --mingw           # Skip VS 2022 Build Tools install (MinGW-only setup)
+.\machine_setup.bat --with-openvino   # Force OpenVINO staging even without Intel GPU/NPU PCI
+.\machine_setup.bat --skip-android    # Skip JDK 17 / Android SDK+NDK setup
+.\machine_setup.bat --skip-vulkan-sdk # Skip optional Khronos Vulkan SDK (glslc)
 ```
 
 **Linux / macOS / Raspberry Pi (`machine_setup.sh`):**
 ```bash
 chmod +x machine_setup.sh
-./machine_setup.sh              # Check/install tools, build CLI+probe, and run drex_probe
-./machine_setup.sh --check      # Read-only toolchain & accelerator library check
-./machine_setup.sh --auto       # Auto-install missing packages without prompting
-./machine_setup.sh --with-hailo # Also install hailo-all (HailoRT NPU SDK) on Raspberry Pi OS
-./machine_setup.sh --no-build   # Check/install prerequisites only
+./machine_setup.sh                    # Interactive one-shot setup, probe, build & CTest
+./machine_setup.sh --auto             # Non-interactive full install + build + CTest
+./machine_setup.sh --check            # Read-only toolchain, PCI vendor & accelerator check
+./machine_setup.sh --with-hailo       # Force HailoRT (hailo-all) install on Raspberry Pi OS
+./machine_setup.sh --with-openvino    # Force OpenVINO C runtime staging into lib/openvino/
+./machine_setup.sh --android          # Also install OpenJDK 17 + Android SDK 35 + NDK r27c
+./machine_setup.sh --no-build         # Install & configure prerequisites only
+```
+
+Once setup completes, build the Android APK anytime (no system Gradle required — uses bundled `android/gradlew.bat` / `android/gradlew`):
+```powershell
+.\build-android.bat apk               # Windows -> dreX_AI.apk
+./build-android.sh apk                # Linux/macOS -> dreX_AI.apk
 ```
 
 ---
@@ -94,7 +119,7 @@ The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspber
 ### 2.2 Manual CMake Build (Visual Studio / MSVC / MinGW + Ninja)
 ```powershell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero drex_lib
+cmake --build build --config Release --target drex_probe drex_cli test_drex_core test_drex_hetero drex_lib
 ```
 > **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_lib.dll` on Windows — alongside staged `nvrtc64_120_0.dll` / `nvrtc-builtins64_129.dll` for NVIDIA CUDA NVRTC — or `lib/libdrex_lib.so` / `lib/libdrex_lib.dylib` on Linux/macOS). Executables (`drex_probe.exe`, `drex_cli.exe`, `test_*.exe`) are placed directly in `build\`.
 
@@ -103,7 +128,7 @@ cmake --build build --config Release --target drex_probe drex_cli test_drex_v3 t
 # 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA (strictly idle)
 .\build\drex_probe.exe --output drex_hw_profile.json --emit-header build\generated\drex_compiled_config.hpp
 
-# 2. Verify all heterogeneous GPU/NPU + 23 core CPU tests
+# 2. Verify all heterogeneous GPU/NPU + 25 core CPU/model/tokenizer tests + Python shared-lib checks
 ctest --test-dir build --output-on-failure -V
 
 # 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
@@ -125,8 +150,8 @@ What happens automatically on macOS:
 2. `drex_probe` detects Apple Silicon `neon_i8mm` + Metal UMA GPU (zero-copy `MTLResourceStorageModeShared`), writes `drex_hw_profile.json`, and `build.sh` re-configures with `-march=armv8.6-a+dotprod+i8mm+bf16`.
 3. Verify & run:
 ```bash
-./build/test_drex_v4_hetero
-./build/test_drex_v3
+./build/test_drex_hetero
+./build/test_drex_core
 ./build/drex_cli --model path/to/model.gguf --profile drex_hw_profile.json
 ```
 
@@ -160,7 +185,7 @@ chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
       --kv-dtype int8 \
       --hw all
   ```
-  Exposes OpenAI-compatible `POST /v1/chat/completions` (SSE `stream: true` & JSON), `POST /v1/completions`, `GET /v1/models`, `GET /health`, and Prometheus `GET /metrics` over true `PagedKVCache` iteration-level batching. Works identically on Windows (`build_msvc\drex_serve.exe`) and multi-GPU CUDA / AMD ROCm / Intel OpenVINO Linux servers.
+  Exposes OpenAI-compatible `POST /v1/chat/completions` (SSE `stream: true` & JSON), `POST /v1/completions`, `GET /v1/models`, `GET /health`, and Prometheus `GET /metrics` over true `PagedKVCache` iteration-level batching. Works identically on Windows (`build\drex_serve.exe`) and multi-GPU CUDA / AMD ROCm / Intel OpenVINO Linux servers.
 
 ---
 
@@ -212,10 +237,10 @@ chmod +x build.sh
 
 ### 6.1 Build the Signed Release APK (`dreX_AI.apk`)
 ```powershell
-cd android
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
+.\build-android.bat apk               # Windows (uses bundled android\gradlew.bat)
+./build-android.sh apk                # Linux / macOS (uses bundled android/gradlew)
 ```
-- Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied to root `dreX_AI.apk`).
+- Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied automatically to root `dreX_AI.apk`).
 - **What is bundled automatically:**
   - `libdrex_jni.so` compiled with `-O3 -ffast-math -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16`.
   - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV73Skel.so`/`Stub.so` for 8s Gen 4 / 8 Gen 2 / 8s Gen 3, `libQnnHtpV75Skel.so`/`Stub.so` for 8 Gen 3, `libQnnHtpV79Skel.so`/`Stub.so` for 8 Elite, plus V68/V69/V81/V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
@@ -223,12 +248,12 @@ C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 
 ### 6.2 Compiled Qualcomm QNN Graph HTP NPU Execution (`DREX_HAS_QNN_SDK=1`)
 `android/app/build.gradle.kts` and `android/app/src/main/cpp/CMakeLists.txt` automatically wire the Qualcomm QAIRT SDK when present:
-1. Checks `QNN_SDK_ROOT` environment variable, or falls back to your local QAIRT SDK folder (e.g., `C:/Users/debas/Downloads/v2.44.0.260225/qairt/2.44.0.260225`).
+1. Checks `QNN_SDK_ROOT` environment variable or `-PqnnSdkRoot` Gradle property (e.g., `<path-to-qairt-sdk>`).
 2. `CMakeLists.txt` resolves both `${DREX_QNN_SDK_ROOT}/include/QNN/QnnInterface.h` and nested version directories (`*/include/QNN/QnnInterface.h`), defining `DREX_HAS_QNN_SDK=1`.
 3. To override explicitly:
 ```powershell
 $env:QNN_SDK_ROOT = "C:/path/to/qairt/2.44.0.260225"
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
+.\build-android.bat apk
 ```
 
 ### 6.3 Install & First-Run Workflow on Phone

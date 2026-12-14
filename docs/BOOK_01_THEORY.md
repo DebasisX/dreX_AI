@@ -12,9 +12,9 @@ A **Large Language Model (LLM)** is a mathematical function that takes a sequenc
 - **Inference** is loading those frozen weights and executing the forward pass on your device's CPU (phone, laptop, or server) — **100% offline, zero GPU required**.
 
 ### Tokens: How AI Reads Text
-Computers operate on integers, not characters. A **Byte-Pair Encoding (BPE) tokenizer** (`include/drex/loader/bpe_tokenizer.hpp`, `drex::BpeTokenizer`) splits text into sub-word chunks:
+Computers operate on integers, not characters. `drex::BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3), splitting text into sub-word token IDs:
 - `"Hello, world!"` → `[9707, 11, 1879, 0]`
-- Special control tokens wrap chat turns in **ChatML** format (built by `ChatRepository.buildChatMlPrompt` in `android/app/src/main/java/com/drex/ai/data/ChatRepository.kt`):
+- Control/stop tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`) wrap multi-turn chats (e.g., **ChatML** via `ChatRepository.buildChatMlPrompt` in `android/app/src/main/java/com/drex/ai/data/ChatRepository.kt`):
   ```text
   <|im_start|>user
   Explain quantum entanglement<|im_end|>

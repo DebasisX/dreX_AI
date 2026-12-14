@@ -6,7 +6,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -240,10 +242,13 @@ public:
         prof.cache_flush_us    = caps_.is_uma ? 3.0 : 0.0;
         prof.h2d_bw_gbps       = caps_.is_uma ? 0.0 : 20.0;
         prof.d2h_bw_gbps       = caps_.is_uma ? 0.0 : 20.0;
+        prof.peak_fp32_gflops  = std::max(1.0, *gf);
         prof.peak_fp16_gflops  = std::max(1.0, *gf);
         prof.peak_int8_gops    = prof.peak_fp16_gflops * 1.5;
         prof.peak_int4_gops    = prof.peak_fp16_gflops * 2.0;
         prof.mem_bw_gbps       = std::max(1.0, *bw);
+        prof.wg_x              = 16;
+        prof.wg_y              = 16;
         prof.npu_chunk_m       = 64;
         prof.ridge_ai_fp16     = prof.peak_fp16_gflops / prof.mem_bw_gbps;
         prof.ridge_ai_q8       = prof.peak_int8_gops / prof.mem_bw_gbps;
@@ -534,15 +539,62 @@ private:
         return &ins_it->second;
     }
 
+    static void drex_ov_anchor() noexcept {}
+
     bool load_libs() noexcept {
+        try {
 #if defined(_WIN32)
-        h_ov_ = static_cast<void*>(LoadLibraryA("openvino_c.dll"));
+            h_ov_ = static_cast<void*>(LoadLibraryA("openvino_c.dll"));
+            if (!h_ov_) {
+                namespace fs = std::filesystem;
+                std::vector<fs::path> candidates;
+                HMODULE self_mod = nullptr;
+                char mod_path[MAX_PATH] = {};
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCSTR>(&drex_ov_anchor), &self_mod) &&
+                    GetModuleFileNameA(self_mod, mod_path, MAX_PATH) > 0) {
+                    fs::path mod_dir = fs::path(mod_path).parent_path();
+                    candidates.push_back(mod_dir / "openvino_c.dll");
+                    candidates.push_back(mod_dir / "openvino" / "openvino_c.dll");
+                    candidates.push_back(mod_dir.parent_path() / "lib" / "openvino" / "openvino_c.dll");
+                    candidates.push_back(mod_dir.parent_path() / "lib" / "openvino_c.dll");
+                }
+                candidates.push_back(fs::current_path() / "lib" / "openvino" / "openvino_c.dll");
+                candidates.push_back(fs::current_path() / "lib" / "openvino_c.dll");
+                if (const char* ov_dir = std::getenv("OPENVINO_DIR"); ov_dir && *ov_dir) {
+                    candidates.push_back(fs::path(ov_dir) / "runtime" / "bin" / "intel64" / "Release" / "openvino_c.dll");
+                }
+                for (const auto& c : candidates) {
+                    std::error_code ec;
+                    if (!fs::exists(c, ec)) continue;
+                    std::string s = c.string();
+                    h_ov_ = static_cast<void*>(LoadLibraryExA(s.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH));
+                    if (h_ov_) break;
+                }
+            }
 #else
-        for (const char* n : {"libopenvino_c.so", "libopenvino_c.so.2460", "libopenvino_c.so.2500"}) {
-            h_ov_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
-            if (h_ov_) break;
-        }
+            namespace fs = std::filesystem;
+            std::vector<std::string> candidates = {
+                "libopenvino_c.so",
+                "libopenvino_c.so.2460",
+                "libopenvino_c.so.2500",
+                "./lib/openvino/libopenvino_c.so",
+                "./lib/libopenvino_c.so",
+                "../lib/openvino/libopenvino_c.so",
+                "../lib/libopenvino_c.so",
+            };
+            if (const char* ov_dir = std::getenv("OPENVINO_DIR"); ov_dir && *ov_dir) {
+                candidates.push_back((fs::path(ov_dir) / "runtime" / "lib" / "intel64" / "libopenvino_c.so").string());
+            }
+            for (const auto& n : candidates) {
+                h_ov_ = dlopen(n.c_str(), RTLD_NOW | RTLD_LOCAL);
+                if (h_ov_) break;
+            }
 #endif
+        } catch (...) {
+            return false;
+        }
         if (!h_ov_) return false;
         auto sym = [](void* h, const char* n) -> void* {
 #if defined(_WIN32)
@@ -563,8 +615,8 @@ private:
         LOAD_OV(ov_compiled_model_free_, "ov_compiled_model_free");
         LOAD_OV(ov_compiled_model_create_infer_request_, "ov_compiled_model_create_infer_request");
         LOAD_OV(ov_infer_request_free_, "ov_infer_request_free");
-        LOAD_OV(ov_infer_request_get_input_tensor_, "ov_infer_request_get_input_tensor");
-        LOAD_OV(ov_infer_request_get_output_tensor_, "ov_infer_request_get_output_tensor");
+        LOAD_OV(ov_infer_request_get_input_tensor_, "ov_infer_request_get_input_tensor_by_index");
+        LOAD_OV(ov_infer_request_get_output_tensor_, "ov_infer_request_get_output_tensor_by_index");
         LOAD_OV(ov_infer_request_start_async_, "ov_infer_request_start_async");
         LOAD_OV(ov_infer_request_wait_, "ov_infer_request_wait");
         LOAD_OV(ov_tensor_create_from_host_ptr_, "ov_tensor_create_from_host_ptr");

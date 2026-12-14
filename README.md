@@ -42,6 +42,38 @@ Every registered model architecture runs across DREX's CPU SIMD/AMX/NEON/SVE ker
 | **Safetensors (Zero-Copy `mmap`)** | `BF16`, `F16`, `F32`, `FP8_E4M3`, `INT8_SCALED`, `ST_AWQ_INT4` (**AWQ**), `ST_GPTQ_INT4` (**GPTQ**), `ST_MXFP4` (**MXFP4**) |
 | **Online CPU Weight Packing** | `BF16_PACKED`, `F32_PACKED`, **`BF16_VNNI2`**, **`Q8_VNNI4`**, **`Q4_VNNI4`** (auto-enabled by hardware probe) |
 | **KV-Cache Dtypes (`--kv-dtype`)** | `BF16`, **`INT8`** (2× capacity), **`FP8_E4M3`** (2× capacity), **`Q4_0`** (~2.67× capacity) |
+| **Native Tokenizers** | [`BpeTokenizer`](include/drex/loader/bpe_tokenizer.hpp): **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) & **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3), plus [`drex_io_helper.py`](scripts/drex_io_helper.py) HF `AutoTokenizer` fallback |
+
+---
+
+## Repository Layout
+
+```text
+drex_AI/
+├── CMakeLists.txt                   # Builds drex_static, lib/drex_lib, drex_probe, drex_cli, drex_serve, test_drex_core, test_drex_hetero
+├── machine_setup.bat / .sh          # One-shot installer, persistent PATH/SDKs, DLL staging, probe & build
+├── profile.bat / .sh                # 8-stage hardware probe -> drex_hw_profile.json & compile headers
+├── build_lib.bat / .sh              # Optimized lib/drex_lib (.dll/.so) + drex_cli build
+├── bench.bat / .sh                  # Shared-library benchmarks (--dtype, --batch, --hw-*)
+├── chat_win.bat / chat_linux.sh     # Interactive chat, /bench, /peak, /tune, /hw launcher
+├── include/drex/
+│   ├── core/                        # SIMD/AMX/NEON/SVE kernels, Pack-B, quant_weights, hw_autotuner, planner, ThreadPool
+│   ├── hal/                         # IComputeBackend, IResidentTransformer, HeterogeneousPlanner, WeightShardCache, NpuBinaryCache
+│   ├── loader/                      # mmap_file, gguf, safetensors, json_lite, image_io, bpe_tokenizer (BPE + SentencePiece)
+│   ├── components/                  # GqaAttention, MlaAttention, GatedDeltaNet, MoeFfn, SwigluFfn, VisionEncoder, VAE, KVCache
+│   ├── models/                      # IModel, Qwen2Model (universal decoder registry), QwenImagePipeline
+│   └── runtime/                     # DrexRuntime, PagedKVCache, ContinuousBatchScheduler, c_api.h
+├── src/
+│   ├── backends/                    # cuda/, rocm/, opencl/, vulkan/, metal/, npu/ (directml, qnn_htp, openvino, hailo)
+│   └── models/                      # qwen2.cpp, qwen_image.cpp (+ runtime.cpp, hw_profile.cpp, parallel.cpp)
+├── tools/                           # drex_probe.cpp, drex_cli.cpp, drex_serve.cpp
+├── tests/                           # test_drex_v3.cpp (test_drex_core), test_drex_v4_hetero.cpp (test_drex_hetero), test_python_shared.py
+├── scripts/                         # win_env.bat, persist_win_env.ps1, install_qnn_libs.bat, synth_models.py, bench_models.py, hailo_export_linear_hef.py
+├── python/                          # Zero-dependency ctypes SDK (drex.py)
+├── android/                         # Jetpack Compose + Kotlin app, JNI bridge, & Qualcomm QAIRT/Vulkan integration
+├── lib/                             # Canonical shared-library output (drex_lib.dll / libdrex_lib.so)
+└── docs/                            # 13-Book technical guide, single-file guide.md, & quick-reference manuals
+```
 
 ---
 
@@ -65,33 +97,27 @@ DREX compiles cleanly and runs natively across **9 hardware backends** with dyna
 
 **Windows (PowerShell / CMD):**
 ```powershell
-# 1. Check/setup compilers, CMake, and GPU/NPU SDKs (uses scripts\win_env.bat)
-.\machine_setup.bat
+# 1. One-shot setup: installs compilers/SDKs/Git/Python deps, persists PATH & env vars, probes HW, builds & tests
+.\machine_setup.bat --auto
 
-# 2. Profile CPU, GPU & NPU rooflines -> generates drex_hw_profile.json & compile headers
-.\profile.bat
-
-# 3. Compile optimized shared library (lib\drex_lib.dll) & CLI/Server binaries
-.\build_lib.bat
-
-# 4. Run benchmarks or launch interactive chat CLI
+# 2. Run benchmarks, HTTP server, interactive chat, or Android APK build
 .\bench.bat models\your-model.gguf --dtype auto --hw-all
 .\chat_win.bat
+.\build-android.bat apk
 ```
 
 **Linux / macOS / Raspberry Pi:**
 ```bash
-chmod +x machine_setup.sh profile.sh build_lib.sh bench.sh chat_linux.sh
-./machine_setup.sh          # Add --with-hailo on Raspberry Pi AI HAT+
-./profile.sh                # Probes hardware + emits drex_compiled_config.hpp
-./build_lib.sh              # Builds lib/libdrex_lib.so (.dylib) & build/drex_cli
+chmod +x machine_setup.sh
+./machine_setup.sh --auto   # Installs packages/SDKs, probes HW, builds all targets & runs CTest (--with-hailo / --android)
 ./bench.sh models/your-model.gguf --dtype auto --hw-all
 ./chat_linux.sh
+./build-android.sh apk
 ```
 
 ### OpenAI-Compatible Server (`drex_serve`)
 ```powershell
-.\build_msvc\drex_serve.exe --model .\models\your-model.gguf --port 8080 --kv-dtype fp8_e4m3
+.\build\drex_serve.exe --model .\models\your-model.gguf --port 8080 --kv-dtype fp8_e4m3
 ```
 Exposes `POST /v1/chat/completions` (SSE token streaming + sampling params), `GET /v1/models`, and `GET /metrics` (Prometheus telemetry).
 
@@ -111,11 +137,11 @@ with DrexRuntime(max_seq_len=2048, max_batch_size=4, dtype="auto", hw_mask=HW_AL
 
 ### Android APK (`dreX_AI.apk`)
 - Pre-built APK with **Qualcomm QAIRT 2.44.0** Hexagon HTP (`v73`/`v75`/`v79`) libraries is packaged at [`dreX_AI.apk`](dreX_AI.apk).
-- To build from source with QNN HTP enabled:
+- To build from source with QNN HTP enabled (uses bundled Gradle `8.10.2` wrapper):
   ```powershell
   scripts\install_qnn_libs.bat C:\path\to\qairt\2.44.0.260225
   set QNN_SDK_ROOT=C:\path\to\qairt\2.44.0.260225
-  cd android && gradle assembleRelease
+  .\build-android.bat apk
   ```
 
 ---
@@ -125,11 +151,11 @@ with DrexRuntime(max_seq_len=2048, max_batch_size=4, dtype="auto", hw_mask=HW_AL
 ### Automated Verification (`ctest`)
 Every commit is validated end-to-end across synthetic and quantized workloads:
 ```powershell
-ctest --test-dir build_msvc --output-on-failure -V
+ctest --test-dir build --output-on-failure -V
 ```
-- **`test_drex_v3` (24/24 tests):** GEMM/GEMV microkernels, Fused SwiGLU & Residual+RMSNorm, Flash-GQA vs FP64, P/E `ThreadPool`, Qwen2.5, Qwen3-MoE, Qwen3.5 Hybrid DeltaNet, Qwen2-VL, Qwen-Image-2.1, speculative decoding, `Pack-B`, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4`, NUMA `NumaBuffer`, ARMv9 SVE/SVE2, and GGUF/Safetensors quants (`Q2_K`, `Q3_K`, `Q4_1`, `Q5_1`, `IQ*`, `AWQ`, `GPTQ`, `MXFP4`).
-- **`test_drex_v4_hetero`:** $O(1)$ water-filling & capacity-tiered planner, `--hw-*` subsets, CPU VNNI K-quant parity, live GPU (`OpenCL` / `Vulkan` / `DirectML` / `CUDA`) parity across all quants + FlashAttention-2, GPU-resident decode/batch/speculative checks, quantized KV-cache, True PagedAttention, Grouped MoE, Llama/Gemma/DeepSeek MLA components, VAE Conv2D hook, and NPU QNN/DirectML/OpenVINO/Hailo tests.
-- **`test_python_shared`:** End-to-end C ABI + `ctypes` validation across `DrexRuntime`, `DrexImagePipeline`, `SamplingParams`, and batching (`B=1` vs `B=3`).
+- **`test_drex_core` (25/25 tests):** GEMM/GEMV microkernels, Fused SwiGLU & Residual+RMSNorm, Flash-GQA vs FP64, P/E `ThreadPool`, Qwen2.5, Qwen3-MoE, Qwen3.5 Hybrid DeltaNet, Qwen2-VL, Qwen-Image-2.1, speculative decoding, `Pack-B`, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4`, NUMA `NumaBuffer`, ARMv9 SVE/SVE2, GGUF/Safetensors quants (`Q2_K`, `Q3_K`, `Q4_1`, `Q5_1`, `IQ*`, `AWQ`, `GPTQ`, `MXFP4`), and native SentencePiece (`▁` + `<0xXX>`) tokenization.
+- **`test_drex_hetero`:** $O(1)$ water-filling & capacity-tiered planner, `--hw-*` subsets, CPU VNNI K-quant parity, live GPU (`OpenCL` / `Vulkan` / `DirectML` / `CUDA`) parity across all quants + FlashAttention-2, GPU-resident decode/batch/speculative checks, quantized KV-cache, True PagedAttention, Grouped MoE, Llama/Gemma/DeepSeek MLA components, VAE Conv2D hook, and NPU QNN/DirectML/OpenVINO/Hailo tests.
+- **`test_python_shared` (11 checks):** End-to-end C ABI + `ctypes` validation across `DrexRuntime`, `DrexImagePipeline`, `SamplingParams`, and batching (`B=1` vs `B=3`).
 
 ### Full Benchmarks — Coming Soon
 Comprehensive cross-platform benchmarks — comparing **DREX v4.1** head-to-head against `llama.cpp` and `vLLM` on **TTFT, decode tok/s, batched throughput, long-context Split-KV scaling, and VRAM/RAM efficiency** across:

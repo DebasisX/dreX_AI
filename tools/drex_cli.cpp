@@ -109,8 +109,7 @@ fs::path find_helper_script(const char* argv0) {
     for (const auto& cand : {
              exe_dir / "scripts" / "drex_io_helper.py",
              exe_dir.parent_path() / "scripts" / "drex_io_helper.py",
-             fs::current_path() / "scripts" / "drex_io_helper.py",
-             fs::current_path() / "drex_v3" / "scripts" / "drex_io_helper.py"}) {
+             fs::current_path() / "scripts" / "drex_io_helper.py"}) {
         if (fs::exists(cand)) return cand;
     }
     return fs::path("scripts/drex_io_helper.py");

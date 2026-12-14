@@ -17,7 +17,7 @@ This book documents the engineering standards and exact steps to extend `dreX_AI
 
 1. Implement the microkernel in `include/drex/core/microkernels.hpp` (or elementwise op in `include/drex/core/simd_ops.hpp`).
 2. Wire it into `RuntimePlanner` (`include/drex/core/planner.hpp`) or `quant_weights.hpp`.
-3. Add a numerical accuracy test in `tests/test_drex_v3.cpp` comparing against a scalar `f32` reference.
+3. Add a numerical accuracy test in `tests/test_drex_v3.cpp` (`test_drex_core`) comparing against a scalar `f32` reference.
 
 ---
 

@@ -33,9 +33,9 @@ A **Large Language Model (LLM)** is a mathematical function that takes a sequenc
 - **Inference** is loading those frozen weights and executing the forward pass on your device's CPU (phone, laptop, or server) — **100% offline, zero GPU required**.
 
 ### Tokens: How AI Reads Text
-Computers operate on integers, not characters. A **Byte-Pair Encoding (BPE) tokenizer** (`include/drex/loader/bpe_tokenizer.hpp`, `drex::BpeTokenizer`) splits text into sub-word chunks:
+Computers operate on integers, not characters. `drex::BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3), splitting text into sub-word token IDs:
 - `"Hello, world!"` → `[9707, 11, 1879, 0]`
-- Special control tokens wrap chat turns in **ChatML** format (built by `ChatRepository.buildChatMlPrompt` in `android/app/src/main/java/com/drex/ai/data/ChatRepository.kt`):
+- Control/stop tokens (`<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`) wrap multi-turn chats (e.g., **ChatML** via `ChatRepository.buildChatMlPrompt` in `android/app/src/main/java/com/drex/ai/data/ChatRepository.kt`):
   ```text
   <|im_start|>user
   Explain quantum entanglement<|im_end|>
@@ -621,8 +621,9 @@ This book documents `include/drex/loader/`, `include/drex/runtime/`, and `androi
 ## 1. Zero-Copy Loaders (`include/drex/loader/`)
 
 - **`mmap_file.hpp` (`MmapFile`):** Maps `.gguf` and `.safetensors` files directly into virtual memory (`mmap` on POSIX, `CreateFileMapping` + `MapViewOfFile` on Windows) with optional `prefetch_mmap` (`madvise(MADV_WILLNEED)`).
-- **`gguf.hpp` (`GgufArchive`):** Parses GGUF v2/v3 headers, metadata key-value pairs (tokenizer vocab, merges, BOS/EOS, RoPE parameters), and tensor descriptors.
+- **`gguf.hpp` (`GgufArchive`):** Parses GGUF v2/v3 headers, metadata key-value pairs (tokenizer vocab, merges, model type, BOS/EOS, RoPE parameters), and tensor descriptors.
 - **`safetensors.hpp` (`SafetensorsArchive`) & `json_lite.hpp`:** Parses HuggingFace `.safetensors` JSON headers and `config.json`.
+- **`bpe_tokenizer.hpp` (`BpeTokenizer`):** Shared Byte-Level BPE (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4) + SentencePiece (`▁` + `<0xXX>`) (Gemma 2–3, Mistral, Phi-3) tokenizer with multi-family stop tokens (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`) and `StreamDecoder` UTF-8 buffering.
 
 ---
 
@@ -669,7 +670,7 @@ This book documents the engineering standards and exact steps to extend `dreX_AI
 
 1. Implement the microkernel in `include/drex/core/microkernels.hpp` (or elementwise op in `include/drex/core/simd_ops.hpp`).
 2. Wire it into `RuntimePlanner` (`include/drex/core/planner.hpp`) or `quant_weights.hpp`.
-3. Add a numerical accuracy test in `tests/test_drex_v3.cpp` comparing against a scalar `f32` reference.
+3. Add a numerical accuracy test in `tests/test_drex_v3.cpp` (`test_drex_core`) comparing against a scalar `f32` reference.
 
 ---
 
@@ -692,7 +693,7 @@ This book documents the engineering standards and exact steps to extend `dreX_AI
 
 # Book 10: Complete Setup, Installation, Build & Run Guide
 
-This book provides exact, copy-paste setup, build, verification, and execution instructions for **dreX_AI (DREX v4.0)** across every supported platform:
+This book provides exact, copy-paste setup, build, verification, and execution instructions for **dreX_AI (DREX v4.1)** across every supported platform:
 1. **Windows 10/11 Laptops & Desktops** (CPU AVX2/AVX-512 + OpenCL + Vulkan + DirectML NPU/GPU + CUDA)
 2. **macOS Apple Silicon (M1–M4)** (CPU NEON I8MM + Metal UMA Zero-Copy GPU)
 3. **Linux x86_64 & ARM64 Laptops / Servers** (Auto-ISA AMX/AVX-512/SVE2 + NUMA + OpenCL + Vulkan + CUDA)
@@ -715,25 +716,30 @@ This book provides exact, copy-paste setup, build, verification, and execution i
 
 ## 1.5 First-Time Machine Setup (`machine_setup.bat` / `machine_setup.sh`)
 
-Run the machine setup script once on any fresh machine before building or running `chat_win.bat` / `chat_linux.sh`. It checks required compilers and CMake `>= 3.25`, inspects GPU/NPU headers and runtime libraries, auto-detects NVIDIA GPUs (`nvcuda.dll` / `libcuda.so.1`) and installs/stages NVRTC (`nvidia-cuda-nvrtc-cu12`) into `lib/` so `CudaBackend` activates automatically, offers to install missing dependencies via the OS package manager (`winget`, `apt`, `dnf`, `pacman`, `brew`), builds `drex_probe` + `drex_cli` + `drex_lib`, and generates your initial `drex_hw_profile.json`.
+Run the machine setup script once on any fresh machine. It inspects the host's PCI/device silicon and driver runtimes across **all 9 supported backends** (`CUDA`, `ROCm/HIP`, `OpenVINO`, `DirectML`, `OpenCL`, `Vulkan`, `Metal`, `Hailo`, and `Qualcomm Hexagon QAIRT`), installs compilers/build tools/SDKs/Python dependencies, stages missing runtime DLLs/`.so`s (`nvrtc`+`cuBLAS`, `OpenVINO`, `DirectML`, `QNN jniLibs`), persists User `PATH` & SDK env vars, builds `drex_probe`, generates `drex_hw_profile.json` + compiled headers, builds all targets, and runs `ctest`.
 
 **Windows (`machine_setup.bat`):**
 ```powershell
-.\machine_setup.bat             # Check/install tools, build CLI+probe, and run drex_probe
-.\machine_setup.bat --check     # Read-only toolchain & GPU/NPU DLL check (no changes)
-.\machine_setup.bat --auto      # Auto-install missing tools via winget without prompting
-.\machine_setup.bat --msvc      # Also install VS 2022 Build Tools + WinSDK (unlocks DirectML NPU/GPU)
-.\machine_setup.bat --no-build  # Check/install prerequisites only
+.\machine_setup.bat                   # Interactive one-shot setup, persist env, probe, build & CTest
+.\machine_setup.bat --auto            # Non-interactive full install + persist + build + CTest
+.\machine_setup.bat --check           # Read-only toolchain, PCI vendor, SDK, DLL & Android check
+.\machine_setup.bat --no-build        # Install & persist tools/SDKs without CMake build/test
+.\machine_setup.bat --mingw           # Skip VS 2022 Build Tools install (MinGW-only setup)
+.\machine_setup.bat --with-openvino   # Force OpenVINO staging even without Intel GPU/NPU PCI
+.\machine_setup.bat --skip-android    # Skip JDK 17 / Android SDK+NDK setup
+.\machine_setup.bat --skip-vulkan-sdk # Skip optional Khronos Vulkan SDK (glslc)
 ```
 
 **Linux / macOS / Raspberry Pi (`machine_setup.sh`):**
 ```bash
 chmod +x machine_setup.sh
-./machine_setup.sh              # Check/install tools, build CLI+probe, and run drex_probe
-./machine_setup.sh --check      # Read-only toolchain & accelerator library check
-./machine_setup.sh --auto       # Auto-install missing packages without prompting
-./machine_setup.sh --with-hailo # Also install hailo-all (HailoRT NPU SDK) on Raspberry Pi OS
-./machine_setup.sh --no-build   # Check/install prerequisites only
+./machine_setup.sh                    # Interactive one-shot setup, probe, build & CTest
+./machine_setup.sh --auto             # Non-interactive full install + build + CTest
+./machine_setup.sh --check            # Read-only toolchain, PCI vendor & accelerator check
+./machine_setup.sh --with-hailo       # Force HailoRT (hailo-all) install on Raspberry Pi OS
+./machine_setup.sh --with-openvino    # Force OpenVINO C runtime staging into lib/openvino/
+./machine_setup.sh --android          # Also install OpenJDK 17 + Android SDK 35 + NDK r27c
+./machine_setup.sh --no-build         # Install & configure prerequisites only
 ```
 
 ---
@@ -786,7 +792,7 @@ The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspber
 ### 2.2 Manual CMake Build (Visual Studio / MSVC / MinGW + Ninja)
 ```powershell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --target drex_probe drex_cli test_drex_v3 test_drex_v4_hetero drex_lib
+cmake --build build --config Release --target drex_probe drex_cli test_drex_core test_drex_hetero drex_lib
 ```
 > **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_lib.dll` on Windows — alongside staged `nvrtc64_120_0.dll` / `nvrtc-builtins64_129.dll` for NVIDIA CUDA NVRTC — or `lib/libdrex_lib.so` / `lib/libdrex_lib.dylib` on Linux/macOS). Executables (`drex_probe.exe`, `drex_cli.exe`, `test_*.exe`) are placed directly in `build\`.
 
@@ -795,7 +801,7 @@ cmake --build build --config Release --target drex_probe drex_cli test_drex_v3 t
 # 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA (strictly idle)
 .\build\drex_probe.exe --output drex_hw_profile.json --emit-header build\generated\drex_compiled_config.hpp
 
-# 2. Verify all heterogeneous GPU/NPU + 23 core CPU tests
+# 2. Verify all heterogeneous GPU/NPU + 25 core CPU/model/tokenizer tests + Python shared-lib checks
 ctest --test-dir build --output-on-failure -V
 
 # 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
@@ -817,8 +823,8 @@ What happens automatically on macOS:
 2. `drex_probe` detects Apple Silicon `neon_i8mm` + Metal UMA GPU (zero-copy `MTLResourceStorageModeShared`), writes `drex_hw_profile.json`, and `build.sh` re-configures with `-march=armv8.6-a+dotprod+i8mm+bf16`.
 3. Verify & run:
 ```bash
-./build/test_drex_v4_hetero
-./build/test_drex_v3
+./build/test_drex_hetero
+./build/test_drex_core
 ./build/drex_cli --model path/to/model.gguf --profile drex_hw_profile.json
 ```
 
@@ -851,7 +857,7 @@ chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
       --kv-blocks 2048 \
       --hw all
   ```
-  Exposes OpenAI-compatible `POST /v1/chat/completions` (SSE `stream: true` & JSON), `POST /v1/completions`, `GET /v1/models`, `GET /health`, and Prometheus `GET /metrics`. Works identically on Windows (`build_msvc\drex_serve.exe`) and multi-GPU CUDA / AMD ROCm / Intel OpenVINO Linux servers.
+  Exposes OpenAI-compatible `POST /v1/chat/completions` (SSE `stream: true` & JSON), `POST /v1/completions`, `GET /v1/models`, `GET /health`, and Prometheus `GET /metrics`. Works identically on Windows (`build\drex_serve.exe`) and multi-GPU CUDA / AMD ROCm / Intel OpenVINO Linux servers.
 
 ---
 
@@ -903,10 +909,10 @@ chmod +x build.sh
 
 ### 6.1 Build the Signed Release APK (`dreX_AI.apk`)
 ```powershell
-cd android
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
+.\build-android.bat apk               # Windows (uses bundled android\gradlew.bat)
+./build-android.sh apk                # Linux / macOS (uses bundled android/gradlew)
 ```
-- Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied to root `dreX_AI.apk`).
+- Output APK: `android\app\build\outputs\apk\release\app-release.apk` (also copied automatically to root `dreX_AI.apk`).
 - **What is bundled automatically:**
   - `libdrex_jni.so` compiled with `-O3 -ffast-math -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16`.
   - Official `com.qualcomm.qti:qnn-runtime:2.53.0` (`libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV73Skel.so`/`Stub.so` for 8s Gen 4 / 8 Gen 2 / 8s Gen 3, `libQnnHtpV75Skel.so`/`Stub.so` for 8 Gen 3, `libQnnHtpV79Skel.so`/`Stub.so` for 8 Elite, plus V68/V69/V81/V85 and `libQnnGpu.so`), packaged uncompressed via `useLegacyPackaging = true`.
@@ -914,12 +920,12 @@ C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
 
 ### 6.2 Compiled Qualcomm QNN Graph HTP NPU Execution (`DREX_HAS_QNN_SDK=1`)
 `android/app/build.gradle.kts` and `android/app/src/main/cpp/CMakeLists.txt` automatically wire the Qualcomm QAIRT SDK when present:
-1. Checks `QNN_SDK_ROOT` environment variable, or falls back to your local QAIRT SDK folder (e.g., `C:/Users/debas/Downloads/v2.44.0.260225/qairt/2.44.0.260225`).
+1. Checks `QNN_SDK_ROOT` environment variable or `-PqnnSdkRoot` Gradle property (e.g., `<path-to-qairt-sdk>`).
 2. `CMakeLists.txt` resolves both `${DREX_QNN_SDK_ROOT}/include/QNN/QnnInterface.h` and nested version directories (`*/include/QNN/QnnInterface.h`), defining `DREX_HAS_QNN_SDK=1`.
 3. To override explicitly:
 ```powershell
 $env:QNN_SDK_ROOT = "C:/path/to/qairt/2.44.0.260225"
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
+.\build-android.bat apk
 ```
 
 ### 6.3 Install & First-Run Workflow on Phone
@@ -1017,11 +1023,11 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 |---|---|---|---|---|---|
 | `OpenCL` | GPU | Adreno 830, Intel Iris Xe/Arc, AMD, NVIDIA | `image2d_t` BF16, 16×16 tiled BF16, 64-thread Decode GEMV (`M=1`), `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA + **`OpenCLResidentTransformer`** + binary disk cache | `cl_event` + queue resident | **Live Verified (`max_err <= 0.0059` resident)** |
 | `Vulkan` | GPU | Android (Adreno/Mali/Xclipse), Raspberry Pi 4/5 (`v3dv`), Windows/Linux | **19 AOT SPIR-V shaders**: 16×16 `shared` BF16, 64-thread GEMV (`M=1`), `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA + **`VulkanResidentTransformer`** | Single `VkCommandBuffer` + `VkFence` | **Live Verified (`max_err <= 0.0057` resident)** |
-| `DirectML` | NPU / GPU | Windows Copilot+ NPUs (`DXCore.dll` MCDM: Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` (`BF16`, `F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`) | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`Q4_K/Q5_K/Q6_K` < 1.8% FP16 rel_err)** |
+| `DirectML` | NPU / GPU | Windows Copilot+ NPUs (`DXCore.dll` MCDM: Intel AI Boost, Snapdragon X, AMD XDNA) & D3D12 GPUs | FP16-packed `DML_OPERATOR_GEMM` (`BF16`, `F16`, `F32`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, via `dequantize_row_to_f32`) | `ID3D12CommandQueue` + `ID3D12Fence` | **Live Verified (`Q4_K/Q5_K/Q6_K` < 1.8% FP16 rel_err)** |
 | `Metal` | GPU | Apple Silicon M1/M2/M3/M4 (UMA Zero-Copy) | MSL `BF16`, `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA + **`MetalResidentTransformer`** on `MTLResourceStorageModeShared` | Single `MTLCommandBuffer` | **Implemented (macOS)** |
 | `CUDA` | GPU | NVIDIA GeForce / RTX / H100 / B200 / Jetson (single & multi-GPU `0..G-1`) | Driver API + NVRTC PTX cache + cuBLAS/cuBLASLt + `mma.sync` prefill + `dp4a` GEMV + full GGUF/IQ/FP8/F16/INT8 + fused `M=1` QKV & Gate+Up+SwiGLU + **`CudaResidentTransformer`** + **`MultiGpuCudaResidentTransformer`** | `CUstream` + **Bucketed CUDA Graphs (`B=1..32` & verify)** | **Live Verified (`RTX 5050 sm_120`, `max_rel <= 0.0070`)** |
-| `ROCm` | GPU | AMD Instinct (`MI250X`/`MI300X`/`MI325X`) & Radeon `RDNA3/4` (single & multi-GPU `0..G-1`) | Zero-SDK `libamdhip64.so` + `hipRTC` HSACO cache + `rocblas_gemm_ex`, wave32/wave64 GEMV, full GGUF/IQ/FP8/F16/INT8, FlashAttention-2 + **`RocmResidentTransformer`** | `hipStream` resident | **Implemented + Compiled (`test_drex_v4_hetero` Verified)** |
-| `OpenVino` | NPU / GPU | Intel Linux Core Ultra / Xeon NPU & Data Center GPU Max | Zero-SDK `libopenvino_c.so` dynamic IR XML+BIN `MatMul` compiler + universal GGUF/BF16→FP16 shard packing + live empirical micro-benchmarks | `ov_infer_request_start_async` | **Implemented + Registered (`test_drex_v4_hetero` Verified)** |
+| `ROCm` | GPU | AMD Instinct (`MI250X`/`MI300X`/`MI325X`) & Radeon `RDNA3/4` (single & multi-GPU `0..G-1`) | Zero-SDK `libamdhip64.so` + `hipRTC` HSACO cache + `rocblas_gemm_ex`, wave32/wave64 GEMV, full GGUF/IQ/FP8/F16/INT8, FlashAttention-2 + **`RocmResidentTransformer`** | `hipStream` resident | **Implemented + Compiled (`test_drex_hetero` Verified)** |
+| `OpenVino` | NPU / GPU | Intel Linux Core Ultra / Xeon NPU & Data Center GPU Max | Zero-SDK `libopenvino_c.so` dynamic IR XML+BIN `MatMul` compiler + universal GGUF/BF16→FP16 shard packing + live empirical micro-benchmarks | `ov_infer_request_start_async` | **Implemented + Registered (`test_drex_hetero` Verified)** |
 | `QnnHtp` | NPU | Qualcomm Snapdragon 8 Elite (HTP `v79`, 8 MB VTCM), **8s Gen 4 (HTP `v73`, 8 MB VTCM)**, 8 Gen 3 (`v75`), 8 Elite Gen 2 (`v81`) | Official `qnn-runtime:2.53.0` bundled in APK + **QAIRT SDK `2.44.0` (`DREX_HAS_QNN_SDK=1`)** live `QnnGraph` `W8A16` MatMul (`BF16`/`F16`/`F32` + all GGUF `Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`), `dladdr` FastRPC `ADSP_LIBRARY_PATH` setup, SELinux-safe `__system_property_get` + `libcdsprpc.so` probe, live HTP compute/BW profiling | `QnnGraph_execute` + safe CPU fallback | **Active (QAIRT SDK 2.44.0 Compiled)** |
 | `Hailo` | NPU | Raspberry Pi 5 AI HAT+ (Hailo-8L 13T / Hailo-8 26T / Hailo-10H 40T) & PCIe | Native HailoRT `VDevice` + `ConfiguredInferModel::run_async` over `.hef` tiles + zero-SDK sysfs probe | `hailort::AsyncInferJob` | **Implemented + Roofline Verified** |
 
@@ -1045,7 +1051,7 @@ Verified directly on Windows host (Intel Core + Iris Xe Graphics) and synthetic 
    - **Live `chat_win.bat --bench` (`qwen2.5-0.5b-q4_0.gguf`, zero-Python native BPE):** `0.03 s` load, **`190.30 tok/s`** prefill (`TTFT 236.5 ms`), **`85.25 tok/s`** decode (`ITL avg 11.73 ms`, `p95 12.92 ms`).
 4. **Live RTX 5050 Laptop GPU (`sm_120`, 8,150 MB VRAM) + `i7-13700HX` (`avx2_vnni`, 16C 8P/8E) Benchmarks (`Qwen2.5-0.5B-Instruct Q4_K_M`):**
    - **Hardware Probe (`drex_probe`):** RTX 5050 CUDA `BF16 = 2,247.26 GF/s`, `Q8 = 750.10 GOPS`, `Q4 = 815.09 GOPS`, `BW = 258.83 GB/s`, `launch = 17.50 µs`; CPU `608.84 GF/s` BF16 / `1,780.08 GF/s` VNNI4 / `45.58 GB/s` DDR5; Aggregate `[CPU+GPU]` `2,622.82 GF/s | 241.35 GB/s`.
-   - **Kernel Parity (`test_drex_v4_hetero`):** CPU AVX2-VNNI `Q5_0` (`max_rel = 0.00670`), `Q4_K` (`0.00677`), `Q6_K` (`0.01063`); Live CUDA `M=1 dp4a` & `M=45 mma.sync` across `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K` (`max_rel = 0.00181–0.00699`).
+   - **Kernel Parity (`test_drex_hetero`):** CPU AVX2-VNNI `Q5_0` (`max_rel = 0.00670`), `Q4_K` (`0.00677`), `Q6_K` (`0.01063`); Live CUDA `M=1 dp4a` & `M=45 mma.sync` across `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K` (`max_rel = 0.00181–0.00699`).
    - **Native CLI (`drex_cli.exe --mode bench`, 45 prompt → 32 gen tokens):** Placement `GPU-Resident Full (24/24 layers + LM Head, CUDA Graph)`, `100.00%` GPU (`5408/5408` ops), **TTFT `20.70 ms`** (**`2,173.66 tok/s`**, **18.6× faster** than `385.30 ms` before), **Decode `255.93 tok/s`** (**`3.91 ms` avg / `3.60 ms` p50 / `3.33 ms` min ITL**, **5.62× faster** than `45.53 tok/s` before).
    - **Shared Library (`bench.bat` via `lib\drex_lib.dll`):** `auto B=1`: **`2,002.5 tok/s` prefill / `288.39 tok/s` decode**; `auto B=4`: **`3,249.0 tok/s` prefill / `686.40 tok/s` decode**; `q8_0 B=1`: **`322.83 tok/s`**; `q4_0 B=4`: **`725.16 tok/s`** (all `100.0%` GPU).
    - **Greedy Parity (`--temp 0`):** GPU-resident (`315.58 tok/s` decode) matches CPU-only `--no-hetero` (`284.79 tok/s` prefill / `58.83 tok/s` decode) bit-for-bit across 10 generated tokens (`9707 0 2585 646 358 7789 498 3351 30 151645`).

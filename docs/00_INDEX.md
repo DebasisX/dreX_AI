@@ -1,4 +1,4 @@
-# DREX v4.0 / dreX_AI — Complete Documentation Index
+# DREX v4.1 / dreX_AI — Complete Documentation Index
 
 > **Audience:** Developers of every level — from zero prior AI/C++ experience up to SIMD, GPU shader, and NPU kernel engineers.
 > **Master Single-File Book:** Read everything end-to-end in [guide.md](guide.md).

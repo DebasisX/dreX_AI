@@ -52,7 +52,7 @@ build cmake_object_order_depends_target_drex_jni: phony || CMakeFiles/drex_jni.d
 build CMakeFiles/drex_jni.dir/drex_jni.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp/drex_jni.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\drex_jni.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir
@@ -60,7 +60,7 @@ build CMakeFiles/drex_jni.dir/drex_jni.cpp.o: CXX_COMPILER__drex_jni_RelWithDebI
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/hw_profile.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/hw_profile.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\hw_profile.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src
@@ -68,7 +68,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/hw_profile.cpp.
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/parallel.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/parallel.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\parallel.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src
@@ -76,7 +76,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/parallel.cpp.o:
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/models/qwen2.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/models/qwen2.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\models\qwen2.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\models
@@ -84,7 +84,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/models/qwen2.cp
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/models/qwen_image.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/models/qwen_image.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\models\qwen_image.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\models
@@ -92,7 +92,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/models/qwen_ima
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/runtime.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/runtime.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\runtime.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src
@@ -100,7 +100,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/runtime.cpp.o: 
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/backend_registry.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/backends/backend_registry.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\backend_registry.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends
@@ -108,7 +108,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/backen
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/opencl/opencl_backend.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/backends/opencl/opencl_backend.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\opencl\opencl_backend.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\opencl
@@ -116,7 +116,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/opencl
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/vulkan/vulkan_backend.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/backends/vulkan/vulkan_backend.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\vulkan\vulkan_backend.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\vulkan
@@ -124,7 +124,7 @@ build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/vulkan
 build CMakeFiles/drex_jni.dir/C_/Users/debas/Desktop/drex_AI/src/backends/npu/qnn_htp_backend.cpp.o: CXX_COMPILER__drex_jni_RelWithDebInfo C$:/Users/debas/Desktop/drex_AI/src/backends/npu/qnn_htp_backend.cpp || cmake_object_order_depends_target_drex_jni
   DEFINES = -DNDEBUG -Ddrex_jni_EXPORTS
   DEP_FILE = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\npu\qnn_htp_backend.cpp.o.d
-  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -march=armv8.6-a+dotprod+i8mm+bf16 -Wall -Wextra -Wno-unused-parameter -pthread -std=c++2b
+  FLAGS = -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security   -O2 -g -DNDEBUG -fPIC -O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter -march=armv8.6-a+dotprod+i8mm+bf16 -pthread -std=c++2b
   INCLUDES = -IC:/Users/debas/Desktop/drex_AI/android/app/src/main/cpp -IC:/Users/debas/Desktop/drex_AI/include
   OBJECT_DIR = CMakeFiles\drex_jni.dir
   OBJECT_FILE_DIR = CMakeFiles\drex_jni.dir\C_\Users\debas\Desktop\drex_AI\src\backends\npu

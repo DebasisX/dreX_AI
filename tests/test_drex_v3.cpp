@@ -4,6 +4,7 @@
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/quant_weights.hpp"
+#include "drex/loader/bpe_tokenizer.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/safetensors.hpp"
 #include "drex/models/qwen2.hpp"
@@ -2112,8 +2113,28 @@ int main() {
         }
 
         std::cout << "[PASS] 24. Q4_VNNI4 Pack-B, Q5_K VNNI, Q4_1/Q5_1/Q2_K/Q3_K/IQ*, & AWQ/GPTQ/MXFP4\n";
+
+        // SentencePiece (▁ + <0xXX>) native tokenizer test
+        {
+            const auto sp_path = std::filesystem::temp_directory_path() / "drex_sp_tokenizer_test.json";
+            {
+                std::ofstream jf(sp_path, std::ios::binary);
+                jf << R"({"model":{"vocab":{"<eos>":0,"\u2581Hello":1,"\u2581world":2,"<0x0A>":3}},"added_tokens":[{"id":4,"content":"<end_of_turn>"}]})";
+            }
+            BpeTokenizer sp_tok;
+            CHECK(sp_tok.load_from_tokenizer_json(sp_path), "SentencePiece tokenizer.json load failed");
+            CHECK(sp_tok.is_sentencepiece(), "SentencePiece vocab detection failed");
+            auto ids = sp_tok.encode("Hello world\n<end_of_turn>");
+            std::filesystem::remove(sp_path);
+            CHECK(ids.size() == 4 && ids[0] == 1 && ids[1] == 2 && ids[2] == 3 && ids[3] == 4,
+                  "SentencePiece encode IDs mismatch");
+            CHECK(sp_tok.is_stop_token(0) && sp_tok.is_stop_token(4), "SentencePiece stop token mismatch");
+            std::string dec = sp_tok.decode_token_raw(ids[0]) + sp_tok.decode_token_raw(ids[1]) + sp_tok.decode_token_raw(ids[2]);
+            CHECK(dec == " Hello world\n", "SentencePiece decode round-trip mismatch");
+            std::cout << "[PASS] 25. Native SentencePiece Tokenizer (SP + <0xXX> + EOT stop)\n";
+        }
     }
 
-    std::cout << "\nALL 24 DREX v3 TESTS PASSED!\n";
+    std::cout << "\nALL 25 DREX CORE TESTS PASSED!\n";
     return 0;
 }

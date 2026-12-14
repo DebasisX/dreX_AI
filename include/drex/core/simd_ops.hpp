@@ -272,13 +272,15 @@ inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
             const int mant = b & 0x07;
             float val = 0.0f;
             if (exp == 0) {
-                val = std::ldexp(static_cast<float>(mant) / 8.0f, -6);
+                val = static_cast<float>(mant) * (1.0f / 512.0f);
+                if (sign) val = -val;
             } else if (exp == 15 && mant == 7) {
                 val = 0.0f; // E4M3FN NaN -> clamp to 0 for safe FMA
             } else {
-                val = std::ldexp(1.0f + static_cast<float>(mant) / 8.0f, exp - 7);
+                const std::uint32_t f32_exp  = static_cast<std::uint32_t>(exp + 120);
+                const std::uint32_t f32_mant = static_cast<std::uint32_t>(mant) << 20;
+                val = std::bit_cast<float>(sign | (f32_exp << 23) | f32_mant);
             }
-            if (sign) val = -val;
             t[static_cast<std::size_t>(b)] = val;
         }
         return t;

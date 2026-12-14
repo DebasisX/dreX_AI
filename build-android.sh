@@ -2,6 +2,26 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET="${1:-all}"
+
+if [ "$TARGET" = "apk" ]; then
+    if [ -n "${QNN_SDK_ROOT:-}" ] && [ ! -f "$ROOT_DIR/android/app/src/main/jniLibs/arm64-v8a/libQnnHtp.so" ]; then
+        mkdir -p "$ROOT_DIR/android/app/src/main/jniLibs/arm64-v8a"
+        for f in libQnnHtp.so libQnnSystem.so libQnnHtpPrepare.so libQnnHtpV79Stub.so libQnnHtpV75Stub.so libQnnHtpV73Stub.so; do
+            [ -f "$QNN_SDK_ROOT/lib/aarch64-android/$f" ] && cp -f "$QNN_SDK_ROOT/lib/aarch64-android/$f" "$ROOT_DIR/android/app/src/main/jniLibs/arm64-v8a/"
+        done
+        for pair in v79:libQnnHtpV79Skel.so v75:libQnnHtpV75Skel.so v73:libQnnHtpV73Skel.so; do
+            arch="${pair%%:*}"; skel="${pair#*:}"
+            [ -f "$QNN_SDK_ROOT/lib/hexagon-$arch/unsigned/$skel" ] && cp -f "$QNN_SDK_ROOT/lib/hexagon-$arch/unsigned/$skel" "$ROOT_DIR/android/app/src/main/jniLibs/arm64-v8a/$skel"
+        done
+    fi
+    echo "[DREX Android] Building release APK via Gradle wrapper..."
+    "$ROOT_DIR/android/gradlew" -p "$ROOT_DIR/android" assembleRelease --no-daemon
+    cp -f "$ROOT_DIR/android/app/build/outputs/apk/release/app-release.apk" "$ROOT_DIR/dreX_AI.apk"
+    echo "[DREX Android] APK ready: $ROOT_DIR/dreX_AI.apk"
+    exit 0
+fi
+
 NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [ -z "$NDK_HOME" ]; then
     echo "Error: set ANDROID_NDK_HOME (or ANDROID_NDK_ROOT) to your Android NDK directory."
@@ -14,11 +34,15 @@ API_LEVEL="${ANDROID_PLATFORM:-android-29}"
 DREX_ISA="${DREX_ISA:-neon_dotprod}"
 BUILD_DIR="${DREX_BUILD_DIR:-$ROOT_DIR/build-android-$DREX_ISA}"
 JOBS="${DREX_JOBS:-$(nproc 2>/dev/null || echo 4)}"
-TARGET="${1:-all}"
 
-echo "[DREX v3 Android] NDK: $NDK_HOME | ABI: $ABI | API: $API_LEVEL | ISA: $DREX_ISA | Out: $BUILD_DIR"
+CMAKE_GEN=()
+if command -v ninja >/dev/null 2>&1; then
+    CMAKE_GEN=(-G Ninja)
+fi
 
-cmake -S "$ROOT_DIR" -B "$BUILD_DIR" \
+echo "[DREX Android] NDK: $NDK_HOME | ABI: $ABI | API: $API_LEVEL | ISA: $DREX_ISA | Out: $BUILD_DIR"
+
+cmake -S "$ROOT_DIR" -B "$BUILD_DIR" "${CMAKE_GEN[@]}" \
     -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI="$ABI" \
     -DANDROID_PLATFORM="$API_LEVEL" \
@@ -34,4 +58,4 @@ else
     cmake --build "$BUILD_DIR" -j"$JOBS"
 fi
 
-echo "[DREX v4 Android] Done! Push binaries and $BUILD_DIR/lib/libdrex_lib.so to /data/local/tmp/drex via adb."
+echo "[DREX Android] Done! Outputs in $BUILD_DIR"

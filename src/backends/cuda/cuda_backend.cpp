@@ -5241,11 +5241,39 @@ private:
             }
         }
 #else
-        h_cu_    = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-        const char* nvrtcs[] = {"libnvrtc.so.12", "libnvrtc.so", "./lib/libnvrtc.so.12", "./lib/libnvrtc.so"};
+        h_cu_ = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+        const char* nvrtcs[] = {"libnvrtc.so.12", "libnvrtc.so.13", "libnvrtc.so"};
         for (const char* n : nvrtcs) {
             h_nvrtc_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
             if (h_nvrtc_) break;
+        }
+        if (!h_nvrtc_) {
+            try {
+                namespace fs = std::filesystem;
+                std::vector<fs::path> dirs = {fs::path("./lib"), fs::path("../lib")};
+                if (const char* cp = std::getenv("CUDA_PATH"); cp && *cp) {
+                    dirs.push_back(fs::path(cp) / "lib64");
+                }
+                dirs.push_back(fs::path("/usr/local/cuda/lib64"));
+                for (const auto& d : dirs) {
+                    std::error_code ec;
+                    if (!fs::exists(d, ec)) continue;
+                    for (const auto& ent : fs::directory_iterator(d, ec)) {
+                        if (ent.path().filename().string().rfind("libnvrtc-builtins.so", 0) == 0) {
+                            (void)dlopen(ent.path().c_str(), RTLD_NOW | RTLD_GLOBAL);
+                        }
+                    }
+                    for (const char* n : nvrtcs) {
+                        fs::path full = d / n;
+                        if (fs::exists(full, ec)) {
+                            h_nvrtc_ = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
+                            if (h_nvrtc_) break;
+                        }
+                    }
+                    if (h_nvrtc_) break;
+                }
+            } catch (...) {
+            }
         }
 #endif
         if (!h_cu_ || !h_nvrtc_) return false;
@@ -5350,10 +5378,37 @@ private:
             }
         }
 #else
-        for (const char* n : {"libcublas.so.13", "libcublas.so.12", "libcublas.so",
-                              "./lib/libcublas.so.13", "./lib/libcublas.so.12"}) {
+        const char* cublass[] = {"libcublas.so.13", "libcublas.so.12", "libcublas.so"};
+        for (const char* n : cublass) {
             h_cublas_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
             if (h_cublas_) break;
+        }
+        if (!h_cublas_) {
+            try {
+                namespace fs = std::filesystem;
+                std::vector<fs::path> dirs = {fs::path("./lib"), fs::path("../lib")};
+                if (const char* cp = std::getenv("CUDA_PATH"); cp && *cp) {
+                    dirs.push_back(fs::path(cp) / "lib64");
+                }
+                dirs.push_back(fs::path("/usr/local/cuda/lib64"));
+                for (const auto& d : dirs) {
+                    std::error_code ec;
+                    if (!fs::exists(d, ec)) continue;
+                    for (const char* lt : {"libcublasLt.so.13", "libcublasLt.so.12"}) {
+                        fs::path ltf = d / lt;
+                        if (fs::exists(ltf, ec)) (void)dlopen(ltf.c_str(), RTLD_NOW | RTLD_GLOBAL);
+                    }
+                    for (const char* n : cublass) {
+                        fs::path full = d / n;
+                        if (fs::exists(full, ec)) {
+                            h_cublas_ = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL);
+                            if (h_cublas_) break;
+                        }
+                    }
+                    if (h_cublas_) break;
+                }
+            } catch (...) {
+            }
         }
 #endif
         if (h_cublas_) {

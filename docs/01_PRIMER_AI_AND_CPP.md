@@ -15,24 +15,22 @@ The function's behaviour is determined by **weights** (also called parameters): 
 
 ## 1.2 Tokens and the tokenizer
 
-Computers cannot do math on letters, so text is chopped into **tokens**: frequently-occurring chunks such as `"Hello"`, `" world"`, `"ing"`, `"\n"`. Each token has an integer **id**. Qwen has a vocabulary of ~151,000 tokens.
+Computers cannot do math on letters, so text is chopped into **tokens**: frequently-occurring chunks such as `"Hello"`, `" world"`, `"ing"`, `"\n"`. Each token has an integer **id**. Vocabularies range from 32K–128K (Mistral/Llama) up to ~151K (Qwen) and ~256K (Gemma).
 
 * **Tokenizer encode**: `"Hello world"` -> `[9707, 1879]`
 * **Tokenizer decode**: ids -> text
 
-Qwen uses **byte-level BPE (Byte-Pair Encoding)**:
-1. Split text into "pieces" with a regular expression (the *pre-tokenizer*): words, digits, punctuation, whitespace.
-2. Turn each piece into raw bytes, mapped to printable Unicode characters (the "GPT-2 byte table").
-3. Repeatedly merge the most "popular" adjacent pair according to a ranked **merge list** until no merge applies.
-4. Look up each resulting symbol in the vocabulary to get its id.
+DREX's native `BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) supports both major tokenizer families directly from GGUF or HuggingFace `tokenizer.json`:
+1. **Byte-Level BPE (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4):** Splits text into pieces (words, digits, punctuation, whitespace), maps raw bytes to GPT-2 Unicode codepoints, and greedily merges adjacent pairs using the ranked `merges` list.
+2. **SentencePiece (`▁` + `<0xXX>`) (Gemma 2–3, Mistral, Phi-3):** Replaces spaces with the metaspace prefix `▁` (`U+2581`), splits using `merges` or greedy longest-prefix vocabulary matching, and encodes rare/control bytes via `<0xXX>` byte tokens.
 
-Special tokens (like `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`) are matched literally *before* BPE.
+Special control tokens (such as `<|im_start|>`, `<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, `</s>`, `[INST]`) are matched literally *before* chunk encoding.
 
-**Why it matters for accuracy:** if your tokenizer produces different ids than the one used in training, the model sees "slightly wrong" input and answers degrade. (We hit exactly this on Android; see `docs/08`.)
+**Why it matters for accuracy:** if your tokenizer produces different ids than the one used in training, the model sees "slightly wrong" input and answers degrade. (We hit this on Android early on; see `docs/08`.)
 
-## 1.3 Chat format (ChatML)
+## 1.3 Chat formats (ChatML & family templates)
 
-Chat models are trained with a template. Qwen uses **ChatML**:
+Chat models are trained with family-specific templates (for example ChatML `<|im_start|>role ... <|im_end|>` for Qwen/Phi-4, header tags for Llama 3, or `<start_of_turn>role ... <end_of_turn>` for Gemma). For example, **ChatML** wraps turns like:
 
 ```
 <|im_start|>system
@@ -41,7 +39,7 @@ You are a helpful assistant.<|im_end|>
 Hi!<|im_end|>
 <|im_start|>assistant
 ```
-The model continues after the last line. When it is done it emits `<|im_end|>` — the **EOS (end of sequence)** token. Generation stops when an EOS token is produced. If EOS appears "too early", the model chose to end there (model behaviour) — or the prompt was malformed.
+The model continues after the last line. When done, it emits its stop/EOS token (`<|im_end|>`, `<|eot_id|>`, `<end_of_turn>`, or `</s>`). Generation halts on any recognized stop token.
 
 ## 1.4 Vectors, matrices, and the one operation that matters
 

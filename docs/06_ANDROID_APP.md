@@ -62,17 +62,16 @@ JNI "modified UTF-8" cannot encode 4-byte characters (emoji) and would abort. Th
 ### Benchmark flow (`nativeRunBenchmark`)
 Builds a prompt of **exactly `inputTokens`** by cycling a base ChatML prompt, runs greedy prefill (TTFT), then `outputTokens-1` decode steps timing each (ITL list). EOS during the benchmark is replaced with a filler token so the requested output length is honoured. Percentiles from the sorted ITL list.
 
-## 6.4 Tokenizer (`bpe_tokenizer.hpp`)
+## 6.4 Tokenizer (`include/drex/loader/bpe_tokenizer.hpp`)
 
-* Loads from GGUF arrays or HF `tokenizer.json` (`model.vocab`, `model.merges`, `added_tokens`).
-* Builds GPT-2 byte<->unicode tables (`init_byte_tables`).
-* `encode`: scan for special tokens (`<|...|>`, `<think>`, `<tool_call>`...), pre-tokenize plain text with `encode_plain_chunk` (implements Qwen2's regex: contractions; optional-prefix + letters; single digits; optional space + punctuation + trailing newlines; whitespace/newline runs), then `bpe_encode_piece` (greedy lowest-rank merge using a `"a b" -> rank` hash map).
-* `decode_token_raw` maps vocab symbols back to bytes; `StreamDecoder` emits only complete UTF-8.
-* Stop tokens: `im_end_id_` / `eos_id_` found by name.
+* Shared single canonical header across Desktop, CLI, HTTP Server, and Android JNI. Loads from GGUF arrays (`tokenizer.ggml.tokens` / `merges` / `model`) or HF `tokenizer.json` (`model.vocab`, `model.merges`, `added_tokens`).
+* Supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4 — GPT-2 byte tables + Qwen2 regex `encode_plain_chunk`) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 2–3, Mistral, Phi-3 — auto-detected from vocab or `tokenizer.ggml.model == "llama"`, supporting both merged BPE and greedy longest-prefix matching with `<0xXX>` byte fallback).
+* `decode_token_raw` reverses GPT-2 symbols or SentencePiece `▁`/`<0xXX>` back to raw UTF-8 bytes; `StreamDecoder` buffers incomplete multi-byte UTF-8 sequences before emitting complete characters.
+* Stop tokens: matches `eos_id_`, `im_end_id_` (`<|im_end|>`, `<|endoftext|>`), and `eot_id_` (`<|eot_id|>`, `<end_of_turn>`, `<|end|>`), alongside `</s>` / `<eos>`.
 
-Known limitation: letters are approximated as ASCII letters or any byte ≥0x80 (Unicode `\p{L}` approximation). Fine for English/most scripts; exotic Unicode categories (e.g. non-letter symbols ≥ U+0080) may split differently from the reference.
+Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters or any byte ≥0x80 (fine for English and major UTF-8 scripts). Also `ChatRepository.kt` currently formats turns with ChatML tags (`<|im_start|>...<|im_end|>`), so non-ChatML models work best when switched or prompted cleanly.
 
-## 6.5 In-app profiler (`hw_profiler_bridge.hpp`)
+## 6.5 In-app profiler (`hw_profiler_bridge.hpp` -> `include/drex/core/hw_autotuner.hpp`)
 `run_device_profiler(out_json, on_progress)` mirrors `tools/drex_probe.cpp` for mobile:
 - **CPU Sweep (5%–84%):** GEMM tiles, K-unroll, cache blocks (`MC x KC`), P/E speed ratio, cold-DRAM GEMV (`threads`/`NR`/`prefetch`), Pack-B, and VNNI-2/4 microkernels.
 - **Accelerator Discovery & Empirical Quant Benchmarks (86%):** Profiles `OpenCL`, `Vulkan`, and Qualcomm `QnnHtp` (`QnnGraph` live latency, compute `GF/s`, and decode `GB/s`), plus empirical GPU `Q8_0`/`Q4_0` compute, locking in the fastest GPU & NPU via `BackendRegistry::set_preferred_backend()`.
@@ -93,7 +92,7 @@ Known limitation: letters are approximated as ASCII letters or any byte ≥0x80 
 
 ### Models screen & HuggingFace
 `HuggingFaceClient`:
-* `curatedCatalog` — list of `CatalogModel` (currently `Qwen/Qwen2.5-0.5B-Instruct-GGUF`). **Add models by appending entries.**
+* `curatedCatalog` — 8 pre-configured public GGUF models across supported families (`Qwen 2.5 0.5B`, `Qwen 3 1.7B`, `Llama 3.2 1B & 3B`, `Gemma 3 1B`, `Phi-4 Mini`, `DeepSeek-R1 Distill 1.5B`, `Mistral 7B v0.3`), plus open HuggingFace search (`searchGgufModels`) and full quant badge support (`Q2_K`–`Q8_0`, `IQ2_XXS`/`IQ3_XXS`/`IQ4_NL`/`IQ4_XS`, `BF16`, `F16`, `F32`). **Add more by appending entries.**
 * `fetchRepoFiles(repoId)` -> `GET https://huggingface.co/api/models/{repo}?blobs=true`, parse `siblings[]`, keep `.gguf`, extract quant tag by regex, flag `supportedByEngine`, build `.../resolve/main/<file>` URLs.
 * `searchGgufModels(q)` -> `GET /api/models?search=q&filter=gguf&sort=downloads&direction=-1&limit=15`.
 * `downloadFile` streams with OkHttp to `<name>.part`, emits progress/speed every 120 ms, renames on success, writes `<name>.meta.json`, supports coroutine cancellation.
@@ -110,9 +109,9 @@ Pure numbers: 2×2 grid (TTFT, ITL, Prefill tok/s, Decode tok/s), parameter card
 ## 6.7 Build & install
 
 ```powershell
-cd android
-C:\Gradle\gradle-8.10.2\bin\gradle.bat assembleRelease
-adb install -r ..\dreX_AI.apk
+.\build-android.bat apk        # Windows (uses bundled android\gradlew.bat -> dreX_AI.apk)
+./build-android.sh apk         # Linux/macOS (uses bundled android/gradlew -> dreX_AI.apk)
+adb install -r dreX_AI.apk
 adb logcat -s dreX_AI          # native logs (LOGI/LOGE)
 ```
 When `QNN_SDK_ROOT` (or the default local QAIRT SDK path) is present, `build.gradle.kts` + `CMakeLists.txt` automatically compile with `-DDREX_HAS_QNN_SDK=1` alongside `com.qualcomm.qti:qnn-runtime:2.53.0` (`useLegacyPackaging = true`, APK ≈ 121 MB). It installs as a normal sandboxed app; uninstalling removes all data.

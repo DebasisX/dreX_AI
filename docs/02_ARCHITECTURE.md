@@ -4,7 +4,7 @@
 
 ```
 drex_AI/
-├── CMakeLists.txt             Builds: drex_v3_static, lib/drex_lib (.dll/.so shared), drex_probe, drex_cli, test_drex_v3, test_drex_v4_hetero
+├── CMakeLists.txt             Builds: drex_static, lib/drex_lib (.dll/.so shared), drex_probe, drex_cli, drex_serve, test_drex_core, test_drex_hetero
 ├── machine_setup.bat / .sh    First-time machine setup (compilers, NVRTC+cuBLAS staging, build & initial probe)
 ├── profile.bat / .sh          Exhaustive per-dtype & HW-subset roofline probe + compiled header codegen
 ├── build_lib.bat / .sh        Compile optimized lib/drex_lib (.dll/.so) & drex_cli (Auto-ISA)
@@ -15,19 +15,19 @@ drex_AI/
 ├── drex_hw_profile.json       Autotuned CPU + GPU/NPU + per-dtype roofline profile (schema v5)
 ├── lib/                       Canonical shared-library output (drex_lib.dll + NVRTC DLLs / libdrex_lib.so)
 ├── include/drex/
-│   ├── core/        Math engine: types, SIMD, microkernels, GEMM, pack-B, quantization (AVX2-VNNI4 K-quants), planner, thread pool, NUMA, hw profile
-│   ├── hal/         Heterogeneous HAL: device, buffer, backend, resident_engine (IResidentTransformer), hetero_planner, dispatcher
-│   ├── loader/      File formats: mmap, safetensors, GGUF, native BPE tokenizer, tiny JSON parser
-│   ├── components/  Neural-net building blocks: embedding, RMSNorm, RoPE, attention, KV cache, MLP/MoE, DeltaNet, ViT, VAE...
-│   ├── models/      Full models wired from components: Qwen2Model (LLM/VLM/MoE/hybrid + GPU-resident paths), QwenImage (diffusion)
-│   └── runtime/     User-facing API: DrexRuntime (C++) and c_api.h (flat C ABI)
+│   ├── core/        Math engine: types, SIMD, microkernels, GEMM, pack-B, quant_weights, hw_autotuner, planner, ThreadPool, NUMA, hw_profile
+│   ├── hal/         Heterogeneous HAL: device, buffer, backend, resident_engine (IResidentTransformer), hetero_planner, dispatcher, npu_cache
+│   ├── loader/      File formats: mmap, safetensors, GGUF, native BPE + SentencePiece tokenizer, image_io, json_lite
+│   ├── components/  Building blocks: embedding, RMSNorm, RoPE, GQA, MLA, DeltaNet, KVCache, MLP/MoE, ViT, VAE...
+│   ├── models/      Full models wired from components: Qwen2Model (universal decoder registry), QwenImagePipeline
+│   └── runtime/     User-facing API: DrexRuntime, PagedKVCache, ContinuousBatchScheduler, c_api.h
 ├── src/
-│   ├── backends/    cuda (Tensor Core + dp4a + CUDA Graph resident pass), opencl, vulkan, metal, npu (directml, qnn_htp, hailo), backend_registry.cpp
-│   ├── models/      Qwen2Model and QwenImage implementations
+│   ├── backends/    cuda, rocm, opencl, vulkan, metal, npu (directml, qnn_htp, openvino, hailo), backend_registry.cpp
+│   ├── models/      qwen2.cpp (all 35+ LLM/VLM keys), qwen_image.cpp (DiT + VAE)
 │   └── ...          hw_profile.cpp, parallel.cpp, runtime.cpp
-├── tools/           drex_probe (autotuner), drex_cli (command line + --mode bench)
-├── tests/           test_drex_v3.cpp (C++ core), test_drex_v4_hetero.cpp (HAL & parity), test_python_shared.py (via shared lib)
-├── scripts/         Python helpers: tokenizer bridge, synthetic model generator, benchmark runner, GGUF quantizer
+├── tools/           drex_probe (autotuner), drex_cli (CLI + bench), drex_serve (OpenAI HTTP + SSE + /metrics server)
+├── tests/           test_drex_v3.cpp (test_drex_core), test_drex_v4_hetero.cpp (test_drex_hetero), test_python_shared.py
+├── scripts/         win_env.bat, install_qnn_libs.bat, drex_io_helper.py, synth_models.py, bench_models.py, hailo_export_linear_hef.py, quantize_to_gguf.py
 ├── python/          drex.py ctypes SDK
 ├── android/         dreX_AI Android app (Kotlin + Jetpack Compose + JNI)
 └── docs/            This manual
@@ -37,21 +37,21 @@ drex_AI/
 
 ```
 ┌───────────────────────────────────────────────────────────────────┐
-│ Apps:  drex_cli | Python (drex.py) | Android app (dreX_AI)        │
+│ Apps:  drex_cli | drex_serve | Python (drex.py) | Android app       │
 ├───────────────────────────────────────────────────────────────────┤
-│ Runtime API:  DrexRuntime (runtime.hpp)   |  C ABI (c_api.h)      │
+│ Runtime API:  DrexRuntime | ContinuousBatchScheduler | C ABI      │
 ├───────────────────────────────────────────────────────────────────┤
-│ Models:  IModel interface -> Qwen2Model, QwenImage pipeline       │
-│          ModelRegistry (model_type string -> factory)             │
+│ Models:  IModel -> Qwen2Model (all LLM/VLM families), QwenImage   │
+│          ModelRegistry (35+ model_type keys -> factory)           │
 ├───────────────────────────────────────────────────────────────────┤
-│ Components: Embedding, RMSNorm, RoPE, GqaAttention, KVCache,      │
-│   SwigluFfn, MoeFfn, GatedDeltaNet, LmHead, VisionEncoder, ...    │
+│ Components: Embedding, RMSNorm, RoPE, GqaAttention, MlaAttention, │
+│   KVCache/PagedKVCache, SwigluFfn, MoeFfn, GatedDeltaNet, ViT...  │
 ├───────────────────────────────────────────────────────────────────┤
 │ Core & HAL: QuantLinearWeight + ops::linear_*, kernels.hpp,       │
 │   HeterogeneousPlanner, IComputeBackend, IResidentTransformer     │
 ├───────────────────────────────────────────────────────────────────┤
-│ Backends: CUDA (Tensor Core / dp4a / CUDA Graph), OpenCL, Vulkan, │
-│   Metal, DirectML, QNN HTP, HailoRT                               │
+│ Backends: CUDA (Single & Multi-GPU TP), ROCm/HIP, OpenCL, Vulkan, │
+│   Metal, DirectML, QNN HTP, OpenVINO, HailoRT                     │
 ├───────────────────────────────────────────────────────────────────┤
 │ Infrastructure: RuntimePlanner, ThreadPool, HardwareProfile,      │
 │   compiled_config, numa_mem, types (bf16, aligned_vector, mdspan) │
@@ -126,10 +126,11 @@ After all layers: `final_norm` -> `LmHead` -> argmax/sample.
 | `TokenEmbedding` | `lookup(tokens, out[seq,H])` | Works on quantized embedding tables via `dequantize_row_to_bf16` (row-level dequant, O(1) lookup) |
 | `RMSNorm` | `forward(x,out)`, `forward_fused_residual(residual, delta, norm_out)`, `apply_in_place(span)` | `zero_centered` mode = `(1+w)*x` used by Qwen3.5/3.6 |
 | `RotaryEmbedding` | `apply_head(span, pos)`, `apply_head_3d(span, {t,h,w})` | 3-D M-RoPE for vision-language models |
-| `GqaAttention` | `forward`, `forward_batch` | Single-barrier fused QKV; optional QK-norm (Qwen3), output gate (Qwen3.5), biases (Qwen2); writes K/V to cache; `flash_gqa_bf16` = online-softmax attention that never materialises the full score matrix |
-| `KVCache` | `k_layer(layer,b)`, `advance`, `rewind`, `reset`, `ensure_batch_size` | `[B][layer][kv_head][pos][head_dim]` so one head's history is contiguous |
-| `SwigluFfn` | `forward(x)` | `fused_gate_up_swiglu_quant_bf16` reads gate+up rows together and applies SiLU(g)*u in-register |
-| `MoeFfn` | router top-k + experts (+shared expert) | Qwen3-MoE |
+| `GqaAttention` | `forward`, `forward_batch`, `forward_paged` | Fused QKV; QK-norm, output gate, biases, sliding-window & logit soft-capping; Split-KV `flash_gqa` & PagedAttention |
+| `MlaAttention` | `forward_batch` + `MlaCache` | DeepSeek-V2/V3/R1 Multi-Head Latent Attention (compressed `(c_kv, k_pe)` cache) |
+| `KVCache` / `PagedKVCache` | Contiguous & 16-tok COW blocks | Supports `BF16`, `INT8`, `FP8_E4M3`, and `Q4_0` KV storage (`--kv-dtype`) |
+| `SwigluFfn` | `forward(x)` | `fused_gate_up_swiglu_*` & GeGLU support (Gemma 2/3) |
+| `MoeFfn` | Grouped-GEMM Top-K router + shared expert | Qwen2/3-MoE, Mixtral, DeepSeek MoE, Llama 4 MoE |
 | `GatedDeltaNet` | O(1)-state linear attention layer | Qwen3.5+ hybrid: 3 DeltaNet layers per 1 full-attention layer, so only 25% of layers need a KV cache |
 | `LmHead` | `forward_argmax`, `forward_logits`, `forward_batch_argmax`, `sample_from_logits` | Greedy path never writes the 151k-entry logits vector |
 | `VisionEncoder` | ViT + 2D RoPE + 2x2 patch merger | Qwen2-VL family |
@@ -154,6 +155,10 @@ C++ (`runtime/runtime.hpp`): `DrexRuntime::{load_model, load_draft_model, prefil
 
 C (`runtime/c_api.h`): `drex_create_ex`, `drex_load_model`, `drex_prefill/decode_next`, batch variants, `drex_generate_batch`, `drex_get_stats`, `drex_get_compiled_config`, image functions. Return codes: `0` ok / negative error; message via `drex_last_error`.
 
-## 2.10 Supported models (verified)
+## 2.10 Supported models & formats (verified)
 
-Qwen2 / Qwen2.5 (dense), Qwen2-VL / Qwen2.5-VL (multimodal), Qwen3 / Qwen3-MoE, Qwen3.5/3.6/3.8 hybrid (Gated DeltaNet + gated attention), Qwen-Image-2.1 (diffusion). Formats: safetensors (BF16/F16/F32/FP8/INT8) and GGUF (Q4_0, Q4_K, Q5_K, Q6_K, Q8_0, BF16, F16, F32). Architectures are dispatched by `model_type` string in `config.json` / `general.architecture` in GGUF.
+Registered across 35+ `model_type` keys in `ModelRegistry` (`src/models/qwen2.cpp`) plus `QwenImagePipeline`:
+- **Qwen 2 / 2.5 / 3 / MoE**, **Qwen 3.5 / 3.6 / 3.8 Hybrid DeltaNet**, and **Qwen 2 / 2.5 / 3 VL** (multimodal).
+- **Llama 3 / 3.1 / 3.2 / 3.3 / 4**, **Mistral / Mixtral**, **Gemma 1 / 2 / 3** (GeGLU, sliding-window, logit soft-capping), **Phi-3 / Phi-4** (`slice_rows` fused QKV/GateUp), and **DeepSeek-V2 / V3 / R1** (MLA latent KV).
+- **Qwen-Image-2.1** (Diffusion DiT + AutoencoderKL VAE: T2I, I2I, OmniEdit).
+- **Formats:** GGUF (`Q2_K`, `Q3_K`, `Q4_0`, `Q4_1`, `Q4_K`, `Q5_0`, `Q5_1`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ2_XXS`, `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `F16`, `BF16`, `F32`) and Safetensors (`BF16`, `F16`, `F32`, `FP8_E4M3`, `INT8_SCALED`, `AWQ`, `GPTQ`, `MXFP4`), plus online `Pack-B` / `VNNI2` / `VNNI4` and 4 KV-cache dtypes (`BF16`, `INT8`, `FP8_E4M3`, `Q4_0`). See `docs/BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md` for the complete matrix.

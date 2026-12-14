@@ -4,21 +4,25 @@ General workflow for **any** change: (1) write a scalar reference, (2) add the f
 
 ---
 
-## 7.1 Add a new model architecture (e.g. Llama / Mistral / Gemma)
+## 7.1 Add a new model architecture (e.g. Falcon / Mamba / RWKV)
 
-1. **Config**: in `components/model_config.hpp` add fields you need (RoPE scaling, sliding window, activation type, norm style) and parse them in `from_json_file` (`get_val("...")`) and `from_gguf` (`g.get_u64(prefix + "...")`, where prefix = `general.architecture + "."`). Map the architecture string: `if (arch == "llama") cfg.model_type = "llama";`.
-2. **Weight names**: HF: `model.layers.N.self_attn.q_proj.weight`...; GGUF: `blk.N.attn_q.weight`, `token_embd.weight`, `output_norm.weight`, `output.weight`. Copy the dual-lookup pattern of `get_lin(k_gguf, k_hf)` from `Qwen2Model::create_from_gguf`.
-3. **Model class**: implement `IModel` (`models/model_base.hpp`): `config, prefill, decode_next, forward_logits, reset, is_eos, kv_seq_len` (+ optional `prefill_batch, decode_batch, supports_speculative, rewind, forward_verify_batch`). Easiest route: if the architecture is "Qwen-like" (RMSNorm + GQA + SwiGLU), reuse `Qwen2Model` and only add the type strings in `register_qwen2_model()`; differences (e.g. different RoPE layout, bias presence) become config flags.
-4. **Register**: `ModelRegistry::instance().register_model("llama", factory, gguf_factory);` (see bottom of `src/models/qwen2.cpp`).
-5. **Tokenizer**: if it isn't Qwen-style byte-level BPE (Llama uses SentencePiece) you need a new tokenizer class in the Android app/CLI helper.
+(Note: **Qwen 2–3.8 / MoE / VL**, **Llama 3–4**, **Mistral / Mixtral**, **Gemma 1–3**, **Phi-3/4**, and **DeepSeek-V2/V3/R1 MLA** are already implemented in `src/models/qwen2.cpp` and `include/drex/components/`.)
+
+1. **Config**: in `components/model_config.hpp` add any new fields you need and parse them in `from_json_file` and `from_gguf`. Map the architecture string in `ModelConfig`.
+2. **Weight names**: HF: `model.layers.N.self_attn.q_proj.weight`...; GGUF: `blk.N.attn_q.weight`, `token_embd.weight`, `output_norm.weight`, `output.weight`. Copy the dual-lookup pattern from `Qwen2Model::create_from_gguf`.
+3. **Model class**: implement `IModel` (`models/model_base.hpp`) or extend `Qwen2Model` / `register_qwen2_model()` if the architecture shares RMSNorm + GQA + SwiGLU/GeGLU/MoE building blocks.
+4. **Register**: `ModelRegistry::instance().register_model("my_arch", factory, gguf_factory);` (see bottom of `src/models/qwen2.cpp`).
+5. **Tokenizer**: `BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) already handles both Byte-Level BPE (Qwen, Llama 3–4, DeepSeek, Phi-4) and SentencePiece `▁` + `<0xXX>` (Gemma 1–3, Mistral, Phi-3). Add any new family-specific special/stop tokens or pre-tokenization rules there if needed.
 6. **Test**: add a tiny synthetic checkpoint generator in `scripts/synth_models.py` and a C++ test (compare prefill+decode vs full forward; `max_diff == 0`).
 
-## 7.2 Add a new quantization format (e.g. Q5_0, IQ4_NL, FP8 variants)
+## 7.2 Add a new quantization format (e.g. IQ2_S / custom 3-bit)
+
+(Note: `Q2_K`–`Q8_0`, `Q4_1`, `Q5_1`, `IQ2_XXS`, `IQ3_XXS`, `IQ4_NL`, `IQ4_XS`, `AWQ`, `GPTQ`, `MXFP4`, `FP8_E4M3`, and `INT8_SCALED` are already built in.)
 
 1. `core/quant_weights.hpp`: add enum value to `WeightFormat`, string in `parse_weight_format`, bytes in `row_bytes()`.
 2. `loader/gguf.hpp`: add to `GgmlType`, `ggml_block_elements`, `ggml_block_bytes`; map in `QuantLinearWeight::from_gguf`.
-3. **Reference dequantizer** in `dequantize_row_to_bf16` (needed for embeddings) and scalar branch in `dot_f32_quant_row`.
-4. **Fast kernels**: add per-ISA dot kernels (`dot4_*`, `dot1_*`) and wire them into `compute_quant_m_by_4_f32`, `compute_quant_rows_bf16`, `linear_argmax_quant`, `fused_*`. Search for `GGUF_Q4_0` to find every `switch` you must extend — the compiler will not warn if you miss one (they `default:` to zero!). Add a test that fails on unhandled formats.
+3. **Reference dequantizer** in `dequantize_row_impl` (covers both `dequantize_row_to_bf16` and `dequantize_row_to_f32`) and scalar branch in `dot_f32_quant_row`.
+4. **Fast kernels**: add per-ISA dot kernels (`dot4_*`, `dot1_*`) and wire them into `compute_quant_m_by_4_f32`, `compute_quant_rows_bf16`, `linear_argmax_quant`, `fused_*`. Search for `GGUF_Q4_0` to find every `switch` you must extend — add a test in `test_drex_core` / `test_drex_hetero` that fails on unhandled formats.
 5. Add to `isEngineSupportedQuant` in `HuggingFaceClient.kt` if the Android app should offer it.
 
 ## 7.3 Add a kernel for a new ISA (e.g. RISC-V RVV, Apple AMX, SME)
@@ -35,18 +39,18 @@ General workflow for **any** change: (1) write a scalar reference, (2) add the f
 * Provide `forward_batch` if it holds per-sequence state.
 * Add FP64-reference test.
 
-## 7.5 Add a new sampling strategy (min-p, repetition penalty, grammar)
-`LmHead::sample_from_logits` is the single place. For repetition penalty you need the token history: add it to `SamplingParams` (e.g. `std::span<const size_t> history`), apply to logits before top-k. Remember the greedy fast path (`linear_argmax_*`) skips logits — penalties require the logits path.
+## 7.5 Add a new sampling strategy (e.g. JSON-schema / grammar constraints)
+`LmHead::sample_from_logits` already implements `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` (`repeat_last_n`), and `seed`. Add new constraints/masks inside `sample_from_logits` before softmax/selection. Note that the greedy fast path (`linear_argmax_*`) skips materializing full logits — stateful sampling requires the logits path.
 
 ## 7.6 Improve tokenization/chat templates
-* Edit `bpe_tokenizer.hpp` for pre-tokenizer rules; validate by comparing ids to HuggingFace `tokenizers` on a corpus (write a Python script that dumps `ids` for 1000 strings and a C++ test that reads them).
-* Chat templates live in Kotlin `ChatRepository.buildChatMlPrompt`. For a new model family add a `ChatTemplate` interface keyed by `arch` (returned by `nativeLoadModel`).
+* Edit `include/drex/loader/bpe_tokenizer.hpp` for Byte-Level BPE or SentencePiece rules; validate against HuggingFace `tokenizers` on a reference corpus in `tests/test_drex_v3.cpp`.
+* Android chat formatting lives in Kotlin `ChatRepository.buildChatMlPrompt`. Adding per-architecture prompt templates (Llama 3 header tags, Gemma `<start_of_turn>`) keyed by `arch` returned by `nativeLoadModel` is a great open improvement.
 
 ## 7.7 Add models to the Android catalog
 Append to `curatedCatalog` in `HuggingFaceClient.kt`:
 ```kotlin
-CatalogModel(id="qwen3-0.6b", name="Qwen3 0.6B", repoId="Qwen/Qwen3-0.6B-GGUF",
-             paramsLabel="0.6B • Qwen3", description="...", recommendedQuant="Q8_0", badge="New")
+CatalogModel(id="qwen3-1.7b", name="Qwen 3 1.7B", repoId="unsloth/Qwen3-1.7B-GGUF",
+             paramsLabel="1.7B • Qwen3", description="...", recommendedQuant="Q4_K_M", badge="Reasoning")
 ```
 Make sure the engine supports the architecture (7.1) and a RAM check (`ramMb`) prevents oversized downloads (not yet implemented — good first task).
 
@@ -62,19 +66,18 @@ Make sure the engine supports the architecture (7.1) and a RAM check (`ramMb`) p
 3. Mirror in `python/drex.py` (`argtypes/restype`).
 4. Add to `tests/test_python_shared.py`.
 
-## 7.10 Ideas / roadmap (good first issues)
+## 7.10 Open Roadmap (Good Next Issues)
+All core v4.1 items (Llama/Gemma/Mistral/DeepSeek MLA, SentencePiece, NEON K-quants, sliding-window + YaRN RoPE scaling, prefix COW PagedKVCache, Vulkan/Hexagon/ROCm/OpenVINO/CUDA backends, thermal Peak Mode, and `drex_serve` continuous-batching server) are already shipped. Open improvements ready to pick up:
+
 | Idea | Where | Difficulty |
 |------|-------|-----------|
-| RAM-aware download filtering in app | `HuggingFaceClient`, `ViewModel` | Easy |
-| Resumable downloads | `downloadFile` (`Range` header) | Easy |
-| Vectorised K-quant (Q4_K/Q5_K/Q6_K) NEON kernels | `quant_weights.hpp` | Medium |
-| Sliding-window / long-context RoPE scaling (YaRN) | `rope.hpp`, `model_config.hpp` | Medium |
-| Llama / Gemma architectures | doc 7.1 | Medium |
-| SentencePiece tokenizer | new header | Medium |
-| Prompt caching (reuse KV for shared prefix) | `KVCache`, `DrexRuntime::generate` | Medium |
-| GPU/NPU backends (Vulkan, Hexagon) | new backend interface behind `ops::linear_*` | Hard |
-| Thermal-aware Peak Mode | Android + planner | Medium |
-| Continuous batching server | runtime + new service | Hard |
+| RAM-aware download filtering in Android app | `HuggingFaceClient.kt`, `DrexViewModel.kt` | Easy |
+| Resumable HuggingFace downloads (`Range` header) | `HuggingFaceClient.kt` (`downloadFile`) | Easy |
+| Per-family Android chat templates (Llama 3, Gemma turns) | `ChatRepository.kt`, `drex_jni.cpp` | Easy |
+| Grammar / JSON-schema constrained decoding | `lm_head.hpp`, `drex_serve.cpp` | Medium |
+| OpenAI tool / function calling in `drex_serve` | `tools/drex_serve.cpp` | Medium |
+| Runtime LoRA adapter loading & hot-swapping | `quant_weights.hpp`, `runtime.hpp` | Medium |
+| New ISA kernels (RISC-V RVV, Apple SME) | `microkernels.hpp`, `quant_weights.hpp` | Hard |
 
 ## 7.11 Code review checklist
 - [ ] Scalar path exists and is tested

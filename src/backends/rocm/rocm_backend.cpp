@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1179,6 +1180,72 @@ struct RocmTicketState {
 
 class RocmResidentTransformer;
 
+static void drex_rocm_anchor() noexcept {}
+
+static void* load_rocm_lib(std::initializer_list<const char*> names) noexcept {
+    try {
+#if defined(_WIN32)
+        for (const char* n : names) {
+            if (void* h = static_cast<void*>(LoadLibraryA(n))) return h;
+        }
+        namespace fs = std::filesystem;
+        std::vector<fs::path> dirs;
+        HMODULE hm = nullptr;
+        char mod_path[MAX_PATH] = {};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(&drex_rocm_anchor), &hm) &&
+            GetModuleFileNameA(hm, mod_path, MAX_PATH) > 0) {
+            fs::path mdir = fs::path(mod_path).parent_path();
+            dirs.push_back(mdir / "rocm");
+            dirs.push_back(mdir);
+            dirs.push_back(mdir.parent_path() / "lib" / "rocm");
+            dirs.push_back(mdir.parent_path() / "lib");
+        }
+        dirs.push_back(fs::current_path() / "lib" / "rocm");
+        dirs.push_back(fs::current_path() / "lib");
+        if (const char* hp = std::getenv("HIP_PATH"); hp && *hp) {
+            dirs.push_back(fs::path(hp) / "bin");
+        }
+        for (const auto& d : dirs) {
+            for (const char* n : names) {
+                fs::path full = d / n;
+                std::error_code ec;
+                if (!fs::exists(full, ec)) continue;
+                std::string s = full.string();
+                if (void* h = static_cast<void*>(
+                        LoadLibraryExA(s.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH))) {
+                    return h;
+                }
+            }
+        }
+#else
+        namespace fs = std::filesystem;
+        for (const char* n : names) {
+            if (void* h = dlopen(n, RTLD_NOW | RTLD_LOCAL)) return h;
+        }
+        std::vector<fs::path> dirs = {
+            fs::path("./lib/rocm"),
+            fs::path("./lib"),
+            fs::path("../lib/rocm"),
+            fs::path("../lib"),
+        };
+        if (const char* rp = std::getenv("ROCM_PATH"); rp && *rp) {
+            dirs.push_back(fs::path(rp) / "lib");
+        }
+        dirs.push_back(fs::path("/opt/rocm/lib"));
+        for (const auto& d : dirs) {
+            for (const char* n : names) {
+                fs::path full = d / n;
+                if (void* h = dlopen(full.c_str(), RTLD_NOW | RTLD_LOCAL)) return h;
+            }
+        }
+#endif
+    } catch (...) {
+    }
+    return nullptr;
+}
+
 class RocmBackend final : public IComputeBackend {
 public:
     explicit RocmBackend(int device_ordinal = 0) : dev_ordinal_(device_ordinal) {
@@ -1821,25 +1888,13 @@ private:
 
     bool load_libs() noexcept {
 #if defined(_WIN32)
-        for (const char* n : {"amdhip64.dll", "amdhip64_6.dll", "amdhip64_7.dll"}) {
-            h_hip_ = static_cast<void*>(LoadLibraryA(n));
-            if (h_hip_) break;
-        }
-        for (const char* n : {"hiprtc.dll", "hiprtc0600.dll"}) {
-            h_hiprtc_ = static_cast<void*>(LoadLibraryA(n));
-            if (h_hiprtc_) break;
-        }
-        h_rocblas_ = static_cast<void*>(LoadLibraryA("rocblas.dll"));
+        h_hip_     = load_rocm_lib({"amdhip64.dll", "amdhip64_6.dll", "amdhip64_7.dll"});
+        h_hiprtc_  = load_rocm_lib({"hiprtc.dll", "hiprtc0600.dll"});
+        h_rocblas_ = load_rocm_lib({"rocblas.dll"});
 #else
-        for (const char* n : {"libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5"}) {
-            h_hip_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
-            if (h_hip_) break;
-        }
-        for (const char* n : {"libhiprtc.so", "libhiprtc.so.6", "libhiprtc.so.5"}) {
-            h_hiprtc_ = dlopen(n, RTLD_NOW | RTLD_LOCAL);
-            if (h_hiprtc_) break;
-        }
-        h_rocblas_ = dlopen("librocblas.so", RTLD_NOW | RTLD_LOCAL);
+        h_hip_     = load_rocm_lib({"libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5"});
+        h_hiprtc_  = load_rocm_lib({"libhiprtc.so", "libhiprtc.so.6", "libhiprtc.so.5"});
+        h_rocblas_ = load_rocm_lib({"librocblas.so", "librocblas.so.4"});
 #endif
         if (!h_hip_ || !h_hiprtc_) return false;
         auto sym = [](void* h, const char* n) -> void* {
@@ -2513,20 +2568,12 @@ std::vector<std::unique_ptr<IComputeBackend>> create_all_rocm_backends() {
     std::vector<std::unique_ptr<IComputeBackend>> list;
     int count = 0;
 #if defined(_WIN32)
-    void* h = nullptr;
-    for (const char* n : {"amdhip64.dll", "amdhip64_6.dll", "amdhip64_7.dll"}) {
-        h = static_cast<void*>(LoadLibraryA(n));
-        if (h) break;
-    }
+    void* h = load_rocm_lib({"amdhip64.dll", "amdhip64_6.dll", "amdhip64_7.dll"});
     auto get_sym = [](void* lib, const char* n) -> void* {
         return lib ? reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), n)) : nullptr;
     };
 #else
-    void* h = nullptr;
-    for (const char* n : {"libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5"}) {
-        h = dlopen(n, RTLD_NOW | RTLD_LOCAL);
-        if (h) break;
-    }
+    void* h = load_rocm_lib({"libamdhip64.so", "libamdhip64.so.6", "libamdhip64.so.5"});
     auto get_sym = [](void* lib, const char* n) -> void* {
         return lib ? dlsym(lib, n) : nullptr;
     };

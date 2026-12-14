@@ -4,10 +4,31 @@ setlocal enabledelayedexpansion
 set "ROOT_DIR=%~dp0"
 if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
 
+call "%ROOT_DIR%\scripts\win_env.bat"
+
+set "ACTION=%~1"
+if "%ACTION%"=="" set "ACTION=all"
+
+if /I "%ACTION%"=="apk" (
+    if defined QNN_SDK_ROOT if not exist "%ROOT_DIR%\android\app\src\main\jniLibs\arm64-v8a\libQnnHtp.so" (
+        call "%ROOT_DIR%\scripts\install_qnn_libs.bat" "%QNN_SDK_ROOT%"
+    )
+    if not defined ANDROID_HOME (
+        echo Error: ANDROID_HOME not found. Run machine_setup.bat first.
+        exit /b 1
+    )
+    echo [DREX Android] Building release APK via Gradle wrapper...
+    call "%ROOT_DIR%\android\gradlew.bat" -p "%ROOT_DIR%\android" assembleRelease --no-daemon
+    if errorlevel 1 exit /b !errorlevel!
+    copy /Y "%ROOT_DIR%\android\app\build\outputs\apk\release\app-release.apk" "%ROOT_DIR%\dreX_AI.apk" >nul
+    echo [DREX Android] APK ready: "%ROOT_DIR%\dreX_AI.apk"
+    exit /b 0
+)
+
 set "NDK_HOME=%ANDROID_NDK_HOME%"
 if "%NDK_HOME%"=="" set "NDK_HOME=%ANDROID_NDK_ROOT%"
 if "%NDK_HOME%"=="" (
-    echo Error: set ANDROID_NDK_HOME or ANDROID_NDK_ROOT to your Android NDK path.
+    echo Error: set ANDROID_NDK_HOME or run machine_setup.bat to configure the Android NDK.
     exit /b 1
 )
 
@@ -15,12 +36,6 @@ if "%ANDROID_ABI%"=="" set "ANDROID_ABI=arm64-v8a"
 if "%ANDROID_PLATFORM%"=="" set "ANDROID_PLATFORM=android-29"
 if "%DREX_ISA%"=="" set "DREX_ISA=neon_dotprod"
 if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build-android-%DREX_ISA%"
-
-set "ACTION=%~1"
-if "%ACTION%"=="" set "ACTION=all"
-
-set "CMAKE_EXE=cmake"
-if exist "C:\Program Files\CMake\bin\cmake.exe" set "CMAKE_EXE=C:\Program Files\CMake\bin\cmake.exe"
 
 set "NINJA_ARG="
 where ninja >nul 2>&1
@@ -30,7 +45,7 @@ if not errorlevel 1 (
     set "NINJA_ARG=-G "Unix Makefiles" -DCMAKE_MAKE_PROGRAM=%NDK_HOME%/prebuilt/windows-x86_64/bin/make.exe"
 )
 
-echo [DREX v3 Android] NDK: "%NDK_HOME%" ^| ABI: %ANDROID_ABI% ^| API: %ANDROID_PLATFORM% ^| ISA: %DREX_ISA%
+echo [DREX Android] NDK: "%NDK_HOME%" ^| ABI: %ANDROID_ABI% ^| API: %ANDROID_PLATFORM% ^| ISA: %DREX_ISA%
 
 "%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" %NINJA_ARG% ^
     -DCMAKE_TOOLCHAIN_FILE="%NDK_HOME%\build\cmake\android.toolchain.cmake" ^
@@ -44,11 +59,11 @@ echo [DREX v3 Android] NDK: "%NDK_HOME%" ^| ABI: %ANDROID_ABI% ^| API: %ANDROID_
 if errorlevel 1 exit /b !errorlevel!
 
 if /I "%ACTION%"=="shared" (
-    "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --target drex_lib
+    "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --target drex_lib --parallel
 ) else (
-    "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%"
+    "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --parallel
 )
 if errorlevel 1 exit /b !errorlevel!
 
-echo [DREX v3 Android] Complete! Outputs in "%DREX_BUILD_DIR%"
+echo [DREX Android] Complete! Outputs in "%DREX_BUILD_DIR%"
 exit /b 0

@@ -20,11 +20,20 @@ if not exist "%ROOT_DIR%\drex_hw_profile.json" (
     if errorlevel 1 exit /b !errorlevel!
 )
 
+if defined CMAKE_GEN_ARGS if exist "%DREX_BUILD_DIR%\CMakeCache.txt" (
+    findstr /c:"CMAKE_GENERATOR:INTERNAL=Ninja" "%DREX_BUILD_DIR%\CMakeCache.txt" >nul 2>&1
+    if errorlevel 1 (
+        echo [DREX BuildLib] Switching CMake generator to Ninja; cleaning stale cache...
+        del /f /q "%DREX_BUILD_DIR%\CMakeCache.txt" >nul 2>&1
+        rmdir /s /q "%DREX_BUILD_DIR%\CMakeFiles" >nul 2>&1
+    )
+)
+
 echo [DREX BuildLib] Building optimized shared library ^& CLI (ISA=%DREX_ISA%)...
-"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
+"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
 if errorlevel 1 exit /b !errorlevel!
 
-"%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_lib drex_cli
+"%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_lib drex_cli --parallel
 if errorlevel 1 exit /b !errorlevel!
 
 echo.

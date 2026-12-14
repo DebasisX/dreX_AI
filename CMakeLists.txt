@@ -189,20 +189,20 @@ if(APPLE)
 endif()
 
 # ---------------------------------------------------------------------------
-# Static Core Library: drex_v3 (for tools & tests)
+# Static Core Library: drex_static (for tools & tests)
 # ---------------------------------------------------------------------------
-add_library(drex_v3 STATIC ${DREX_CORE_SOURCES})
-set_target_properties(drex_v3 PROPERTIES
-    OUTPUT_NAME "drex_v3_static"
+add_library(drex_static STATIC ${DREX_CORE_SOURCES})
+set_target_properties(drex_static PROPERTIES
+    OUTPUT_NAME "drex_static"
     POSITION_INDEPENDENT_CODE ON
 )
-target_include_directories(drex_v3 PUBLIC
+target_include_directories(drex_static PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${DREX_GENERATED_DIR}>
     $<INSTALL_INTERFACE:include>
 )
-target_compile_options(drex_v3 PUBLIC ${DREX_COMPILE_FLAGS})
-target_link_libraries(drex_v3 PUBLIC ${DREX_LINK_LIBS})
+target_compile_options(drex_static PUBLIC ${DREX_COMPILE_FLAGS})
+target_link_libraries(drex_static PUBLIC ${DREX_LINK_LIBS})
 
 # ---------------------------------------------------------------------------
 # Shared Library: drex_lib.dll (Windows) / libdrex_lib.so (Linux) / libdrex_lib.dylib (macOS)
@@ -248,13 +248,13 @@ endif()
 # ---------------------------------------------------------------------------
 if(DREX_BUILD_TOOLS)
     add_executable(drex_probe tools/drex_probe.cpp)
-    target_link_libraries(drex_probe PRIVATE drex_v3)
+    target_link_libraries(drex_probe PRIVATE drex_static)
 
     add_executable(drex_cli tools/drex_cli.cpp)
-    target_link_libraries(drex_cli PRIVATE drex_v3)
+    target_link_libraries(drex_cli PRIVATE drex_static)
 
     add_executable(drex_serve tools/drex_serve.cpp)
-    target_link_libraries(drex_serve PRIVATE drex_v3)
+    target_link_libraries(drex_serve PRIVATE drex_static)
     if(WIN32)
         target_link_libraries(drex_serve PRIVATE ws2_32)
     endif()
@@ -265,13 +265,13 @@ endif()
 # ---------------------------------------------------------------------------
 if(DREX_BUILD_TESTS)
     enable_testing()
-    add_executable(test_drex_v3 tests/test_drex_v3.cpp)
-    target_link_libraries(test_drex_v3 PRIVATE drex_v3)
-    add_test(NAME test_drex_v3 COMMAND test_drex_v3)
+    add_executable(test_drex_core tests/test_drex_v3.cpp)
+    target_link_libraries(test_drex_core PRIVATE drex_static)
+    add_test(NAME test_drex_core COMMAND test_drex_core)
 
-    add_executable(test_drex_v4_hetero tests/test_drex_v4_hetero.cpp)
-    target_link_libraries(test_drex_v4_hetero PRIVATE drex_v3)
-    add_test(NAME test_drex_v4_hetero COMMAND test_drex_v4_hetero)
+    add_executable(test_drex_hetero tests/test_drex_v4_hetero.cpp)
+    target_link_libraries(test_drex_hetero PRIVATE drex_static)
+    add_test(NAME test_drex_hetero COMMAND test_drex_hetero)
 
     if(DREX_BUILD_SHARED AND NOT CMAKE_CROSSCOMPILING)
         find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -284,7 +284,7 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Windows + IntelLLVM: Stage required Intel runtime DLLs next to binaries
-# so drex_lib.dll, drex_cli.exe, drex_probe.exe & test_drex_v3.exe run without PATH edits.
+# so drex_lib.dll, drex_cli.exe, drex_probe.exe & tests run without PATH edits.
 # ---------------------------------------------------------------------------
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     get_filename_component(_INTEL_COMPILER_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -295,7 +295,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         endif()
     endforeach()
     if(_INTEL_RUNTIME_DLLS)
-        foreach(_t drex_lib drex_cli drex_probe drex_serve test_drex_v3 test_drex_v4_hetero)
+        foreach(_t drex_lib drex_cli drex_probe drex_serve test_drex_core test_drex_hetero)
             if(TARGET ${_t})
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different

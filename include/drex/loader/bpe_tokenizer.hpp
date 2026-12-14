@@ -24,6 +24,7 @@ public:
     BpeTokenizer() { init_byte_tables(); }
 
     bool is_loaded() const noexcept { return !id_to_token_.empty(); }
+    bool is_sentencepiece() const noexcept { return is_sentencepiece_; }
     std::size_t vocab_size() const noexcept { return id_to_token_.size(); }
     std::size_t eos_id() const noexcept { return eos_id_; }
     std::size_t bos_id() const noexcept { return bos_id_; }
@@ -31,7 +32,8 @@ public:
     std::size_t im_start_id() const noexcept { return im_start_id_; }
 
     bool is_stop_token(std::size_t id) const noexcept {
-        return id == eos_id_ || id == im_end_id_;
+        return id == eos_id_ || id == im_end_id_ ||
+               (eot_id_ != std::numeric_limits<std::size_t>::max() && id == eot_id_);
     }
 
     bool load_from_gguf(const drex::GgufArchive& arch) {
@@ -39,6 +41,10 @@ public:
         if (!arch.has_str_array("tokenizer.ggml.tokens")) return false;
         const auto& tokens = arch.get_str_array("tokenizer.ggml.tokens");
         if (tokens.empty()) return false;
+
+        if (arch.get_str("tokenizer.ggml.model") == "llama") {
+            is_sentencepiece_ = true;
+        }
 
         id_to_token_ = tokens;
         token_to_id_.reserve(tokens.size() * 2);
@@ -190,7 +196,11 @@ public:
                 }
             }
 
-            encode_plain_chunk(text.substr(pos, next_sp - pos), out);
+            if (is_sentencepiece_) {
+                encode_sentencepiece_chunk(text.substr(pos, next_sp - pos), pos == 0, out);
+            } else {
+                encode_plain_chunk(text.substr(pos, next_sp - pos), out);
+            }
             pos = next_sp;
         }
         return out;
@@ -200,6 +210,9 @@ public:
         if (id >= id_to_token_.size()) return "";
         const std::string& tok = id_to_token_[id];
         if (special_id_set_.count(id) > 0) return "";
+        if (is_sentencepiece_) {
+            return sentencepiece_token_to_bytes(tok);
+        }
         return gpt2_token_to_bytes(tok);
     }
 
@@ -262,6 +275,9 @@ private:
     std::size_t im_end_id_   = 151645;
     std::size_t im_start_id_ = 151644;
     std::size_t bos_id_      = 151643;
+    std::size_t eot_id_      = std::numeric_limits<std::size_t>::max();
+    std::size_t max_tok_bytes_ = 32;
+    bool        is_sentencepiece_ = false;
 
     static std::string cp_to_utf8(std::uint32_t cp) {
         std::string s;
@@ -304,6 +320,9 @@ private:
         im_end_id_ = 151645;
         im_start_id_ = 151644;
         bos_id_ = 151643;
+        eot_id_ = std::numeric_limits<std::size_t>::max();
+        max_tok_bytes_ = 32;
+        is_sentencepiece_ = false;
     }
 
     void register_special(const std::string& tok, std::size_t id) {
@@ -316,7 +335,12 @@ private:
     void register_if_special(const std::string& tok, std::size_t id) {
         if (tok.size() >= 5 && tok.starts_with("<|") && tok.ends_with("|>")) {
             register_special(tok, id);
-        } else if (tok == "<tool_call>" || tok == "</tool_call>" || tok == "<think>" || tok == "</think>") {
+        } else if (tok == "<tool_call>" || tok == "</tool_call>" ||
+                   tok == "<think>" || tok == "</think>" ||
+                   tok == "<s>" || tok == "</s>" ||
+                   tok == "<bos>" || tok == "<eos>" ||
+                   tok == "<start_of_turn>" || tok == "<end_of_turn>" ||
+                   tok == "[INST]" || tok == "[/INST]") {
             register_special(tok, id);
         }
     }
@@ -328,16 +352,77 @@ private:
         for (const auto& [sp, _] : special_tokens_) {
             if (!sp.empty()) special_first_char_[static_cast<unsigned char>(sp[0])] = true;
         }
+
+        // Auto-detect SentencePiece vocabularies (▁ / <0x0A>) when not GPT-2 byte-BPE (Ġ)
+        if (!is_sentencepiece_) {
+            bool has_sp = token_to_id_.contains("<0x0A>");
+            bool has_gpt2 = false;
+            for (const auto& t : id_to_token_) {
+                if (t.find("\xe2\x96\x81") != std::string::npos) has_sp = true;
+                if (t.find("\xc4\xa0") != std::string::npos)     has_gpt2 = true;
+                if (has_gpt2) break;
+            }
+            if (has_sp && !has_gpt2) {
+                is_sentencepiece_ = true;
+            }
+        }
+        max_tok_bytes_ = 1;
+        for (const auto& t : id_to_token_) {
+            if (t.size() > max_tok_bytes_) max_tok_bytes_ = t.size();
+        }
+        max_tok_bytes_ = std::min<std::size_t>(max_tok_bytes_, 64);
+
         if (auto it = token_to_id_.find("<|im_end|>"); it != token_to_id_.end()) {
             im_end_id_ = it->second;
             if (!preserve_eos) eos_id_ = it->second;
         } else if (auto it2 = token_to_id_.find("<|endoftext|>"); it2 != token_to_id_.end()) {
             if (!preserve_eos) eos_id_ = it2->second;
             im_end_id_ = it2->second;
+        } else if (auto it3 = token_to_id_.find("</s>"); it3 != token_to_id_.end()) {
+            if (!preserve_eos) eos_id_ = it3->second;
+        } else if (auto it4 = token_to_id_.find("<eos>"); it4 != token_to_id_.end()) {
+            if (!preserve_eos) eos_id_ = it4->second;
         }
         if (auto it = token_to_id_.find("<|im_start|>"); it != token_to_id_.end()) {
             im_start_id_ = it->second;
         }
+        for (const char* eot_tok : {"<|eot_id|>", "<end_of_turn>", "<|end|>"}) {
+            if (auto it = token_to_id_.find(eot_tok); it != token_to_id_.end()) {
+                eot_id_ = it->second;
+                break;
+            }
+        }
+    }
+
+    static std::string sentencepiece_token_to_bytes(std::string_view tok) {
+        if (tok.size() == 6 && tok[0] == '<' && tok[1] == '0' && tok[2] == 'x' && tok[5] == '>') {
+            auto hex_val = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                return -1;
+            };
+            int hi = hex_val(tok[3]);
+            int lo = hex_val(tok[4]);
+            if (hi >= 0 && lo >= 0) {
+                return std::string(1, static_cast<char>((hi << 4) | lo));
+            }
+        }
+        std::string out;
+        out.reserve(tok.size());
+        for (std::size_t i = 0; i < tok.size();) {
+            if (i + 2 < tok.size() &&
+                static_cast<unsigned char>(tok[i]) == 0xE2 &&
+                static_cast<unsigned char>(tok[i + 1]) == 0x96 &&
+                static_cast<unsigned char>(tok[i + 2]) == 0x81) {
+                out.push_back(' ');
+                i += 3;
+            } else {
+                out.push_back(tok[i]);
+                ++i;
+            }
+        }
+        return out;
     }
 
     std::string gpt2_token_to_bytes(std::string_view tok) const {
@@ -498,6 +583,97 @@ private:
         }
     }
 
+    void run_bpe_merges(std::vector<std::string>& word) const {
+        if (merges_.empty() || word.size() <= 1) return;
+        std::string key;
+        while (word.size() > 1) {
+            std::size_t best_rank = std::numeric_limits<std::size_t>::max();
+            std::size_t best_idx  = std::numeric_limits<std::size_t>::max();
+
+            for (std::size_t idx = 0; idx + 1 < word.size(); ++idx) {
+                key.clear();
+                key.reserve(word[idx].size() + 1 + word[idx + 1].size());
+                key.append(word[idx]);
+                key.push_back(' ');
+                key.append(word[idx + 1]);
+                auto it = merges_.find(key);
+                if (it != merges_.end() && it->second < best_rank) {
+                    best_rank = it->second;
+                    best_idx  = idx;
+                }
+            }
+            if (best_idx == std::numeric_limits<std::size_t>::max()) break;
+
+            word[best_idx].append(word[best_idx + 1]);
+            word.erase(word.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+    }
+
+    void emit_sp_byte_fallback(unsigned char b, std::vector<std::size_t>& out) const {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        char hex_tok[7] = {'<', '0', 'x', kHex[(b >> 4) & 0xF], kHex[b & 0xF], '>', '\0'};
+        if (auto it = token_to_id_.find(std::string(hex_tok, 6)); it != token_to_id_.end()) {
+            out.push_back(it->second);
+        }
+    }
+
+    void encode_sentencepiece_chunk(std::string_view chunk, bool at_start, std::vector<std::size_t>& out) const {
+        if (chunk.empty()) return;
+        std::string norm;
+        norm.reserve(chunk.size() * 2 + 3);
+        if (at_start && chunk[0] != ' ') {
+            norm.append("\xe2\x96\x81");
+        }
+        for (char c : chunk) {
+            if (c == ' ') {
+                norm.append("\xe2\x96\x81");
+            } else {
+                norm.push_back(c);
+            }
+        }
+
+        if (!merges_.empty()) {
+            std::vector<std::string> word;
+            for (std::size_t i = 0; i < norm.size();) {
+                unsigned char c = static_cast<unsigned char>(norm[i]);
+                std::size_t len = 1;
+                if ((c & 0xE0) == 0xC0) len = 2;
+                else if ((c & 0xF0) == 0xE0) len = 3;
+                else if ((c & 0xF8) == 0xF0) len = 4;
+                len = std::min(len, norm.size() - i);
+                word.emplace_back(norm.substr(i, len));
+                i += len;
+            }
+            run_bpe_merges(word);
+            for (const auto& sym : word) {
+                if (auto it = token_to_id_.find(sym); it != token_to_id_.end()) {
+                    out.push_back(it->second);
+                } else {
+                    for (unsigned char b : sym) emit_sp_byte_fallback(b, out);
+                }
+            }
+            return;
+        }
+
+        // Greedy longest-prefix match when SentencePiece vocab has no merge list (standard GGUF SP)
+        for (std::size_t i = 0; i < norm.size();) {
+            std::size_t max_len = std::min(max_tok_bytes_, norm.size() - i);
+            bool matched = false;
+            for (std::size_t len = max_len; len >= 1; --len) {
+                if (auto it = token_to_id_.find(norm.substr(i, len)); it != token_to_id_.end()) {
+                    out.push_back(it->second);
+                    i += len;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                emit_sp_byte_fallback(static_cast<unsigned char>(norm[i]), out);
+                ++i;
+            }
+        }
+    }
+
     void bpe_encode_piece(std::string_view piece, std::vector<std::size_t>& out) const {
         if (piece.empty()) return;
 
@@ -507,30 +683,7 @@ private:
             word.push_back(byte_to_gpt2_[b]);
         }
 
-        if (!merges_.empty() && word.size() > 1) {
-            std::string key;
-            while (word.size() > 1) {
-                std::size_t best_rank = std::numeric_limits<std::size_t>::max();
-                std::size_t best_idx  = std::numeric_limits<std::size_t>::max();
-
-                for (std::size_t idx = 0; idx + 1 < word.size(); ++idx) {
-                    key.clear();
-                    key.reserve(word[idx].size() + 1 + word[idx + 1].size());
-                    key.append(word[idx]);
-                    key.push_back(' ');
-                    key.append(word[idx + 1]);
-                    auto it = merges_.find(key);
-                    if (it != merges_.end() && it->second < best_rank) {
-                        best_rank = it->second;
-                        best_idx  = idx;
-                    }
-                }
-                if (best_idx == std::numeric_limits<std::size_t>::max()) break;
-
-                word[best_idx].append(word[best_idx + 1]);
-                word.erase(word.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
-            }
-        }
+        run_bpe_merges(word);
 
         for (const auto& sym : word) {
             auto it = token_to_id_.find(sym);

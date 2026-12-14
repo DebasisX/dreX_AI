@@ -9,11 +9,20 @@ if "%DREX_ISA%"=="" set "DREX_ISA=auto"
 
 call "%ROOT_DIR%\scripts\win_env.bat"
 
+if defined CMAKE_GEN_ARGS if exist "%DREX_BUILD_DIR%\CMakeCache.txt" (
+    findstr /c:"CMAKE_GENERATOR:INTERNAL=Ninja" "%DREX_BUILD_DIR%\CMakeCache.txt" >nul 2>&1
+    if errorlevel 1 (
+        echo [DREX Profile] Switching CMake generator to Ninja; cleaning stale cache...
+        del /f /q "%DREX_BUILD_DIR%\CMakeCache.txt" >nul 2>&1
+        rmdir /s /q "%DREX_BUILD_DIR%\CMakeFiles" >nul 2>&1
+    )
+)
+
 echo [DREX Profile] Configuring CMake and building hardware probe...
-"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
+"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
 if errorlevel 1 exit /b !errorlevel!
 
-"%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_probe
+"%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_probe --parallel
 if errorlevel 1 exit /b !errorlevel!
 
 set "GEN_HDR=%DREX_BUILD_DIR%\generated\drex_compiled_config.hpp"
@@ -22,7 +31,7 @@ echo [DREX Profile] Running exhaustive CPU/GPU/NPU + per-dtype roofline probe...
 if errorlevel 1 exit /b !errorlevel!
 
 echo [DREX Profile] Re-configuring CMake with Auto-ISA + generated compile-time headers...
-"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
+"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
 if errorlevel 1 exit /b !errorlevel!
 
 echo.
