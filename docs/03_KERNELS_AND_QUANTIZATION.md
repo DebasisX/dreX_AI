@@ -41,8 +41,8 @@ Weights are bf16 but FMAs run in f32: `simd::widen_bf16_8/16/4(ptr)` converts bf
 `ops::linear_bf16_out(C, A, W, bias, planner, pool)` and variants:
 1. Ask `planner.plan_gemm(M,N,K)` for tile sizes `(mc,nc,kc,mr,nr)`, thread count and grain.
 2. Split the `N` dimension (output columns) across threads with `pool.parallel_for`.
-3. Each thread loops over cache blocks: `for m0 in M step MC: for k0 in K step KC: dispatch_gemm_nt_tile(...)` (this is BLIS-style cache blocking; the `A` block lives in L2, `W` panel streams).
-4. For `M == 1` it dispatches to the **GEMV** path (`plan_gemv_bytes`): split rows across threads in groups of `NR` and run `gemv_nt_micro_f32_bf16<NR>`.
+3. Each thread loops over row blocks: `for m0 in M step MC: dispatch_gemm_nt_tile(...)` over the **whole K** (the A panel is capped at ~1 MiB by `detail::bf16_gemm_mc`). BF16 GEMMs never split K into KC blocks, because a split changes the order in which each output is summed.
+4. For `M == 1` it dispatches to the **GEMV** path (`plan_gemv_bytes`): split rows across threads in groups of `NR` and run `gemv_nt_micro_f32_bf16<NR>`, which is the GEMM microkernel with `MR = 1`. A row therefore gets exactly the same instructions in the same order whether it is decoded alone or inside a batch (see 3.7).
 
 `dispatch_gemm_nt_tile` chooses MR in {6,4,2,1} and NR in {6,4,3,1}, running full tiles first then edge cases (this guarantees correct results for any M, N).
 
@@ -61,6 +61,8 @@ Linear Pack-B (BF16_PACKED/F32_PACKED):  panel p holds [K][NR]:  b_panel[k*NR + 
 VNNI-2 (BF16_VNNI2): [panel][K/2][NR][2]  -> pairs of K per lane (matches bf16 dot instructions)
 VNNI-4 (Q8_VNNI4):   per 32-K block: float scales[NR] + uint8 qs[8][NR][4]  (weights stored +128 as unsigned)
 ```
+All Pack-B GEMVs (`gemv_packed_bf16_micro`, `gemv_bf16_vnni2_micro`, Q8/Q4 VNNI-4) use a **single accumulator per lane in K order**, the same order as the 4-row panel kernels, so `M = 1` and `M > 1` give bit-identical outputs. When a thread's range starts mid-panel, the full panel is computed into scratch and the needed columns copied out.
+
 Benefits: one sequential stream per panel, a single wide load feeds a dot-product instruction across all NR lanes with no horizontal reduction. Packing costs time/RAM at load; whether it helps is **measured by the probe** (`pack_b`, `pack_vnni` flags) because it depends on the CPU.
 
 `Q8_VNNI4` signedness trick: x86 `dpbusd` multiplies *unsigned* by *signed*, so int8 weights are shifted by +128 into u8 and the activation block stores `d_sum128` to subtract the offset exactly. ARM `vusdotq` does the same; ARM plain `vdotq` instead XORs 0x80 back to signed (`xor80`).
@@ -110,12 +112,19 @@ For int8 dot kernels the activation row is quantized per 32 block: `d = amax/127
 * `flash_gqa_bf16` — attention for a block of queries against the KV cache using **online softmax**: process K/V in blocks of size `plan.kc` (≈ `l1d/512`, 32–128), keep running max/sum so the full `seq x seq` score matrix is never stored. GQA: each KV head serves `num_heads/num_kv_heads` query heads.
 
 ## 3.6 Intel AMX (`amx_kernels.hpp`)
-AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Rapids+. Requires OS permission (XSAVE tile state): checked via `GetEnabledXStateFeatures` (Windows) / `arch_prctl` (Linux). If unavailable, code falls back to AVX-512.
+AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Rapids+. Requires OS permission (XSAVE tile state): checked via `GetEnabledXStateFeatures` (Windows) / `arch_prctl` (Linux). If unavailable, code falls back to AVX-512. When AMX is available, **every** BF16 VNNI-2 row goes through AMX tiles (up to 16 rows per tile, including `M = 1`), because a row's AMX result does not depend on tile height but differs from the AVX-512 `dpbf16` chain.
 
 ## 3.7 Numerical correctness policy
 * Accumulate in f32 (or int32 for int8) always; round to bf16 only on store.
 * Kernels are validated against scalar/FP64 references; batched vs unbatched results are compared **bit-exact** (`max_diff = 0`).
-* `-ffast-math` is on for speed. It may reorder floating-point adds; don't rely on bitwise reproducibility between different ISAs.
+* **Batch invariance:** on a given build and CPU, every output element is computed with the same reduction order whether it is produced by GEMV (`M = 1`), a batched GEMM, a fused op, or a different thread split. Decode tokens are therefore bit-identical at any batch size for every weight format (BF16, Pack-B, VNNI-2/4, all GGUF quants). Rules that keep this true:
+  * never split K for BF16 GEMMs; GEMV = GEMM microkernel with `MR = 1`;
+  * single accumulator per output lane in Pack-B GEMVs;
+  * elementwise activations (SwiGLU/GeGLU) use the same vector code for tails (padded) and partition work in fixed (row, 256-column) blocks;
+  * thread grains are multiples of `pack_nr`;
+  * shared scalar fallbacks are `DREX_NOINLINE` (`noinline, noipa` on GCC) so the compiler can't clone them per call site with different rounding.
+  `tests/core/test_kernels.cpp` checks this bitwise for M ∈ {1,2,3,4,5,8,17}.
+* `-ffast-math` is on for speed. Results are reproducible bit-for-bit on the same ISA build, but **not across ISAs** (AVX2 vs AVX-512 vs AMX vs NEON sum in different orders).
 
 ## 3.8 Performance pitfalls checklist
 1. Did you add a new `#if` branch *before* an existing one that now shadows it? (SVE before NEON!)

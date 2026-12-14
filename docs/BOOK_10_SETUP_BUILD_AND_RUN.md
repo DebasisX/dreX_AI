@@ -130,6 +130,7 @@ cmake --build build --config Release --target drex_probe drex_cli test_drex_core
 
 # 2. Verify all heterogeneous GPU/NPU + 25 core CPU/model/tokenizer tests + Python shared-lib checks
 ctest --test-dir build --output-on-failure -V
+ctest --test-dir build -L core --output-on-failure            # new layered suites by label: core / models / hardware (tests\README.md)
 
 # 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
 .\build\drex_cli.exe --mode bench --model path\to\model.gguf --profile drex_hw_profile.json --max-tokens 32

@@ -347,9 +347,10 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 2. **Tier 1 — Decode GEMV (`M == 1`):**
    - Completely memory-bandwidth bound ($\text{AI} \le 2$ FLOP/byte).
    - Dispatches to `optimal_gemv_threads` (capped to avoid cross-cluster cache coherence thrashing) and unrolls `gemv_nr` output rows simultaneously (typically `4` or `8`) so each input activation vector $x_k$ is loaded into registers **once** and reused across `gemv_nr` weight rows.
+   - The GEMV is the Tier-2 GEMM microkernel run with `MR = 1`, so a row decoded alone is **bit-identical** to the same row decoded in a batch (batch invariance).
 3. **Tier 2 — 3-Level Cache-Blocked CPU GEMM (`M > 1`):**
    - Compute-bound prefill and batched decode ($B \ge 2$).
-   - Tiles the loop nest into `MC × KC` (L2-resident activation panel), `NC × KC` (L3-resident weight panel), and `MR × NR` (register-resident FMA accumulator tile).
+   - Tiles the loop nest into `MC × K` (activation panel, capped at ~1 MiB), `NC` weight panels, and `MR × NR` (register-resident FMA accumulator tile). BF16 GEMMs do not split K, so each output is summed in the same order as in the GEMV.
    - Uses `BF16_VNNI2` (`vdpbf16ps` / `vbfmmlaq_f32`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32` / `vmmlaq_s32`), `AMX` (`_tile_dpbf16ps` / `_tile_dpbssd`), or `Pack-B` contiguous panels when enabled.
 4. **Tier 3 — Zero-Copy Direct Dequant-on-the-Fly Microkernels:**
    - When weights stay untouched in mmap (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, plus zero-copy Safetensors `ST_AWQ_INT4`, `ST_GPTQ_INT4`, and OCP `ST_MXFP4`), DREX dequantizes directly inside SIMD registers (`AVX-512`, `AVX2`, `ARM64 NEON/DotProd/I8MM/SVE2`) without ever materializing an unpacked `FP32` or `BF16` matrix in RAM.
@@ -369,6 +370,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile registers (`tmm0`–`tmm7`, each 1 KB = `16 × 64` bytes):
 - `AMX-BF16`: `_tile_loadd` + `_tile_dpbf16ps` computes `16 × 16` output `f32` tiles from `16 × 32` `bf16` inputs per instruction (1024 FLOPs per cycle per core).
 - `AMX-INT8`: `_tile_dpbssd` computes `16 × 16` `int32` tiles from `16 × 64` `int8` inputs (2048 INT8 OPs per cycle per core).
+- When AMX is available, all BF16 VNNI-2 rows (including `M = 1` decode) run through AMX tiles, so single and batched decode stay bit-identical.
 
 ### 2.3 Quantized Block Layouts Supported Natively (CPU + GPU)
 
@@ -670,7 +672,7 @@ This book documents the engineering standards and exact steps to extend `dreX_AI
 
 1. Implement the microkernel in `include/drex/core/microkernels.hpp` (or elementwise op in `include/drex/core/simd_ops.hpp`).
 2. Wire it into `RuntimePlanner` (`include/drex/core/planner.hpp`) or `quant_weights.hpp`.
-3. Add a numerical accuracy test in `tests/test_drex_v3.cpp` (`test_drex_core`) comparing against a scalar `f32` reference.
+3. Add a numerical accuracy test in `tests/core/test_kernels.cpp` (`drex_test_kernels`) comparing against a scalar/FP64 reference, and add the new path to the bitwise batch-invariance checks there (rows for M ∈ {1,2,3,4,5,8,17} must be identical).
 
 ---
 
@@ -803,6 +805,7 @@ cmake --build build --config Release --target drex_probe drex_cli test_drex_core
 
 # 2. Verify all heterogeneous GPU/NPU + 25 core CPU/model/tokenizer tests + Python shared-lib checks
 ctest --test-dir build --output-on-failure -V
+ctest --test-dir build -L core --output-on-failure            # new layered suites by label: core / models / hardware (tests\README.md)
 
 # 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
 .\build\drex_cli.exe --mode bench --model path\to\model.gguf --profile drex_hw_profile.json --max-tokens 32

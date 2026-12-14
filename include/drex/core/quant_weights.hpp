@@ -3998,7 +3998,7 @@ inline void compute_quant_rows_bf16(
         const bf16* wb = reinterpret_cast<const bf16*>(W.ptr);
         const std::size_t nb = n1 - n0;
         const std::size_t MC = plan.mc;
-        const std::size_t KC = plan.kc;
+        const std::size_t KC = K;  // never split K: same reduction order as the M = 1 GEMV (microkernels.hpp)
         const std::size_t pf = plan.prefetch_bytes / sizeof(bf16);
         auto& c_tile = ops::detail::tls_c_scratch(MC * nb);
         for (std::size_t m0 = 0; m0 < M; m0 += MC) {
@@ -4094,8 +4094,9 @@ inline void linear_quant_bf16_out(
             detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, 1, K, W, bias, n0, n1, plan, a_bf16, K);
         });
     } else {
-        std::size_t g = (W.pack_nr && plan.min_grain >= W.pack_nr)
-            ? ((plan.min_grain / W.pack_nr) * W.pack_nr)
+        // grain is a whole number of packed panels, so thread ranges never start inside a panel
+        std::size_t g = W.pack_nr
+            ? ((std::max(plan.min_grain, W.pack_nr) + W.pack_nr - 1) / W.pack_nr) * W.pack_nr
             : plan.min_grain;
         pool.parallel_for(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
             detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, M, K, W, bias, n0, n1, plan, a_bf16, K);
@@ -4259,7 +4260,8 @@ inline void fused_qkv_quant_bf16_out(
 
     const std::size_t g_step = std::max<std::size_t>({std::size_t{4}, plan.nr, Wq.pack_nr, Wk.pack_nr, Wv.pack_nr});
     if (M == 1) pool.parallel_for_static(N_tot, g_step, plan.num_threads, run_range);
-    else        pool.parallel_for(N_tot, std::max(plan.min_grain, g_step), plan.num_threads, run_range);
+    else        pool.parallel_for(N_tot, ((std::max(plan.min_grain, g_step) + g_step - 1) / g_step) * g_step,
+                                  plan.num_threads, run_range);
 }
 
 // ============================================================================
@@ -4341,7 +4343,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
                     const auto* aq = a_q8 + m * nb;
                     float g = detail::eval_dot1_act_q8(W_gate.format, aq, nb, W_gate.ptr + n * g_str);
                     float u = detail::eval_dot1_act_q8(W_up.format,   aq, nb, W_up.ptr   + n * u_str);
-                    o_base[m * N + n] = bf16::from_float((g * u) / (1.0f + simd::fast_exp_scalar(-g)));
+                    detail::apply_swiglu_f32_to_bf16(&g, &u, o_base + m * N + n, 1);
                 }
             }
             return;
@@ -4363,7 +4365,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
                 const float* am = a_ptr + m * K;
                 float g = dot_f32_quant_row(am, W_gate, n);
                 float u = dot_f32_quant_row(am, W_up,   n);
-                o_base[m * N + n] = bf16::from_float((g * u) / (1.0f + simd::fast_exp_scalar(-g)));
+                detail::apply_swiglu_f32_to_bf16(&g, &u, o_base + m * N + n, 1);
             }
         }
     };
@@ -4542,10 +4544,16 @@ inline void linear_batch_argmax_quant(
                         }
                     }
                 }
-                for (; n < n1; ++n) {
+                if (n < n1) {  // same microkernel family as the B=1 GEMV, so logits match bit for bit
+                    const std::size_t nt = n1 - n;
+                    micro::dispatch_gemm_nt_tile(
+                        c_tile.data(), nt, a_ptr, K, wb + n * K, K,
+                        M, nt, K, plan.mr, 4, false, pf);
                     for (std::size_t m = 0; m < M; ++m) {
-                        float v = dot_f32_quant_row(a_ptr + m * K, W_vocab, n);
-                        if (v > bval[m]) { bval[m] = v; bidx[m] = n; }
+                        for (std::size_t j = 0; j < nt; ++j) {
+                            float v = c_tile[m * nt + j];
+                            if (v > bval[m]) { bval[m] = v; bidx[m] = n + j; }
+                        }
                     }
                 }
                 return;

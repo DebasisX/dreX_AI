@@ -535,5 +535,6 @@ echo "==========================================================================
 echo "  Interactive Chat : ./chat_linux.sh"
 echo "  Benchmark        : ./chat_linux.sh --bench"
 echo "  OpenAI HTTP Srv  : ./build/drex_serve --model <model.gguf> --port 8080"
+echo "  Full test suite  : python3 tests/run_all.py   (see tests/README.md)"
 [ "$WITH_ANDROID" -eq 1 ] && echo "  Android APK      : ./build-android.sh apk"
 exit 0

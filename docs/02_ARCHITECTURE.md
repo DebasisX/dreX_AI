@@ -26,7 +26,7 @@ drex_AI/
 │   ├── models/      qwen2.cpp (all 35+ LLM/VLM keys), qwen_image.cpp (DiT + VAE)
 │   └── ...          hw_profile.cpp, parallel.cpp, runtime.cpp
 ├── tools/           drex_probe (autotuner), drex_cli (CLI + bench), drex_serve (OpenAI HTTP + SSE + /metrics server)
-├── tests/           test_drex_v3.cpp (test_drex_core), test_drex_v4_hetero.cpp (test_drex_hetero), test_python_shared.py
+├── tests/           core/ (kernels, tokenizer), models/ (HF-oracle end-to-end), hardware/ (backends), devices/ (profiles, serve), run_all.py; legacy test_drex_core, test_drex_hetero, test_python_shared
 ├── scripts/         win_env.bat, install_qnn_libs.bat, drex_io_helper.py, synth_models.py, bench_models.py, hailo_export_linear_hef.py, quantize_to_gguf.py
 ├── python/          drex.py ctypes SDK
 ├── android/         dreX_AI Android app (Kotlin + Jetpack Compose + JNI)

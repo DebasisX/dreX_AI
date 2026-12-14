@@ -92,9 +92,15 @@ public:
         std::fill(acc_out.begin(), acc_out.begin() + M * H, 0.0f);
 
         // 2. Route each token to Top-K experts + Grouped-GEMM batching when M > 1
-        struct TokenAssign { std::size_t m; float weight; };
+        struct TokenAssign { std::size_t m; std::size_t k; };
         static thread_local std::vector<std::vector<TokenAssign>> expert_buckets;
+        // Batched path: expert outputs are parked per (token, rank) and summed afterwards in rank order, exactly like
+        // the M == 1 path, so a token's FP32 accumulation order (and its result) does not depend on the batch.
+        static thread_local aligned_vector<bf16> tok_out;
+        static thread_local std::vector<float>   tok_w;
         if (M > 1) {
+            if (tok_out.size() < M * K_sel * H) tok_out.resize(M * K_sel * H);
+            if (tok_w.size() < M * K_sel) tok_w.resize(M * K_sel);
             if (expert_buckets.size() < E) expert_buckets.resize(E);
             for (std::size_t e = 0; e < E; ++e) expert_buckets[e].clear();
         }
@@ -172,8 +178,8 @@ public:
             } else {
                 for (std::size_t k = 0; k < K_sel; ++k) {
                     std::size_t eid = scores[k].second;
-                    float weight = raw_probs[eid] * norm;
-                    expert_buckets[eid].push_back(TokenAssign{m, weight});
+                    tok_w[m * K_sel + k] = raw_probs[eid] * norm;
+                    expert_buckets[eid].push_back(TokenAssign{m, k});
                 }
             }
         }
@@ -195,9 +201,15 @@ public:
                                scratch, planner, pool);
 
                 for (std::size_t i = 0; i < cnt; ++i) {
-                    float weight = bucket[i].weight;
-                    float* acc_row = acc_out.data() + bucket[i].m * H;
-                    const bf16* erow = exp_out.data() + i * H;
+                    std::memcpy(tok_out.data() + (bucket[i].m * K_sel + bucket[i].k) * H,
+                                exp_out.data() + i * H, H * sizeof(bf16));
+                }
+            }
+            for (std::size_t m = 0; m < M; ++m) {
+                float* acc_row = acc_out.data() + m * H;
+                for (std::size_t k = 0; k < K_sel; ++k) {
+                    const float weight = tok_w[m * K_sel + k];
+                    const bf16* erow = tok_out.data() + (m * K_sel + k) * H;
                     for (std::size_t d = 0; d < H; ++d) {
                         acc_row[d] += weight * erow[d].to_float();
                     }

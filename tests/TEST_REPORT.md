@@ -16,12 +16,12 @@ speed or output quality of real checkpoints.
 | Kernels (22 GGUF formats, GEMM/GEMV for M=1..17, fused ops, RoPE, norms, attention, sampling) | **pass** on every ISA profile |
 | Tokenizers (7 llama.cpp reference vocabularies, 378 strings; 7 pre-tokenizer families x 2037 fuzz strings) | **pass** (exact) |
 | Model families vs HF oracle, safetensors BF16 (14 families) | **14/14 pass** |
-| GGUF formats incl. llama.cpp-style IQ3_XXS / IQ2_XXS / IQ1_S / Q4_K_M mixes | pass, except Gemma 2/3 with K-quants (see 3.1) |
+| GGUF formats incl. llama.cpp-style IQ3_XXS / IQ2_XXS / IQ1_S / Q4_K_M mixes | **pass** (Gemma 1/2/3 K-quant drift resolved, 3.1) |
 | On-load dtype conversion (bf16, f32, bf16_vnni2, q8_0, q8_vnni4, q4_0, Pack-B) | pass; Q8_0/Q4_0 byte-identical with llama.cpp |
-| Batching B=2..8, lossless speculative decoding, quantised KV caches | pass (one near-tie caveat, 3.2) |
+| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2) |
 | `drex_serve` (OpenAI HTTP + SSE, continuous batching, int8/q4_0 KV) | **27/27 pass** |
 | Vulkan backend incl. GPU-resident engine (lavapipe) | **pass** |
-| OpenCL backend (PoCL) | linear kernels pass; **attention + resident engine fail** (3.3) |
+| OpenCL backend (PoCL) incl. flash attention and GPU-resident engine | **pass** (kernel fixed, 3.3) |
 | CUDA, ROCm, Metal, DirectML, OpenVINO, QNN HTP, Hailo | not testable here (no hardware); skipped with reason |
 | Heterogeneous planner (synthetic phone / Pi+Hailo / RTX laptop / 2xGPU server / CPU-only) | pass |
 
@@ -55,28 +55,65 @@ assertions in the pre-existing `tests/test_drex_v3.cpp` that required FP32-exact
 relative tolerances (commented in place). The legacy SentencePiece test now relies on the SentencePiece default
 dummy prefix when a `tokenizer.json` has no normaliser section.
 
-## 3. Open issues (not fixed)
+## 3. The three former open issues (all resolved)
 
-### 3.1 Gemma 2 / Gemma 3 drift with K-quant GGUFs
-`gemma2 Q4_K` cos 0.953, `gemma2 Q5_K` 0.92, `gemma2 IQ3_XXS` 0.988, `gemma3 Q4_K` 0.987, and Gemma/Gemma2 with the
-Q4_K_M mix 0.88–0.96 (tolerance 0.99). Short prefixes match (≥0.9996); the drift appears at sliding-window
-positions. Every tensor role quantised alone stays ≥0.997, and every kernel involved (incl. attention with
-window + soft-cap + scale) passes in isolation; HF run in BF16 with DREX's activation rounding stays at 0.999. The
-deviation is deterministic and identical on x86 and ARM. Root cause not isolated; real Gemma-2/3 K-quant
-checkpoints should be validated against llama.cpp before shipping.
+| # | Bug | Effect | Fix |
+|---|---|---|---|
+| 16 | Test oracle used HF's default SDPA attention, which silently ignores Gemma 2's `attn_logit_softcapping` | the *reference* was wrong for Gemma 2 at long positions | oracle runs `attn_implementation="eager"` |
+| 17 | OpenCL flash-attention kernels kept the online-softmax state in `__local` memory updated by one lane (`if (lid==0)`) between barriers inside a loop; PoCL mis-executes that pattern | OpenCL attention and the GPU-resident engine wrong (max error 2.7) | every lane keeps the running max/sum in registers; no single-lane block |
+| 18 | `apply_swiglu_f32_to_bf16` was inlined differently into the M=1 and M>1 FFN paths under `-ffast-math` | 1-ulp difference in one FFN element flipped near-tied tokens: B=1 decode != batched decode (Phi-4-mini IQ3_XXS/IQ4_XS) | function marked `noinline`, one rounding path |
+| 19 | Batched MoE summed expert outputs in expert-id order, single-token path in router-rank order | MoE decode depended on batch size | batched path accumulates per token in rank order |
+| 20 | BF16 weights: the GEMV (M=1) split each dot product over 2–4 accumulators, the GEMM (M>1) used one accumulator, `dpbf16` on AVX-512 BF16 and split K into 256-wide blocks | BF16 models picked a different token in batched decode on near-ties (1–6 of 40 runs per model) | one per-output reduction for both: the GEMV is the GEMM microkernel with one row; BF16 GEMMs no longer split K; out-of-line scalar tail |
+| 21 | SwiGLU applied a vector `exp` to full chunks and a scalar `exp` to the leftover elements; decode calls it on 8-element tiles (all leftover on AVX-512), batched on whole rows | same element rounded differently at batch size 1 and > 1 | leftovers run through the same vector code (masked / padded) |
+| 22 | GeGLU / hetero FFN activation split the flat `M x inter` array into thread ranges that depend on M | vectorised vs scalar `tanh` landed on different elements per batch size (Gemma) | fixed (row, 256-column) work blocks |
+| 23 | Pack-B: packed GEMVs used 2–4 accumulators (and `bfdot` on ARM); the 4-row panel kernels used one. Batches of ≥ 4 rows took the panel kernel | Peak Mode (Pack-B) decode at B ≥ 4 differed from B=1 | GEMVs use the panel kernels' single-accumulator order; ranges starting inside a panel use the panel kernel too |
+| 24 | AMX (`BF16_VNNI2`) only ran for blocks of ≥ 8 rows; other rows used AVX-512, whose summation order differs from the AMX tile's | on AMX CPUs, a token's logits depended on how many rows shared its tile | when AMX is available every row goes through AMX (an AMX row's result does not depend on the tile height: verified bitwise) |
+| 25 | Batched LM-head argmax used a different dot routine for the last `N mod 4` vocabulary rows | could break greedy ties differently from B=1 | same microkernel for every row |
+| 26 | Q8/Q4 VNNI-4 (quantised Pack-B) on CPUs without int8 dot instructions (plain AVX2, Raspberry Pi 4): the portable fallback was inlined into the GEMV and the panel kernel, and `-ffast-math` contracted `scale x d x isum` differently in each; ranges starting inside a panel used a third formula | hundreds of outputs (261–854 per format in the kernel test) differed between M=1 and M>1; found by the new bitwise test | fallback moved out of line; mid-panel ranges use the panel kernel |
+| 27 | GCC clones `noinline` functions per call site (constant-propagated copies, e.g. `bias = nullptr`), and the clones can round differently under `-ffast-math` | defeated the out-of-line fixes above on AVX2 | `DREX_NOINLINE` is `noinline, noipa` on GCC: one body for every caller |
 
-### 3.2 Phi-4-mini IQ3_XXS / IQ4_XS: B=1 decode differs from batched decode on a near-tie
-Single-sequence incremental decode picks a token whose logit is 0.3% lower than batched decode / full-prefix
-`forward_logits`. All projections, fused ops and the LM head are bit-identical between M=1 and M>1; the cause is in
-the incremental decode path and was not isolated. Low severity.
+### 3.1 Gemma 2 / Gemma 3 K-quant "drift"
+Two causes, neither a DREX logic bug. (a) Gemma 2: the oracle was wrong (#16). With eager attention, gemma2 Q4_K
+matches at cos ≥ 0.9994 at every position. (b) Gemma 1 Q4_K_M mix (0.957) and Gemma 3 Q4_K (0.987): positions where
+attention is nearly one-hot are ill-conditioned. HF itself, run with BF16 activations like DREX, lands at 0.972 /
+0.978 from its own FP32 result, while DREX vs that BF16 HF run is 0.998. The fixture builder now measures each
+oracle's own sensitivity to activation-sized noise (`noise_floor_cos`) and the runners widen the GGUF tolerance to
+twice that floor. All Gemma variants pass on x86 and ARM.
 
-### 3.3 OpenCL attention kernels wrong on PoCL
-On PoCL, `execute_flash_gqa` and the OpenCL resident transformer (decode / Q4_0 prefill) give wrong results (max
-error ~1.0), while the OpenCL linear kernels match the reference for every supported format and the same
-tests pass on Vulkan. The author reported these kernels correct on an Intel Iris Xe GPU, so this may be
-PoCL-specific — but OpenCL is DREX's preferred backend on Adreno (Android), so **verify on a real Adreno / Intel
-GPU** before relying on it. The pre-existing `test_drex_hetero` reports the same 6 resident failures when PoCL is
-present.
+Remaining design note: DREX keeps the residual stream and KV cache in BF16 where llama.cpp uses F32/F16, so on
+ill-conditioned positions it is slightly less precise than llama.cpp. Still worth one check of a real Gemma 2/3
+K-quant checkpoint against llama.cpp.
+
+### 3.2 Batch invariance (all weight formats)
+Fixed by #18–#27. A token's logits are now bit-identical whether it is decoded alone or with other sequences, for
+every weight format: BF16, F32, F16, all GGUF quantisations, on-load Q8_0/Q4_0, and all Pack-B layouts (BF16
+packed NR 4/8/16, BF16 VNNI-2 NR 8/16 incl. AMX, Q8/Q4 VNNI-4).
+
+Stress test, B=1 vs B=2 and B=4 greedy decode for 24 tokens on random prompts, plus decode vs full-prefix
+`forward_logits` argmax at 3 positions per prompt:
+
+| Weights | Before | After |
+|---|---|---|
+| BF16, all 14 families (100 prompts each) | 1–6 of 40 runs diverged per model (Qwen2, Llama 3, Phi-4-mini, Qwen3-MoE) | **0 / 1400** runs diverged, 0 / 4200 prefill mismatches |
+| Pack-B BF16 / VNNI-2 / packed (Qwen2, Llama 3, Phi-4-mini, Gemma 2, Qwen3-MoE; 60 prompts each) | up to 6 / 40 at B=4 | **0 / 900** |
+| Pack-B quantised Q8_0 / Q4_0 / Q4_K | – | **0 / 780** |
+| Quantised GGUF (previous round) | 5 / 800 (Phi-4-mini / Llama 3 IQ3_XXS, IQ4_XS) | 0 / 200 and 0 / 40 per family x format |
+
+The tests now enforce this exactly: the kernel suite requires every row of an M-row linear (M = 1..17; FP32 and BF16
+output; every GGUF format and every Pack-B layout; fused gate/up and QKV) to be bit-identical to the same row
+computed alone; on the previous commit these checks fail with up to 965 differing outputs per format. Both model
+runners require all 12 batched greedy tokens to match B=1 for every weight tier, not just quantised ones.
+
+Speed (BF16 Qwen2-shaped 0.5 B model, 4 cores, best of 3, before -> after): prefill 256 tokens 195–228 -> 228–255
+tok/s, decode B=1 42–46 -> 46 tok/s, decode B=4 89–93 -> 122–124 tok/s. Pack-B single-sequence decode 17–19 -> 16–17
+tok/s (single-accumulator GEMV); Pack-B prefill and B=4 decode unchanged.
+
+### 3.3 OpenCL attention and resident engine
+Fixed by #17. Flash-attention parity max error now ≤ 0.0075; the GPU-resident engine on an OpenCL-only device runs
+"GPU-Resident Full" and matches the oracle (rel L2 ≤ 0.045 for Q8_0/Q4_0/Q4_K/Q6_K/Q4_K_M); the pre-existing
+`test_drex_hetero` passes fully with PoCL. `run_all.py` now runs the resident test a second time with Vulkan hidden
+so OpenCL is exercised (`hardware_opencl`). This was verified on a software OpenCL device only; confirm once on a
+real Adreno or Intel GPU.
 
 ### 3.4 Coverage limits
 * No physical GPU/NPU: CUDA (incl. CUDA graphs, multi-GPU), ROCm, Metal, DirectML, OpenVINO, QNN HTP and Hailo
@@ -97,15 +134,14 @@ Passed / failed / skipped per suite from the final `tests/run_all.py` run (`lega
 
 | Profile | kernels | tokenizer | legacy core | models (C++) | other |
 |---|---|---|---|---|---|
-| laptop-avx2 | 14/0 | 12/0 | pass | 175/4 | hardware 8 pass, 16 skip |
-| laptop-avx2-vnni | 14/0 | – | pass | 124/4 | |
-| laptop-avx512 | 14/0 | – | pass | 95/4 | |
-| server-x86-amx | 14/0 | 12/0 | pass | 217/4 | serve 27/0; python shared-lib pass; hardware 9/1 (OpenCL attention, 3.3); legacy_hetero 6 failures with PoCL (3.3) |
-| android-arm64-i8mm (app ISA) | 14/0 | 12/0 | pass | 62/4 | Peak Mode (Pack-B) 62/4 |
-| android-arm64-dotprod | 14/0 | – | pass | 20/1 | |
-| edge-rpi5 (A76) | – | – | – | 22/1 | |
-| edge-rpi4 (A72, NEON) | 14/0 | – | pass | 27/1 | |
+| laptop-avx2 | 14/0 | 12/0 | pass | 179/0 | hardware 8 pass, 16 skip |
+| laptop-avx2-vnni | 14/0 | – | pass | 128/0 | |
+| laptop-avx512 | 14/0 | – | pass | 99/0 | |
+| server-x86-amx | 14/0 | 12/0 | pass | 221/0 | Python models 221/0; serve 27/0; python shared-lib pass; hardware 10 pass, 14 skip; OpenCL resident 1/0; legacy_hetero pass |
+| android-arm64-i8mm (app ISA) | 14/0 | 12/0 | pass | 66/0 | Peak Mode (Pack-B) 66/0; hardware 5 pass, 19 skip |
+| android-arm64-dotprod | 14/0 | – | pass | 21/0 | |
+| edge-rpi5 (A76) | – | – | – | 23/0 | |
+| edge-rpi4 (A72, NEON) | 14/0 | – | pass | 28/0 | |
 | server-arm64-sve2 | 14/0 | – | pass | 27/0 | |
 
-Every model failure in every profile is the Gemma K-quant drift of 3.1 (same variants, same numbers on x86 and ARM).
-The Python runner's 5 MoE failures in that run came from a tolerance mismatch with the C++ runner, since fixed.
+No failures on any profile. Skips are the hardware backends this host does not have (section 3.4).

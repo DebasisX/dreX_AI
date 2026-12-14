@@ -1,6 +1,6 @@
 # 7. Extending the library — recipes
 
-General workflow for **any** change: (1) write a scalar reference, (2) add the fast path under an ISA `#if`, (3) add a test comparing to the reference/FP64, (4) run the probe/bench to confirm it actually wins, (5) update docs.
+General workflow for **any** change: (1) write a scalar reference, (2) add the fast path under an ISA `#if`, (3) add a test comparing to the reference/FP64 in `tests/core/test_kernels.cpp` (and keep batched == single rows bit-identical, see 3.7), (4) run the probe/bench to confirm it actually wins, (5) update docs.
 
 ---
 

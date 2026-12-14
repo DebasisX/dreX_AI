@@ -53,6 +53,11 @@ Per family the runners check: logits for 8 prefix lengths, top-1 agreement, gree
 step where the oracle itself is ambiguous), B=2 vs B=1 decode equality, lossless speculative decoding, quantised
 KV caches (int8 / fp8 / q4_0) and on-load dtypes (bf16, f32, bf16_vnni2, q8_0, q8_vnni4, q4_0, Pack-B).
 
+**Batch invariance is strict.** B=2 decode must equal B=1 decode token-for-token for 12 tokens for every
+weight format, BF16 included, and `drex_test_kernels` checks bitwise that every linear / fused / packed
+kernel gives identical rows for M in {1,2,3,4,5,8,17}. This holds per ISA build; results are not expected to
+be bit-identical across ISAs (AVX2 vs AVX-512 vs AMX vs NEON).
+
 ## Running
 
 Prerequisites for fixtures (host only): `pip install torch transformers gguf safetensors tokenizers regex numpy`.
