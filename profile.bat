@@ -7,17 +7,7 @@ cd /d "%ROOT_DIR%"
 if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build"
 if "%DREX_ISA%"=="" set "DREX_ISA=auto"
 
-if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
-    call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-)
-if exist "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" (
-    call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" --force >nul 2>&1
-)
-
-set "CMAKE_EXE=cmake"
-if exist "C:\Program Files\CMake\bin\cmake.exe" set "CMAKE_EXE=C:\Program Files\CMake\bin\cmake.exe"
+call "%ROOT_DIR%\scripts\win_env.bat"
 
 echo [DREX Profile] Configuring CMake and building hardware probe...
 "%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%

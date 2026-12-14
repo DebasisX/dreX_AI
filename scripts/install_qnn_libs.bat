@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 if "%~1"=="" (
     echo Usage: scripts\install_qnn_libs.bat ^<path-to-extracted-QAIRT-SDK-root^>
     echo.
-    echo Download Qualcomm AI Runtime (QAIRT) Community SDK from:
+    echo Download Qualcomm AI Runtime ^(QAIRT^) Community SDK from:
     echo   https://softwarecenter.qualcomm.com/catalog/item/Qualcomm_AI_Runtime_Community
     echo Extract it, then run this script to bundle Hexagon HTP v79/v75 NPU libs into the APK.
     exit /b 1

@@ -28,16 +28,79 @@ class HuggingFaceClient(private val modelsDir: File) {
         .followSslRedirects(true)
         .build()
 
-    // Curated catalog — easily extensible by appending entries as more models are packaged.
+    // Curated catalog across all mobile-supported GGUF model families (all verified public & ungated).
     val curatedCatalog: List<CatalogModel> = listOf(
         CatalogModel(
             id = "qwen2.5-0.5b-instruct",
             name = "Qwen 2.5 0.5B Instruct",
             repoId = "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
             paramsLabel = "0.5B • Qwen2.5",
-            description = "Ultra-compact, fast instruction-tuned Qwen model ideal for instant on-device mobile inference. Fetches official GGUF quants directly from HuggingFace.",
+            description = "Ultra-compact, fast instruction-tuned Qwen model ideal for instant on-device mobile inference.",
             recommendedQuant = "Q4_K_M",
             badge = "Recommended"
+        ),
+        CatalogModel(
+            id = "qwen3-1.7b",
+            name = "Qwen 3 1.7B",
+            repoId = "unsloth/Qwen3-1.7B-GGUF",
+            paramsLabel = "1.7B • Qwen3",
+            description = "Next-gen Qwen3 with QK-Norm, multilingual fluency, and thinking/non-thinking reasoning modes.",
+            recommendedQuant = "Q4_K_M",
+            badge = "Reasoning"
+        ),
+        CatalogModel(
+            id = "llama-3.2-1b-instruct",
+            name = "Llama 3.2 1B Instruct",
+            repoId = "bartowski/Llama-3.2-1B-Instruct-GGUF",
+            paramsLabel = "1B • Llama 3.2",
+            description = "Meta's ultra-lightweight mobile Llama model with Llama-3 RoPE scaling for rapid on-device chat.",
+            recommendedQuant = "Q4_K_M",
+            badge = "Ultra-Fast"
+        ),
+        CatalogModel(
+            id = "llama-3.2-3b-instruct",
+            name = "Llama 3.2 3B Instruct",
+            repoId = "bartowski/Llama-3.2-3B-Instruct-GGUF",
+            paramsLabel = "3B • Llama 3.2",
+            description = "Balanced 3B Meta Llama model with strong instruction following and summarization on flagship SoCs.",
+            recommendedQuant = "Q4_K_M",
+            badge = "Flagship"
+        ),
+        CatalogModel(
+            id = "gemma-3-1b-it",
+            name = "Gemma 3 1B Instruct",
+            repoId = "unsloth/gemma-3-1b-it-GGUF",
+            paramsLabel = "1B • Gemma 3",
+            description = "Google Gemma 3 with GeGLU, sliding-window attention, and logit soft-capping.",
+            recommendedQuant = "Q4_K_M",
+            badge = "GeGLU + SW"
+        ),
+        CatalogModel(
+            id = "phi-4-mini-instruct",
+            name = "Phi-4 Mini Instruct",
+            repoId = "unsloth/Phi-4-mini-instruct-GGUF",
+            paramsLabel = "3.8B • Phi-4",
+            description = "Microsoft Phi-4 Mini compact reasoning and coding model accelerated via GPU/NPU offload.",
+            recommendedQuant = "Q4_K_M",
+            badge = "Reasoning"
+        ),
+        CatalogModel(
+            id = "deepseek-r1-distill-qwen-1.5b",
+            name = "DeepSeek-R1 Distill 1.5B",
+            repoId = "unsloth/DeepSeek-R1-Distill-Qwen-1.5B-GGUF",
+            paramsLabel = "1.5B • DeepSeek-R1",
+            description = "Compact step-by-step reasoning distill in Qwen architecture, great for math & logic on-device.",
+            recommendedQuant = "Q4_K_M",
+            badge = "Thinking"
+        ),
+        CatalogModel(
+            id = "mistral-7b-instruct-v0.3",
+            name = "Mistral 7B Instruct v0.3",
+            repoId = "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+            paramsLabel = "7B • Mistral",
+            description = "Full 7B Mistral v0.3 model for 12GB+ flagship devices using Q4_K_M or IQ4_XS quantization.",
+            recommendedQuant = "Q4_K_M",
+            badge = "8GB+ RAM"
         )
     )
 
@@ -250,6 +313,7 @@ class HuggingFaceClient(private val modelsDir: File) {
                    q.startsWith("Q4_0") || q.startsWith("Q4_1") || q.startsWith("Q4_K") ||
                    q.startsWith("Q5_0") || q.startsWith("Q5_1") || q.startsWith("Q5_K") ||
                    q.startsWith("Q6_K") || q.startsWith("Q8_0") ||
+                   q.startsWith("IQ2_XXS") || q.startsWith("IQ3_XXS") ||
                    q.startsWith("IQ4_NL") || q.startsWith("IQ4_XS") ||
                    q == "BF16" || q == "F16" || q == "FP16" || q == "F32"
         }

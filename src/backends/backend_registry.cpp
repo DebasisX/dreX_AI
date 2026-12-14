@@ -16,11 +16,11 @@ void BackendRegistry::discover_all() {
         backends_.push_back(std::move(b));
     };
 
+#if !defined(__ANDROID__) && !defined(__APPLE__)
     auto try_add_all = [&](std::vector<std::unique_ptr<IComputeBackend>> list) {
         for (auto& b : list) try_add(std::move(b));
     };
 
-#if !defined(__ANDROID__) && !defined(__APPLE__)
     try_add_all(create_all_cuda_backends());
     try_add_all(create_all_rocm_backends());
     try_add(create_openvino_backend());
@@ -38,5 +38,12 @@ void BackendRegistry::discover_all() {
     try_add(create_hailo_backend());
 #endif
 }
+
+#if defined(__ANDROID__) || defined(__APPLE__)
+Result<std::unique_ptr<IResidentTransformer>> create_multi_gpu_resident_transformer(
+    std::span<IComputeBackend* const>, const ResidentModelDesc&) {
+    return fail(ErrorCode::BackendUnavailable, "Multi-GPU CUDA tensor parallelism unavailable on this platform");
+}
+#endif
 
 } // namespace drex::hal

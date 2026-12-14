@@ -8,6 +8,10 @@ android {
     namespace = "com.drex.ai"
     compileSdk = 35
     ndkVersion = "27.2.12479018"
+    val envNdk = System.getenv("ANDROID_NDK_HOME") ?: (project.findProperty("ndkPath") as? String)
+    if (!envNdk.isNullOrBlank() && file(envNdk).exists()) {
+        ndkPath = envNdk
+    }
 
     defaultConfig {
         applicationId = "com.drex.ai"

@@ -20,13 +20,7 @@ if /I "%ACTION%"=="shared" (
 call "%ROOT_DIR%\build_lib.bat"
 if errorlevel 1 exit /b !errorlevel!
 
-if exist "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" (
-    call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-) else if exist "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" (
-    call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1
-)
-set "CMAKE_EXE=cmake"
-if exist "C:\Program Files\CMake\bin\cmake.exe" set "CMAKE_EXE=C:\Program Files\CMake\bin\cmake.exe"
+call "%ROOT_DIR%\scripts\win_env.bat"
 
 "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release
 exit /b !errorlevel!

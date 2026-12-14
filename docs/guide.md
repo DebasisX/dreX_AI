@@ -33,7 +33,7 @@ A **Large Language Model (LLM)** is a mathematical function that takes a sequenc
 - **Inference** is loading those frozen weights and executing the forward pass on your device's CPU (phone, laptop, or server) — **100% offline, zero GPU required**.
 
 ### Tokens: How AI Reads Text
-Computers operate on integers, not characters. A **Byte-Pair Encoding (BPE) tokenizer** (`android/app/src/main/cpp/bpe_tokenizer.hpp`, `drex::BpeTokenizer`) splits text into sub-word chunks:
+Computers operate on integers, not characters. A **Byte-Pair Encoding (BPE) tokenizer** (`include/drex/loader/bpe_tokenizer.hpp`, `drex::BpeTokenizer`) splits text into sub-word chunks:
 - `"Hello, world!"` → `[9707, 11, 1879, 0]`
 - Special control tokens wrap chat turns in **ChatML** format (built by `ChatRepository.buildChatMlPrompt` in `android/app/src/main/java/com/drex/ai/data/ChatRepository.kt`):
   ```text
@@ -1003,7 +1003,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 - **`set_thermal_headroom(float headroom)`:** Wired to Android `PowerManager.getThermalHeadroom(10)` (`0.0` = cool → `1.0` = throttling). Smoothly scales down GPU/NPU thermal derate factors before the SoC hits hard frequency throttling.
 
 ### 2.5 Multi-GPU Tensor Parallelism, Capacity-Tiered Placement & Zero-Ping-Pong Resident Execution
-- **`PlacementMode` (`hetero_planner.hpp`):** `CpuOnly`, `GpuResidentFull`, `TieredGpuNpuCpu`, `PerOpHetero`, and `NpuResidentFull`.
+- **`PlacementMode` (`hetero_planner.hpp`):** `CpuOnly`, `GpuResidentFull`, `TieredGpuNpuCpu`, and `NpuResidentFull`.
 - **Mixed & Multi-GPU Water-Filling (`GpuDeviceSlice[]`):** `BackendRegistry::all_for_class()` enumerates every NVIDIA (`create_all_cuda_backends()`) and AMD (`create_all_rocm_backends()`) GPU. When multiple GPUs are present, `HeterogeneousPlanner::plan_linear()` solves exact closed-form water-filling across all $G$ GPUs + optional CPU/NPU concurrently, emitting disjoint row slices (`gpu_slices[]`) and falling back per-slice to CPU if any individual GPU faults.
 - **`plan_model_placement(ModelMemoryFootprint, gpu_free_bytes, npu_free_bytes)`:** Packs layers + KV cache + workspace into `GpuResidentFull` or `NpuResidentFull` (whichever empirical tier wins and fits) or cascades `TieredGpuNpuCpu`.
 - **`IResidentTransformer` Across Every GPU Backend (`resident_engine.hpp`):** All 5 GPU backends (`CudaResidentTransformer`, `MultiGpuCudaResidentTransformer`, `OpenCLResidentTransformer`, `VulkanResidentTransformer`, `RocmResidentTransformer`, and `MetalResidentTransformer`) keep layer weights, BF16 KV caches, RMSNorm, RoPE+KV-scatter, FlashAttention-2, SwiGLU, last-row gather, and argmax completely inside device memory (`forward_greedy`, `forward_batch_greedy`, `forward_verify_greedy`, `forward_logits`, `forward_layers`), with CUDA fused `M=1` QKV/Gate+Up+SwiGLU decode kernels and bucketed CUDA Graphs (`B in {1,2,4,8,16,32}` + speculative verify).
@@ -1156,13 +1156,13 @@ In `DirectMLBackend::upload_weight_shard()` (`src/backends/npu/directml_backend.
 
 ---
 
-## 5. Unified Zero-Copy Memory (`UnifiedSlab` in `include/drex/hal/buffer.hpp`)
+## 5. Unified Zero-Copy Memory (`DeviceBuffer` in `include/drex/hal/buffer.hpp`)
 
 On Unified Memory Architecture (UMA) devices — **Android SoCs (Snapdragon 8 Elite)**, **Apple Silicon (M1–M4)**, **Intel/AMD iGPUs**, and **Raspberry Pi 4/5** — CPU, GPU, and NPU share the same physical LPDDR5X/LPDDR4X RAM. Copying tensors back and forth wastes 50%+ of available memory bandwidth!
 
-`UnifiedSlab` abstracts zero-copy shared allocations:
-- **Android (API ≥ 26):** Dynamically loads `AHardwareBuffer_allocate` / `AHardwareBuffer_lock` / `AHardwareBuffer_unlock` / `AHardwareBuffer_release` from `libandroid.so` (`AHARDWAREBUFFER_FORMAT_BLOB` + `CPU_READ_OFTEN | CPU_WRITE_OFTEN | GPU_DATA_BUFFER`). The exact same physical DMA-BUF pages can be accessed by CPU NEON, OpenCL/Vulkan GPU, and Hexagon DSP with only a ~3 µs cache clean/invalidate (`cache_flush_us`) instead of a multi-millisecond copy.
-- **Desktop / Fallback:** Allocates 64-byte cache-line-aligned host memory (`_aligned_malloc` / `aligned_alloc`) compatible with `CL_MEM_USE_HOST_PTR` (OpenCL) and `MTLResourceStorageModeShared` (Metal).
+`DeviceBuffer` (`MemoryDomain::UnifiedZeroCopy`, `is_uma_zero_copy()`) abstracts both shared UMA allocations and discrete device buffers:
+- **UMA / Shared Memory:** Backs a 64-byte cache-line-aligned host allocation (`host_ptr`) with a zero-copy native handle via `CL_MEM_USE_HOST_PTR` (OpenCL), `MTLResourceStorageModeShared` (Metal), or `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT` (Vulkan) so CPU NEON, GPU, and NPU read the same physical pages without duplicate copies.
+- **Discrete / Device-Owned:** Uses `native_handle` (`CUdeviceptr`, `hipDeviceptr_t`, `VkBuffer`, `ID3D12Resource*`, `Qnn_MemHandle_t`) with `WeightShardCache` resident allocations to avoid per-token host transfers.
 
 ---
 
@@ -1231,7 +1231,7 @@ How DREX enforces this:
 
 | Platform Class | Example Hardware | Primary Execution Path Selected Dynamically |
 |---|---|---|
-| **Android Flagship** | Snapdragon 8 Elite (`SM8750` HTP `v79` + Adreno 830 + Oryon) / 8s Gen 4 (`v73`) / 8 Gen 3 (`v75`) | **Full `OpenCLResidentTransformer`** (via `UnifiedSlab` `AHardwareBuffer`) or **Hexagon `QnnHtpResidentTransformer`** (8 MB VTCM fused QKV/FFN + `.qnnbin` cache) when model fits; large prefill ops water-fill **Hexagon NPU + Adreno GPU + Oryon CPU**; Mali/Xclipse run **`VulkanResidentTransformer`**; closed-loop `PowerManager.getThermalHeadroom(10)` derates before throttling |
+| **Android Flagship** | Snapdragon 8 Elite (`SM8750` HTP `v79` + Adreno 830 + Oryon) / 8s Gen 4 (`v73`) / 8 Gen 3 (`v75`) | **Full `OpenCLResidentTransformer`** (with zero-copy UMA `DeviceBuffer`s) or **Hexagon `QnnHtpResidentTransformer`** (8 MB VTCM fused QKV/FFN + `.qnnbin` cache) when model fits; large prefill ops water-fill **Hexagon NPU + Adreno GPU + Oryon CPU**; Mali/Xclipse run **`VulkanResidentTransformer`**; closed-loop `PowerManager.getThermalHeadroom(10)` derates before throttling |
 | **Windows Laptop (Discrete)** | NVIDIA RTX 4050–5090 + Intel/AMD Hybrid CPU | **`CudaResidentTransformer`** (`GpuResidentFull`: `mma.sync` prefill + fused `M=1` QKV/SwiGLU + `dp4a` + Split-KV + bucketed CUDA Graphs `B=1..32`); overflow models spill to DirectML NPU + AVX2/AVX-512-VNNI Pack-B CPU (`TieredGpuNpuCpu`) |
 | **Windows Copilot+ / iGPU Laptop** | Intel Core Ultra / AMD Ryzen AI / Snapdragon X | **`OpenCLResidentTransformer` / `VulkanResidentTransformer`** (stage-8 empirically picked winner) + **`DirectMLBackend`** MCDM NPU (`DML_OPERATOR_GEMM` FP16) + P/E-weighted CPU |
 | **macOS Laptop / Desktop** | Apple Silicon M1 / M2 / M3 / M4 | **`MetalResidentTransformer`** on `MTLResourceStorageModeShared` (100% zero-copy UMA in 1 `MTLCommandBuffer`) + `neon_i8mm` (`smmla`/`bfmmla`) CPU |

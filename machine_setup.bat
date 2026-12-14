@@ -64,36 +64,11 @@ echo.
 REM ----------------------------------------------------------------------------
 REM 1. Load Visual Studio 2022 / Intel oneAPI environment if installed
 REM ----------------------------------------------------------------------------
-set "HAS_MSVC=0"
-set "HAS_ONEAPI=0"
-set "VCVARS_BAT="
-
-for %%P in (
-    "%ProgramFiles(x86)%\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-    "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
-    "%ProgramFiles%\Microsoft Visual Studio\2022\Professional\VC\Auxiliary\Build\vcvars64.bat"
-    "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-    "%ProgramFiles%\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-    "%ProgramFiles%\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-) do (
-    if exist "%%~P" if not defined VCVARS_BAT set "VCVARS_BAT=%%~P"
+if "%CHECK_ONLY%"=="1" (
+    call "%ROOT_DIR%\scripts\win_env.bat" --check-only
+) else (
+    call "%ROOT_DIR%\scripts\win_env.bat"
 )
-
-if defined VCVARS_BAT (
-    set "HAS_MSVC=1"
-    if "%CHECK_ONLY%"=="0" call "%VCVARS_BAT%" >nul 2>&1
-)
-
-if exist "%ProgramFiles(x86)%\Intel\oneAPI\setvars.bat" (
-    set "HAS_ONEAPI=1"
-    if "%CHECK_ONLY%"=="0" call "%ProgramFiles(x86)%\Intel\oneAPI\setvars.bat" --force >nul 2>&1
-)
-
-REM Refresh PATH with common winget/manual install locations in case this shell is stale
-if exist "%ProgramFiles%\CMake\bin" set "PATH=%ProgramFiles%\CMake\bin;%PATH%"
-if exist "C:\mingw64\bin" set "PATH=C:\mingw64\bin;%PATH%"
-if exist "C:\msys64\ucrt64\bin" set "PATH=C:\msys64\ucrt64\bin;%PATH%"
-if exist "%LocalAppData%\Microsoft\WinGet\Links" set "PATH=%LocalAppData%\Microsoft\WinGet\Links;%PATH%"
 
 :detect_tools
 REM ----------------------------------------------------------------------------

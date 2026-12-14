@@ -20,7 +20,7 @@
 | **9** | [BOOK_09_EXTENDING_AND_STANDARDS.md](BOOK_09_EXTENDING_AND_STANDARDS.md) | How to add new models, quant formats, CPU/GPU/NPU backends, and coding standards |
 | **10** | [BOOK_10_SETUP_BUILD_AND_RUN.md](BOOK_10_SETUP_BUILD_AND_RUN.md) | Lean setup → `profile.bat/.sh` → `build_lib.bat/.sh` → `bench.bat/.sh` → `chat_win.bat`/`chat_linux.sh` → `drex_serve` guides + `--hw-*` / `--kv-dtype` flags & env var reference |
 | **11** | [BOOK_11_HETEROGENEOUS_V4.md](BOOK_11_HETEROGENEOUS_V4.md) | DREX v4.1 HAL, capacity-tiered `GPU -> NPU -> CPU` & `NpuResidentFull`, zero-host-sync GPU/NPU resident engines + CUDA Graphs, Multi-GPU TP, $O(1)$ Roofline water-filling solver, 9-backend matrix & benchmarks |
-| **12** | [BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md](BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md) | Per-device weight packing (`Pack-B`, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4`, OpenCL `image2d_t`, DirectML `FP16`, QNN W4A16/W8A16, Hailo `.hef`), `UnifiedSlab` UMA zero-copy, and load-time `WeightShardCache` / NPU `.qnnbin` caching |
+| **12** | [BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md](BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md) | Per-device weight packing (`Pack-B`, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4`, OpenCL `image2d_t`, DirectML `FP16`, QNN W4A16/W8A16, Hailo `.hef`), `DeviceBuffer` UMA zero-copy, and load-time `WeightShardCache` / NPU `.qnnbin` caching |
 | **13** | [BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md](BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md) | **Complete Reference Matrix:** All supported models, 22+ weight / 4 KV-cache / NPU activation dtypes, and exact execution paths on Android Mobiles, Laptops, Servers, and Raspberry Pi / Edge |
 
 ---

@@ -99,13 +99,13 @@ In `DirectMLBackend::upload_weight_shard()` (`src/backends/npu/directml_backend.
 
 ---
 
-## 5. Unified Zero-Copy Memory (`UnifiedSlab` in `include/drex/hal/buffer.hpp`)
+## 5. Unified Zero-Copy Memory (`DeviceBuffer` in `include/drex/hal/buffer.hpp`)
 
 On Unified Memory Architecture (UMA) devices — **Android SoCs (Snapdragon 8 Elite)**, **Apple Silicon (M1–M4)**, **Intel/AMD iGPUs**, and **Raspberry Pi 4/5** — CPU, GPU, and NPU share the same physical LPDDR5X/LPDDR4X RAM. Copying tensors back and forth wastes 50%+ of available memory bandwidth!
 
-`UnifiedSlab` abstracts zero-copy shared allocations:
-- **Android (API ≥ 26):** Dynamically loads `AHardwareBuffer_allocate` / `AHardwareBuffer_lock` / `AHardwareBuffer_unlock` / `AHardwareBuffer_release` from `libandroid.so` (`AHARDWAREBUFFER_FORMAT_BLOB` + `CPU_READ_OFTEN | CPU_WRITE_OFTEN | GPU_DATA_BUFFER`). The exact same physical DMA-BUF pages can be accessed by CPU NEON, OpenCL/Vulkan GPU, and Hexagon DSP with only a ~3 µs cache clean/invalidate (`cache_flush_us`) instead of a multi-millisecond copy.
-- **Desktop / Fallback:** Allocates 64-byte cache-line-aligned host memory (`_aligned_malloc` / `aligned_alloc`) compatible with `CL_MEM_USE_HOST_PTR` (OpenCL) and `MTLResourceStorageModeShared` (Metal).
+`DeviceBuffer` (`MemoryDomain::UnifiedZeroCopy`, `is_uma_zero_copy()`) abstracts both shared UMA allocations and discrete device buffers:
+- **UMA / Shared Memory:** Backs a 64-byte cache-line-aligned host allocation (`host_ptr`) with a zero-copy native handle via `CL_MEM_USE_HOST_PTR` (OpenCL), `MTLResourceStorageModeShared` (Metal), or `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT` (Vulkan) so CPU NEON, GPU, and NPU read the same physical pages without duplicate copies.
+- **Discrete / Device-Owned:** Uses `native_handle` (`CUdeviceptr`, `hipDeviceptr_t`, `VkBuffer`, `ID3D12Resource*`, `Qnn_MemHandle_t`) with `WeightShardCache` resident allocations to avoid per-token host transfers.
 
 ---
 
