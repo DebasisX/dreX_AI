@@ -1184,7 +1184,7 @@ def main() -> int:
     ap.add_argument("--model", default=None, help="Path to .gguf model (auto-detected if omitted)")
     ap.add_argument("--profile", default=str(ROOT / "drex_hw_profile.json"), help="Path to drex_hw_profile.json")
     ap.add_argument("--llama-bench", default=None, help="Path to llama-bench.exe (auto-downloaded if omitted)")
-    ap.add_argument("--prompts", default="64,512", help="Comma-separated prompt lengths (default: 64,512)")
+    ap.add_argument("--prompts", default="128,256,512,1024,2048,4096,8192", help="Comma-separated prompt lengths (default: 128,256,512,1024,2048,4096,8192)")
     ap.add_argument("--gen", type=int, default=128, help="Generated tokens per benchmark (default: 128)")
     ap.add_argument("--reps", type=int, default=3, help="Timed repetitions (default: 3)")
     ap.add_argument("--threads", type=int, default=0, help="llama.cpp thread count (default: physical_cores)")
