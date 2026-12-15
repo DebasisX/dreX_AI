@@ -1,5 +1,7 @@
 package com.drex.ai.data
 
+import org.json.JSONObject
+
 import java.util.UUID
 
 enum class MessageRole { USER, ASSISTANT }
@@ -89,6 +91,8 @@ data class ActiveModelState(
     val packB: Boolean = false,
     val peakMode: Boolean = false,
     val chatTemplate: String = "chatml",
+    /** Context window the engine allocated (tokens); prompt + reply must fit in it. */
+    val maxSeqLen: Int = 2048,
     val error: String? = null
 )
 
@@ -172,3 +176,80 @@ data class TunedProfileInfo(
     val aggCpuGpuGflops: Double = 0.0,
     val aggCpuGpuBwGbps: Double = 0.0
 )
+
+/**
+ * Sampling settings sent with every reply. Priority: the checkpoint's own recommended values
+ * (generation_config.json, which llama.cpp copies into GGUF as general.sampling.*), then the publisher's
+ * documented values for the family ([forModel]), then llama.cpp's defaults for anything still unset.
+ */
+data class SamplingSettings(
+    val temperature: Float = 0.8f,
+    val topK: Int = 40,
+    val topP: Float = 0.95f,
+    val minP: Float = 0.05f,
+    /** Multiplicative (HF / llama.cpp) over the last [repeatLastN] tokens of prompt + reply; 1.0 = off. */
+    val repeatPenalty: Float = 1.0f,
+    val repeatLastN: Int = 64,
+    /** OpenAI / vLLM style, counted over the reply only; 0 = off. */
+    val presencePenalty: Float = 0f,
+    val frequencyPenalty: Float = 0f,
+    val source: String = "llama.cpp defaults"
+) {
+    /** Overrides with the values the model file states (keys as returned by nativeLoadModel's "generation"). */
+    fun withModelValues(gen: JSONObject?): SamplingSettings {
+        if (gen == null || gen.length() == 0) return this
+        return copy(
+            temperature = if (gen.has("temperature")) gen.getDouble("temperature").toFloat() else temperature,
+            topK = if (gen.has("topK")) gen.getInt("topK") else topK,
+            topP = if (gen.has("topP")) gen.getDouble("topP").toFloat() else topP,
+            minP = if (gen.has("minP")) gen.getDouble("minP").toFloat() else minP,
+            repeatPenalty = if (gen.has("repeatPenalty")) gen.getDouble("repeatPenalty").toFloat() else repeatPenalty,
+            repeatLastN = if (gen.has("repeatLastN")) gen.getInt("repeatLastN") else repeatLastN,
+            source = "model file"
+        )
+    }
+
+    companion object {
+        /**
+         * Publisher-documented values when the model file carries none. Each entry is the family's official
+         * generation_config.json / model card; families that publish nothing use llama.cpp's defaults.
+         * HF-style "unset" fields map to: top_k 0 = off, min_p 0 = off.
+         *
+         * @param arch GGUF architecture as reported by the engine (qwen2, qwen3, llama, gemma3, phi3, ...)
+         * @param chatTemplate the tokenizer's template family (chatml, llama3, phi, gemma, mistral, deepseek, plain)
+         */
+        fun forModel(arch: String, chatTemplate: String): SamplingSettings = when {
+            // DeepSeek-R1 distills: generation_config.json temperature 0.6, top_p 0.95.
+            chatTemplate == "deepseek" ->
+                SamplingSettings(0.6f, 0, 0.95f, 0.0f, 1.0f, 64, 0f, 0f, "DeepSeek-R1 generation_config")
+            // Qwen3: generation_config.json temperature 0.6, top_k 20, top_p 0.95; the model card adds
+            // presence_penalty 0-2 against endless repetition (used: 1.0).
+            arch.startsWith("qwen3") ->
+                SamplingSettings(0.6f, 20, 0.95f, 0.0f, 1.0f, 64, 1.0f, 0f, "Qwen3 generation_config + card")
+            // Qwen2.5 Instruct: generation_config.json temperature 0.7, top_p 0.8, top_k 20, repetition_penalty 1.05.
+            arch.startsWith("qwen2") ->
+                SamplingSettings(0.7f, 20, 0.8f, 0.0f, 1.05f, 256, 0f, 0f, "Qwen2.5 generation_config")
+            // Gemma 3: generation_config.json top_k 64, top_p 0.95 (temperature 1.0).
+            chatTemplate == "gemma" || arch.startsWith("gemma") ->
+                SamplingSettings(1.0f, 64, 0.95f, 0.0f, 1.0f, 64, 0f, 0f, "Gemma 3 generation_config")
+            // Llama 3.x Instruct: generation_config.json temperature 0.6, top_p 0.9.
+            chatTemplate == "llama3" ->
+                SamplingSettings(0.6f, 0, 0.9f, 0.0f, 1.0f, 64, 0f, 0f, "Llama 3 generation_config")
+            // Phi-4-mini / Phi-3, Mistral and anything else publish no sampling values: llama.cpp defaults.
+            else -> SamplingSettings()
+        }
+    }
+}
+
+/** Splits a reasoning model's reply into (thinking, answer). Thinking is null when the reply has none. */
+fun splitThinking(text: String): Pair<String?, String> {
+    val open = text.indexOf("<think>")
+    val close = text.indexOf("</think>")
+    if (open < 0 && close < 0) return null to text
+    val start = if (open >= 0) open + "<think>".length else 0
+    return if (close >= 0 && close >= start) {
+        text.substring(start, close).trim() to text.substring(close + "</think>".length).trim()
+    } else {
+        text.substring(start).trim() to ""
+    }
+}

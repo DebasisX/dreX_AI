@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.drex.ai.data.ChatMessage
 import com.drex.ai.data.MessageRole
+import com.drex.ai.data.splitThinking
 import com.drex.ai.ui.DrexUiState
 import com.drex.ai.ui.theme.DrexColors
 import kotlinx.coroutines.launch
@@ -432,7 +433,7 @@ private fun ChatBubble(msg: ChatMessage) {
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             SelectionContainer {
-                Text(text = msg.content, style = MaterialTheme.typography.bodyLarge)
+                ReplyText(raw = msg.content, cursor = "")
             }
         }
         if (!isUser && msg.metrics != null) {
@@ -471,11 +472,34 @@ private fun StreamingBubble(text: String) {
                 .border(1.dp, DrexColors.CyanPrimary.copy(alpha = 0.4f), RoundedCornerShape(18.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
+            if (text.isEmpty()) {
+                Text(
+                    text = "Thinking...",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = DrexColors.CyanPrimary.copy(alpha = alpha)
+                )
+            } else {
+                ReplyText(raw = text, cursor = " ▌")
+            }
+        }
+    }
+}
+
+/** Reply text; a reasoning model's <think> section is shown muted above the answer. */
+@Composable
+private fun ReplyText(raw: String, cursor: String) {
+    val (thinking, answer) = splitThinking(raw)
+    Column {
+        if (thinking != null) {
             Text(
-                text = if (text.isEmpty()) "Thinking..." else "$text ▌",
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (text.isEmpty()) DrexColors.CyanPrimary.copy(alpha = alpha) else DrexColors.TextPrimary
+                text = if (answer.isEmpty()) "Thinking: $thinking$cursor" else "Thinking: $thinking",
+                style = MaterialTheme.typography.bodySmall,
+                color = DrexColors.TextSecondary
             )
+            if (answer.isNotEmpty()) Spacer(Modifier.height(8.dp))
+        }
+        if (thinking == null || answer.isNotEmpty()) {
+            Text(text = answer + cursor, style = MaterialTheme.typography.bodyLarge)
         }
     }
 }

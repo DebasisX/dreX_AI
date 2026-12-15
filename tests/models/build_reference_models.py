@@ -389,6 +389,21 @@ def write_tokenizer_stub(hf_dir: Path, family: Family) -> None:
         "model_max_length": 4096}))
 
 
+def add_llamacpp_metadata_variants(model_type: str, fdir: Path, meta: dict) -> None:
+    """For families where llama.cpp's converter omits keys our exporter writes, add "<fmt>_llamacpp" GGUFs
+    without those keys; they must give the same logits (same reference files)."""
+    drop = getattr(gguf_export, "LLAMACPP_ABSENT_KEYS", {}).get(model_type) if gguf_export else None
+    if not drop:
+        return
+    for qn in [q for q in list(meta["gguf"]) if q in ("q8_0", "mix_iq3_xxs") and "file" in meta["gguf"][q]]:
+        info = dict(meta["gguf"][qn])
+        dst = f"model-{qn}_llamacpp.gguf"
+        gguf_export.write_without_keys(fdir / info["file"], fdir / dst, drop,
+                                       getattr(gguf_export, "LLAMACPP_SAMPLING_KEYS", {}).get(model_type))
+        info["file"] = dst
+        meta["gguf"][f"{qn}_llamacpp"] = info
+
+
 def build_family(fam: Family, out_root: Path, gguf_types: List[str]) -> dict:
     torch.manual_seed(1234)
     model = fam.make().float()
@@ -454,6 +469,7 @@ def build_family(fam: Family, out_root: Path, gguf_types: List[str]) -> dict:
                                     "noise_floor_cos": round(noise_floor_cos(qmodel, PROMPT, qrows), 5)}
             except Exception as exc:  # record and continue with the remaining formats
                 meta["gguf"][qn] = {"error": f"{type(exc).__name__}: {exc}"}
+        add_llamacpp_metadata_variants(fam.model_type, fdir, meta)
     (fdir / "ref.json").write_text(json.dumps(meta, indent=2))
     return meta
 

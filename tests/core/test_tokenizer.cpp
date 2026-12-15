@@ -167,6 +167,87 @@ DREX_TEST(tokenizer_chat_template_and_stop_tokens, "core,tokenizer,chat") {
     if (checked == 0) t.skip("no reference vocabs present");
 }
 
+// DeepSeek-R1 / R1-Distill vocabularies have no <|im_start|>; their control tokens use full-width bars.
+// No llama.cpp reference vocab exists for them, so build a minimal tokenizer.json with those tokens.
+DREX_TEST(tokenizer_deepseek_r1_template_and_reasoning_strip, "core,tokenizer,chat,deepseek") {
+    const fs::path path = fs::temp_directory_path() / "drex_test_deepseek_tokenizer.json";
+    {
+        std::ofstream f(path, std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{)";
+        const char* specials[] = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>",
+                                  "<think>", "</think>"};
+        std::size_t id = 0;
+        for (const char* sp : specials) f << (id ? "," : "") << "\"" << sp << "\":" << id++;
+        for (char c = 'a'; c <= 'z'; ++c) f << ",\"" << c << "\":" << id++;
+        for (char c = 'A'; c <= 'Z'; ++c) f << ",\"" << c << "\":" << id++;
+        f << R"(,"Ġ":)" << id++ << R"(,"Ċ":)" << id++ << R"(,".":)" << id++;
+        f << R"(},"merges":[]}})";
+    }
+    BpeTokenizer tok;
+    if (!t.expect(tok.load_from_tokenizer_json(path), "load synthetic DeepSeek tokenizer.json")) return;
+    t.expect(std::string(tok.chat_template_name()) == "deepseek",
+             std::string("detected '") + tok.chat_template_name() + "', want 'deepseek'");
+    std::vector<BpeTokenizer::ChatMessage> msgs = {
+        {"user", "Hi"}, {"assistant", "<think>\nlong reasoning\n</think>\n\nHello."}, {"user", "Bye"}};
+    const std::string got = tok.format_messages(msgs, "Be brief.");
+    const std::string want = "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜>Hello.<｜end▁of▁sentence｜>"
+                             "<｜User｜>Bye<｜Assistant｜>";
+    t.expect(got == want, "DeepSeek-R1 prompt mismatch: " + printable(got));
+    std::size_t specials = 0;
+    for (auto id : tok.encode(got)) specials += tok.decode_token_raw(id).empty();
+    t.expect(specials == 6, "full-width control tokens encode as single ids (" + std::to_string(specials) + ")");
+    t.expect(tok.is_stop_token(1), "<｜end▁of▁sentence｜> stops generation");
+    fs::remove(path);
+}
+
+DREX_TEST(tokenizer_chatml_drops_previous_reasoning, "core,tokenizer,chat") {
+    auto vc = load_vocab(t, "qwen2");
+    std::vector<BpeTokenizer::ChatMessage> msgs = {
+        {"user", "Hi"}, {"assistant", "<think>\nplan\n</think>\n\nHello."}, {"user", "Bye"}};
+    const std::string want = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello.<|im_end|>\n"
+                             "<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n";
+    const std::string got = vc->tok.format_messages(msgs);
+    t.expect(got == want, "Qwen3-style templates drop earlier turns' <think> reasoning; got: " + printable(got));
+}
+
+// Model metadata the app relies on, read the way real checkpoints store it.
+DREX_TEST(model_config_llamacpp_gemma3_gguf_defaults_and_sampling, "core,config,gemma3") {
+    const fs::path f = fs::path(drex_test::fixture_dir("models")) / "gemma3" / "model-q8_0_llamacpp.gguf";
+    if (!fs::exists(f)) t.skip("gemma3 llama.cpp-style fixture missing (run tests/models/build_reference_models.py)");
+    auto g = GgufArchive::open(f, false);
+    if (!t.expect(g.has_value(), "open fixture")) return;
+    auto cfg = ModelConfig::from_gguf(*g);
+    if (!t.expect(cfg.has_value(), "parse config")) return;
+    t.expect(cfg->rope_local_base_freq == 10000.0f,
+             "Gemma 3 GGUF without rope.freq_base_swa must use llama.cpp's 10000 for sliding layers, got " +
+                 std::to_string(cfg->rope_local_base_freq));
+    t.expect(cfg->generation.top_k == 64, "general.sampling.top_k read (" + std::to_string(cfg->generation.top_k) + ")");
+    t.expect(std::abs(cfg->generation.top_p - 0.95f) < 1e-6f, "general.sampling.top_p read");
+    t.expect(cfg->generation.temperature < 0.0f && cfg->generation.repeat_penalty < 0.0f, "absent keys stay unset");
+}
+
+DREX_TEST(model_config_reads_hf_generation_config, "core,config") {
+    const fs::path src = fs::path(drex_test::fixture_dir("models")) / "qwen2" / "hf" / "config.json";
+    if (!fs::exists(src)) t.skip("qwen2 HF fixture missing");
+    const fs::path dir = fs::temp_directory_path() / "drex_test_genconfig";
+    fs::create_directories(dir);
+    fs::copy_file(src, dir / "config.json", fs::copy_options::overwrite_existing);
+    std::ofstream(dir / "generation_config.json")
+        << R"({"do_sample": true, "temperature": 0.7, "top_p": 0.8, "top_k": 20, "repetition_penalty": 1.05})";
+    auto cfg = ModelConfig::from_json_file(dir / "config.json");
+    if (t.expect(cfg.has_value(), "parse config")) {
+        const auto& gd = cfg->generation;
+        t.expect(std::abs(gd.temperature - 0.7f) < 1e-6f && gd.top_k == 20 && std::abs(gd.top_p - 0.8f) < 1e-6f &&
+                     std::abs(gd.repeat_penalty - 1.05f) < 1e-6f && gd.min_p < 0.0f,
+                 "generation_config.json values read as stated");
+    }
+    std::ofstream(dir / "generation_config.json") << R"({"do_sample": false})";
+    auto greedy = ModelConfig::from_json_file(dir / "config.json");
+    if (t.expect(greedy.has_value(), "parse config (greedy)"))
+        t.expect(greedy->generation.temperature == 0.0f, "do_sample=false means greedy (temperature 0)");
+    fs::remove_all(dir);
+}
+
 DREX_TEST(tokenizer_llama3_chat_prompt_exact, "core,tokenizer,chat,llama3") {
     auto vc = load_vocab(t, "llama-bpe");
     const std::string want = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>"

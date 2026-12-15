@@ -754,6 +754,8 @@ static drex::SamplingParams to_cpp_sampling(const drex_sampling_params_t* s) noe
     sp.repeat_penalty = s->repeat_penalty > 0.0f ? s->repeat_penalty : 1.0f;
     sp.repeat_last_n  = s->repeat_last_n;
     sp.seed           = s->seed;
+    sp.presence_penalty  = s->presence_penalty;
+    sp.frequency_penalty = s->frequency_penalty;
     return sp;
 }
 
@@ -766,6 +768,8 @@ DREX_API drex_sampling_params_t drex_sampling_default(void) {
     s.repeat_penalty = 1.0f;
     s.repeat_last_n  = 64u;
     s.seed           = 42ull;
+    s.presence_penalty  = 0.0f;
+    s.frequency_penalty = 0.0f;
     return s;
 }
 

@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #define LOG_TAG "dreX_AI"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -273,6 +275,24 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeRunProfiler(
     return to_jstring(env, json);
 }
 
+// Context length when the app passes 0 ("auto"): as long as the model supports, within a KV-cache budget of
+// ~12% of physical RAM (capped at 1.5 GiB), between 2048 and 16384 tokens. The KV cache is BF16:
+// layers x 2 (K,V) x kv_heads x head_dim x 2 bytes per token.
+static std::size_t auto_context_len(const drex::ModelConfig& cfg) {
+    const std::size_t kv_per_tok = std::max<std::size_t>(1,
+        cfg.num_hidden_layers * 2 * std::max<std::size_t>(1, cfg.num_key_value_heads) * std::max<std::size_t>(1, cfg.head_dim) * 2);
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page  = sysconf(_SC_PAGE_SIZE);
+    const std::uint64_t ram = (pages > 0 && page > 0) ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(page)
+                                                      : (4ull << 30);
+    const std::uint64_t budget = std::min<std::uint64_t>(ram / 8, 1536ull << 20);
+    std::size_t ctx = static_cast<std::size_t>(budget / kv_per_tok);
+    const std::size_t model_max = cfg.max_position_embeddings > 0 ? cfg.max_position_embeddings : 4096;
+    ctx = std::min<std::size_t>({ctx, model_max, 16384});
+    ctx = std::max<std::size_t>(ctx, std::min<std::size_t>(2048, model_max));
+    return ctx / 256 * 256 == 0 ? ctx : ctx / 256 * 256;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     JNIEnv* env, jobject /*thiz*/, jstring jModelPath, jstring jProfilePath, jboolean jPeakMode, jint jMaxSeqLen)
@@ -281,7 +301,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     std::string model_path_str   = from_jstring(env, jModelPath);
     std::string profile_path_str = from_jstring(env, jProfilePath);
     bool peak_mode = (jPeakMode == JNI_TRUE);
-    std::size_t max_seq = jMaxSeqLen > 128 ? static_cast<std::size_t>(jMaxSeqLen) : 2048;
+    std::size_t max_seq = jMaxSeqLen > 128 ? static_cast<std::size_t>(jMaxSeqLen) : 0;  // 0 = auto (below)
 
     engine().runtime.reset();
     engine().loaded_model_path.clear();
@@ -299,6 +319,9 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
             return to_jstring(env, "{\"ok\":false,\"error\":\"" + json_escape(garch.error().message) + "\"}");
         }
         tok_ok = engine().tokenizer.load_from_gguf(*garch);
+        if (max_seq == 0) {
+            if (auto c = drex::ModelConfig::from_gguf(*garch)) max_seq = auto_context_len(*c);
+        }
         if (!tok_ok && model_path.has_parent_path() && fs::exists(model_path.parent_path() / "tokenizer.json")) {
             tok_ok = engine().tokenizer.load_from_tokenizer_json(model_path.parent_path() / "tokenizer.json");
         }
@@ -309,6 +332,11 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     }
     if (!tok_ok) {
         return to_jstring(env, "{\"ok\":false,\"error\":\"Failed to load tokenizer from model file.\"}");
+    }
+
+    if (max_seq == 0) {
+        if (auto c = drex::ModelConfig::from_json_file(model_path / "config.json")) max_seq = auto_context_len(*c);
+        else max_seq = 4096;
     }
 
     drex::RuntimeOptions opts;
@@ -351,8 +379,20 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
        << "\"packB\":" << (eff_pack_b ? "true" : "false") << ","
        << "\"peakMode\":" << (peak_mode ? "true" : "false") << ","
        << "\"placement\":\"" << json_escape(placement) << "\","
-       << "\"chatTemplate\":\"" << engine().tokenizer.chat_template_name() << "\""
-       << "}";
+       << "\"chatTemplate\":\"" << engine().tokenizer.chat_template_name() << "\","
+       << "\"maxSeqLen\":" << max_seq << ",";
+    // The checkpoint's own recommended sampling (generation_config.json / GGUF general.sampling.*), if any.
+    const auto& gd = cfg.generation;
+    ss << "\"generation\":{";
+    bool first_g = true;
+    auto put = [&](const char* k, double v) { ss << (first_g ? "" : ",") << "\"" << k << "\":" << v; first_g = false; };
+    if (gd.temperature >= 0.0f)    put("temperature", gd.temperature);
+    if (gd.top_k >= 0)             put("topK", static_cast<double>(gd.top_k));
+    if (gd.top_p >= 0.0f)          put("topP", gd.top_p);
+    if (gd.min_p >= 0.0f)          put("minP", gd.min_p);
+    if (gd.repeat_penalty >= 0.0f) put("repeatPenalty", gd.repeat_penalty);
+    if (gd.repeat_last_n >= 0)     put("repeatLastN", static_cast<double>(gd.repeat_last_n));
+    ss << "}}";
     return to_jstring(env, ss.str());
 }
 
@@ -378,9 +418,32 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeSetThermalHeadroom(JNIEnv* /*env*
     }
 }
 
+// Formats a conversation with the loaded model's own chat template (same code the server and tests use),
+// so every model family gets its exact prompt format. roles[i] is "user" or "assistant".
+JNIEXPORT jstring JNICALL
+Java_com_drex_ai_engine_DrexNativeEngine_nativeFormatChat(
+    JNIEnv* env, jobject /*thiz*/, jstring jSystem, jobjectArray jRoles, jobjectArray jContents)
+{
+    std::lock_guard<std::mutex> lock(engine().mu);
+    if (!engine().tokenizer.is_loaded()) return to_jstring(env, "");
+    std::vector<drex::BpeTokenizer::ChatMessage> msgs;
+    const jsize n = (jRoles && jContents) ? std::min(env->GetArrayLength(jRoles), env->GetArrayLength(jContents)) : 0;
+    msgs.reserve(static_cast<std::size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        auto jr = static_cast<jstring>(env->GetObjectArrayElement(jRoles, i));
+        auto jc = static_cast<jstring>(env->GetObjectArrayElement(jContents, i));
+        msgs.push_back({from_jstring(env, jr), from_jstring(env, jc)});
+        if (jr) env->DeleteLocalRef(jr);
+        if (jc) env->DeleteLocalRef(jc);
+    }
+    return to_jstring(env, engine().tokenizer.format_messages(msgs, from_jstring(env, jSystem)));
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
-    JNIEnv* env, jobject /*thiz*/, jstring jPrompt, jint jMaxNewTokens, jfloat jTemperature, jobject callback)
+    JNIEnv* env, jobject /*thiz*/, jstring jPrompt, jint jMaxNewTokens, jfloat jTemperature,
+    jint jTopK, jfloat jTopP, jfloat jMinP, jfloat jRepeatPenalty, jint jRepeatLastN,
+    jfloat jPresencePenalty, jfloat jFrequencyPenalty, jobject callback)
 {
     std::lock_guard<std::mutex> lock(engine().mu);
     if (!engine().runtime || !engine().runtime->model() || !engine().tokenizer.is_loaded()) {
@@ -388,7 +451,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     }
 
     std::string prompt = from_jstring(env, jPrompt);
-    std::size_t max_new = jMaxNewTokens > 0 ? static_cast<std::size_t>(jMaxNewTokens) : 256;
+    // jMaxNewTokens <= 0: no reply-length cap; generate until EOS, the user stops, or the context is full.
+    std::size_t max_new = jMaxNewTokens > 0 ? static_cast<std::size_t>(jMaxNewTokens) : SIZE_MAX;
     engine().stop_requested.store(false, std::memory_order_relaxed);
 
     jmethodID on_token = nullptr;
@@ -417,7 +481,16 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     }
 
     drex::SamplingParams sp;
-    sp.temperature = static_cast<float>(jTemperature);
+    sp.temperature       = static_cast<float>(jTemperature);
+    if (jTopK > 0) sp.top_k = static_cast<std::size_t>(jTopK);
+    if (jTopP > 0.0f && jTopP <= 1.0f) sp.top_p = static_cast<float>(jTopP);
+    sp.min_p             = std::clamp(static_cast<float>(jMinP), 0.0f, 1.0f);
+    sp.repeat_penalty    = jRepeatPenalty > 0.0f ? static_cast<float>(jRepeatPenalty) : 1.0f;
+    if (jRepeatLastN > 0) sp.repeat_last_n = static_cast<std::size_t>(jRepeatLastN);
+    sp.presence_penalty  = static_cast<float>(jPresencePenalty);
+    sp.frequency_penalty = static_cast<float>(jFrequencyPenalty);
+    // Fresh seed per reply, so regenerating the same prompt does not give the same sample every time.
+    sp.seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 
     auto* rt = engine().runtime.get();
     rt->set_thermal_headroom(engine().thermal_headroom.load(std::memory_order_relaxed));
@@ -437,7 +510,21 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     std::size_t decode_steps = 0;
     double decode_ms_total = 0.0;
 
+    // <think> / </think> are control tokens and decode to nothing. Emit them as text so the app can tell a
+    // reasoning model's thinking from its answer (and drop the thinking from later prompts).
+    auto single_special = [&](const char* text) -> std::size_t {
+        auto ids = engine().tokenizer.encode(text);
+        return (ids.size() == 1 && engine().tokenizer.decode_token_raw(ids[0]).empty()) ? ids[0] : SIZE_MAX;
+    };
+    const std::size_t think_open  = single_special("<think>");
+    const std::size_t think_close = single_special("</think>");
+
     drex::BpeTokenizer::StreamDecoder decoder;
+    auto decode_tok = [&](std::size_t id) -> std::string {
+        if (id == think_open)  return decoder.flush() + "<think>";
+        if (id == think_close) return decoder.flush() + "</think>";
+        return decoder.push(engine().tokenizer, id);
+    };
     auto emit_piece = [&](const std::string& piece) {
         if (!piece.empty() && callback && on_token) {
             jstring jp = to_jstring(env, piece);
@@ -450,9 +537,11 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
         }
     };
 
+    const char* stop_reason = "eos";
     if (!engine().tokenizer.is_stop_token(tok) && !rt->model()->is_eos(tok)) {
+        stop_reason = nullptr;
         ++generated_count;
-        emit_piece(decoder.push(engine().tokenizer, tok));
+        emit_piece(decode_tok(tok));
 
         while (generated_count < max_new && !engine().stop_requested.load(std::memory_order_relaxed)) {
             auto d0 = clock::now();
@@ -464,9 +553,14 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
             decode_ms_total += std::chrono::duration<double, std::milli>(d1 - d0).count();
             ++decode_steps;
             tok = *nxt;
-            if (engine().tokenizer.is_stop_token(tok) || rt->model()->is_eos(tok)) break;
+            if (engine().tokenizer.is_stop_token(tok) || rt->model()->is_eos(tok)) { stop_reason = "eos"; break; }
             ++generated_count;
-            emit_piece(decoder.push(engine().tokenizer, tok));
+            emit_piece(decode_tok(tok));
+        }
+        if (!stop_reason) {
+            if (engine().stop_requested.load(std::memory_order_relaxed)) stop_reason = "user";
+            else if (generated_count >= avail) stop_reason = "context_full";
+            else stop_reason = "max_tokens";
         }
     }
     emit_piece(decoder.flush());
@@ -484,7 +578,9 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
        << "\"prefillTokSec\":" << prefill_tps << ","
        << "\"decodeTokSec\":" << decode_tps << ","
        << "\"promptTokens\":" << tokens.size() << ","
-       << "\"generatedTokens\":" << generated_count
+       << "\"generatedTokens\":" << generated_count << ","
+       << "\"maxSeqLen\":" << max_seq << ","
+       << "\"stopReason\":\"" << stop_reason << "\""
        << "}";
     return to_jstring(env, ss.str());
 }

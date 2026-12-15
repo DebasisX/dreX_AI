@@ -103,6 +103,8 @@ class _DrexSamplingStruct(ctypes.Structure):
         ("repeat_penalty", ctypes.c_float),
         ("repeat_last_n", ctypes.c_uint32),
         ("seed", ctypes.c_uint64),
+        ("presence_penalty", ctypes.c_float),
+        ("frequency_penalty", ctypes.c_float),
     ]
 
 
@@ -115,6 +117,8 @@ class SamplingParams:
     repeat_penalty: float = 1.0
     repeat_last_n: int = 64
     seed: int = 42
+    presence_penalty: float = 0.0
+    frequency_penalty: float = 0.0
 
     def to_c(self) -> _DrexSamplingStruct:
         return _DrexSamplingStruct(
@@ -125,6 +129,8 @@ class SamplingParams:
             repeat_penalty=float(self.repeat_penalty),
             repeat_last_n=int(self.repeat_last_n),
             seed=int(self.seed),
+            presence_penalty=float(self.presence_penalty),
+            frequency_penalty=float(self.frequency_penalty),
         )
 
 

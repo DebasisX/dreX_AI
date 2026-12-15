@@ -40,6 +40,15 @@ class HuggingFaceClient(private val modelsDir: File) {
             badge = "Recommended"
         ),
         CatalogModel(
+            id = "qwen2.5-1.5b-instruct",
+            name = "Qwen 2.5 1.5B Instruct",
+            repoId = "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+            paramsLabel = "1.5B • Qwen2.5",
+            description = "Official Qwen 2.5 1.5B instruction-tuned model: noticeably stronger answers and code than 0.5B while staying fast on phones.",
+            recommendedQuant = "Q4_K_M",
+            badge = "Balanced"
+        ),
+        CatalogModel(
             id = "qwen3-1.7b",
             name = "Qwen 3 1.7B",
             repoId = "unsloth/Qwen3-1.7B-GGUF",

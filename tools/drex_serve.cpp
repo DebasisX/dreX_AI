@@ -469,6 +469,9 @@ int main(int argc, char** argv) {
                 if (parsed->get("top_k"))          sp.top_k          = parsed->get("top_k")->as_size(sp.top_k);
                 if (parsed->get("min_p"))          sp.min_p          = static_cast<float>(parsed->get("min_p")->as_double(sp.min_p));
                 if (parsed->get("repeat_penalty")) sp.repeat_penalty = static_cast<float>(parsed->get("repeat_penalty")->as_double(sp.repeat_penalty));
+                if (parsed->get("repetition_penalty")) sp.repeat_penalty = static_cast<float>(parsed->get("repetition_penalty")->as_double(sp.repeat_penalty));
+                if (parsed->get("presence_penalty"))  sp.presence_penalty  = static_cast<float>(parsed->get("presence_penalty")->as_double(0.0));
+                if (parsed->get("frequency_penalty")) sp.frequency_penalty = static_cast<float>(parsed->get("frequency_penalty")->as_double(0.0));
                 if (parsed->get("seed"))           sp.seed           = parsed->get("seed")->as_size(sp.seed);
 
                 auto tok_ids = tokenizer.encode(prompt_text);

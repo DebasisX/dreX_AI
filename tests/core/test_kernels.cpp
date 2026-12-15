@@ -569,6 +569,43 @@ DREX_TEST(bf16_gemm_gemv_odd_shapes_vs_fp64, "core,gemm,gemv") {
     }
 }
 
+DREX_TEST(sampling_presence_frequency_penalties_count_output_only, "core,sampling") {
+    LmHead head;
+    const std::vector<float> logits = {0.0f, 3.0f, 2.6f, 2.2f, -1.0f};
+    std::mt19937_64 rng(1);
+    SamplingParams p;
+    p.temperature = 0.0f;
+    t.expect(!SamplingParams{}.has_penalties() && SamplingParams{}.is_plain_greedy(), "defaults are plain greedy");
+
+    // Token 1 appears only in the prompt: presence/frequency penalties must ignore it.
+    const std::vector<std::size_t> recent = {1, 4, 4};   // prompt tail + output
+    const std::vector<std::size_t> generated = {4};      // output only
+    p.presence_penalty = 1.0f;
+    t.expect(!p.is_plain_greedy(), "a penalty disables the zero-logits greedy fast path");
+    t.expect(head.sample_from_logits(logits, p, rng, recent, generated) == 1,
+             "presence penalty does not touch prompt-only tokens");
+    // Once token 1 has been generated, presence 0.5 takes it from 3.0 to 2.5 < 2.6.
+    const std::vector<std::size_t> gen1 = {1};
+    p.presence_penalty = 0.5f;
+    t.expect(head.sample_from_logits(logits, p, rng, gen1, gen1) == 2, "presence penalty demotes a generated token");
+    // Frequency scales with the count: 1 generated twice -> 3.0 - 2*0.3 = 2.4 < 2.6.
+    p.presence_penalty = 0.0f;
+    p.frequency_penalty = 0.3f;
+    const std::vector<std::size_t> gen11 = {1, 1};
+    t.expect(head.sample_from_logits(logits, p, rng, gen11, gen1) == 1, "frequency 0.3 x1 keeps token 1 (2.7 > 2.6)");
+    t.expect(head.sample_from_logits(logits, p, rng, gen11, gen11) == 2, "frequency 0.3 x2 demotes token 1 (2.4 < 2.6)");
+    // Combined: presence + frequency on two tokens, repeat penalty on the window.
+    p.presence_penalty = 0.2f;
+    p.frequency_penalty = 0.1f;
+    const std::vector<std::size_t> gen12 = {1, 2};
+    t.expect(head.sample_from_logits(logits, p, rng, gen12, gen12) == 1, "3.0-0.3 = 2.7 still beats 2.6-0.3");
+    // Repeat penalty is applied first, then presence/frequency.
+    p.repeat_penalty = 1.1f;   // token 1: 3.0/1.1 - 0.3 = 2.43 > untouched token 3 (2.2)
+    t.expect(head.sample_from_logits(logits, p, rng, gen12, gen12) == 1, "repeat + presence + frequency compose (1)");
+    p.repeat_penalty = 1.25f;  // token 1: 3.0/1.25 - 0.3 = 2.1, token 2: 2.6/1.25 - 0.3 = 1.78 < 2.2
+    t.expect(head.sample_from_logits(logits, p, rng, gen12, gen12) == 3, "repeat + presence + frequency compose (3)");
+}
+
 DREX_TEST(sampling_greedy_topk_topp_minp_repeat_penalty_seeded, "core,sampling") {
     LmHead head;
     std::vector<float> logits = {0.1f, 2.0f, 1.9f, -1.0f, 0.5f, 1.95f};

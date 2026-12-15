@@ -146,6 +146,21 @@ struct ModelConfig {
 
     std::unordered_set<std::size_t> eos_token_ids = {151645, 151643};
 
+    // The publisher's recommended sampling, if the checkpoint carries it: HF generation_config.json, or the
+    // general.sampling.* keys llama.cpp's converter copies from it into GGUF. Negative = not specified.
+    struct GenerationDefaults {
+        float temperature    = -1.0f;
+        long  top_k          = -1;
+        float top_p          = -1.0f;
+        float min_p          = -1.0f;
+        float repeat_penalty = -1.0f;
+        long  repeat_last_n  = -1;
+        bool any() const noexcept {
+            return temperature >= 0.0f || top_k >= 0 || top_p >= 0.0f || min_p >= 0.0f ||
+                   repeat_penalty >= 0.0f || repeat_last_n >= 0;
+        }
+    } generation;
+
     std::size_t rotary_dim() const noexcept {
         if (rope_dim_override > 0 && rope_dim_override <= head_dim) {
             return (rope_dim_override / 2) * 2;
@@ -258,6 +273,24 @@ struct ModelConfig {
             return ((idx + 1) % sliding_window_pattern != 0) ? sliding_window : 0;
         }
         return sliding_window;
+    }
+
+    // HF generation_config.json. do_sample=false (or absent with no sampling keys) means greedy in HF; we only
+    // record what the file states and leave the rest to the caller.
+    static void read_generation_config(const std::filesystem::path& path, GenerationDefaults& g) {
+        std::ifstream f(path);
+        if (!f) return;
+        std::ostringstream oss;
+        oss << f.rdbuf();
+        auto parsed = json::parse(oss.str());
+        if (!parsed || !parsed->is_object()) return;
+        const auto& r = *parsed;
+        if (auto* v = r.get("temperature"); v && v->is_number())        g.temperature    = static_cast<float>(v->as_double(-1.0));
+        if (auto* v = r.get("top_k"); v && v->is_number())              g.top_k          = static_cast<long>(v->as_size(0));
+        if (auto* v = r.get("top_p"); v && v->is_number())              g.top_p          = static_cast<float>(v->as_double(-1.0));
+        if (auto* v = r.get("min_p"); v && v->is_number())              g.min_p          = static_cast<float>(v->as_double(-1.0));
+        if (auto* v = r.get("repetition_penalty"); v && v->is_number()) g.repeat_penalty = static_cast<float>(v->as_double(-1.0));
+        if (auto* v = r.get("do_sample"); v && v->is_bool() && !v->as_bool(true)) g.temperature = 0.0f;
     }
 
     static Result<ModelConfig> from_json_file(const std::filesystem::path& path) {
@@ -508,6 +541,7 @@ struct ModelConfig {
                 cfg.eos_token_ids.insert(v->as_size());
             }
         }
+        read_generation_config(path.parent_path() / "generation_config.json", cfg.generation);
         return cfg;
     }
 
@@ -550,7 +584,10 @@ struct ModelConfig {
         cfg.max_position_embeddings = g.get_u64(p + "context_length", cfg.max_position_embeddings);
         cfg.rms_norm_eps            = g.get_f32(p + "attention.layer_norm_rms_epsilon", cfg.rms_norm_eps);
         cfg.rope_theta              = g.get_f32(p + "rope.freq_base", cfg.rope_theta);
-        cfg.rope_local_base_freq    = g.get_f32(p + "rope.freq_base_swa", 0.0f);
+        // llama.cpp's Gemma 3 converter does not write rope.freq_base_swa: llama.cpp hardcodes 10000 for the
+        // sliding-window layers (HF rope_local_base_freq). Without this default every real Gemma 3 GGUF ran its
+        // local layers with the global base (1e6), which degrades output as the sequence grows.
+        cfg.rope_local_base_freq    = g.get_f32(p + "rope.freq_base_swa", cfg.model_type == "gemma3" ? 10000.0f : 0.0f);
         cfg.rope_dim_override       = g.get_u64(p + "rope.dimension_count", 0);
         if (g.has_str(p + "rope.scaling.type")) {
             cfg.rope_scaling_type = g.get_str(p + "rope.scaling.type");
@@ -652,6 +689,15 @@ struct ModelConfig {
                     }
                 }
             }
+        }
+        {
+            auto& gd = cfg.generation;
+            if (g.has_f32("general.sampling.temp"))           gd.temperature    = g.get_f32("general.sampling.temp");
+            if (g.has_u64("general.sampling.top_k"))          gd.top_k          = static_cast<long>(g.get_u64("general.sampling.top_k"));
+            if (g.has_f32("general.sampling.top_p"))          gd.top_p          = g.get_f32("general.sampling.top_p");
+            if (g.has_f32("general.sampling.min_p"))          gd.min_p          = g.get_f32("general.sampling.min_p");
+            if (g.has_f32("general.sampling.penalty_repeat")) gd.repeat_penalty = g.get_f32("general.sampling.penalty_repeat");
+            if (g.has_u64("general.sampling.penalty_last_n")) gd.repeat_last_n  = static_cast<long>(g.get_u64("general.sampling.penalty_last_n"));
         }
         return cfg;
     }

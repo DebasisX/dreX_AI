@@ -24,8 +24,9 @@ data class DrexUiState(
     val currentSessionId: String = "",
     val isGenerating: Boolean = false,
     val streamingText: String = "",
-    val temperature: Float = 0.3f,
-    val maxNewTokens: Int = 384,
+    val sampling: SamplingSettings = SamplingSettings(),
+    /** 0 = no cap: generate until the model ends its turn, the user stops, or the context is full. */
+    val maxNewTokens: Int = 0,
 
     val activeModel: ActiveModelState = ActiveModelState(),
     val catalogModels: List<CatalogModel> = emptyList(),
@@ -181,7 +182,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setTemperature(temp: Float) {
-        _ui.update { it.copy(temperature = temp) }
+        _ui.update { it.copy(sampling = it.sampling.copy(temperature = temp)) }
     }
 
     fun sendMessage(userText: String) {
@@ -202,8 +203,10 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
         )
         replaceSession(withUser)
 
-        val prompt = repo.buildChatPrompt(withUser, _ui.value.activeModel.chatTemplate)
-        val temp = _ui.value.temperature
+        // Keep history within about half the context (~3 chars per token); the rest is room for the reply.
+        val ctx = _ui.value.activeModel.maxSeqLen
+        val prompt = repo.buildChatPrompt(withUser, _ui.value.activeModel.chatTemplate, maxCharBudget = ctx / 2 * 3)
+        val sp = _ui.value.sampling
         val maxNew = _ui.value.maxNewTokens
 
         _ui.update { it.copy(isGenerating = true, streamingText = "") }
@@ -215,7 +218,14 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             val resJson = DrexNativeEngine.nativeGenerateChat(
                 prompt = prompt,
                 maxNewTokens = maxNew,
-                temperature = temp,
+                temperature = sp.temperature,
+                topK = sp.topK,
+                topP = sp.topP,
+                minP = sp.minP,
+                repeatPenalty = sp.repeatPenalty,
+                repeatLastN = sp.repeatLastN,
+                presencePenalty = sp.presencePenalty,
+                frequencyPenalty = sp.frequencyPenalty,
                 callback = DrexNativeEngine.TokenCallback { piece ->
                     acc.append(piece)
                     _ui.update { it.copy(streamingText = acc.toString()) }
@@ -251,6 +261,9 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.Main) {
                 replaceSession(finalized)
                 _ui.update { it.copy(isGenerating = false, streamingText = "") }
+                if (parsed?.optString("stopReason") == "context_full") {
+                    showSnackbar("Context window full (${parsed.optInt("maxSeqLen")} tokens). Clear the context or start a new chat to continue.")
+                }
             }
         }
     }
@@ -407,7 +420,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             modelPath = filePath,
             profilePath = profileFile.absolutePath,
             peakMode = peakMode,
-            maxSeqLen = 2048
+            maxSeqLen = 0  // auto: model's context length within the device's RAM budget
         )
         val obj = runCatching { JSONObject(resJson) }.getOrNull()
         val ok = obj?.optBoolean("ok", false) ?: false
@@ -430,8 +443,12 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
                             gemvThreads = obj.optInt("gemvThreads"),
                             packB = obj.optBoolean("packB"),
                             peakMode = obj.optBoolean("peakMode"),
-                            chatTemplate = obj.optString("chatTemplate", "chatml")
-                        )
+                            chatTemplate = obj.optString("chatTemplate", "chatml"),
+                            maxSeqLen = obj.optInt("maxSeqLen", 2048)
+                        ),
+                        sampling = SamplingSettings.forModel(
+                            obj.optString("arch"), obj.optString("chatTemplate", "chatml")
+                        ).withModelValues(obj.optJSONObject("generation"))
                     )
                 }
             } else {
