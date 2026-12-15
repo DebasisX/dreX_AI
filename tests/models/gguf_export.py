@@ -389,3 +389,43 @@ def export(hf_model: torch.nn.Module, cfg, model_type: str, out_path: Path, qnam
     w.write_tensors_to_file()
     w.close()
     return {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in deq_sd.items()}, used
+
+
+# Metadata keys this exporter writes but llama.cpp's convert_hf_to_gguf.py does not (llama.cpp hardcodes the
+# value at load time). Real GGUFs from Hugging Face lack them, so the loader must not depend on them; the
+# fixture builder writes a "<fmt>_llamacpp" copy without these keys to test exactly that.
+LLAMACPP_ABSENT_KEYS = {
+    "gemma3": ["gemma3.rope.freq_base_swa"],  # llama.cpp: rope_freq_base_train_swa = 10000 for LLM_ARCH_GEMMA3
+}
+
+
+# general.sampling.* keys llama.cpp's converter copies from the family's generation_config.json.
+LLAMACPP_SAMPLING_KEYS = {
+    "gemma3": {"general.sampling.top_k": 64, "general.sampling.top_p": 0.95},
+}
+
+
+def write_without_keys(src, dst, drop_keys, add_keys=None) -> None:
+    """Copy a GGUF file without the metadata keys in `drop_keys`, plus `add_keys` (int -> int32, float ->
+    float32, as llama.cpp writes general.sampling.*). Tensors are copied byte for byte."""
+    import gguf
+    r = gguf.GGUFReader(str(src))
+    arch = r.fields["general.architecture"].contents()
+    w = gguf.GGUFWriter(str(dst), arch=arch)
+    for name, field in r.fields.items():
+        if name.startswith("GGUF.") or name == "general.architecture" or name in drop_keys:
+            continue
+        vtype = field.types[0]
+        sub = field.types[-1] if vtype == gguf.GGUFValueType.ARRAY else None
+        w.add_key_value(name, field.contents(), vtype, sub_type=sub)
+    for name, val in (add_keys or {}).items():
+        if isinstance(val, int):
+            w.add_int32(name, val)
+        else:
+            w.add_float32(name, float(val))
+    for t in r.tensors:
+        w.add_tensor(t.name, t.data, raw_shape=t.data.shape, raw_dtype=t.tensor_type)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()

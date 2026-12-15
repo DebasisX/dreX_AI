@@ -90,19 +90,22 @@ Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters o
 ### Chat & context
 `ChatRepository` persists each `ChatSession` as `filesDir/chats/<id>.json` and builds the prompt (`buildChatPrompt`, using the model's template as above): system block + all turns, trimmed from the **oldest** side to a character budget (≈5500 chars ≈ 1.4–2k tokens), skipping empty replies and `[Engine error:` messages. Metrics (TTFT/ITL/tok/s) are stored per assistant message.
 
-### Sampling (per model family)
-Low-temperature sampling with no repetition control makes small quantised models loop, so on load the app picks the publisher's recommended settings from the GGUF architecture and template (`SamplingSettings.forModel` in `Models.kt`) and sends all of them with every reply (`nativeGenerateChat`):
+### Sampling (from the model, then the publisher)
+On load the engine returns the checkpoint's own recommended sampling (`generation` in the `nativeLoadModel` JSON): HF `generation_config.json`, or the `general.sampling.*` keys llama.cpp's converter copies from it into GGUF. Anything the file doesn't state comes from the family's published values (`SamplingSettings.forModel` in `Models.kt`), then llama.cpp's defaults. All values are sent with every reply (`nativeGenerateChat`):
 
-| Family | temp | top_k | top_p | min_p | repeat penalty | presence penalty |
+| Family (when the file has no values) | temp | top_k | top_p | repeat penalty | presence penalty | Source |
 |---|---|---|---|---|---|---|
-| Qwen3 / Qwen3.5 | 0.6 | 20 | 0.95 | 0 | 1.0 | 1.0 (Qwen: 0–2 against endless repetition) |
-| Qwen2.5 | 0.7 | 20 | 0.8 | 0 | 1.05 | 0 |
-| DeepSeek-R1 + distills | 0.6 | 40 | 0.95 | 0 | 1.0 | 0 |
-| Gemma 3 | 1.0 | 64 | 0.95 | 0 | 1.0 | 0 |
-| Llama 3.x | 0.6 | 40 | 0.9 | 0.05 | 1.05 | 0 |
-| Phi-3 / Phi-4-mini, Mistral, other | 0.7 | 40 | 0.95 | 0.05 | 1.05 | 0 |
+| Qwen3 / Qwen3.5 | 0.6 | 20 | 0.95 | 1.0 | 1.0 | generation_config + model card (presence 0–2 against endless repetition) |
+| Qwen2.5 | 0.7 | 20 | 0.8 | 1.05 (last 256) | 0 | generation_config |
+| DeepSeek-R1 distills | 0.6 | off | 0.95 | 1.0 | 0 | generation_config |
+| Gemma 3 | 1.0 | 64 | 0.95 | 1.0 | 0 | generation_config |
+| Llama 3.x | 0.6 | off | 0.9 | 1.0 | 0 | generation_config |
+| Phi-3 / Phi-4-mini, Mistral, other | 0.8 | 40 | 0.95, min_p 0.05 | 1.0 | 0 | none published: llama.cpp defaults |
 
-The repeat penalty is multiplicative over the last 256 tokens of prompt + reply (HF / llama.cpp). Presence and frequency penalties (OpenAI / vLLM style) count only the reply, so the template's own tokens such as `<|im_end|>` are never penalised. Each reply uses a fresh seed.
+The repeat penalty is multiplicative over recent prompt + reply tokens (HF / llama.cpp); it is off by default because it hurts code (indentation, brackets). Presence and frequency penalties (OpenAI / vLLM style) count only the reply. Each reply uses a fresh seed.
+
+### Reply length and context
+There is no fixed reply cap: a reply runs until the model ends its turn, the user taps stop, or the context window is full (the app then says so). The context is sized per model at load (`maxSeqLen = 0` → auto): the model's trained context length, limited to a BF16 KV-cache budget of ~12% of RAM (max 1.5 GiB), between 2048 and 16384 tokens. Chat history is trimmed to about half of it.
 
 ### Chat scrolling
 `ChatScreen` keeps `autoScrollEnabled`. While the list is being dragged (`isScrollInProgress && canScrollForward`) auto-scroll turns off; when `!canScrollForward` (bottom reached) or the user sends a message it turns on. A floating "scroll to bottom" button appears while off. During streaming, `scrollToItem(last, 100_000)` keeps the newest token in view.
