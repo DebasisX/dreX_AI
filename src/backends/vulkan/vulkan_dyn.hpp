@@ -49,6 +49,10 @@ using VkPipelineCache       = std::uint64_t;
 
 inline constexpr VkResult VK_SUCCESS = 0;
 inline constexpr std::uint32_t VK_API_VERSION_1_1 = (1u << 22) | (1u << 12);
+inline constexpr std::uint32_t VK_API_VERSION_1_2 = (1u << 22) | (2u << 12);
+inline constexpr std::uint32_t VK_API_VERSION_1_3 = (1u << 22) | (3u << 12);
+inline constexpr VkBool32 VK_FALSE = 0u;
+inline constexpr VkBool32 VK_TRUE  = 1u;
 
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_APPLICATION_INFO                  = 0;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO              = 1;
@@ -70,11 +74,18 @@ inline constexpr VkStructureType VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET         
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO          = 39;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO      = 40;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO         = 42;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2        = 1000059000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES = 1000083000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES = 1000280000u;
 
 inline constexpr VkFlags VK_QUEUE_COMPUTE_BIT                 = 0x00000002u;
 inline constexpr VkFlags VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT  = 0x00000001u;
 inline constexpr VkFlags VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT  = 0x00000002u;
 inline constexpr VkFlags VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004u;
+inline constexpr VkFlags VK_MEMORY_PROPERTY_HOST_CACHED_BIT   = 0x00000008u;
+inline constexpr VkFlags VK_BUFFER_USAGE_TRANSFER_SRC_BIT     = 0x00000001u;
+inline constexpr VkFlags VK_BUFFER_USAGE_TRANSFER_DST_BIT     = 0x00000002u;
 inline constexpr VkFlags VK_BUFFER_USAGE_STORAGE_BUFFER_BIT   = 0x00000020u;
 inline constexpr VkFlags VK_SHADER_STAGE_COMPUTE_BIT          = 0x00000020u;
 inline constexpr std::uint32_t VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7u;
@@ -340,6 +351,45 @@ struct VkMemoryBarrier {
     VkFlags         dstAccessMask;
 };
 
+struct VkExtensionProperties {
+    char          extensionName[256];
+    std::uint32_t specVersion;
+};
+
+struct VkPhysicalDeviceFeatures2 {
+    VkStructureType sType;
+    void*           pNext;
+    std::uint32_t   features[55];
+};
+
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderFloat16;
+    VkBool32        shaderInt8;
+};
+
+struct VkPhysicalDevice16BitStorageFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        storageBuffer16BitAccess;
+    VkBool32        uniformAndStorageBuffer16BitAccess;
+    VkBool32        storagePushConstant16;
+    VkBool32        storageInputOutput16;
+};
+
+struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderIntegerDotProduct;
+};
+
+struct VkBufferCopy {
+    VkDeviceSize srcOffset;
+    VkDeviceSize dstOffset;
+    VkDeviceSize size;
+};
+
 using PFN_vkVoidFunction = void (DREX_VK_CALL*)();
 using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction (DREX_VK_CALL*)(VkInstance, const char*);
 using PFN_vkCreateInstance = VkResult (DREX_VK_CALL*)(const VkInstanceCreateInfo*, const void*, VkInstance*);
@@ -348,6 +398,8 @@ using PFN_vkEnumeratePhysicalDevices = VkResult (DREX_VK_CALL*)(VkInstance, std:
 using PFN_vkGetPhysicalDeviceProperties = void (DREX_VK_CALL*)(VkPhysicalDevice, VkPhysicalDeviceProperties*);
 using PFN_vkGetPhysicalDeviceQueueFamilyProperties = void (DREX_VK_CALL*)(VkPhysicalDevice, std::uint32_t*, VkQueueFamilyProperties*);
 using PFN_vkGetPhysicalDeviceMemoryProperties = void (DREX_VK_CALL*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
+using PFN_vkEnumerateDeviceExtensionProperties = VkResult (DREX_VK_CALL*)(VkPhysicalDevice, const char*, std::uint32_t*, VkExtensionProperties*);
+using PFN_vkGetPhysicalDeviceFeatures2 = void (DREX_VK_CALL*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
 using PFN_vkCreateDevice = VkResult (DREX_VK_CALL*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*);
 using PFN_vkDestroyDevice = void (DREX_VK_CALL*)(VkDevice, const void*);
 using PFN_vkGetDeviceQueue = void (DREX_VK_CALL*)(VkDevice, std::uint32_t, std::uint32_t, VkQueue*);
@@ -384,6 +436,7 @@ using PFN_vkCmdBindPipeline = void (DREX_VK_CALL*)(VkCommandBuffer, std::uint32_
 using PFN_vkCmdBindDescriptorSets = void (DREX_VK_CALL*)(VkCommandBuffer, std::uint32_t, VkPipelineLayout, std::uint32_t, std::uint32_t, const VkDescriptorSet*, std::uint32_t, const std::uint32_t*);
 using PFN_vkCmdPushConstants = void (DREX_VK_CALL*)(VkCommandBuffer, VkPipelineLayout, VkFlags, std::uint32_t, std::uint32_t, const void*);
 using PFN_vkCmdDispatch = void (DREX_VK_CALL*)(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t);
+using PFN_vkCmdCopyBuffer = void (DREX_VK_CALL*)(VkCommandBuffer, VkBuffer, VkBuffer, std::uint32_t, const VkBufferCopy*);
 using PFN_vkCmdPipelineBarrier = void (DREX_VK_CALL*)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const void*, std::uint32_t, const void*);
 using PFN_vkCreateFence = VkResult (DREX_VK_CALL*)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*);
 using PFN_vkDestroyFence = void (DREX_VK_CALL*)(VkDevice, VkFence, const void*);
@@ -401,6 +454,8 @@ struct VulkanLib {
     PFN_vkGetPhysicalDeviceProperties          vkGetPhysicalDeviceProperties = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties vkGetPhysicalDeviceQueueFamilyProperties = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties    vkGetPhysicalDeviceMemoryProperties = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties   vkEnumerateDeviceExtensionProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2           vkGetPhysicalDeviceFeatures2 = nullptr;
     PFN_vkCreateDevice                         vkCreateDevice = nullptr;
     PFN_vkDestroyDevice                        vkDestroyDevice = nullptr;
     PFN_vkGetDeviceQueue                       vkGetDeviceQueue = nullptr;
@@ -437,6 +492,7 @@ struct VulkanLib {
     PFN_vkCmdBindDescriptorSets                vkCmdBindDescriptorSets = nullptr;
     PFN_vkCmdPushConstants                     vkCmdPushConstants = nullptr;
     PFN_vkCmdDispatch                          vkCmdDispatch = nullptr;
+    PFN_vkCmdCopyBuffer                        vkCmdCopyBuffer = nullptr;
     PFN_vkCmdPipelineBarrier                   vkCmdPipelineBarrier = nullptr;
     PFN_vkCreateFence                          vkCreateFence = nullptr;
     PFN_vkDestroyFence                         vkDestroyFence = nullptr;
@@ -488,6 +544,14 @@ struct VulkanLib {
         LOAD_VK(vkGetPhysicalDeviceProperties);
         LOAD_VK(vkGetPhysicalDeviceQueueFamilyProperties);
         LOAD_VK(vkGetPhysicalDeviceMemoryProperties);
+        vkEnumerateDeviceExtensionProperties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            vkGetInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties"));
+        vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2"));
+        if (!vkGetPhysicalDeviceFeatures2) {
+            vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+                vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2KHR"));
+        }
         LOAD_VK(vkCreateDevice);
         LOAD_VK(vkDestroyDevice);
         LOAD_VK(vkGetDeviceQueue);
@@ -524,6 +588,7 @@ struct VulkanLib {
         LOAD_VK(vkCmdBindDescriptorSets);
         LOAD_VK(vkCmdPushConstants);
         LOAD_VK(vkCmdDispatch);
+        vkCmdCopyBuffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(vkGetInstanceProcAddr(inst, "vkCmdCopyBuffer"));
         LOAD_VK(vkCmdPipelineBarrier);
         LOAD_VK(vkCreateFence);
         LOAD_VK(vkDestroyFence);

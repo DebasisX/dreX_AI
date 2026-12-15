@@ -184,6 +184,8 @@ public:
     KvCacheDtype dtype() const noexcept      { return dtype_; }
     std::size_t  q_row_bytes() const noexcept { return q_elem_bytes_per_tok_; }
     std::size_t  num_layers() const noexcept { return num_layers_; }
+    std::size_t  num_kv_heads() const noexcept { return num_kv_heads_; }
+    std::size_t  head_dim() const noexcept { return head_dim_; }
     std::size_t  batch_size() const noexcept { return batch_size_; }
     std::size_t  seq_len(std::size_t batch_idx = 0) const noexcept {
         return batch_idx < seq_lens_.size() ? seq_lens_[batch_idx] : 0;

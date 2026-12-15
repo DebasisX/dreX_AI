@@ -28,6 +28,10 @@
 #include <sstream>
 #include <vector>
 
+#ifdef near
+#undef near
+#endif
+
 using namespace drex;
 
 namespace {

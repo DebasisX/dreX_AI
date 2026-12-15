@@ -161,6 +161,21 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
     }
 }
 
+void ThreadPool::set_accel_yield(bool yield) noexcept {
+    if (!no_sleep_ || workers_.size() <= 1) return;
+    if (!yield) {
+        accel_yield_.store(false, std::memory_order_seq_cst);
+        if (parked_count_.load(std::memory_order_seq_cst) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(sleep_mtx_);
+            }
+            sleep_cv_.notify_all();
+        }
+    } else {
+        accel_yield_.store(true, std::memory_order_seq_cst);
+    }
+}
+
 void ThreadPool::worker_loop(std::size_t worker_id) {
     pin_current_thread(workers_[worker_id].os_cpu_id, workers_[worker_id].processor_group);
 
@@ -174,11 +189,29 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
     while (true) {
         bool woke = false;
         if (no_sleep_) {
-            // Always-Active Zero-Sleep Mode: never park on mutex/CV, keep core warm!
+            // Always-Active Zero-Sleep Mode: never park on mutex/CV, keep core warm,
+            // EXCEPT when explicitly yielding thermal/TDP headroom to a UMA GPU!
             while (!stop_.load(std::memory_order_acquire)) {
                 if (generation_.load(std::memory_order_acquire) != seen_gen) {
                     woke = true;
                     break;
+                }
+                if (accel_yield_.load(std::memory_order_acquire)) {
+                    parked_count_.fetch_add(1, std::memory_order_seq_cst);
+                    {
+                        std::unique_lock<std::mutex> lk(sleep_mtx_);
+                        sleep_cv_.wait(lk, [&]() {
+                            return generation_.load(std::memory_order_acquire) != seen_gen ||
+                                   !accel_yield_.load(std::memory_order_acquire) ||
+                                   stop_.load(std::memory_order_acquire);
+                        });
+                    }
+                    parked_count_.fetch_sub(1, std::memory_order_relaxed);
+                    if (generation_.load(std::memory_order_acquire) != seen_gen) {
+                        woke = true;
+                        break;
+                    }
+                    continue;
                 }
                 DREX_CPU_PAUSE();
             }

@@ -221,17 +221,20 @@ void DrexRuntime::configure_hetero_hooks() {
 
                     const double gpu_gf = std::max(1.0, gpu_prof->peak_fp32_gflops * gpu_prof->thermal_derate);
                     const double gpu_bw = std::max(1.0, gpu_prof->mem_bw_gbps * gpu_prof->thermal_derate);
-                    double xfer_us = gpu_prof->cache_flush_us;
+                    // Per-op execute_flash_gqa copies Q + the full max_seq K/V cache into temporary GPU buffers and reads Out back
+                    const double full_kv_bytes = 4.0 * static_cast<double>(num_kv_heads) * static_cast<double>(max_seq) * static_cast<double>(head_dim);
+                    const double xfer_bw = std::max(1.0, std::min(cpu_bw, gpu_bw));
+                    double xfer_us = (q_bytes * 3.0 + full_kv_bytes) / (xfer_bw * 1e3) + 150.0;
                     if (!gpu_prof->caps.supports_zero_copy) {
                         const double h2d = std::max(1.0, gpu_prof->h2d_bw_gbps);
                         const double d2h = std::max(1.0, gpu_prof->d2h_bw_gbps);
-                        xfer_us = (q_bytes + kv_bytes) / (h2d * 1e3) + q_bytes / (d2h * 1e3);
+                        xfer_us = (q_bytes + full_kv_bytes) / (h2d * 1e3) + (q_bytes * 2.0) / (d2h * 1e3) + 150.0;
                     }
                     const double t_gpu_us = gpu_prof->launch_latency_us + gpu_prof->sync_latency_us + xfer_us
                                           + std::max(flops / (gpu_gf * 1e3), tot_bytes / (gpu_bw * 1e3));
 
-                    // Only offload when GPU is predicted >= 10% faster (or CPU disabled!)
-                    if (ctx->planner->cpu_allowed() && t_gpu_us >= t_cpu_us * 0.90) return false;
+                    // Only offload when GPU is predicted >= 25% faster (or CPU disabled!)
+                    if (ctx->planner->cpu_allowed() && t_gpu_us >= t_cpu_us * 0.75) return false;
 
                     hal::FlashGqaDesc fd;
                     fd.Out          = static_cast<bf16*>(vout);

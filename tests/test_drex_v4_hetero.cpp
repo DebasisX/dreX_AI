@@ -1231,6 +1231,90 @@ int main() {
                 }
             }
         }
+
+        // 9b. High-K Mixed-Sign Vulkan Q4_0 Parity (M = 1, 4, 8, 64; K = 896 & K = 4864; full & row_begin=64)
+        for (auto& gpu : live_gpus) {
+            if (gpu->caps().backend != BackendKind::Vulkan) continue;
+            const HardwareProfile hw = HardwareProfile::probe_live();
+            RuntimePlanner cp(hw);
+            ThreadPool pool(hw);
+
+            struct Q4Case { std::size_t N; std::size_t K; std::size_t row_begin; std::size_t row_count; };
+            const Q4Case qcases[] = {
+                {256, 896,  0,  256},
+                {256, 896,  64, 128},
+                {128, 4864, 0,  128},
+                {128, 4864, 64, 64},
+            };
+            const std::size_t ms[] = {1, 4, 8, 64};
+
+            // Explicit positive & negative IEEE FP16 scales so sign-handling across both alignments is exercised
+            static constexpr std::uint16_t kScales[4] = {0x2666u, 0xA800u, 0x2A00u, 0xA666u};
+
+            for (const auto& qc : qcases) {
+                const std::size_t nb = qc.K / 32;
+                std::vector<std::uint8_t> q4_buf(qc.N * nb * 18, 0);
+                for (std::size_t r = 0; r < qc.N; ++r) {
+                    for (std::size_t b = 0; b < nb; ++b) {
+                        std::uint8_t* blk = q4_buf.data() + (r * nb + b) * 18;
+                        const std::uint16_t sc = kScales[(r * 3 + b * 7) & 3u];
+                        blk[0] = static_cast<std::uint8_t>(sc & 0xFFu);
+                        blk[1] = static_cast<std::uint8_t>(sc >> 8u);
+                        for (std::size_t l = 0; l < 16; ++l) {
+                            const std::uint32_t q0 = (r * 5u + b * 11u + l * 3u + 1u) & 0x0Fu;
+                            const std::uint32_t q1 = (r * 9u + b * 7u + l * 5u + 3u) & 0x0Fu;
+                            blk[2 + l] = static_cast<std::uint8_t>(q0 | (q1 << 4));
+                        }
+                    }
+                }
+                QuantLinearWeight qw(WeightFormat::GGUF_Q4_0, q4_buf.data(), qc.N, qc.K);
+                aligned_vector<float> bias(qc.N);
+                for (std::size_t r = 0; r < qc.N; ++r) {
+                    bias[r] = 0.05f * std::sin(0.19f * static_cast<float>(r));
+                }
+
+                for (std::size_t M : ms) {
+                    aligned_vector<bf16> X(M * qc.K), Y_ref(M * qc.N), Y_vk(M * qc.N, bf16::from_float(0.0f));
+                    for (std::size_t i = 0; i < X.size(); ++i) {
+                        X[i] = bf16::from_float(0.25f * std::sin(0.07f * static_cast<float>(i)));
+                    }
+                    drex::ops::linear_quant_bf16_out(
+                        mdspan2d<bf16>(Y_ref.data(), M, qc.N),
+                        mdspan2d<const bf16>(X.data(), M, qc.K),
+                        qw, bias.data(), cp, pool);
+
+                    LinearOpDesc ld;
+                    ld.input_x   = X.data();
+                    ld.output_y  = Y_vk.data();
+                    ld.weight    = &qw;
+                    ld.bias_f32  = bias.data();
+                    ld.M         = M;
+                    ld.N_total   = qc.N;
+                    ld.K         = qc.K;
+                    ld.row_begin = qc.row_begin;
+                    ld.row_count = qc.row_count;
+                    auto tkt = gpu->launch_linear_async(ld, nullptr);
+                    bool ok  = static_cast<bool>(tkt);
+                    if (ok) ok = static_cast<bool>(gpu->wait(*tkt));
+
+                    double max_err = 0.0;
+                    for (std::size_t m = 0; m < M; ++m) {
+                        for (std::size_t r = qc.row_begin; r < qc.row_begin + qc.row_count; ++r) {
+                            const double diff = std::abs(
+                                static_cast<double>(Y_ref[m * qc.N + r].to_float()) -
+                                static_cast<double>(Y_vk[m * qc.N + r].to_float()));
+                            max_err = std::max(max_err, diff);
+                        }
+                    }
+                    if (!ok || max_err >= 5e-2) {
+                        std::cerr << "[Vulkan Q4_0 Parity FAIL] M=" << M << " K=" << qc.K
+                                  << " rb=" << qc.row_begin << " rc=" << qc.row_count
+                                  << " ok=" << ok << " max_err=" << max_err << "\n";
+                    }
+                    check(ok && max_err < 5e-2, "Vulkan high-K mixed-sign Q4_0 matches CPU reference");
+                }
+            }
+        }
     }
 
     // 10. KV-Cache Quantization, CPU Split-KV FlashDecoding & True PagedAttention Parity

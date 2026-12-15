@@ -36,6 +36,10 @@ DEFAULT_LLAMA_URL = (
     f"https://github.com/ggml-org/llama.cpp/releases/download/{DEFAULT_LLAMA_TAG}/"
     f"llama-{DEFAULT_LLAMA_TAG}-bin-win-vulkan-x64.zip"
 )
+DEFAULT_TECTONIC_URL = (
+    "https://github.com/tectonic-typesetting/tectonic/releases/download/"
+    "tectonic%400.17.0/tectonic-0.17.0-x86_64-pc-windows-msvc.zip"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -395,7 +399,7 @@ def run_llamacpp_bench(
         cmd += ["-fa", str(fa), "-r", str(reps), "-o", "json"]
 
         print(f"[llama.cpp] Running {cfg_name} (-ngl {ngl} -t {threads} -fa {fa} -r {reps}) ...", flush=True)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
         if proc.returncode != 0:
             print(f"[llama.cpp] Warning: {cfg_name} exited {proc.returncode}: {proc.stderr.strip()}", flush=True)
             continue
@@ -537,141 +541,8 @@ def run_drex_bench(
 
 
 # ---------------------------------------------------------------------------
-# Pure-Python Vector PDF Generator (PDF 1.4, Letter 612x792 pt, 2 pages)
+# Publication-Grade LaTeX Benchmark Report Generator (.tex -> .pdf via Tectonic/TeX)
 # ---------------------------------------------------------------------------
-def _pdf_safe(s: str) -> str:
-    rep = {
-        "\u00b1": "+/-",
-        "\u00d7": "x",
-        "\u2014": "-",
-        "\u2013": "-",
-        "\u2192": "->",
-        "\u2265": ">=",
-        "\u2264": "<=",
-    }
-    for k, v in rep.items():
-        s = s.replace(k, v)
-    s = s.encode("ascii", errors="replace").decode("ascii")
-    return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
-
-
-class PdfCanvas:
-    def __init__(self, width: float = 612.0, height: float = 792.0) -> None:
-        self.w = width
-        self.h = height
-        self.ops: List[str] = []
-
-    def _y(self, top_y: float) -> float:
-        return self.h - top_y
-
-    def rect(self, x: float, top_y: float, w: float, h: float,
-             fill: Optional[Tuple[float, float, float]] = None,
-             stroke: Optional[Tuple[float, float, float]] = None,
-             lw: float = 0.75) -> None:
-        y = self.h - top_y - h
-        parts: List[str] = []
-        if fill is not None:
-            parts.append(f"{fill[0]:.3f} {fill[1]:.3f} {fill[2]:.3f} rg")
-        if stroke is not None:
-            parts.append(f"{lw:.2f} w {stroke[0]:.3f} {stroke[1]:.3f} {stroke[2]:.3f} RG")
-        parts.append(f"{x:.2f} {y:.2f} {w:.2f} {h:.2f} re")
-        if fill is not None and stroke is not None:
-            parts.append("B")
-        elif fill is not None:
-            parts.append("f")
-        else:
-            parts.append("S")
-        self.ops.append(" ".join(parts))
-
-    def line(self, x1: float, top_y1: float, x2: float, top_y2: float,
-             color: Tuple[float, float, float] = (0.82, 0.85, 0.89),
-             lw: float = 0.6) -> None:
-        y1 = self._y(top_y1)
-        y2 = self._y(top_y2)
-        self.ops.append(
-            f"{lw:.2f} w {color[0]:.3f} {color[1]:.3f} {color[2]:.3f} RG "
-            f"{x1:.2f} {y1:.2f} m {x2:.2f} {y2:.2f} l S"
-        )
-
-    def text(self, x: float, top_y: float, txt: str, size: float = 9.5,
-             bold: bool = False, color: Tuple[float, float, float] = (0.12, 0.14, 0.18),
-             align: str = "left") -> None:
-        safe = _pdf_safe(txt)
-        font = "/F2" if bold else "/F1"
-        est_w = len(safe) * size * (0.54 if bold else 0.50)
-        tx = x
-        if align == "right":
-            tx = x - est_w
-        elif align == "center":
-            tx = x - est_w * 0.5
-        ty = self._y(top_y)
-        self.ops.append(
-            f"BT {font} {size:.2f} Tf {color[0]:.3f} {color[1]:.3f} {color[2]:.3f} rg "
-            f"1 0 0 1 {tx:.2f} {ty:.2f} Tm ({safe}) Tj ET"
-        )
-
-    def stream_bytes(self) -> bytes:
-        return "\n".join(self.ops).encode("ascii")
-
-
-def build_pdf_document(pages: List[PdfCanvas], out_path: Path) -> None:
-    objs: List[bytes] = []
-
-    def add_obj(body: bytes) -> int:
-        objs.append(body)
-        return len(objs)
-
-    f1_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    f2_id = add_obj(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
-
-    content_ids: List[int] = []
-    for p in pages:
-        data = p.stream_bytes()
-        content_ids.append(
-            add_obj(f"<< /Length {len(data)} >>\nstream\n".encode("ascii") + data + b"\nendstream")
-        )
-
-    pages_id_placeholder = len(objs) + 1
-    page_ids: List[int] = []
-    # Reserve pages_id slot
-    add_obj(b"")
-    for idx, cid in enumerate(content_ids):
-        p = pages[idx]
-        pid = add_obj(
-            (
-                f"<< /Type /Page /Parent {pages_id_placeholder} 0 R "
-                f"/MediaBox [0 0 {p.w:.0f} {p.h:.0f}] "
-                f"/Resources << /Font << /F1 {f1_id} 0 R /F2 {f2_id} 0 R >> >> "
-                f"/Contents {cid} 0 R >>"
-            ).encode("ascii")
-        )
-        page_ids.append(pid)
-
-    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-    objs[pages_id_placeholder - 1] = (
-        f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
-    )
-    catalog_id = add_obj(f"<< /Type /Catalog /Pages {pages_id_placeholder} 0 R >>".encode("ascii"))
-
-    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    offsets = [0]
-    for i, body in enumerate(objs, start=1):
-        offsets.append(len(buf))
-        buf.extend(f"{i} 0 obj\n".encode("ascii"))
-        buf.extend(body)
-        buf.extend(b"\nendobj\n")
-
-    xref_off = len(buf)
-    buf.extend(f"xref\n0 {len(objs) + 1}\n".encode("ascii"))
-    buf.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
-    buf.extend(
-        f"trailer\n<< /Size {len(objs) + 1} /Root {catalog_id} 0 R >>\nstartxref\n{xref_off}\n%%EOF\n".encode("ascii")
-    )
-    out_path.write_bytes(bytes(buf))
-
-
 def _fmt_metric(m: Optional[Dict[str, float]]) -> str:
     if not m or m.get("avg_ts", 0.0) <= 0.0:
         return "N/A"
@@ -682,89 +553,79 @@ def _val(m: Optional[Dict[str, float]]) -> float:
     return float(m.get("avg_ts", 0.0)) if m else 0.0
 
 
-def _draw_grouped_bar_chart(
-    c: PdfCanvas,
-    x: float,
-    top_y: float,
-    w: float,
-    h: float,
-    title: str,
-    categories: List[str],
-    series: List[Tuple[str, Tuple[float, float, float], List[float]]],
-) -> None:
-    c.rect(x, top_y, w, h, fill=(0.985, 0.99, 0.998), stroke=(0.84, 0.87, 0.92), lw=0.8)
-    c.text(x + 14, top_y + 18, title, size=11, bold=True, color=(0.10, 0.14, 0.24))
-
-    # Legend
-    lx = x + w - 14
-    for s_name, s_col, _ in reversed(series):
-        est = len(s_name) * 4.4 + 18
-        lx -= est
-        c.rect(lx, top_y + 10, 9, 9, fill=s_col)
-        c.text(lx + 13, top_y + 17.5, s_name, size=8.0, color=(0.22, 0.25, 0.32))
-
-    plot_x = x + 48
-    plot_y = top_y + 38
-    plot_w = w - 66
-    plot_h = h - 72
-
-    max_v = max([v for _, _, vals in series for v in vals] + [10.0]) * 1.16
-    # Nice rounded ceiling
-    step = 10 ** max(0, int(math.log10(max_v)) - 1)
-    nice_top = math.ceil(max_v / (step * 5)) * (step * 5)
-    if nice_top <= 0:
-        nice_top = 100.0
-
-    for i in range(5):
-        frac = i / 4.0
-        gy = plot_y + plot_h * (1.0 - frac)
-        c.line(plot_x, gy, plot_x + plot_w, gy, color=(0.88, 0.90, 0.94), lw=0.6)
-        c.text(plot_x - 6, gy + 3, f"{nice_top * frac:.0f}", size=7.5, color=(0.45, 0.48, 0.55), align="right")
-
-    n_cat = len(categories)
-    n_ser = len(series)
-    cat_w = plot_w / max(1, n_cat)
-    bar_w = min(28.0, (cat_w * 0.72) / max(1, n_ser))
-    group_w = bar_w * n_ser + 3.0 * (n_ser - 1)
-
-    for ci, cat in enumerate(categories):
-        gx = plot_x + ci * cat_w + (cat_w - group_w) * 0.5
-        for si, (_, col, vals) in enumerate(series):
-            v = vals[ci] if ci < len(vals) else 0.0
-            bh = (v / nice_top) * plot_h if nice_top > 0 else 0.0
-            bx = gx + si * (bar_w + 3.0)
-            by = plot_y + plot_h - bh
-            if bh > 0.5:
-                c.rect(bx, by, bar_w, bh, fill=col)
-                c.text(bx + bar_w * 0.5, by - 4, f"{v:.0f}", size=7.2, bold=True,
-                       color=(0.15, 0.18, 0.24), align="center")
-        c.text(plot_x + (ci + 0.5) * cat_w, plot_y + plot_h + 15, cat, size=8.5, bold=True,
-               color=(0.18, 0.22, 0.28), align="center")
+def _tex_escape(s: str) -> str:
+    repl_map = {
+        "\\": r"\textbackslash{}",
+        "&": r"\&",
+        "%": r"\%",
+        "$": r"\$",
+        "#": r"\#",
+        "_": r"\_",
+        "{": r"\{",
+        "}": r"\}",
+        "~": r"\textasciitilde{}",
+        "^": r"\textasciicircum{}",
+    }
+    return "".join(repl_map.get(ch, ch) for ch in str(s))
 
 
-def generate_pdf_report(report: Dict[str, Any], out_pdf: Path) -> None:
-    p1 = PdfCanvas(612.0, 792.0)
-    margin = 36.0
-    cw = 612.0 - 2 * margin
+def _fmt_metric_tex(m: Optional[Dict[str, float]], bold: bool = False) -> str:
+    if not m or m.get("avg_ts", 0.0) <= 0.0:
+        return r"\textcolor{MutedGray}{N/A}"
+    avg = f"{m['avg_ts']:,.2f}"
+    std = f"{m.get('stddev_ts', 0.0):.2f}"
+    if bold:
+        return rf"\textbf{{{avg}}} \textcolor{{MutedGray}}{{\scriptsize$\pm$ {std}}}"
+    return rf"{avg} \textcolor{{MutedGray}}{{\scriptsize$\pm$ {std}}}"
 
-    # Header banner
-    p1.rect(0, 0, 612.0, 96.0, fill=(0.08, 0.12, 0.22))
-    p1.rect(0, 92.0, 612.0, 4.0, fill=(0.13, 0.59, 0.95))
-    p1.text(margin, 32, "dreX_AI vs. llama.cpp Benchmark Report", size=19, bold=True, color=(1.0, 1.0, 1.0))
-    p1.text(margin, 52, f"Model: {report['model_name']}  |  Generated: {report['timestamp']}", size=9.2, color=(0.78, 0.84, 0.94))
-    p1.text(
-        margin, 68,
-        f"Silicon: {report['cpu_model']} ({report['physical_cores']}P cores, {report['best_isa']}) + {report['gpu_summary']}",
-        size=8.6, color=(0.70, 0.78, 0.90),
-    )
-    lmeta = report.get("llamacpp", {}).get("meta", {})
-    lbuild = f"b{lmeta.get('build_number', '?')}" if lmeta.get("build_number") else "local"
-    p1.text(
-        margin, 82,
-        f"Engines: dreX_AI (dtype=auto, --hw all/cpu/gpu)  vs.  llama.cpp ({lbuild}, -t {report['threads']})",
-        size=8.4, color=(0.62, 0.72, 0.86),
-    )
 
+def ensure_latex_compiler(cache_dir: Path) -> Tuple[str, Path]:
+    """Locate an installed LaTeX compiler or auto-cache standalone Tectonic."""
+    tectonic_cached = cache_dir / "tectonic" / ("tectonic.exe" if platform.system() == "Windows" else "tectonic")
+    if tectonic_cached.exists():
+        return ("tectonic", tectonic_cached)
+
+    for name in ("tectonic", "pdflatex", "xelatex", "lualatex"):
+        found = shutil.which(name)
+        if found:
+            return (name, Path(found))
+
+    if platform.system() != "Windows":
+        raise FileNotFoundError(
+            "No LaTeX compiler (tectonic/pdflatex/xelatex) found on PATH. "
+            "Install tectonic or texlive to compile benchmark_report.tex."
+        )
+
+    tec_dir = cache_dir / "tectonic"
+    tec_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = tec_dir / "tectonic-win.zip"
+    print(f"[Setup] Downloading standalone LaTeX engine (Tectonic 0.17.0) to {tec_dir} ...", flush=True)
+    curl_exe = shutil.which("curl.exe") or shutil.which("curl")
+    if curl_exe:
+        proc = subprocess.run(
+            [curl_exe, "-4", "-fL", "-C", "-", "--retry", "3", "--connect-timeout", "30",
+             "-o", str(zip_path), DEFAULT_TECTONIC_URL],
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to download Tectonic (curl exit {proc.returncode}).")
+    else:
+        req = urllib.request.Request(DEFAULT_TECTONIC_URL, headers={"User-Agent": "drex-bench/1.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp, open(zip_path, "wb") as out:
+            shutil.copyfileobj(resp, out)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(tec_dir)
+    zip_path.unlink(missing_ok=True)
+
+    if tectonic_cached.exists():
+        return ("tectonic", tectonic_cached)
+    for cand in tec_dir.rglob("tectonic.exe"):
+        return ("tectonic", cand)
+    raise FileNotFoundError(f"tectonic.exe not found after extracting to {tec_dir}")
+
+
+def build_latex_source(report: Dict[str, Any]) -> str:
     d_modes = report["drex"]["modes"]
     l_cfgs = report["llamacpp"]["configs"]
     d_all = d_modes.get("all", {}).get("metrics", {})
@@ -778,183 +639,520 @@ def generate_pdf_report(report: Dict[str, Any], out_pdf: Path) -> None:
     p0 = prompts[0]
     p_hi = prompts[-1]
 
-    # KPI Cards
-    def winner_card(label: str, drex_v: float, llama_v: float, unit: str = "tok/s"):
-        if drex_v <= 0 and llama_v <= 0:
-            return label, "N/A", "No data", (0.4, 0.4, 0.4)
-        if drex_v >= llama_v and llama_v > 0:
-            return label, f"{drex_v:.1f} {unit}", f"dreX_AI {drex_v/llama_v:.2f}x vs llama CPU", (0.06, 0.54, 0.34)
-        if llama_v > 0:
-            return label, f"{llama_v:.1f} {unit}", f"llama.cpp {llama_v/max(0.1, drex_v):.2f}x", (0.16, 0.40, 0.78)
-        return label, f"{drex_v:.1f} {unit}", "dreX_AI", (0.06, 0.54, 0.34)
+    lmeta = report.get("llamacpp", {}).get("meta", {})
+    lbuild = f"b{lmeta.get('build_number', '?')}" if lmeta.get("build_number") else "local"
 
-    cards = [
-        winner_card(f"Decode (tg{g})", _val(d_all.get(f"tg{g}")), _val(l_cpu.get(f"tg{g}"))),
-        winner_card(f"Short Chat (pg{p0},{g})", _val(d_all.get(f"pg{p0},{g}")), _val(l_cpu.get(f"pg{p0},{g}"))),
-        winner_card(f"Long Context (pg{p_hi},{g})", _val(d_all.get(f"pg{p_hi},{g}")), max(_val(l_cpu.get(f"pg{p_hi},{g}")), _val(l_vk.get(f"pg{p_hi},{g}")))),
-        winner_card(f"CPU Prefill (pp{p0})", _val(d_all.get(f"pp{p0}")), _val(l_cpu.get(f"pp{p0}"))),
-    ]
-    card_gap = 10.0
-    card_w = (cw - 3 * card_gap) / 4.0
-    card_y = 112.0
-    for idx, (ctitle, cval, csub, ccol) in enumerate(cards):
-        cx = margin + idx * (card_w + card_gap)
-        p1.rect(cx, card_y, card_w, 64.0, fill=(0.97, 0.98, 1.0), stroke=(0.84, 0.88, 0.93), lw=0.8)
-        p1.rect(cx, card_y, card_w, 3.5, fill=ccol)
-        p1.text(cx + 10, card_y + 18, ctitle, size=8.2, bold=True, color=(0.35, 0.40, 0.48))
-        p1.text(cx + 10, card_y + 39, cval, size=14.0, bold=True, color=(0.08, 0.12, 0.20))
-        p1.text(cx + 10, card_y + 54, csub, size=7.6, bold=True, color=ccol)
+    def kpi_card(title: str, drex_v: float, ref_v: float, ref_name: str) -> str:
+        if drex_v <= 0 and ref_v <= 0:
+            val_s = "N/A"
+            sub_s = r"\textcolor{MutedGray}{No data}"
+        elif drex_v >= ref_v and ref_v > 0:
+            val_s = f"{drex_v:,.1f}"
+            ratio = drex_v / ref_v
+            sub_s = rf"\textcolor{{DeepTeal}}{{\textbf{{{ratio:.2f}$\times$ vs.\ {_tex_escape(ref_name)}}}}}"
+        elif ref_v > 0:
+            val_s = f"{drex_v:,.1f}"
+            ratio = ref_v / max(0.01, drex_v)
+            sub_s = rf"\textcolor{{MutedGray}}{{{_tex_escape(ref_name)} {ratio:.2f}$\times$}}"
+        else:
+            val_s = f"{drex_v:,.1f}"
+            sub_s = r"\textcolor{DeepTeal}{\textbf{dreX\_AI}}"
+        return (
+            r"\begin{minipage}[t]{\linewidth}" "\n"
+            r"  \colorbox{WarmTint}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%" "\n"
+            r"    \vspace{2pt}" "\n"
+            rf"    {{\scriptsize\bfseries\color{{MutedGray}}\MakeUppercase{{{_tex_escape(title)}}}}}\\[4pt]" "\n"
+            rf"    {{\Large\bfseries\color{{SlateInk}}{val_s}}} {{\scriptsize\color{{MutedGray}}tok/s}}\\[3pt]" "\n"
+            rf"    {{\footnotesize {sub_s}}}" "\n"
+            r"    \vspace{2pt}" "\n"
+            r"  }}" "\n"
+            r"\end{minipage}"
+        )
 
-    # Table 1: CPU & End-to-End Comparison
-    def draw_table(top_y: float, title: str, headers: List[Tuple[str, float, str]], rows: List[List[str]]) -> float:
-        p1.text(margin, top_y, title, size=11.5, bold=True, color=(0.10, 0.14, 0.24))
-        ty = top_y + 10.0
-        row_h = 22.0
-        p1.rect(margin, ty, cw, row_h, fill=(0.14, 0.19, 0.30))
-        cx = margin
-        for h_txt, col_w, align in headers:
-            tx = cx + 8 if align == "left" else cx + col_w - 8
-            p1.text(tx, ty + 14.5, h_txt, size=8.2, bold=True, color=(1.0, 1.0, 1.0), align=align)
-            cx += col_w
-        ty += row_h
-        for ri, r in enumerate(rows):
-            bg = (0.97, 0.98, 0.995) if (ri % 2 == 1) else (1.0, 1.0, 1.0)
-            p1.rect(margin, ty, cw, row_h, fill=bg, stroke=(0.87, 0.90, 0.94), lw=0.5)
-            cx = margin
-            for ci, (_, col_w, align) in enumerate(headers):
-                cell = r[ci] if ci < len(r) else ""
-                tx = cx + 8 if align == "left" else cx + col_w - 8
-                is_win_drex = (ci == len(headers) - 1 and cell.startswith("dreX_AI"))
-                col = (0.06, 0.52, 0.32) if is_win_drex else (0.14, 0.17, 0.22)
-                p1.text(tx, ty + 14.5, cell, size=8.3, bold=(ci == 0 or is_win_drex), color=col, align=align)
-                cx += col_w
-            ty += row_h
-        return ty
+    def _best_llama(key: str) -> Tuple[float, str]:
+        vc, vv = _val(l_cpu.get(key)), _val(l_vk.get(key))
+        return (vv, "llama Vulkan") if vv >= vc else (vc, "llama CPU")
 
-    def pick_winner(d_val: float, l_val: float, d_lbl: str = "dreX_AI", l_lbl: str = "llama.cpp") -> str:
+    best_pp0_llama, best_pp0_ref = _best_llama(f"pp{p0}")
+    best_pphi_llama, best_pphi_ref = _best_llama(f"pp{p_hi}")
+    best_tg_llama, best_tg_ref = _best_llama(f"tg{g}")
+    best_pg_hi_llama, best_pg_hi_ref = _best_llama(f"pg{p_hi},{g}")
+
+    card1 = kpi_card(f"Prefill (pp{p0})", _val(d_all.get(f"pp{p0}")), best_pp0_llama, best_pp0_ref)
+    card2 = kpi_card(f"Long Prefill (pp{p_hi})", _val(d_all.get(f"pp{p_hi}")), best_pphi_llama, best_pphi_ref)
+    card3 = kpi_card(f"Decode (tg{g})", _val(d_all.get(f"tg{g}")), best_tg_llama, best_tg_ref)
+    card4 = kpi_card(f"End-to-End (pg{p_hi},{g})", _val(d_all.get(f"pg{p_hi},{g}")), best_pg_hi_llama, best_pg_hi_ref)
+
+    def winner_cell(d_val: float, l_val: float, d_lbl: str = "dreX\\_AI", l_lbl: str = "llama.cpp") -> str:
         if d_val <= 0 and l_val <= 0:
-            return "N/A"
+            return r"\textcolor{MutedGray}{N/A}"
         if d_val >= l_val:
-            return f"{d_lbl} ({d_val / max(0.01, l_val):.2f}x)" if l_val > 0 else d_lbl
-        return f"{l_lbl} ({l_val / max(0.01, d_val):.2f}x)" if d_val > 0 else l_lbl
+            mult = f" ({d_val / max(0.01, l_val):.2f}$\\times$)" if l_val > 0 else ""
+            return rf"\textcolor{{DeepTeal}}{{\textbf{{{d_lbl}{mult}}}}}"
+        mult = f" ({l_val / max(0.01, d_val):.2f}$\\times$)" if d_val > 0 else ""
+        return rf"\textcolor{{BrickRed}}{{{l_lbl}{mult}}}"
 
-    t1_headers = [
-        ("Workload (tok/s)", 112.0, "left"),
-        ("dreX_AI (--hw all)", 110.0, "right"),
-        ("dreX_AI (--hw cpu)", 110.0, "right"),
-        ("llama.cpp CPU", 104.0, "right"),
-        ("Winner (vs CPU)", 104.0, "right"),
-    ]
-    test_keys = [
-        (f"Prefill pp{p0}", f"pp{p0}"),
-        (f"Prefill pp{p_hi}", f"pp{p_hi}"),
-        (f"Decode tg{g} (past=0)", f"tg{g}"),
-        (f"Combined pg{p0},{g}", f"pg{p0},{g}"),
-        (f"Combined pg{p_hi},{g}", f"pg{p_hi},{g}"),
-    ]
-    t1_rows: List[List[str]] = []
-    for lbl, key in test_keys:
-        best_d = max(_val(d_all.get(key)), _val(d_cpu.get(key)))
-        t1_rows.append([
-            lbl,
-            _fmt_metric(d_all.get(key)),
-            _fmt_metric(d_cpu.get(key)),
-            _fmt_metric(l_cpu.get(key)),
-            pick_winner(best_d, _val(l_cpu.get(key))),
-        ])
+    pp_keys = [(f"Prefill (\\texttt{{pp{p}}})", f"pp{p}") for p in prompts]
+    tg_keys = [(f"Decode (\\texttt{{tg{g}}}, past=0)", f"tg{g}")]
+    pg_keys = [(f"Combined (\\texttt{{pg{p},{g}}})", f"pg{p},{g}") for p in prompts]
 
-    after_t1 = draw_table(202.0, "1. CPU & Profile-Guided Hybrid (--hw all) Throughput Comparison", t1_headers, t1_rows)
+    def _build_t1_rows(keys: List[Tuple[str, str]]) -> List[str]:
+        rows: List[str] = []
+        for lbl, key in keys:
+            va, vc, vl = _val(d_all.get(key)), _val(d_cpu.get(key)), _val(l_cpu.get(key))
+            top = max(va, vc, vl)
+            rows.append(
+                f"    {lbl} & {_fmt_metric_tex(d_all.get(key), va >= top and va > 0)} "
+                f"& {_fmt_metric_tex(d_cpu.get(key), vc >= top and vc > 0)} "
+                f"& {_fmt_metric_tex(l_cpu.get(key), vl >= top and vl > 0)} "
+                f"& {winner_cell(max(va, vc), vl)} \\\\"
+            )
+        return rows
 
-    # Table 2: GPU-Only & Best-vs-Best Comparison
-    t2_headers = [
-        ("Workload (tok/s)", 120.0, "left"),
-        ("dreX_AI (--hw all)", 105.0, "right"),
-        ("dreX_AI (--hw gpu)", 105.0, "right"),
-        ("llama.cpp Vulkan", 105.0, "right"),
-        ("Best Overall", 105.0, "right"),
-    ]
-    t2_rows: List[List[str]] = []
-    for lbl, key in test_keys:
-        da = _val(d_all.get(key))
-        dg = _val(d_gpu.get(key))
-        lv = _val(l_vk.get(key))
-        best_d = max(da, dg)
-        t2_rows.append([
-            lbl,
-            _fmt_metric(d_all.get(key)),
-            _fmt_metric(d_gpu.get(key)),
-            _fmt_metric(l_vk.get(key)),
-            pick_winner(best_d, lv, "dreX_AI", "llama Vulkan"),
-        ])
-    after_t2 = draw_table(after_t1 + 28.0, "2. GPU-Only (OpenCL vs Vulkan) & Best-vs-Best End-to-End Comparison", t2_headers, t2_rows)
+    def _build_t2_rows(keys: List[Tuple[str, str]]) -> List[str]:
+        rows: List[str] = []
+        for lbl, key in keys:
+            va, vg, vv = _val(d_all.get(key)), _val(d_gpu.get(key)), _val(l_vk.get(key))
+            top = max(va, vg, vv)
+            rows.append(
+                f"    {lbl} & {_fmt_metric_tex(d_all.get(key), va >= top and va > 0)} "
+                f"& {_fmt_metric_tex(d_gpu.get(key), vg >= top and vg > 0)} "
+                f"& {_fmt_metric_tex(l_vk.get(key), vv >= top and vv > 0)} "
+                f"& {winner_cell(max(va, vg), vv, 'dreX\\_AI', 'llama Vulkan')} \\\\"
+            )
+        return rows
 
-    # Summary Notes Box on Page 1
-    ny = after_t2 + 22.0
-    p1.rect(margin, ny, cw, 112.0, fill=(0.965, 0.975, 0.99), stroke=(0.82, 0.86, 0.92), lw=0.8)
-    p1.text(margin + 12, ny + 18, "Key Takeaways & Placement Summary", size=10.0, bold=True, color=(0.10, 0.14, 0.24))
-    notes = [
-        f"- dreX_AI placements: all='{d_modes.get('all', {}).get('placement', 'N/A')}', "
-        f"cpu='{d_modes.get('cpu', {}).get('placement', 'N/A')}', gpu='{d_modes.get('gpu', {}).get('placement', 'N/A')}'",
-        "- Profile-guided VNNI-4 dispatch uses Q4_VNNI4 (AVX-512 dpbusd) for M >= 4 prefill and raw Q4_0 for M=1 decode.",
-        "- In --hw all, dreX_AI's roofline planner automatically keeps ops on the fastest engine (avoiding slower iGPU offload).",
-        "- Both engines benchmarked the exact same quantized tensor weights with EOS ignored and warm-up excluded.",
-    ]
-    for i, n in enumerate(notes):
-        p1.text(margin + 12, ny + 36 + i * 16, n[:98], size=8.4, color=(0.20, 0.24, 0.30))
-    p1.text(612.0 - margin, 772, "Page 1 of 2", size=8.0, color=(0.50, 0.54, 0.60), align="right")
+    t1_lines = _build_t1_rows(pp_keys) + ["  \\midrule"] + _build_t1_rows(tg_keys) + ["  \\midrule"] + _build_t1_rows(pg_keys)
+    t2_lines = _build_t2_rows(pp_keys) + ["  \\midrule"] + _build_t2_rows(tg_keys) + ["  \\midrule"] + _build_t2_rows(pg_keys)
 
-    # Page 2: Vector Grouped Bar Charts + Hardware Profile
-    p2 = PdfCanvas(612.0, 792.0)
-    p2.rect(0, 0, 612.0, 56.0, fill=(0.08, 0.12, 0.22))
-    p2.text(margin, 34, "Throughput Visualization & Machine Hardware Profile", size=15.0, bold=True, color=(1.0, 1.0, 1.0))
+    # 2-prompt bar chart coordinates (compact layout when len(prompts) <= 3)
+    pp_da = " ".join(f"(pp{p},{_val(d_all.get(f'pp{p}')):.1f})" for p in prompts)
+    pp_dc = " ".join(f"(pp{p},{_val(d_cpu.get(f'pp{p}')):.1f})" for p in prompts)
+    pp_lc = " ".join(f"(pp{p},{_val(l_cpu.get(f'pp{p}')):.1f})" for p in prompts)
+    pp_lv = " ".join(f"(pp{p},{_val(l_vk.get(f'pp{p}')):.1f})" for p in prompts)
+    pp_cats = ", ".join(f"pp{p}" for p in prompts)
 
-    col_d_all = (0.06, 0.62, 0.42)
-    col_d_cpu = (0.22, 0.74, 0.56)
-    col_l_cpu = (0.20, 0.45, 0.85)
-    col_l_vk = (0.90, 0.48, 0.14)
+    dg_cats = ", ".join([f"tg{g}"] + [f"pg{p}+{g}" for p in prompts])
+    def _dg_coords(m: Dict[str, Dict[str, float]]) -> str:
+        pts = [f"(tg{g},{_val(m.get(f'tg{g}')):.1f})"]
+        pts += [f"(pg{p}+{g},{_val(m.get(f'pg{p},{g}')):.1f})" for p in prompts]
+        return " ".join(pts)
 
-    _draw_grouped_bar_chart(
-        p2, margin, 74.0, cw, 245.0,
-        f"Prefill Throughput (pp{p0}, pp{p_hi}) - Higher is Better (tok/s)",
-        [f"pp{p0}", f"pp{p_hi}"],
-        [
-            ("dreX_AI (--hw all)", col_d_all, [_val(d_all.get(f"pp{p0}")), _val(d_all.get(f"pp{p_hi}"))]),
-            ("dreX_AI (--hw cpu)", col_d_cpu, [_val(d_cpu.get(f"pp{p0}")), _val(d_cpu.get(f"pp{p_hi}"))]),
-            ("llama.cpp CPU", col_l_cpu, [_val(l_cpu.get(f"pp{p0}")), _val(l_cpu.get(f"pp{p_hi}"))]),
-            ("llama.cpp Vulkan", col_l_vk, [_val(l_vk.get(f"pp{p0}")), _val(l_vk.get(f"pp{p_hi}"))]),
-        ],
+    dg_da = _dg_coords(d_all)
+    dg_dc = _dg_coords(d_cpu)
+    dg_lc = _dg_coords(l_cpu)
+    dg_lv = _dg_coords(l_vk)
+
+    # Multi-length line plot coordinates (when len(prompts) > 3)
+    sweep_cats = ", ".join(str(p) for p in prompts)
+    def _line_coords(m: Dict[str, Dict[str, float]], fmt_key: str) -> str:
+        return " ".join(f"({p},{_val(m.get(fmt_key.format(p=p, g=g))):.1f})" for p in prompts)
+
+    lp_pp_da = _line_coords(d_all, "pp{p}")
+    lp_pp_dg = _line_coords(d_gpu, "pp{p}")
+    lp_pp_dc = _line_coords(d_cpu, "pp{p}")
+    lp_pp_lv = _line_coords(l_vk, "pp{p}")
+    lp_pp_lc = _line_coords(l_cpu, "pp{p}")
+
+    lp_pg_da = _line_coords(d_all, "pg{p},{g}")
+    lp_pg_dg = _line_coords(d_gpu, "pg{p},{g}")
+    lp_pg_dc = _line_coords(d_cpu, "pg{p},{g}")
+    lp_pg_lv = _line_coords(l_vk, "pg{p},{g}")
+    lp_pg_lc = _line_coords(l_cpu, "pg{p},{g}")
+
+    tg_note = (
+        f"Pure Decode (\\texttt{{tg{g}}}, past=0): "
+        f"dreX\\_AI (\\texttt{{all}}) = \\textbf{{{_val(d_all.get(f'tg{g}')):.1f}}}, "
+        f"dreX\\_AI (\\texttt{{cpu}}) = \\textbf{{{_val(d_cpu.get(f'tg{g}')):.1f}}}, "
+        f"dreX\\_AI (\\texttt{{gpu}}) = {_val(d_gpu.get(f'tg{g}')):.1f}, "
+        f"llama CPU = {_val(l_cpu.get(f'tg{g}')):.1f}, "
+        f"llama Vulkan = {_val(l_vk.get(f'tg{g}')):.1f} tok/s."
     )
 
-    _draw_grouped_bar_chart(
-        p2, margin, 336.0, cw, 245.0,
-        f"Decode & Combined End-to-End Throughput (tg{g}, pg{p0}+{g}, pg{p_hi}+{g}) - Higher is Better (tok/s)",
-        [f"tg{g}", f"pg{p0},{g}", f"pg{p_hi},{g}"],
-        [
-            ("dreX_AI (--hw all)", col_d_all, [_val(d_all.get(f"tg{g}")), _val(d_all.get(f"pg{p0},{g}")), _val(d_all.get(f"pg{p_hi},{g}"))]),
-            ("dreX_AI (--hw cpu)", col_d_cpu, [_val(d_cpu.get(f"tg{g}")), _val(d_cpu.get(f"pg{p0},{g}")), _val(d_cpu.get(f"pg{p_hi},{g}"))]),
-            ("llama.cpp CPU", col_l_cpu, [_val(l_cpu.get(f"tg{g}")), _val(l_cpu.get(f"pg{p0},{g}")), _val(l_cpu.get(f"pg{p_hi},{g}"))]),
-            ("llama.cpp Vulkan", col_l_vk, [_val(l_vk.get(f"tg{g}")), _val(l_vk.get(f"pg{p0},{g}")), _val(l_vk.get(f"pg{p_hi},{g}"))]),
-        ],
-    )
+    pl_all = _tex_escape(d_modes.get("all", {}).get("placement", "N/A"))
+    pl_cpu = _tex_escape(d_modes.get("cpu", {}).get("placement", "N/A"))
+    pl_gpu = _tex_escape(d_modes.get("gpu", {}).get("placement", "N/A"))
+    prompts_csv = ",".join(str(x) for x in prompts)
+    modes_csv = ",".join(report.get("modes", []))
+    model_path_posix = str(report["model_path"]).replace("\\", "/")
 
-    # Hardware & Methodology Box
-    hy = 598.0
-    p2.rect(margin, hy, cw, 152.0, fill=(0.97, 0.98, 0.995), stroke=(0.82, 0.86, 0.92), lw=0.8)
-    p2.text(margin + 12, hy + 18, "Machine Hardware Profile & Methodology", size=10.5, bold=True, color=(0.10, 0.14, 0.24))
-    hw_lines = [
-        f"CPU Silicon    : {report['cpu_model']}  |  ISA: {report['best_isa']}  |  Cores: {report['physical_cores']}P / {report['logical_cores']}L",
-        f"CPU Roofline   : Peak {report['cpu_peak_gf']:.1f} GF/s (VNNI: {report['cpu_vnni_gf']:.1f} GF/s)  |  Mem BW: {report['cpu_bw_gbps']:.1f} GB/s",
-        f"Accelerators   : {report['accel_details']}",
-        f"Model File     : {report['model_path']}",
-        f"Protocol       : Warm-up excluded, {report['reps']} timed repetitions, greedy sampling (temp=0.0), EOS ignored.",
-        f"llama.cpp Cmd  : -t {report['threads']} -p {','.join(str(x) for x in prompts)} -n {g} -r {report['reps']} (CPU: -ngl 0 -fa 0; GPU: -ngl 99 -fa 1)",
-        f"dreX_AI Config : dtype=auto, hw_profile={report['profile_name']}, modes={','.join(report['modes'])}",
-    ]
-    for i, ln in enumerate(hw_lines):
-        p2.text(margin + 12, hy + 36 + i * 16, ln[:104], size=8.2, color=(0.20, 0.24, 0.30))
+    is_multi = len(prompts) > 3
+    tbl_stretch = "1.18" if is_multi else "1.34"
+    tbl_font = r"\small" if is_multi else r"\normalsize"
 
-    p2.text(612.0 - margin, 772, "Page 2 of 2", size=8.0, color=(0.50, 0.54, 0.60), align="right")
-    build_pdf_document([p1, p2], out_pdf)
+    table1_block = rf"""%-----------TABLE 1: CPU & HYBRID-----------
+\section{{CPU \& Profile-Guided Hybrid (\texttt{{--hw all}}) Throughput}}
+\renewcommand{{\arraystretch}}{{{tbl_stretch}}}
+\setlength{{\tabcolsep}}{{5pt}}
+\noindent
+{{{tbl_font}
+\begin{{tabularx}}{{\textwidth}}{{@{{}}l R R R r@{{}}}}
+  \toprule
+  \textbf{{Workload (tok/s)}} & \textbf{{dreX\_AI (\texttt{{all}})}} & \textbf{{dreX\_AI (\texttt{{cpu}})}} & \textbf{{llama.cpp CPU}} & \textbf{{Winner (vs.\ CPU)}} \\
+  \midrule
+{chr(10).join(t1_lines)}
+  \bottomrule
+\end{{tabularx}}}}"""
+
+    table2_block = rf"""%-----------TABLE 2: GPU & BEST-VS-BEST-----------
+\section{{GPU-Only (Vulkan) \& Best-vs-Best End-to-End}}
+\renewcommand{{\arraystretch}}{{{tbl_stretch}}}
+\setlength{{\tabcolsep}}{{5pt}}
+\noindent
+{{{tbl_font}
+\begin{{tabularx}}{{\textwidth}}{{@{{}}l R R R r@{{}}}}
+  \toprule
+  \textbf{{Workload (tok/s)}} & \textbf{{dreX\_AI (\texttt{{all}})}} & \textbf{{dreX\_AI (\texttt{{gpu}})}} & \textbf{{llama.cpp Vulkan}} & \textbf{{Best Overall}} \\
+  \midrule
+{chr(10).join(t2_lines)}
+  \bottomrule
+\end{{tabularx}}}}"""
+
+    takeaways_block = rf"""%-----------KEY TAKEAWAYS-----------
+\section{{Key Takeaways \& Runtime Execution Placement}}
+\begin{{itemize}}[leftmargin=0.18in, itemsep=3.5pt, topsep=2pt, parsep=0pt]
+  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Active Placements:}} \texttt{{--hw all}} $\rightarrow$ \textit{{{pl_all}}}; \texttt{{--hw cpu}} $\rightarrow$ \textit{{{pl_cpu}}}; \texttt{{--hw gpu}} $\rightarrow$ \textit{{{pl_gpu}}}.
+  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Roofline-Driven CPU Dispatch:}} Profile-guided VNNI-4 uses \texttt{{MR=12}} \texttt{{Q4\_VNNI4}} (\texttt{{NR=16}} AVX-512 \texttt{{vpdpbusd}} with exact INT32 zero-point cancellation and L1d \texttt{{KB=64}} K-tiling) for $M \ge 4$ prefill, and streams compact raw \texttt{{Q4\_0}} directly for memory-bound $M = 1$ decode.
+  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Profile-Guided Phase-Aware Routing:}} In \texttt{{--hw all}}, DREX's $O(1)$ roofline planner compares measured CPU VNNI-4 vs.\ Vulkan DP4A prefill ceilings and GPU dispatch overhead, routing long prefill to tiled Vulkan FlashAttention-2 + \texttt{{Q8\_1}} DP4A GEMM whenever GPU wins while executing memory-bound decode on AVX-512 VNNI-4 CPU with zero copy overhead.
+  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Apples-to-Apples Parity:}} Both engines executed the exact same quantized GGUF tensor weights, greedy sampling (\texttt{{temp=0.0}}), EOS ignored, warm-up excluded, and isolated \texttt{{pp}} $\rightarrow$ \texttt{{tg}} $\rightarrow$ \texttt{{pg}} phases across {report['reps']} timed repetitions.
+\end{{itemize}}"""
+
+    hw_table_block = rf"""%-----------HARDWARE & PROTOCOL TABLE-----------
+\section{{Machine Hardware Profile \& Benchmark Protocol}}
+\renewcommand{{\arraystretch}}{{1.28}}
+\setlength{{\tabcolsep}}{{5pt}}
+\noindent
+\begin{{tabularx}}{{\textwidth}}{{@{{}}p{{3.5cm}} L@{{}}}}
+  \toprule
+  \textbf{{Parameter}} & \textbf{{Configuration / Measured Value}} \\
+  \midrule
+  \textbf{{CPU Silicon}} & {_tex_escape(report['cpu_model'])} \textbar\ ISA: \texttt{{{_tex_escape(report['best_isa'])}}} \textbar\ Cores: {report['physical_cores']}P / {report['logical_cores']}L \\
+  \textbf{{CPU Roofline}} & FP/BF16 Peak: {report['cpu_peak_gf']:.1f} GF/s \textbar\ VNNI-4 Peak: {report['cpu_vnni_gf']:.1f} GOPS \textbar\ Cold DRAM BW: {report['cpu_bw_gbps']:.1f} GB/s \\
+  \textbf{{Accelerators}} & \small {_tex_escape(report['accel_details'])} \\
+  \textbf{{Model Weights}} & \small\nolinkurl{{{model_path_posix}}} \\
+  \textbf{{llama.cpp Flags}} & \small\texttt{{-t {report['threads']} -p {prompts_csv} -n {g} -r {report['reps']}}} (CPU: \texttt{{-ngl 0 -fa 0}}; Vulkan: \texttt{{-ngl 99 -fa 1}}) \\
+  \textbf{{dreX\_AI Config}} & \small\texttt{{dtype=auto}}, profile=\texttt{{{_tex_escape(report['profile_name'])}}}, modes=\texttt{{{_tex_escape(modes_csv)}}} \\
+  \textbf{{Test Protocol}} & \small Warm-up excluded, {report['reps']} timed repetitions per phase, greedy (\texttt{{temp=0.0}}), EOS ignored, isolated \texttt{{pp}}$\rightarrow$\texttt{{tg}}$\rightarrow$\texttt{{pg}} ordering. \\
+  \bottomrule
+\end{{tabularx}}"""
+
+    if is_multi:
+        body_pages = rf"""{table1_block}
+
+\vspace{{4pt}}
+
+{takeaways_block}
+
+%===========================================================================
+\newpage
+%===========================================================================
+
+{table2_block}
+
+\vspace{{6pt}}
+
+{hw_table_block}
+
+%===========================================================================
+\newpage
+%===========================================================================
+
+%-----------CHART 1: PREFILL SCALING-----------
+\section{{Prompt Prefill Scaling (\texttt{{pp{p0}}} -- \texttt{{pp{p_hi}}}, tok/s, Higher is Better)}}
+\vspace{{4pt}}
+\begin{{center}}
+\begin{{tikzpicture}}
+\begin{{axis}}[
+  width=\textwidth,
+  height=7.6cm,
+  xlabel={{Prompt Length (tokens)}},
+  xlabel style={{font=\small, text=MutedGray}},
+  ylabel={{Tokens / second (tok/s)}},
+  ylabel style={{font=\small, text=MutedGray}},
+  symbolic x coords={{{sweep_cats}}},
+  xtick=data,
+  xticklabel style={{font=\small\bfseries, text=SlateInk}},
+  yticklabel style={{font=\footnotesize, text=MutedGray}},
+  ymin=0,
+  enlarge x limits=0.08,
+  enlarge y limits={{upper, value=0.14}},
+  xmajorgrids=true,
+  ymajorgrids=true,
+  grid style={{dashed, RuleGray}},
+  axis lines*=left,
+  axis line style={{RuleGray}},
+  tick style={{RuleGray}},
+  legend style={{at={{(0.5,1.06)}}, anchor=south, legend columns=3, draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={{column sep=12pt}}}},
+]
+  \addplot[color=BrickRed, ultra thick, mark=*, mark size=2.4pt] coordinates {{{lp_pp_da}}};
+  \addplot[color=AccentBlue, thick, dashed, mark=triangle*, mark size=2.6pt, mark options={{solid}}] coordinates {{{lp_pp_dg}}};
+  \addplot[color=DeepTeal, thick, mark=square*, mark size=2.1pt] coordinates {{{lp_pp_dc}}};
+  \addplot[color=AmberGold, thick, mark=diamond*, mark size=2.6pt] coordinates {{{lp_pp_lv}}};
+  \addplot[color=MutedGray, thick, dotted, mark=o, mark size=2.3pt, mark options={{solid}}] coordinates {{{lp_pp_lc}}};
+  \legend{{dreX\_AI (\texttt{{all}}), dreX\_AI (\texttt{{gpu}}), dreX\_AI (\texttt{{cpu}}), llama.cpp Vulkan, llama.cpp CPU}}
+\end{{axis}}
+\end{{tikzpicture}}
+\end{{center}}
+
+\vspace{{6pt}}
+
+%-----------CHART 2: END-TO-END SCALING-----------
+\section{{Combined End-to-End Scaling (\texttt{{pg{p0},{g}}} -- \texttt{{pg{p_hi},{g}}}, tok/s, Higher is Better)}}
+\vspace{{4pt}}
+\begin{{center}}
+\begin{{tikzpicture}}
+\begin{{axis}}[
+  width=\textwidth,
+  height=7.6cm,
+  xlabel={{Prompt Length (tokens, with {g} generated tokens)}},
+  xlabel style={{font=\small, text=MutedGray}},
+  ylabel={{Tokens / second (tok/s)}},
+  ylabel style={{font=\small, text=MutedGray}},
+  symbolic x coords={{{sweep_cats}}},
+  xtick=data,
+  xticklabel style={{font=\small\bfseries, text=SlateInk}},
+  yticklabel style={{font=\footnotesize, text=MutedGray}},
+  ymin=0,
+  enlarge x limits=0.08,
+  enlarge y limits={{upper, value=0.14}},
+  xmajorgrids=true,
+  ymajorgrids=true,
+  grid style={{dashed, RuleGray}},
+  axis lines*=left,
+  axis line style={{RuleGray}},
+  tick style={{RuleGray}},
+  legend style={{at={{(0.5,1.06)}}, anchor=south, legend columns=3, draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={{column sep=12pt}}}},
+]
+  \addplot[color=BrickRed, ultra thick, mark=*, mark size=2.4pt] coordinates {{{lp_pg_da}}};
+  \addplot[color=AccentBlue, thick, dashed, mark=triangle*, mark size=2.6pt, mark options={{solid}}] coordinates {{{lp_pg_dg}}};
+  \addplot[color=DeepTeal, thick, mark=square*, mark size=2.1pt] coordinates {{{lp_pg_dc}}};
+  \addplot[color=AmberGold, thick, mark=diamond*, mark size=2.6pt] coordinates {{{lp_pg_lv}}};
+  \addplot[color=MutedGray, thick, dotted, mark=o, mark size=2.3pt, mark options={{solid}}] coordinates {{{lp_pg_lc}}};
+  \legend{{dreX\_AI (\texttt{{all}}), dreX\_AI (\texttt{{gpu}}), dreX\_AI (\texttt{{cpu}}), llama.cpp Vulkan, llama.cpp CPU}}
+\end{{axis}}
+\end{{tikzpicture}}
+\end{{center}}
+\vspace{{2pt}}
+\noindent\colorbox{{WarmTint}}{{\parbox{{\dimexpr\textwidth-2\fboxsep\relax}}{{\footnotesize\color{{SlateInk}} {tg_note}}}}}"""
+    else:
+        body_pages = rf"""{table1_block}
+
+\vspace{{4pt}}
+
+{table2_block}
+
+\vspace{{4pt}}
+
+{takeaways_block}
+
+%===========================================================================
+\newpage
+%===========================================================================
+
+%-----------CHART 1: PREFILL-----------
+\section{{Prompt Prefill Throughput (tok/s, Higher is Better)}}
+\vspace{{4pt}}
+\begin{{center}}
+\begin{{tikzpicture}}
+\begin{{axis}}[
+  ybar=4pt,
+  bar width=19pt,
+  width=\textwidth,
+  height=6.7cm,
+  ylabel={{Tokens / second (tok/s)}},
+  ylabel style={{font=\small, text=MutedGray}},
+  symbolic x coords={{{pp_cats}}},
+  xtick=data,
+  xticklabel style={{font=\small\bfseries, text=SlateInk}},
+  yticklabel style={{font=\footnotesize, text=MutedGray}},
+  ymin=0,
+  enlarge x limits=0.38,
+  enlarge y limits={{upper, value=0.22}},
+  ymajorgrids=true,
+  grid style={{dashed, RuleGray}},
+  axis lines*=left,
+  axis line style={{RuleGray}},
+  tick style={{RuleGray}},
+  nodes near coords,
+  nodes near coords style={{font=\scriptsize\bfseries, text=SlateInk, /pgf/number format/fixed, /pgf/number format/precision=0, yshift=2pt}},
+  legend style={{at={{(0.5,1.06)}}, anchor=south, legend columns=4, draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={{column sep=10pt}}}},
+]
+  \addplot[fill=BrickRed, draw=none]  coordinates {{{pp_da}}};
+  \addplot[fill=DeepTeal, draw=none]  coordinates {{{pp_dc}}};
+  \addplot[fill=MutedGray, draw=none] coordinates {{{pp_lc}}};
+  \addplot[fill=AmberGold, draw=none] coordinates {{{pp_lv}}};
+  \legend{{dreX\_AI (\texttt{{all}}), dreX\_AI (\texttt{{cpu}}), llama.cpp CPU, llama.cpp Vulkan}}
+\end{{axis}}
+\end{{tikzpicture}}
+\end{{center}}
+
+\vspace{{4pt}}
+
+%-----------CHART 2: DECODE & END-TO-END-----------
+\section{{Decode \& Combined End-to-End Throughput (tok/s, Higher is Better)}}
+\vspace{{4pt}}
+\begin{{center}}
+\begin{{tikzpicture}}
+\begin{{axis}}[
+  ybar=3.5pt,
+  bar width=15pt,
+  width=\textwidth,
+  height=6.7cm,
+  ylabel={{Tokens / second (tok/s)}},
+  ylabel style={{font=\small, text=MutedGray}},
+  symbolic x coords={{{dg_cats}}},
+  xtick=data,
+  xticklabel style={{font=\small\bfseries, text=SlateInk}},
+  yticklabel style={{font=\footnotesize, text=MutedGray}},
+  ymin=0,
+  enlarge x limits=0.26,
+  enlarge y limits={{upper, value=0.24}},
+  ymajorgrids=true,
+  grid style={{dashed, RuleGray}},
+  axis lines*=left,
+  axis line style={{RuleGray}},
+  tick style={{RuleGray}},
+  nodes near coords,
+  nodes near coords style={{font=\scriptsize\bfseries, text=SlateInk, /pgf/number format/fixed, /pgf/number format/precision=0, yshift=2pt}},
+  legend style={{at={{(0.5,1.06)}}, anchor=south, legend columns=4, draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={{column sep=10pt}}}},
+]
+  \addplot[fill=BrickRed, draw=none]  coordinates {{{dg_da}}};
+  \addplot[fill=DeepTeal, draw=none]  coordinates {{{dg_dc}}};
+  \addplot[fill=MutedGray, draw=none] coordinates {{{dg_lc}}};
+  \addplot[fill=AmberGold, draw=none] coordinates {{{dg_lv}}};
+  \legend{{dreX\_AI (\texttt{{all}}), dreX\_AI (\texttt{{cpu}}), llama.cpp CPU, llama.cpp Vulkan}}
+\end{{axis}}
+\end{{tikzpicture}}
+\end{{center}}
+
+\vspace{{4pt}}
+
+{hw_table_block}"""
+
+    return rf"""%-------------------------
+% DREX (dreX_AI) vs. llama.cpp — Apples-to-Apples Benchmark Report
+% Auto-generated by scripts/bench_vs_llamacpp.py
+% Compatible with Tectonic, XeLaTeX, and pdfLaTeX (Overleaf)
+%-------------------------
+\documentclass[a4paper,10pt]{{article}}
+
+\ifdefined\XeTeXrevision
+  \usepackage{{lmodern}}
+\else
+  \usepackage[T1]{{fontenc}}
+  \usepackage[utf8]{{inputenc}}
+  \usepackage{{times}}
+\fi
+\usepackage[a4paper,top=0.52in,bottom=0.58in,left=0.58in,right=0.58in]{{geometry}}
+\usepackage{{titlesec}}
+\usepackage[dvipsnames,table]{{xcolor}}
+\usepackage{{booktabs}}
+\usepackage{{tabularx}}
+\usepackage{{array}}
+\usepackage{{enumitem}}
+\usepackage{{fancyhdr}}
+\usepackage{{lastpage}}
+\usepackage{{pgfplots}}
+\pgfplotsset{{compat=1.18}}
+\usepackage[hidelinks]{{hyperref}}
+
+\ifdefined\pdfgentounicode
+  \input{{glyphtounicode}}
+  \pdfgentounicode=1
+\fi
+
+% Palette inspired by clean editorial & BrickRed styling
+\definecolor{{BrickRed}}{{HTML}}{{B6321C}}
+\definecolor{{DeepTeal}}{{HTML}}{{0F766E}}
+\definecolor{{AccentBlue}}{{HTML}}{{2563EB}}
+\definecolor{{SlateInk}}{{HTML}}{{1E293B}}
+\definecolor{{MutedGray}}{{HTML}}{{64748B}}
+\definecolor{{AmberGold}}{{HTML}}{{D97706}}
+\definecolor{{WarmTint}}{{HTML}}{{FAF7F5}}
+\definecolor{{RuleGray}}{{HTML}}{{CBD5E1}}
+\definecolor{{RowTint}}{{HTML}}{{F8FAFC}}
+
+\setlength{{\parindent}}{{0pt}}
+\setlength{{\parskip}}{{0pt}}
+\color{{SlateInk}}
+
+% Section headings: crisp BrickRed uppercase + full-width rule
+\titleformat{{\section}}{{%
+  \color{{BrickRed}}\raggedright\normalsize\bfseries
+}}{{}}{{0em}}{{\MakeUppercase}}[\vspace{{-1pt}}\color{{BrickRed}}\titlerule]
+\titlespacing*{{\section}}{{0pt}}{{13pt}}{{7pt}}
+
+% Footer
+\pagestyle{{fancy}}
+\fancyhf{{}}
+\renewcommand{{\headrulewidth}}{{0pt}}
+\renewcommand{{\footrulewidth}}{{0.4pt}}
+\renewcommand{{\footrule}}{{\hbox to\headwidth{{\color{{RuleGray}}\leaders\hrule height \footrulewidth\hfill}}}}
+\fancyfoot[L]{{\footnotesize\color{{MutedGray}}dreX\_AI v4.1 Apples-to-Apples Benchmark Report \textbar\ {_tex_escape(report['model_name'])}}}
+\fancyfoot[R]{{\footnotesize\color{{MutedGray}}Page \thepage\ of \pageref{{LastPage}}}}
+
+\newcolumntype{{R}}{{>{{\raggedleft\arraybackslash}}X}}
+\newcolumntype{{L}}{{>{{\raggedright\arraybackslash}}X}}
+
+\begin{{document}}
+
+%-----------TITLE HEADER-----------
+\begin{{center}}
+  {{\Huge\bfseries\color{{SlateInk}} \MakeUppercase{{dreX\_AI vs.\ llama.cpp}}}} \\[4pt]
+  {{\large\bfseries Apples-to-Apples Inference Benchmark Report \textcolor{{BrickRed}}{{(Profile-Guided Roofline)}}}} \\[6pt]
+  {{\footnotesize\color{{MutedGray}}
+    \textbf{{\color{{SlateInk}}Model:}} {_tex_escape(report['model_name'])} \;\textbar\;
+    \textbf{{\color{{SlateInk}}Silicon:}} {_tex_escape(report['cpu_model'])} ({report['physical_cores']}P/{report['logical_cores']}L, \texttt{{{_tex_escape(report['best_isa'])}}}) \\[2pt]
+    \textbf{{\color{{SlateInk}}GPU:}} {_tex_escape(report['gpu_summary'])} \;\textbar\;
+    \textbf{{\color{{SlateInk}}Engines:}} dreX\_AI (\texttt{{dtype=auto}}) vs.\ llama.cpp (\texttt{{{_tex_escape(lbuild)}}}, \texttt{{-t {report['threads']}}}) \;\textbar\;
+    \textbf{{\color{{SlateInk}}Date:}} {_tex_escape(report['timestamp'])}
+  }}
+\end{{center}}
+\vspace{{2pt}}
+{{\color{{BrickRed}}\hrule height 1.2pt}}
+\vspace{{10pt}}
+
+%-----------KPI SUMMARY CARDS-----------
+\noindent
+\begin{{tabularx}}{{\textwidth}}{{@{{}}X@{{\hspace{{7pt}}}}X@{{\hspace{{7pt}}}}X@{{\hspace{{7pt}}}}X@{{}}}}
+{card1} & {card2} & {card3} & {card4} \\
+\end{{tabularx}}
+\vspace{{4pt}}
+
+{body_pages}
+
+\end{{document}}
+"""
+
+
+def generate_pdf_report(report: Dict[str, Any], out_pdf: Path, cache_dir: Optional[Path] = None) -> Path:
+    out_tex = out_pdf.with_suffix(".tex")
+    tex_src = build_latex_source(report)
+    out_tex.write_text(tex_src, encoding="utf-8")
+
+    cdir = cache_dir if cache_dir is not None else (ROOT / ".cache")
+    kind, compiler = ensure_latex_compiler(cdir)
+    print(f"[Report] Compiling LaTeX report via {kind} -> {out_pdf.name} ...", flush=True)
+
+    if kind == "tectonic":
+        cmd = [str(compiler), "-X", "compile", str(out_tex), "--outdir", str(out_pdf.parent)]
+        proc = subprocess.run(cmd, timeout=300)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Tectonic failed with exit code {proc.returncode}.")
+    else:
+        for _ in range(2):
+            cmd = [str(compiler), "-interaction=nonstopmode", "-halt-on-error",
+                   f"-output-directory={out_pdf.parent}", str(out_tex)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if proc.returncode != 0:
+                raise RuntimeError(f"{kind} failed ({proc.returncode}):\n{proc.stdout[-2000:]}\n{proc.stderr}")
+        for ext in (".aux", ".log", ".out"):
+            out_tex.with_suffix(ext).unlink(missing_ok=True)
+
+    compiled_pdf = out_tex.with_suffix(".pdf")
+    if compiled_pdf.resolve() != out_pdf.resolve() and compiled_pdf.exists():
+        shutil.move(str(compiled_pdf), str(out_pdf))
+    return out_tex
 
 
 def print_console_summary(report: Dict[str, Any], out_pdf: Path, out_json: Path) -> None:
@@ -994,7 +1192,21 @@ def main() -> int:
     ap.add_argument("--cooldown", type=float, default=5.0, help="Cooldown seconds between engine configs for fair laptop thermals (default: 5.0)")
     ap.add_argument("--out", default=str(ROOT / "benchmark_report.pdf"), help="Output PDF path")
     ap.add_argument("--json", default=str(ROOT / "benchmark_report.json"), help="Output JSON path")
+    ap.add_argument("--render-only", default=None, help="Skip benchmarking and compile .tex/.pdf directly from an existing JSON report")
     args = ap.parse_args()
+
+    out_pdf = Path(args.out)
+    out_json = Path(args.json)
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.render_only:
+        src_json = Path(args.render_only)
+        report = json.loads(src_json.read_text(encoding="utf-8"))
+        out_tex = generate_pdf_report(report, out_pdf, ROOT / ".cache")
+        print_console_summary(report, out_pdf, src_json)
+        print(f"Saved TeX  : {out_tex}")
+        return 0
 
     model_path = discover_model(args.model)
     profile_path = Path(args.profile)
@@ -1042,13 +1254,10 @@ def main() -> int:
         "llamacpp": llama_res,
     }
 
-    out_pdf = Path(args.out)
-    out_json = Path(args.json)
-    out_pdf.parent.mkdir(parents=True, exist_ok=True)
-    out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    generate_pdf_report(report, out_pdf)
+    out_tex = generate_pdf_report(report, out_pdf, ROOT / ".cache")
     print_console_summary(report, out_pdf, out_json)
+    print(f"Saved TeX  : {out_tex}")
     return 0
 
 

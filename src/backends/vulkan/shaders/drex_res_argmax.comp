@@ -1,5 +1,5 @@
 #version 450
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer Logits { uint logits_u32[]; };
 layout(std430, binding = 1) writeonly buffer Out   { uint out_ids[]; };
@@ -9,8 +9,12 @@ layout(push_constant) uniform PC {
     uint V;
 } pc;
 
-shared float sv[64];
-shared uint  si[64];
+shared float sv[256];
+shared uint  si[256];
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
 
 float load_bf16(uint idx) {
     uint w = logits_u32[idx >> 1u];
@@ -26,14 +30,31 @@ void main() {
     uint base = b * pc.V;
     float bv = -3.402823466e+38;
     uint  bi = 0u;
-    for (uint i = tid; i < pc.V; i += 64u) {
-        float v = load_bf16(base + i);
-        if (v > bv) { bv = v; bi = i; }
+
+    if ((base & 1u) == 0u) {
+        uint base_p  = base >> 1u;
+        uint n_pairs = pc.V >> 1u;
+        for (uint p = tid; p < n_pairs; p += 256u) {
+            vec2 v = unpack_bf16x2(logits_u32[base_p + p]);
+            uint i0 = p * 2u;
+            if (v.x > bv) { bv = v.x; bi = i0; }
+            if (v.y > bv) { bv = v.y; bi = i0 + 1u; }
+        }
+        if ((pc.V & 1u) != 0u && tid == 0u) {
+            float vt = load_bf16(base + pc.V - 1u);
+            if (vt > bv) { bv = vt; bi = pc.V - 1u; }
+        }
+    } else {
+        for (uint i = tid; i < pc.V; i += 256u) {
+            float v = load_bf16(base + i);
+            if (v > bv) { bv = v; bi = i; }
+        }
     }
+
     sv[tid] = bv;
     si[tid] = bi;
     barrier();
-    for (uint s = 32u; s > 0u; s >>= 1u) {
+    for (uint s = 128u; s > 0u; s >>= 1u) {
         if (tid < s && (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid]))) {
             sv[tid] = sv[tid + s];
             si[tid] = si[tid + s];

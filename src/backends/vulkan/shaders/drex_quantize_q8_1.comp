@@ -1,0 +1,70 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) writeonly buffer QBuf { uint xq_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+} pc;
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+float load_bf16_x(uint idx) {
+    uint word = x_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+void main() {
+    uint tid        = gl_LocalInvocationID.x; // 0..63
+    uint q          = tid & 3u;               // 0..3 -> 8 elements within 32-elem block
+    uint blk_in_wg  = tid >> 2u;              // 0..15 -> 16 blocks per WG
+    uint nb         = (pc.K + 31u) / 32u;
+    uint total_blks = pc.M * nb;
+    uint gblk       = gl_WorkGroupID.x * 16u + blk_in_wg;
+
+    vec2 p0 = vec2(0.0), p1 = vec2(0.0), p2 = vec2(0.0), p3 = vec2(0.0);
+    if (gblk < total_blks) {
+        uint m  = gblk / nb;
+        uint b  = gblk - m * nb;
+        uint ks = b * 32u + q * 8u;
+        if (((pc.K & 1u) == 0u) && (ks + 8u) <= pc.K) {
+            uint base_w = (m * pc.K + ks) >> 1u;
+            p0 = unpack_bf16x2(x_u32[base_w + 0u]);
+            p1 = unpack_bf16x2(x_u32[base_w + 1u]);
+            p2 = unpack_bf16x2(x_u32[base_w + 2u]);
+            p3 = unpack_bf16x2(x_u32[base_w + 3u]);
+        } else {
+            uint xr = m * pc.K;
+            p0.x = (ks + 0u < pc.K) ? load_bf16_x(xr + ks + 0u) : 0.0;
+            p0.y = (ks + 1u < pc.K) ? load_bf16_x(xr + ks + 1u) : 0.0;
+            p1.x = (ks + 2u < pc.K) ? load_bf16_x(xr + ks + 2u) : 0.0;
+            p1.y = (ks + 3u < pc.K) ? load_bf16_x(xr + ks + 3u) : 0.0;
+            p2.x = (ks + 4u < pc.K) ? load_bf16_x(xr + ks + 4u) : 0.0;
+            p2.y = (ks + 5u < pc.K) ? load_bf16_x(xr + ks + 5u) : 0.0;
+            p3.x = (ks + 6u < pc.K) ? load_bf16_x(xr + ks + 6u) : 0.0;
+            p3.y = (ks + 7u < pc.K) ? load_bf16_x(xr + ks + 7u) : 0.0;
+        }
+    }
+
+    float lmax = max(max(max(abs(p0.x), abs(p0.y)), max(abs(p1.x), abs(p1.y))),
+                     max(max(abs(p2.x), abs(p2.y)), max(abs(p3.x), abs(p3.y))));
+    lmax = max(lmax, subgroupShuffleXor(lmax, 1u));
+    lmax = max(lmax, subgroupShuffleXor(lmax, 2u));
+
+    float inv_amax = (lmax > 1e-12) ? (1.0 / lmax) : 0.0;
+    if (gblk < total_blks) {
+        uint qbase = gblk * 9u;
+        xq_u32[qbase + q * 2u + 0u] = packSnorm4x8(vec4(p0, p1) * inv_amax);
+        xq_u32[qbase + q * 2u + 1u] = packSnorm4x8(vec4(p2, p3) * inv_amax);
+        if (q == 0u) {
+            xq_u32[qbase + 8u] = floatBitsToUint(lmax * (1.0 / 127.0));
+        }
+    }
+}

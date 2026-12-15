@@ -1,0 +1,281 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 16, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { uint y_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+    int  out_bf16;
+} pc;
+
+shared float smem_a[4][16];
+shared float smem_b[4][16];
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+float load_bf16_x(uint idx) {
+    uint word = x_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+void load_q8_block(uint n, uint b, uint nb,
+                   out float sc, out uint q0, out uint q1, out uint q2, out uint q3,
+                   out uint q4, out uint q5, out uint q6, out uint q7) {
+    uint blk_b = (n * nb + b) * 34u;
+    uint wi    = blk_b >> 2u;
+    uint w0    = w_u32[wi];
+    uint w1    = w_u32[wi + 1u];
+    uint w2    = w_u32[wi + 2u];
+    uint w3    = w_u32[wi + 3u];
+    uint w4    = w_u32[wi + 4u];
+    uint w5    = w_u32[wi + 5u];
+    uint w6    = w_u32[wi + 6u];
+    uint w7    = w_u32[wi + 7u];
+    uint w8    = w_u32[wi + 8u];
+    uint d_u16;
+    if ((blk_b & 2u) == 0u) {
+        d_u16 = w0 & 0xFFFFu;
+        q0    = (w0 >> 16u) | (w1 << 16u);
+        q1    = (w1 >> 16u) | (w2 << 16u);
+        q2    = (w2 >> 16u) | (w3 << 16u);
+        q3    = (w3 >> 16u) | (w4 << 16u);
+        q4    = (w4 >> 16u) | (w5 << 16u);
+        q5    = (w5 >> 16u) | (w6 << 16u);
+        q6    = (w6 >> 16u) | (w7 << 16u);
+        q7    = (w7 >> 16u) | (w8 << 16u);
+    } else {
+        d_u16 = w0 >> 16u;
+        q0    = w1;
+        q1    = w2;
+        q2    = w3;
+        q3    = w4;
+        q4    = w5;
+        q5    = w6;
+        q6    = w7;
+        q7    = w8;
+    }
+    sc = unpackHalf2x16(d_u16).x;
+}
+
+float dot_q8_u32(uint qw, vec2 x0, vec2 x1) {
+    int iqw = int(qw);
+    float s = 0.0;
+    s = fma(x0.x, float(bitfieldExtract(iqw, 0, 8)), s);
+    s = fma(x0.y, float(bitfieldExtract(iqw, 8, 8)), s);
+    s = fma(x1.x, float(bitfieldExtract(iqw, 16, 8)), s);
+    s = fma(x1.y, float(bitfieldExtract(iqw, 24, 8)), s);
+    return s;
+}
+
+float dot_q8_tail_word(uint x_off, uint k_start, uint lim, uint qw) {
+    int iqw = int(qw);
+    float sub = 0.0;
+    for (uint j = 0u; j < 4u; ++j) {
+        uint idx = k_start + j;
+        if (idx < lim) {
+            int q = bitfieldExtract(iqw, int(j * 8u), 8);
+            sub = fma(load_bf16_x(x_off + idx), float(q), sub);
+        }
+    }
+    return sub;
+}
+
+float dot_q8_tail(uint base_k, uint x_off,
+                  uint q0, uint q1, uint q2, uint q3,
+                  uint q4, uint q5, uint q6, uint q7) {
+    uint lim = pc.K - base_k;
+    float s = 0.0;
+    s += dot_q8_tail_word(x_off, 0u,  lim, q0);
+    s += dot_q8_tail_word(x_off, 4u,  lim, q1);
+    s += dot_q8_tail_word(x_off, 8u,  lim, q2);
+    s += dot_q8_tail_word(x_off, 12u, lim, q3);
+    s += dot_q8_tail_word(x_off, 16u, lim, q4);
+    s += dot_q8_tail_word(x_off, 20u, lim, q5);
+    s += dot_q8_tail_word(x_off, 24u, lim, q6);
+    s += dot_q8_tail_word(x_off, 28u, lim, q7);
+    return s;
+}
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x;
+    uint ly  = gl_LocalInvocationID.y;
+    uint n0  = gl_WorkGroupID.x * 8u;
+    uint n_a = n0 + ly * 2u;
+    uint n_b = n_a + 1u;
+
+    uint nb       = (pc.K + 31u) / 32u;
+    bool active_a = (n_a < pc.N_slice);
+    bool active_b = (n_b < pc.N_slice);
+    bool full_k   = ((pc.K & 31u) == 0u);
+    float bv_a    = (active_a && pc.has_bias != 0) ? bias[pc.row_begin + n_a] : 0.0;
+    float bv_b    = (active_b && pc.has_bias != 0) ? bias[pc.row_begin + n_b] : 0.0;
+
+    if (pc.M == 1u) {
+        float acc_a = 0.0;
+        float acc_b = 0.0;
+        for (uint b = lx; b < nb; b += 16u) {
+            float sc_a = 0.0, sc_b = 0.0;
+            uint aq0=0u, aq1=0u, aq2=0u, aq3=0u, aq4=0u, aq5=0u, aq6=0u, aq7=0u;
+            uint bq0=0u, bq1=0u, bq2=0u, bq3=0u, bq4=0u, bq5=0u, bq6=0u, bq7=0u;
+            if (active_a) load_q8_block(n_a, b, nb, sc_a, aq0, aq1, aq2, aq3, aq4, aq5, aq6, aq7);
+            if (active_b) load_q8_block(n_b, b, nb, sc_b, bq0, bq1, bq2, bq3, bq4, bq5, bq6, bq7);
+
+            if (full_k || (b + 1u < nb)) {
+                uint xw_base = (b * 32u) >> 1u;
+                float sa = 0.0, sb = 0.0;
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 0u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 1u]);  sa += dot_q8_u32(aq0, x0, x1); sb += dot_q8_u32(bq0, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 2u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 3u]);  sa += dot_q8_u32(aq1, x0, x1); sb += dot_q8_u32(bq1, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 4u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 5u]);  sa += dot_q8_u32(aq2, x0, x1); sb += dot_q8_u32(bq2, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 6u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 7u]);  sa += dot_q8_u32(aq3, x0, x1); sb += dot_q8_u32(bq3, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 8u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 9u]);  sa += dot_q8_u32(aq4, x0, x1); sb += dot_q8_u32(bq4, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 10u]); vec2 x1 = unpack_bf16x2(x_u32[xw_base + 11u]); sa += dot_q8_u32(aq5, x0, x1); sb += dot_q8_u32(bq5, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 12u]); vec2 x1 = unpack_bf16x2(x_u32[xw_base + 13u]); sa += dot_q8_u32(aq6, x0, x1); sb += dot_q8_u32(bq6, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 14u]); vec2 x1 = unpack_bf16x2(x_u32[xw_base + 15u]); sa += dot_q8_u32(aq7, x0, x1); sb += dot_q8_u32(bq7, x0, x1); }
+                if (active_a) acc_a = fma(sc_a, sa, acc_a);
+                if (active_b) acc_b = fma(sc_b, sb, acc_b);
+            } else {
+                uint base_k = b * 32u;
+                if (active_a) acc_a = fma(sc_a, dot_q8_tail(base_k, base_k, aq0, aq1, aq2, aq3, aq4, aq5, aq6, aq7), acc_a);
+                if (active_b) acc_b = fma(sc_b, dot_q8_tail(base_k, base_k, bq0, bq1, bq2, bq3, bq4, bq5, bq6, bq7), acc_b);
+            }
+        }
+
+        float tot_a = 0.0, tot_b = 0.0;
+        if (gl_SubgroupSize == 16u) {
+            tot_a = subgroupAdd(acc_a) + bv_a;
+            tot_b = subgroupAdd(acc_b) + bv_b;
+        } else {
+            smem_a[ly][lx] = acc_a;
+            smem_b[ly][lx] = acc_b;
+            barrier();
+            if (lx < 8u) { smem_a[ly][lx] += smem_a[ly][lx + 8u]; smem_b[ly][lx] += smem_b[ly][lx + 8u]; }
+            barrier();
+            if (lx < 4u) { smem_a[ly][lx] += smem_a[ly][lx + 4u]; smem_b[ly][lx] += smem_b[ly][lx + 4u]; }
+            barrier();
+            if (lx < 2u) { smem_a[ly][lx] += smem_a[ly][lx + 2u]; smem_b[ly][lx] += smem_b[ly][lx + 2u]; }
+            barrier();
+            tot_a = smem_a[ly][0u] + smem_a[ly][1u] + bv_a;
+            tot_b = smem_b[ly][0u] + smem_b[ly][1u] + bv_b;
+        }
+        if (lx == 0u) {
+            if (pc.out_bf16 != 0 && ((pc.N_slice & 1u) == 0u)) {
+                if (active_a && active_b) y_u32[n_a >> 1u] = pack_bf16x2(vec2(tot_a, tot_b));
+            } else {
+                if (active_a) y_u32[n_a] = floatBitsToUint(tot_a);
+                if (active_b) y_u32[n_b] = floatBitsToUint(tot_b);
+            }
+        }
+        return;
+    }
+
+    uint m_cnt = min(pc.M, 4u);
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+
+    for (uint b = lx; b < nb; b += 16u) {
+        float sc_a = 0.0, sc_b = 0.0;
+        uint aq0=0u, aq1=0u, aq2=0u, aq3=0u, aq4=0u, aq5=0u, aq6=0u, aq7=0u;
+        uint bq0=0u, bq1=0u, bq2=0u, bq3=0u, bq4=0u, bq5=0u, bq6=0u, bq7=0u;
+        if (active_a) load_q8_block(n_a, b, nb, sc_a, aq0, aq1, aq2, aq3, aq4, aq5, aq6, aq7);
+        if (active_b) load_q8_block(n_b, b, nb, sc_b, bq0, bq1, bq2, bq3, bq4, bq5, bq6, bq7);
+
+        if (full_k || (b + 1u < nb)) {
+            for (uint m = 0u; m < m_cnt; ++m) {
+                uint xw_base = (m * pc.K + b * 32u) >> 1u;
+                float sa = 0.0, sb = 0.0;
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 0u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 1u]);  sa += dot_q8_u32(aq0, x0, x1); sb += dot_q8_u32(bq0, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 2u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 3u]);  sa += dot_q8_u32(aq1, x0, x1); sb += dot_q8_u32(bq1, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 4u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 5u]);  sa += dot_q8_u32(aq2, x0, x1); sb += dot_q8_u32(bq2, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 6u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 7u]);  sa += dot_q8_u32(aq3, x0, x1); sb += dot_q8_u32(bq3, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 8u]);  vec2 x1 = unpack_bf16x2(x_u32[xw_base + 9u]);  sa += dot_q8_u32(aq4, x0, x1); sb += dot_q8_u32(bq4, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 10u]); vec2 x1 = unpack_bf16x2(x_u32[xw_base + 11u]); sa += dot_q8_u32(aq5, x0, x1); sb += dot_q8_u32(bq5, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 12u]); vec2 x1 = unpack_bf16x2(x_u32[xw_base + 13u]); sa += dot_q8_u32(aq6, x0, x1); sb += dot_q8_u32(bq6, x0, x1); }
+                { vec2 x0 = unpack_bf16x2(x_u32[xw_base + 14u]); vec2 x1 = unpack_bf16x2(x_u32[xw_base + 15u]); sa += dot_q8_u32(aq7, x0, x1); sb += dot_q8_u32(bq7, x0, x1); }
+                if (active_a) {
+                    if (m == 0u)      a0 = fma(sc_a, sa, a0);
+                    else if (m == 1u) a1 = fma(sc_a, sa, a1);
+                    else if (m == 2u) a2 = fma(sc_a, sa, a2);
+                    else              a3 = fma(sc_a, sa, a3);
+                }
+                if (active_b) {
+                    if (m == 0u)      b0 = fma(sc_b, sb, b0);
+                    else if (m == 1u) b1 = fma(sc_b, sb, b1);
+                    else if (m == 2u) b2 = fma(sc_b, sb, b2);
+                    else              b3 = fma(sc_b, sb, b3);
+                }
+            }
+        } else {
+            uint base_k = b * 32u;
+            for (uint m = 0u; m < m_cnt; ++m) {
+                uint x_off = m * pc.K + base_k;
+                if (active_a) {
+                    float sa = dot_q8_tail(base_k, x_off, aq0, aq1, aq2, aq3, aq4, aq5, aq6, aq7);
+                    if (m == 0u)      a0 = fma(sc_a, sa, a0);
+                    else if (m == 1u) a1 = fma(sc_a, sa, a1);
+                    else if (m == 2u) a2 = fma(sc_a, sa, a2);
+                    else              a3 = fma(sc_a, sa, a3);
+                }
+                if (active_b) {
+                    float sb = dot_q8_tail(base_k, x_off, bq0, bq1, bq2, bq3, bq4, bq5, bq6, bq7);
+                    if (m == 0u)      b0 = fma(sc_b, sb, b0);
+                    else if (m == 1u) b1 = fma(sc_b, sb, b1);
+                    else if (m == 2u) b2 = fma(sc_b, sb, b2);
+                    else              b3 = fma(sc_b, sb, b3);
+                }
+            }
+        }
+    }
+
+    for (uint m = 0u; m < m_cnt; ++m) {
+        float va = (m == 0u) ? a0 : ((m == 1u) ? a1 : ((m == 2u) ? a2 : a3));
+        float vb = (m == 0u) ? b0 : ((m == 1u) ? b1 : ((m == 2u) ? b2 : b3));
+        float tot_a = 0.0, tot_b = 0.0;
+        if (gl_SubgroupSize == 16u) {
+            tot_a = subgroupAdd(va) + bv_a;
+            tot_b = subgroupAdd(vb) + bv_b;
+        } else {
+            smem_a[ly][lx] = va;
+            smem_b[ly][lx] = vb;
+            barrier();
+            if (lx < 8u) { smem_a[ly][lx] += smem_a[ly][lx + 8u]; smem_b[ly][lx] += smem_b[ly][lx + 8u]; }
+            barrier();
+            if (lx < 4u) { smem_a[ly][lx] += smem_a[ly][lx + 4u]; smem_b[ly][lx] += smem_b[ly][lx + 4u]; }
+            barrier();
+            if (lx < 2u) { smem_a[ly][lx] += smem_a[ly][lx + 2u]; smem_b[ly][lx] += smem_b[ly][lx + 2u]; }
+            barrier();
+            tot_a = smem_a[ly][0u] + smem_a[ly][1u] + bv_a;
+            tot_b = smem_b[ly][0u] + smem_b[ly][1u] + bv_b;
+            barrier();
+        }
+        if (lx == 0u) {
+            if (pc.out_bf16 != 0 && ((pc.N_slice & 1u) == 0u)) {
+                if (active_a && active_b) y_u32[(m * pc.N_slice + n_a) >> 1u] = pack_bf16x2(vec2(tot_a, tot_b));
+            } else {
+                if (active_a) y_u32[m * pc.N_slice + n_a] = floatBitsToUint(tot_a);
+                if (active_b) y_u32[m * pc.N_slice + n_b] = floatBitsToUint(tot_b);
+            }
+        }
+    }
+}

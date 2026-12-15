@@ -1,0 +1,202 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { uint y_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+    int  out_bf16;
+} pc;
+
+// Transposed BK=32 x BM=64 / BN=64 SLM tiles with +2 padding -> 8.4 KB total, zero bank conflicts
+shared float16_t As[32][66];
+shared float16_t Bs[32][66];
+
+float16_t clamp_f16(float v) {
+    return float16_t(clamp(v, -65500.0, 65500.0));
+}
+
+f16vec2 unpack_bf16x2_f16(uint w) {
+    return f16vec2(
+        clamp_f16(uintBitsToFloat((w & 0xFFFFu) << 16u)),
+        clamp_f16(uintBitsToFloat(w & 0xFFFF0000u))
+    );
+}
+
+float load_bf16_x(uint idx) {
+    uint word = x_u32[idx >> 1u];
+    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+    return uintBitsToFloat(bits << 16u);
+}
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x; // 0..15 -> 4 N cols
+    uint ly  = gl_LocalInvocationID.y; // 0..15 -> 4 M rows
+    uint tid = ly * 16u + lx;          // 0..255
+
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    uint n0     = n_base + lx * 4u;
+    uint m0     = m_base + ly * 4u;
+
+    vec4 b_vec = vec4(0.0);
+    if (pc.has_bias != 0) {
+        if (n0 + 0u < pc.N_slice) b_vec.x = bias[pc.row_begin + n0 + 0u];
+        if (n0 + 1u < pc.N_slice) b_vec.y = bias[pc.row_begin + n0 + 1u];
+        if (n0 + 2u < pc.N_slice) b_vec.z = bias[pc.row_begin + n0 + 2u];
+        if (n0 + 3u < pc.N_slice) b_vec.w = bias[pc.row_begin + n0 + 3u];
+    }
+
+    vec4 acc0 = b_vec;
+    vec4 acc1 = b_vec;
+    vec4 acc2 = b_vec;
+    vec4 acc3 = b_vec;
+
+    uint nb = (pc.K + 31u) / 32u;
+    uint r  = tid >> 2u; // 0..63
+    uint q  = tid & 3u;  // 0..3 -> 8 elements of BK=32
+    bool even_stride = ((pc.K & 1u) == 0u);
+
+    uint m_loc = ly * 4u;
+    uint n_loc = lx * 4u;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint k0 = b * 32u;
+
+        // Cooperative load X tile: 256 threads load [64 x 32] (8 elements per thread)
+        {
+            uint m  = m_base + r;
+            uint ks = k0 + q * 8u;
+            uint kk = q * 8u;
+            if (m < pc.M && (ks + 8u) <= pc.K && even_stride) {
+                uint base_w = (m * pc.K + ks) >> 1u;
+                f16vec2 p0 = unpack_bf16x2_f16(x_u32[base_w + 0u]);
+                f16vec2 p1 = unpack_bf16x2_f16(x_u32[base_w + 1u]);
+                f16vec2 p2 = unpack_bf16x2_f16(x_u32[base_w + 2u]);
+                f16vec2 p3 = unpack_bf16x2_f16(x_u32[base_w + 3u]);
+                As[kk + 0u][r] = p0.x; As[kk + 1u][r] = p0.y;
+                As[kk + 2u][r] = p1.x; As[kk + 3u][r] = p1.y;
+                As[kk + 4u][r] = p2.x; As[kk + 5u][r] = p2.y;
+                As[kk + 6u][r] = p3.x; As[kk + 7u][r] = p3.y;
+            } else if (m < pc.M) {
+                uint x_row = m * pc.K;
+                for (uint j = 0u; j < 8u; ++j) {
+                    As[kk + j][r] = (ks + j < pc.K) ? clamp_f16(load_bf16_x(x_row + ks + j)) : float16_t(0.0);
+                }
+            } else {
+                for (uint j = 0u; j < 8u; ++j) As[kk + j][r] = float16_t(0.0);
+            }
+        }
+
+        // Cooperative Q4_0 load W tile: thread (r, q) unpacks qs[4q..4q+3] low & high nibbles
+        {
+            uint n = n_base + r;
+            uint kl = q * 4u;
+            uint kh = 16u + q * 4u;
+            if (n < pc.N_slice) {
+                uint blk_b = (n * nb + b) * 18u;
+                uint wi    = blk_b >> 2u;
+                uint w_head = w_u32[wi];
+                uint d_u16, qw;
+                if ((blk_b & 2u) == 0u) {
+                    uint w_q0 = (q == 0u) ? w_head : w_u32[wi + q];
+                    uint w_q1 = w_u32[wi + q + 1u];
+                    d_u16 = w_head & 0xFFFFu;
+                    qw    = (w_q0 >> 16u) | (w_q1 << 16u);
+                } else {
+                    d_u16 = w_head >> 16u;
+                    qw    = w_u32[wi + q + 1u];
+                }
+                float16_t sc = float16_t(unpackHalf2x16(d_u16).x);
+
+                uint b0 = (qw & 0xFFu);
+                uint b1 = ((qw >> 8u) & 0xFFu);
+                uint b2 = ((qw >> 16u) & 0xFFu);
+                uint b3 = (qw >> 24u);
+
+                Bs[kl + 0u][r] = sc * float16_t(int(b0 & 0x0Fu) - 8);
+                Bs[kl + 1u][r] = sc * float16_t(int(b1 & 0x0Fu) - 8);
+                Bs[kl + 2u][r] = sc * float16_t(int(b2 & 0x0Fu) - 8);
+                Bs[kl + 3u][r] = sc * float16_t(int(b3 & 0x0Fu) - 8);
+
+                Bs[kh + 0u][r] = sc * float16_t(int(b0 >> 4u) - 8);
+                Bs[kh + 1u][r] = sc * float16_t(int(b1 >> 4u) - 8);
+                Bs[kh + 2u][r] = sc * float16_t(int(b2 >> 4u) - 8);
+                Bs[kh + 3u][r] = sc * float16_t(int(b3 >> 4u) - 8);
+            } else {
+                for (uint j = 0u; j < 4u; ++j) {
+                    Bs[kl + j][r] = float16_t(0.0);
+                    Bs[kh + j][r] = float16_t(0.0);
+                }
+            }
+        }
+
+        barrier();
+
+        f16vec4 c0 = f16vec4(float16_t(0.0));
+        f16vec4 c1 = f16vec4(float16_t(0.0));
+        f16vec4 c2 = f16vec4(float16_t(0.0));
+        f16vec4 c3 = f16vec4(float16_t(0.0));
+
+        for (uint k = 0u; k < 32u; k += 2u) {
+            f16vec4 bv0 = f16vec4(Bs[k][n_loc], Bs[k][n_loc + 1u], Bs[k][n_loc + 2u], Bs[k][n_loc + 3u]);
+            c0 = fma(f16vec4(As[k][m_loc + 0u]), bv0, c0);
+            c1 = fma(f16vec4(As[k][m_loc + 1u]), bv0, c1);
+            c2 = fma(f16vec4(As[k][m_loc + 2u]), bv0, c2);
+            c3 = fma(f16vec4(As[k][m_loc + 3u]), bv0, c3);
+            f16vec4 bv1 = f16vec4(Bs[k + 1u][n_loc], Bs[k + 1u][n_loc + 1u], Bs[k + 1u][n_loc + 2u], Bs[k + 1u][n_loc + 3u]);
+            c0 = fma(f16vec4(As[k + 1u][m_loc + 0u]), bv1, c0);
+            c1 = fma(f16vec4(As[k + 1u][m_loc + 1u]), bv1, c1);
+            c2 = fma(f16vec4(As[k + 1u][m_loc + 2u]), bv1, c2);
+            c3 = fma(f16vec4(As[k + 1u][m_loc + 3u]), bv1, c3);
+        }
+
+        acc0 += vec4(c0);
+        acc1 += vec4(c1);
+        acc2 += vec4(c2);
+        acc3 += vec4(c3);
+
+        barrier();
+    }
+
+    if (pc.out_bf16 != 0 && ((pc.N_slice & 1u) == 0u)) {
+        if (m0 + 0u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 0u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc0.xy);
+        if (m0 + 0u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 0u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc0.zw);
+        if (m0 + 1u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 1u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc1.xy);
+        if (m0 + 1u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 1u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc1.zw);
+        if (m0 + 2u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 2u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc2.xy);
+        if (m0 + 2u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 2u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc2.zw);
+        if (m0 + 3u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 3u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc3.xy);
+        if (m0 + 3u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 3u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc3.zw);
+    } else {
+        vec4 rows[4] = vec4[4](acc0, acc1, acc2, acc3);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint m = m0 + i;
+            if (m < pc.M) {
+                if (n0 + 0u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 0u] = floatBitsToUint(rows[i].x);
+                if (n0 + 1u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 1u] = floatBitsToUint(rows[i].y);
+                if (n0 + 2u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 2u] = floatBitsToUint(rows[i].z);
+                if (n0 + 3u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 3u] = floatBitsToUint(rows[i].w);
+            }
+        }
+    }
+}

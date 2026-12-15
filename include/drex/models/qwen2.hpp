@@ -120,6 +120,8 @@ public:
         kv_cache_.rewind(new_seq_len);
         mla_cache_.rewind(new_seq_len);
         if (resident_) resident_->rewind(new_seq_len);
+        gpu_kv_len_ = std::min(gpu_kv_len_, new_seq_len);
+        cpu_kv_len_ = std::min(cpu_kv_len_, new_seq_len);
     }
 
     Result<std::vector<std::size_t>> forward_verify_batch(
@@ -142,6 +144,8 @@ public:
         gpu_paged_kv_ready_ = false;
         paged_kv_on_gpu_    = false;
         cpu_kv_only_seq_    = false;
+        gpu_kv_len_         = 0;
+        cpu_kv_len_         = 0;
         paged_recent_tokens_.clear();
         paged_generated_tokens_.clear();
         placement_ = hal::ModelPlacementPlan{};
@@ -175,6 +179,7 @@ private:
     Qwen2Model() = default;
 
     bool ensure_resident_ready(const RuntimePlanner& planner);
+    void sync_gpu_kv_to_cpu(std::size_t batch_idx = 0);
     void run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
                     std::span<const std::array<std::size_t, 3>> pos3d = {});
     void run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
@@ -228,6 +233,8 @@ private:
     bool                                       gpu_paged_kv_ready_ = false;
     bool                                       paged_kv_on_gpu_    = false;
     bool                                       cpu_kv_only_seq_    = false;
+    std::size_t                                gpu_kv_len_         = 0;
+    std::size_t                                cpu_kv_len_         = 0;
 };
 
 using QwenModel = Qwen2Model;

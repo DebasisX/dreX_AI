@@ -45,6 +45,26 @@ public:
         return wid < workers_.size() ? workers_[wid].numa_node : 0;
     }
 
+    // Park no_sleep spinning workers while a UMA accelerator executes heavy kernels
+    // so the shared chip TDP goes 100% to the GPU/NPU instead of CPU spin-waits.
+    void set_accel_yield(bool yield) noexcept;
+
+    class ScopedAccelYield {
+    public:
+        ScopedAccelYield(ThreadPool& pool, bool enable = true) noexcept
+            : pool_(pool), active_(enable && pool.no_sleep() && pool.num_workers() > 1) {
+            if (active_) pool_.set_accel_yield(true);
+        }
+        ~ScopedAccelYield() {
+            if (active_) pool_.set_accel_yield(false);
+        }
+        ScopedAccelYield(const ScopedAccelYield&) = delete;
+        ScopedAccelYield& operator=(const ScopedAccelYield&) = delete;
+    private:
+        ThreadPool& pool_;
+        bool active_ = false;
+    };
+
     // Dynamic P/E-weighted work-stealing parallel_for over [0, total_items).
     // `fn(std::size_t begin, std::size_t end, std::size_t worker_id)`
     template <typename Fn>
@@ -251,6 +271,7 @@ private:
 
     alignas(64) std::atomic<std::uint64_t> generation_{0};
     alignas(64) std::atomic<std::size_t> parked_count_{0};
+    alignas(64) std::atomic<bool> accel_yield_{false};
     alignas(64) std::atomic<bool> stop_{false};
     DispatchSlot slots_[kDispatchSlots];
 

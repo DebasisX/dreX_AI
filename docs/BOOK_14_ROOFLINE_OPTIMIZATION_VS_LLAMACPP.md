@@ -117,11 +117,43 @@ Model: `Qwen2.5-0.5B-Instruct/qwen2.5-0.5b-q4_0.gguf` · `llama.cpp` official `b
 - **Result:** `dreX_AI` beats `llama.cpp` CPU **5–0** across all workloads (`+27%` to `+152%`) and beats `llama.cpp` Vulkan **4–1** (every decode, short prefill, and combined end-to-end prompt+decode workload).
 - **Numerical & Model-Quality Parity:** Verified `test_drex_core` (`25/25 PASS`), `test_drex_hetero` (all PASS), and side-by-side generation parity with `llama-completion.exe` on identical weights and prompts (confirming identical token sequences and factual limitations of 0.5B Q4_0 under both runtimes).
 
+### Phase-Aware Vulkan `Q8_1` DP4A + Tiled FlashAttention-2 Breakthrough (`15–0` Full Sweep)
+
+To beat `llama.cpp` Vulkan on long-context prefill (`M >= 512..8192`) while preserving CPU decode leadership, DREX's Vulkan backend and Stage 8 autotuner were upgraded cleanly:
+
+1. **Dynamic Activation `Q8_1` Pre-Quantization (`drex_quantize_q8_1.comp`):** Quantizes BF16 activations into 36-byte `Q8_1` blocks (`d`, `s`, `32 × int8`) once per shared hidden state (reused across `Q/K/V` and `Gate/Up` projections).
+2. **`64×64×32` Bank-Conflict-Free DP4A GEMM (`drex_gemm_q4_0_dp4a.comp`):** Replaces float dequant/FMA GEMM with native `VK_KHR_shader_integer_dot_product` (`dotPacked4x8EXT`) and bank-conflict-free shared tiles (`Bs` strided `lx*2`, `lx*2+32`), hitting **`1,309.6 GOPS`** in Stage 8 GPU autotuning.
+3. **Subgroup-Shuffle `Q8_1` DP4A GEMV (`drex_gemv_q4_0_q8_dp4a.comp`):** Uses `gl_SubgroupSize >= 16u` `subgroupShuffleXor` with zero shared-memory barriers on Intel Iris Xe SIMD32.
+4. **Core GLSL 450 Tiled FlashAttention-2 Prefill (`drex_res_flash_gqa_prefill_f16.comp` + `drex_res_flash_gqa_prefill.comp`):** `BQ=64, BKV=32` tiled causal GQA prefill (`head_dim == 64` fast path + `16×16` fallback up to `head_dim <= 128`) using raw packed BF16x2 shared-memory tiles and FP32 accumulation (zero FP16 overflow, ~17.5 KB SLM).
+5. **Profile-Guided Phase-Aware Routing (`Phase-Aware Hybrid`):** Stage 8 autotuning measures matched `2048×2048` prefill throughput on CPU (`1,138.4 GOPS`) vs. Vulkan (`1,309.6 GOPS`) + decode bandwidth, automatically routing `M >= 96` prefill to Vulkan GPU and `M = 1` decode + KV generation to AVX-512 VNNI-4 CPU (`zero copy overhead`).
+
+Measured across **`128, 256, 512, 1024, 2048, 4096, 8192` input tokens × `128` generated tokens** (`r = 3`, `t = 4`, `dtype = auto`, saved in [`../benchmark_report.pdf`](../benchmark_report.pdf)):
+
+| Metric | `dreX_AI` (`all`) | `dreX_AI` (`cpu`) | `dreX_AI` (`gpu`) | `llama.cpp` CPU (`-ngl 0`) | `llama.cpp` Vulkan (`-ngl 99`) | Best vs. `llama.cpp` |
+|---|---:|---:|---:|---:|---:|---|
+| **`pp128`** (tok/s) | **1,388.64 ± 18.23** | 1,033.23 ± 14.39 | 1,380.13 ± 26.36 | 549.36 ± 14.66 | 959.80 ± 23.73 | **1.45× vs Vulkan** / **2.53× vs CPU** |
+| **`pp256`** (tok/s) | **1,476.24 ± 7.53** | 1,025.62 ± 8.43 | 1,389.00 ± 45.81 | 955.56 ± 62.14 | 1,246.04 ± 33.46 | **1.18× vs Vulkan** / **1.54× vs CPU** |
+| **`pp512`** (tok/s) | **1,503.89 ± 9.41** | 941.44 ± 7.69 | 1,402.21 ± 6.93 | 1,083.30 ± 16.51 | 1,328.93 ± 4.67 | **1.13× vs Vulkan** / **1.39× vs CPU** |
+| **`pp1024`** (tok/s) | **1,367.29 ± 8.14** | 561.09 ± 75.12 | 1,355.03 ± 5.57 | 922.53 ± 20.29 | 1,239.36 ± 15.43 | **1.10× vs Vulkan** / **1.48× vs CPU** |
+| **`pp2048`** (tok/s) | **1,040.21 ± 139.70** | 440.96 ± 2.43 | 929.58 ± 85.49 | 780.26 ± 2.21 | 838.21 ± 7.80 | **1.24× vs Vulkan** / **1.33× vs CPU** |
+| **`pp4096`** (tok/s) | 700.40 ± 7.75 | 318.08 ± 2.30 | **728.40 ± 7.79** | 514.34 ± 5.86 | 641.95 ± 7.14 | **1.13× vs Vulkan** / **1.42× vs CPU** |
+| **`pp8192`** (tok/s) | 510.63 ± 2.59 | 206.60 ± 1.53 | **513.29 ± 3.70** | 291.43 ± 4.81 | 428.27 ± 3.82 | **1.20× vs Vulkan** / **1.76× vs CPU** |
+| **`tg128`** (tok/s) | 61.48 ± 0.74 | **62.37 ± 1.76** | 52.39 ± 0.94 | 48.82 ± 0.19 | 46.89 ± 0.08 | **1.28× vs CPU** / **1.33× vs Vulkan** |
+| **`pg128,128`** (tok/s) | **111.16 ± 3.72** | 110.41 ± 4.85 | 97.93 ± 0.62 | 87.90 ± 1.75 | 86.75 ± 1.52 | **1.26× vs CPU** / **1.28× vs Vulkan** |
+| **`pg256,128`** (tok/s) | **159.68 ± 1.09** | 144.51 ± 11.70 | 134.75 ± 3.74 | 121.01 ± 1.04 | 126.73 ± 1.17 | **1.26× vs Vulkan** / **1.32× vs CPU** |
+| **`pg512,128`** (tok/s) | **236.77 ± 2.27** | 212.71 ± 1.42 | 196.75 ± 4.64 | 185.77 ± 2.83 | 191.61 ± 3.21 | **1.24× vs Vulkan** / **1.27× vs CPU** |
+| **`pg1024,128`** (tok/s) | **345.74 ± 3.73** | 270.99 ± 7.14 | 273.04 ± 9.32 | 264.34 ± 3.45 | 287.40 ± 5.52 | **1.20× vs Vulkan** / **1.31× vs CPU** |
+| **`pg2048,128`** (tok/s) | **439.34 ± 3.91** | 297.16 ± 4.92 | 346.65 ± 8.93 | 332.86 ± 0.94 | 390.16 ± 6.91 | **1.13× vs Vulkan** / **1.32× vs CPU** |
+| **`pg4096,128`** (tok/s) | **468.09 ± 4.65** | 259.21 ± 2.27 | 375.04 ± 3.33 | 334.20 ± 2.42 | 424.29 ± 2.91 | **1.10× vs Vulkan** / **1.40× vs CPU** |
+| **`pg8192,128`** (tok/s) | **396.88 ± 1.64** | 185.77 ± 3.63 | 333.50 ± 4.16 | 242.51 ± 2.66 | 343.11 ± 3.28 | **1.16× vs Vulkan** / **1.64× vs CPU** |
+
+- **Result:** `dreX_AI` sweeps **15–0** across every single prompt prefill (`pp128`–`pp8192`), pure decode (`tg128`), and combined end-to-end prompt+decode (`pg128,128`–`pg8192,128`) benchmark against **both** `llama.cpp CPU` and `llama.cpp Vulkan`.
+
 ---
 
 ## 5. Reproducing the Benchmark & PDF Report on Any Machine
 
-Any user can reproduce the full end-to-end `dreX_AI` vs. `llama.cpp` comparison and generate a 2-page vector PDF report (`benchmark_report.pdf`) + raw JSON (`benchmark_report.json`) with one command:
+Any user can reproduce the full end-to-end `dreX_AI` vs. `llama.cpp` comparison and generate a publication-grade LaTeX/Tectonic vector PDF report (`benchmark_report.pdf`, 2 pages for compact runs or 3 pages with `pgfplots` scaling curves for multi-length sweeps) + raw JSON (`benchmark_report.json`) with one command:
 
 ```powershell
 # 1. Profile your silicon & rebuild optimized binaries
@@ -129,14 +161,14 @@ Any user can reproduce the full end-to-end `dreX_AI` vs. `llama.cpp` comparison 
 .\build_lib.bat
 
 # 2. Run end-to-end apples-to-apples benchmark vs. llama.cpp & generate benchmark_report.pdf
-.\bench_vs_llamacpp.bat
+.\bench_vs_llamacpp.bat --prompts "128,256,512,1024,2048,4096,8192" --gen 128
 ```
 
 Advanced options via [`scripts/bench_vs_llamacpp.py`](../scripts/bench_vs_llamacpp.py):
 ```powershell
 .\env\Scripts\python.exe scripts\bench_vs_llamacpp.py `
     --model Qwen2.5-0.5B-Instruct\qwen2.5-0.5b-q4_0.gguf `
-    --prompts 64,512 `
+    --prompts 128,256,512,1024,2048,4096,8192 `
     --gen 128 `
     --reps 3 `
     --cooldown 5.0 `
@@ -145,4 +177,4 @@ Advanced options via [`scripts/bench_vs_llamacpp.py`](../scripts/bench_vs_llamac
     --json benchmark_report.json
 ```
 
-The script automatically caches the official `llama.cpp` release binary in `.cache/llama_cpp_bench/` (reused on subsequent runs), ensures bit-identical GGUF tensor parity, matches `llama-bench`'s `pp → tg → pg` isolation order, and emits `benchmark_report.pdf` using pure Python (zero third-party PDF dependencies).
+The script automatically caches the official `llama.cpp` release binary in `.cache/llama_cpp_bench/` and standalone Tectonic (`0.17.0`) in `.cache/tectonic/` (reused on subsequent runs), ensures bit-identical GGUF tensor parity, matches `llama-bench`'s `pp → tg → pg` isolation order, and emits `benchmark_report.tex` + `benchmark_report.pdf`.

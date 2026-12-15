@@ -26,12 +26,15 @@ struct VkBufAlloc {
 };
 
 struct VkTicketState {
-    VkBufAlloc      x_b, w_b, b_b, y_b;
+    VkBufAlloc      x_b, xq8_b, w_b, b_b, y_b;
     bool            owns_w = false;
-    VkDescriptorSet dset   = 0;
-    VkCommandBuffer cmd    = nullptr;
-    VkFence         fence  = 0;
-    bf16*           dst_y  = nullptr;
+    bool            uses_persistent = false;
+    bool            out_bf16_packed = false;
+    VkDescriptorSet dset    = 0;
+    VkDescriptorSet q8_dset = 0;
+    VkCommandBuffer cmd     = nullptr;
+    VkFence         fence   = 0;
+    bf16*           dst_y   = nullptr;
     std::size_t     M = 0, N_total = 0, row_begin = 0, row_count = 0;
 };
 
@@ -41,6 +44,16 @@ struct VkLinearPC {
     std::uint32_t K;
     std::uint32_t row_begin;
     std::int32_t  has_bias;
+    std::int32_t  out_bf16 = 0;
+};
+
+enum class LinDispatch : std::uint8_t {
+    Tile64x64  = 0,
+    Tile16x16  = 1,
+    Gemv4Row   = 2,
+    Gemv1Row   = 3,
+    Gemv8Row   = 4,
+    Tile64x128 = 5,
 };
 
 struct VkLinearScaledPC {
@@ -110,6 +123,11 @@ struct VkResArgmaxPC {
     std::uint32_t V;
 };
 
+struct VkQuantQ8PC {
+    std::uint32_t M;
+    std::uint32_t K;
+};
+
 class VulkanResidentTransformer;
 
 class VulkanBackend final : public IComputeBackend {
@@ -139,13 +157,22 @@ public:
         app.sType      = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.pApplicationName = "dreX_AI";
         app.pEngineName      = "DREX_v4";
-        app.apiVersion       = VK_API_VERSION_1_1;
+        app.apiVersion       = VK_API_VERSION_1_3;
 
         VkInstanceCreateInfo ici{};
         ici.sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
         ici.pApplicationInfo = &app;
 
-        if (vk_.vkCreateInstance(&ici, nullptr, &inst_) != VK_SUCCESS || !inst_) {
+        VkResult inst_res = vk_.vkCreateInstance(&ici, nullptr, &inst_);
+        if (inst_res != VK_SUCCESS || !inst_) {
+            app.apiVersion = VK_API_VERSION_1_2;
+            inst_res = vk_.vkCreateInstance(&ici, nullptr, &inst_);
+        }
+        if (inst_res != VK_SUCCESS || !inst_) {
+            app.apiVersion = VK_API_VERSION_1_1;
+            inst_res = vk_.vkCreateInstance(&ici, nullptr, &inst_);
+        }
+        if (inst_res != VK_SUCCESS || !inst_) {
             return fail(ErrorCode::BackendUnavailable, "vkCreateInstance failed");
         }
         if (!vk_.load_instance_fns(inst_)) {
@@ -199,6 +226,68 @@ public:
             return fail(ErrorCode::BackendUnavailable, "No Vulkan compute queue family");
         }
 
+        // Probe VK_KHR_shader_float16_int8 + VK_KHR_16bit_storage + VK_KHR_shader_integer_dot_product
+        bool has_ext_f16i8 = false, has_ext_16bit = false, has_ext_dp4a = false;
+        if (vk_.vkEnumerateDeviceExtensionProperties) {
+            std::uint32_t ext_cnt = 0;
+            if (vk_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_cnt, nullptr) == VK_SUCCESS && ext_cnt > 0) {
+                std::vector<VkExtensionProperties> exts(ext_cnt);
+                if (vk_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_cnt, exts.data()) == VK_SUCCESS) {
+                    for (const auto& ex : exts) {
+                        if (std::strcmp(ex.extensionName, "VK_KHR_shader_float16_int8") == 0) has_ext_f16i8 = true;
+                        else if (std::strcmp(ex.extensionName, "VK_KHR_16bit_storage") == 0) has_ext_16bit = true;
+                        else if (std::strcmp(ex.extensionName, "VK_KHR_shader_integer_dot_product") == 0) has_ext_dp4a = true;
+                    }
+                }
+            }
+        }
+
+        VkPhysicalDeviceShaderIntegerDotProductFeatures dot_feats{};
+        dot_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        VkPhysicalDeviceShaderFloat16Int8Features f16_feats{};
+        f16_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+        f16_feats.pNext = &dot_feats;
+        VkPhysicalDevice16BitStorageFeatures s16_feats{};
+        s16_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        s16_feats.pNext = &f16_feats;
+
+        if (vk_.vkGetPhysicalDeviceFeatures2 &&
+            ((chosen_props.apiVersion >= VK_API_VERSION_1_2) || (has_ext_f16i8 && has_ext_16bit) || has_ext_dp4a)) {
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &s16_feats;
+            vk_.vkGetPhysicalDeviceFeatures2(phys_, &f2);
+            if (f16_feats.shaderFloat16 != 0 && s16_feats.storageBuffer16BitAccess != 0) {
+                has_fp16_compute_ = true;
+                f16_feats.shaderFloat16 = VK_TRUE;
+                f16_feats.shaderInt8 = VK_FALSE;
+                s16_feats.storageBuffer16BitAccess = VK_TRUE;
+                s16_feats.uniformAndStorageBuffer16BitAccess = VK_FALSE;
+                s16_feats.storagePushConstant16 = VK_FALSE;
+                s16_feats.storageInputOutput16 = VK_FALSE;
+            }
+            if (dot_feats.shaderIntegerDotProduct != 0) {
+                has_dp4a_ = true;
+                dot_feats.shaderIntegerDotProduct = VK_TRUE;
+            }
+        }
+        if (has_fp16_compute_) {
+            s16_feats.pNext = &f16_feats;
+            f16_feats.pNext = has_dp4a_ ? &dot_feats : nullptr;
+            dot_feats.pNext = nullptr;
+        } else if (has_dp4a_) {
+            dot_feats.pNext = nullptr;
+        }
+
+        std::vector<const char*> dev_exts;
+        if (has_fp16_compute_ && chosen_props.apiVersion < VK_API_VERSION_1_2) {
+            if (has_ext_16bit) dev_exts.push_back("VK_KHR_16bit_storage");
+            if (has_ext_f16i8) dev_exts.push_back("VK_KHR_shader_float16_int8");
+        }
+        if (has_dp4a_ && chosen_props.apiVersion < VK_API_VERSION_1_3 && has_ext_dp4a) {
+            dev_exts.push_back("VK_KHR_shader_integer_dot_product");
+        }
+
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -207,13 +296,26 @@ public:
         qci.pQueuePriorities = &prio;
 
         VkDeviceCreateInfo dci{};
-        dci.sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-        dci.queueCreateInfoCount = 1;
-        dci.pQueueCreateInfos    = &qci;
+        dci.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext                   = has_fp16_compute_ ? static_cast<void*>(&s16_feats)
+                                                        : (has_dp4a_ ? static_cast<void*>(&dot_feats) : nullptr);
+        dci.queueCreateInfoCount    = 1;
+        dci.pQueueCreateInfos       = &qci;
+        dci.enabledExtensionCount   = static_cast<std::uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
 
         if (vk_.vkCreateDevice(phys_, &dci, nullptr, &dev_) != VK_SUCCESS || !dev_) {
-            shutdown_locked();
-            return fail(ErrorCode::BackendUnavailable, "vkCreateDevice failed");
+            if (has_fp16_compute_ || has_dp4a_) {
+                has_fp16_compute_ = false;
+                has_dp4a_ = false;
+                dci.pNext = nullptr;
+                dci.enabledExtensionCount = 0;
+                dci.ppEnabledExtensionNames = nullptr;
+            }
+            if (vk_.vkCreateDevice(phys_, &dci, nullptr, &dev_) != VK_SUCCESS || !dev_) {
+                shutdown_locked();
+                return fail(ErrorCode::BackendUnavailable, "vkCreateDevice failed");
+            }
         }
         vk_.vkGetDeviceQueue(dev_, queue_family_, 0, &queue_);
 
@@ -226,11 +328,11 @@ public:
             return fail(ErrorCode::InternalError, "vkCreateCommandPool failed");
         }
 
-        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 256};
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512};
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         dpci.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-        dpci.maxSets       = 64;
+        dpci.maxSets       = 128;
         dpci.poolSizeCount = 1;
         dpci.pPoolSizes    = &dps;
         if (vk_.vkCreateDescriptorPool(dev_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -246,7 +348,10 @@ public:
         // Fill caps
         caps_.name       = chosen_props.deviceName;
         caps_.vendor     = vendor_name(chosen_props.vendorID);
-        caps_.driver_ver = "vk-" + std::to_string(chosen_props.driverVersion);
+        caps_.driver_ver = "vk-" + std::to_string(chosen_props.driverVersion)
+                         + (has_fp16_compute_ && has_dp4a_ ? " [fp16+dp4a]"
+                            : (has_fp16_compute_ ? " [fp16]"
+                               : (has_dp4a_ ? " [dp4a]" : " [fp32]")));
         caps_.is_uma     = (chosen_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
         caps_.supports_zero_copy = caps_.is_uma;
         caps_.memory_domain = caps_.is_uma ? MemoryDomain::UnifiedZeroCopy : MemoryDomain::DeviceLocalVRAM;
@@ -269,7 +374,11 @@ public:
     }
 
     Result<double> bench_compute_gflops(std::size_t M, std::size_t N, std::size_t K, int iters) override {
-        if (!available_) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
+        return bench_compute_gflops_pipe(M, N, K, iters, (has_fp16_compute_ && pipe_bf16_f16_) ? pipe_bf16_f16_ : pipe_bf16_);
+    }
+
+    Result<double> bench_compute_gflops_pipe(std::size_t M, std::size_t N, std::size_t K, int iters, VkPipeline pipe) {
+        if (!available_ || !pipe) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<bf16> hX(M * K, bf16::from_float(0.01f));
         std::vector<bf16> hW(N * K, bf16::from_float(0.02f));
@@ -282,21 +391,57 @@ public:
         std::memcpy(dX.mapped, hX.data(), hX.size() * 2);
         std::memcpy(dW.mapped, hW.data(), hW.size() * 2);
 
-        VkLinearPC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(K), 0u, 0};
-        auto run_once = [&]() -> bool {
-            return dispatch_4buf(pipe_bf16_, dX.buf, dW.buf, dB.buf, dY.buf, &pc, sizeof(pc),
-                                 static_cast<std::uint32_t>((N + 15) / 16),
-                                 static_cast<std::uint32_t>((M + 15) / 16));
-        };
-        if (!run_once()) {
+        VkLinearPC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(K), 0u, 0, 0};
+        VkDescriptorSet ds = 0;
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_4_};
+        if (vk_.vkAllocateDescriptorSets(dev_, &dsai, &ds) != VK_SUCCESS) {
             free_buf(dX); free_buf(dW); free_buf(dB); free_buf(dY);
-            return fail(ErrorCode::DeviceLost, "Vulkan compute bench failed");
+            return fail(ErrorCode::OutOfDeviceMemory, "Vulkan bench dset failed");
         }
+        VkDescriptorBufferInfo bi[4] = {{dX.buf, 0, dX.sz}, {dW.buf, 0, dW.sz}, {dB.buf, 0, dB.sz}, {dY.buf, 0, dY.sz}};
+        VkWriteDescriptorSet w[4]{};
+        for (int i = 0; i < 4; ++i) {
+            w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, static_cast<std::uint32_t>(i),
+                    0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi[i], nullptr};
+        }
+        vk_.vkUpdateDescriptorSets(dev_, 4, w, 0, nullptr);
+
+        VkCommandBuffer cmd = nullptr;
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vk_.vkAllocateCommandBuffers(dev_, &cbai, &cmd);
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        vk_.vkBeginCommandBuffer(cmd, &cbbi);
+        vk_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_4_, 0, 1, &ds, 0, nullptr);
+        vk_.vkCmdPushConstants(cmd, pl_4_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 63) / 64),
+                          static_cast<std::uint32_t>((M + 63) / 64), 1);
+        vk_.vkEndCommandBuffer(cmd);
+
+        VkFence fence = 0;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        vk_.vkCreateFence(dev_, &fci, nullptr, &fence);
+
+        auto submit_wait = [&]() -> bool {
+            vk_.vkResetFences(dev_, 1, &fence);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+            return (vk_.vkQueueSubmit(queue_, 1, &si, fence) == VK_SUCCESS) &&
+                   (vk_.vkWaitForFences(dev_, 1, &fence, 1, UINT64_MAX) == VK_SUCCESS);
+        };
+        bool ok = submit_wait();
         auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < std::max(1, iters); ++i) run_once();
+        if (ok) {
+            for (int i = 0; i < std::max(1, iters); ++i) {
+                if (!submit_wait()) { ok = false; break; }
+            }
+        }
         auto t1 = std::chrono::steady_clock::now();
 
+        if (fence) vk_.vkDestroyFence(dev_, fence, nullptr);
+        if (cmd)   vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &cmd);
+        if (ds)    vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &ds);
         free_buf(dX); free_buf(dW); free_buf(dB); free_buf(dY);
+        if (!ok) return fail(ErrorCode::DeviceLost, "Vulkan compute bench failed");
         double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, iters));
         return sec > 0.0 ? (2.0 * static_cast<double>(M) * N * K / sec) / 1e9 : 0.0;
     }
@@ -344,13 +489,16 @@ public:
             prof.sync_latency_us   = us * 0.3;
         }
 
-        auto gf = bench_compute_gflops(64, 896, 896, 3);
+        auto gf32 = bench_compute_gflops_pipe(256, 1024, 1024, 3, pipe_bf16_);
+        auto gf16 = (has_fp16_compute_ && pipe_bf16_f16_)
+            ? bench_compute_gflops_pipe(256, 1024, 1024, 3, pipe_bf16_f16_)
+            : gf32;
         auto bw = bench_bandwidth_gbps(4096, 2048, 3);
-        prof.peak_fp32_gflops = gf ? *gf : 30.0;
-        prof.peak_fp16_gflops = prof.peak_fp32_gflops * 1.5;
-        prof.peak_bf16_gflops = prof.peak_fp32_gflops;
-        prof.peak_int8_gops   = prof.peak_fp32_gflops * 1.5;
-        prof.peak_int4_gops   = prof.peak_fp32_gflops * 1.5;
+        prof.peak_fp32_gflops = gf32 ? *gf32 : 30.0;
+        prof.peak_fp16_gflops = gf16 ? std::max(prof.peak_fp32_gflops, *gf16) : (prof.peak_fp32_gflops * 1.5);
+        prof.peak_bf16_gflops = prof.peak_fp16_gflops;
+        prof.peak_int8_gops   = prof.peak_fp16_gflops;
+        prof.peak_int4_gops   = prof.peak_fp16_gflops;
         prof.mem_bw_gbps      = bw ? *bw : 20.0;
         prof.cache_flush_us   = caps_.is_uma ? 3.0 : 0.0;
         prof.h2d_bw_gbps      = caps_.is_uma ? 0.0 : 12.0;
@@ -408,17 +556,79 @@ public:
             return fail(ErrorCode::InvalidArgument, "Invalid Vulkan LinearOpDesc");
         }
         VkPipeline pipe = 0;
-        bool use_gemv = false;
+        LinDispatch disp = LinDispatch::Tile16x16;
         bool is_scaled = false;
-        if (!select_linear_pipe(*desc.weight, desc.M, desc.K, pipe, use_gemv, is_scaled)) {
+        bool supports_out_bf16 = false;
+        bool needs_q8_x = false;
+        if (!select_linear_pipe(*desc.weight, desc.M, desc.K, pipe, disp, is_scaled, supports_out_bf16, needs_q8_x)) {
             return fail(ErrorCode::UnsupportedDtype, "Vulkan supports BF16 / F16 / FP8 / INT8 / Q8_0 / Q4_0 / Q5_0 / Q4_K / Q5_K / Q6_K");
         }
 
         std::lock_guard<std::mutex> lk(mu_);
-        auto st = std::make_unique<VkTicketState>();
         const std::size_t x_sz = desc.M * desc.K * sizeof(bf16);
-        st->x_b = alloc_buf(x_sz);
-        if (!st->x_b.buf) return fail(ErrorCode::OutOfDeviceMemory, "Vulkan X alloc failed");
+        const std::size_t nb = (desc.K + 31u) / 32u;
+        const std::size_t xq8_sz = needs_q8_x ? (desc.M * nb * 36u) : 16u;
+        const bool has_f32_b = (desc.bias_f32 != nullptr);
+        const bool has_bf16_b = (!has_f32_b && desc.bias_bf16 != nullptr);
+        const int has_bias = (has_f32_b || has_bf16_b) ? 1 : 0;
+        const std::size_t b_sz = has_bias ? desc.N_total * sizeof(float) : 16;
+        const bool pack_bf16 = supports_out_bf16 && ((desc.row_count & 1u) == 0u);
+        const std::size_t y_sz = pack_bf16
+            ? (desc.M * desc.row_count * sizeof(bf16))
+            : (desc.M * desc.row_count * sizeof(float));
+
+        const bool use_persistent = !op_in_flight_;
+        auto st = std::make_unique<VkTicketState>();
+        st->uses_persistent = use_persistent;
+        st->out_bf16_packed = pack_bf16;
+
+        if (use_persistent) {
+            if (!ensure_op_scratch_locked(x_sz, xq8_sz, b_sz, y_sz)) {
+                return fail(ErrorCode::OutOfDeviceMemory, "Vulkan persistent scratch alloc failed");
+            }
+            st->x_b     = op_x_;
+            st->xq8_b   = op_xq8_;
+            st->b_b     = op_b_;
+            st->y_b     = op_y_;
+            st->dset    = op_dset_;
+            st->q8_dset = op_q8_dset_;
+            st->cmd     = op_cmd_;
+            st->fence   = op_fence_;
+        } else {
+            st->x_b = alloc_buf(x_sz);
+            if (!st->x_b.buf) return fail(ErrorCode::OutOfDeviceMemory, "Vulkan X alloc failed");
+            if (needs_q8_x) {
+                st->xq8_b = alloc_buf(xq8_sz, false);
+                if (!st->xq8_b.buf) {
+                    release_ticket(st.get());
+                    return fail(ErrorCode::OutOfDeviceMemory, "Vulkan X_q8 alloc failed");
+                }
+                VkDescriptorSetAllocateInfo q8ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_2_};
+                if (vk_.vkAllocateDescriptorSets(dev_, &q8ai, &st->q8_dset) != VK_SUCCESS) {
+                    release_ticket(st.get());
+                    return fail(ErrorCode::OutOfDeviceMemory, "vkAllocateDescriptorSets (q8) failed");
+                }
+            }
+            st->b_b = alloc_buf(b_sz);
+            st->y_b = alloc_buf(y_sz, pack_bf16);
+            if (!st->b_b.buf || !st->y_b.buf) {
+                release_ticket(st.get());
+                return fail(ErrorCode::OutOfDeviceMemory, "Vulkan Y/B alloc failed");
+            }
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_4_};
+            if (vk_.vkAllocateDescriptorSets(dev_, &dsai, &st->dset) != VK_SUCCESS) {
+                release_ticket(st.get());
+                return fail(ErrorCode::OutOfDeviceMemory, "vkAllocateDescriptorSets failed");
+            }
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (vk_.vkAllocateCommandBuffers(dev_, &cbai, &st->cmd) != VK_SUCCESS) {
+                release_ticket(st.get());
+                return fail(ErrorCode::InternalError, "vkAllocateCommandBuffers failed");
+            }
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+            vk_.vkCreateFence(dev_, &fci, nullptr, &st->fence);
+        }
+
         std::memcpy(st->x_b.mapped, desc.input_x, x_sz);
 
         if (cached_weight_shard && cached_weight_shard->native_handle) {
@@ -427,20 +637,15 @@ public:
         } else {
             std::size_t off = 0, len = 0;
             if (!slice_bytes(*desc.weight, desc.row_begin, desc.row_count, off, len)) {
-                free_buf(st->x_b);
+                release_ticket(st.get());
                 return fail(ErrorCode::UnsupportedDtype, "Vulkan weight slice failed");
             }
             st->w_b    = alloc_buf(len);
             st->owns_w = true;
-            if (!st->w_b.buf) { free_buf(st->x_b); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan W alloc failed"); }
+            if (!st->w_b.buf) { release_ticket(st.get()); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan W alloc failed"); }
             std::memcpy(st->w_b.mapped, desc.weight->ptr + off, len);
         }
 
-        const bool has_f32_b = (desc.bias_f32 != nullptr);
-        const bool has_bf16_b = (!has_f32_b && desc.bias_bf16 != nullptr);
-        const int has_bias = (has_f32_b || has_bf16_b) ? 1 : 0;
-        st->b_b = alloc_buf(has_bias ? desc.N_total * sizeof(float) : 16);
-        if (!st->b_b.buf) { release_ticket(st.get()); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan bias alloc failed"); }
         if (has_f32_b && st->b_b.mapped) {
             std::memcpy(st->b_b.mapped, desc.bias_f32, desc.N_total * sizeof(float));
         } else if (has_bf16_b && st->b_b.mapped) {
@@ -448,22 +653,28 @@ public:
             for (std::size_t i = 0; i < desc.N_total; ++i) dst[i] = desc.bias_bf16[i].to_float();
         }
 
-        st->y_b = alloc_buf(desc.M * desc.row_count * sizeof(float));
-        if (!st->b_b.buf || !st->y_b.buf) {
-            release_ticket(st.get());
-            return fail(ErrorCode::OutOfDeviceMemory, "Vulkan Y/B alloc failed");
+        if (needs_q8_x) {
+            VkDescriptorBufferInfo qbi[2] = {
+                {st->x_b.buf, 0, x_sz},
+                {st->xq8_b.buf, 0, xq8_sz},
+            };
+            VkWriteDescriptorSet qwds[2]{};
+            for (int i = 0; i < 2; ++i) {
+                qwds[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                qwds[i].dstSet          = st->q8_dset;
+                qwds[i].dstBinding      = static_cast<std::uint32_t>(i);
+                qwds[i].descriptorCount = 1;
+                qwds[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                qwds[i].pBufferInfo     = &qbi[i];
+            }
+            vk_.vkUpdateDescriptorSets(dev_, 2, qwds, 0, nullptr);
         }
 
-        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_4_};
-        if (vk_.vkAllocateDescriptorSets(dev_, &dsai, &st->dset) != VK_SUCCESS) {
-            release_ticket(st.get());
-            return fail(ErrorCode::OutOfDeviceMemory, "vkAllocateDescriptorSets failed");
-        }
         VkDescriptorBufferInfo bi[4] = {
-            {st->x_b.buf, 0, st->x_b.sz},
+            {needs_q8_x ? st->xq8_b.buf : st->x_b.buf, 0, needs_q8_x ? xq8_sz : x_sz},
             {st->w_b.buf, 0, st->w_b.sz},
-            {st->b_b.buf, 0, st->b_b.sz},
-            {st->y_b.buf, 0, st->y_b.sz},
+            {st->b_b.buf, 0, b_sz},
+            {st->y_b.buf, 0, y_sz},
         };
         VkWriteDescriptorSet wds[4]{};
         for (int i = 0; i < 4; ++i) {
@@ -476,15 +687,32 @@ public:
         }
         vk_.vkUpdateDescriptorSets(dev_, 4, wds, 0, nullptr);
 
-        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (vk_.vkAllocateCommandBuffers(dev_, &cbai, &st->cmd) != VK_SUCCESS) {
-            release_ticket(st.get());
-            return fail(ErrorCode::InternalError, "vkAllocateCommandBuffers failed");
+        if (use_persistent) {
+            vk_.vkResetCommandBuffer(st->cmd, 0);
+            vk_.vkResetFences(dev_, 1, &st->fence);
         }
         VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
         if (vk_.vkBeginCommandBuffer(st->cmd, &cbbi) != VK_SUCCESS) {
             release_ticket(st.get());
             return fail(ErrorCode::InternalError, "vkBeginCommandBuffer failed");
+        }
+        if (needs_q8_x) {
+            vk_.vkCmdBindPipeline(st->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_quant_q8_1_);
+            vk_.vkCmdBindDescriptorSets(st->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_argmax_2_, 0, 1, &st->q8_dset, 0, nullptr);
+            VkQuantQ8PC qpc{static_cast<std::uint32_t>(desc.M), static_cast<std::uint32_t>(desc.K)};
+            vk_.vkCmdPushConstants(st->cmd, pl_argmax_2_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+            const std::uint32_t total_blks = static_cast<std::uint32_t>(desc.M * nb);
+            vk_.vkCmdDispatch(st->cmd, (total_blks + 15u) / 16u, 1, 1);
+            VkMemoryBarrier mb{
+                VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+            };
+            vk_.vkCmdPipelineBarrier(
+                st->cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &mb, 0, nullptr, 0, nullptr);
         }
         vk_.vkCmdBindPipeline(st->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         if (is_scaled) {
@@ -496,19 +724,13 @@ public:
         } else {
             vk_.vkCmdBindDescriptorSets(st->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_4_, 0, 1, &st->dset, 0, nullptr);
             VkLinearPC pc{static_cast<std::uint32_t>(desc.M), static_cast<std::uint32_t>(desc.row_count),
-                          static_cast<std::uint32_t>(desc.K), static_cast<std::uint32_t>(desc.row_begin), has_bias};
+                          static_cast<std::uint32_t>(desc.K), static_cast<std::uint32_t>(desc.row_begin),
+                          has_bias, pack_bf16 ? 1 : 0};
             vk_.vkCmdPushConstants(st->cmd, pl_4_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         }
-        if (use_gemv) {
-            vk_.vkCmdDispatch(st->cmd, static_cast<std::uint32_t>(desc.row_count), 1, 1);
-        } else {
-            vk_.vkCmdDispatch(st->cmd, static_cast<std::uint32_t>((desc.row_count + 15) / 16),
-                              static_cast<std::uint32_t>((desc.M + 15) / 16), 1);
-        }
+        dispatch_linear_grid(st->cmd, disp, desc.row_count, desc.M);
         vk_.vkEndCommandBuffer(st->cmd);
 
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-        vk_.vkCreateFence(dev_, &fci, nullptr, &st->fence);
         VkSubmitInfo si{};
         si.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         si.commandBufferCount = 1;
@@ -517,6 +739,7 @@ public:
             release_ticket(st.get());
             return fail(ErrorCode::DeviceLost, "vkQueueSubmit failed");
         }
+        if (use_persistent) op_in_flight_ = true;
 
         st->dst_y     = desc.output_y;
         st->M         = desc.M;
@@ -540,12 +763,25 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         VkResult r = vk_.vkWaitForFences(dev_, 1, &st->fence, 1, UINT64_MAX);
         if (r == VK_SUCCESS && st->y_b.mapped && st->dst_y) {
-            const auto* src = static_cast<const float*>(st->y_b.mapped);
-            for (std::size_t m = 0; m < st->M; ++m) {
-                bf16* dst_row = st->dst_y + m * st->N_total + st->row_begin;
-                const float* src_row = src + m * st->row_count;
-                for (std::size_t c = 0; c < st->row_count; ++c) {
-                    dst_row[c] = bf16::from_float(src_row[c]);
+            if (st->out_bf16_packed) {
+                const auto* src = static_cast<const bf16*>(st->y_b.mapped);
+                if (st->row_begin == 0 && st->row_count == st->N_total) {
+                    std::memcpy(st->dst_y, src, st->M * st->row_count * sizeof(bf16));
+                } else {
+                    for (std::size_t m = 0; m < st->M; ++m) {
+                        std::memcpy(st->dst_y + m * st->N_total + st->row_begin,
+                                    src + m * st->row_count,
+                                    st->row_count * sizeof(bf16));
+                    }
+                }
+            } else {
+                const auto* src = static_cast<const float*>(st->y_b.mapped);
+                for (std::size_t m = 0; m < st->M; ++m) {
+                    bf16* dst_row = st->dst_y + m * st->N_total + st->row_begin;
+                    const float* src_row = src + m * st->row_count;
+                    for (std::size_t c = 0; c < st->row_count; ++c) {
+                        dst_row[c] = bf16::from_float(src_row[c]);
+                    }
                 }
             }
         }
@@ -569,7 +805,7 @@ public:
         VkBufAlloc dQ = alloc_buf(q_elems * sizeof(bf16));
         VkBufAlloc dK = alloc_buf(kv_elems * sizeof(bf16));
         VkBufAlloc dV = alloc_buf(kv_elems * sizeof(bf16));
-        VkBufAlloc dO = alloc_buf(q_elems * sizeof(float));
+        VkBufAlloc dO = alloc_buf(q_elems * sizeof(float), true);
         if (!dQ.buf || !dK.buf || !dV.buf || !dO.buf) {
             free_buf(dQ); free_buf(dK); free_buf(dV); free_buf(dO);
             return fail(ErrorCode::OutOfDeviceMemory, "Vulkan FlashAttention-2 buffer alloc failed");
@@ -628,16 +864,68 @@ public:
 private:
     friend class VulkanResidentTransformer;
     bool select_linear_pipe(const QuantLinearWeight& w, std::size_t M, std::size_t K,
-                            VkPipeline& pipe, bool& use_gemv, bool& is_scaled) const noexcept {
-        use_gemv = false;
+                            VkPipeline& pipe, LinDispatch& disp, bool& is_scaled,
+                            bool& supports_out_bf16, bool& needs_q8_x) const noexcept {
+        disp = LinDispatch::Tile16x16;
         is_scaled = false;
+        supports_out_bf16 = false;
+        needs_q8_x = false;
         if (w.format == WeightFormat::BF16) {
-            if (M == 1 && pipe_gemv_bf16_) { pipe = pipe_gemv_bf16_; use_gemv = true; }
-            else pipe = pipe_bf16_;
+            if (M == 1 && pipe_gemv_bf16_) {
+                pipe = pipe_gemv_bf16_;
+                disp = LinDispatch::Gemv1Row;
+                supports_out_bf16 = false;
+            } else if (has_fp16_compute_ && pipe_bf16_f16_) {
+                pipe = pipe_bf16_f16_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+            } else {
+                pipe = pipe_bf16_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+            }
             return pipe != 0;
         }
-        if (w.format == WeightFormat::GGUF_Q8_0) { pipe = pipe_q8_; return pipe != 0; }
-        if (w.format == WeightFormat::GGUF_Q4_0) { pipe = pipe_q4_; return pipe != 0; }
+        if (w.format == WeightFormat::GGUF_Q4_0) {
+            if (M <= 4) {
+                if (has_dp4a_ && pipe_quant_q8_1_ && pipe_gemv_q4_q8_dp4a_) {
+                    pipe = pipe_gemv_q4_q8_dp4a_;
+                    disp = LinDispatch::Gemv8Row;
+                    supports_out_bf16 = true;
+                    needs_q8_x = true;
+                } else if (pipe_gemv_q4_) {
+                    pipe = pipe_gemv_q4_;
+                    disp = LinDispatch::Gemv8Row;
+                    supports_out_bf16 = true;
+                }
+            } else if (has_dp4a_ && pipe_quant_q8_1_ && pipe_q4_dp4a_) {
+                pipe = pipe_q4_dp4a_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+                needs_q8_x = true;
+            } else if (has_fp16_compute_ && pipe_q4_f16_) {
+                pipe = pipe_q4_f16_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+            } else {
+                pipe = pipe_q4_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+            }
+            return pipe != 0;
+        }
+        if (w.format == WeightFormat::GGUF_Q8_0) {
+            if (M <= 4 && pipe_gemv_q8_) {
+                pipe = pipe_gemv_q8_;
+                disp = LinDispatch::Gemv8Row;
+                supports_out_bf16 = true;
+            } else {
+                pipe = pipe_q8_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+            }
+            return pipe != 0;
+        }
         if (w.format == WeightFormat::GGUF_Q5_0) { pipe = pipe_q5_0_; return pipe != 0; }
         if (w.format == WeightFormat::GGUF_Q4_K && (K % 256) == 0) { pipe = pipe_q4k_; return pipe != 0; }
         if (w.format == WeightFormat::GGUF_Q5_K && (K % 256) == 0) { pipe = pipe_q5k_; return pipe != 0; }
@@ -646,6 +934,33 @@ private:
         if (w.format == WeightFormat::FP8_E4M3 && !w.row_scales) { pipe = pipe_fp8_; is_scaled = true; return pipe != 0; }
         if (w.format == WeightFormat::INT8_SCALED && !w.row_scales) { pipe = pipe_int8_; is_scaled = true; return pipe != 0; }
         return false;
+    }
+
+    void dispatch_linear_grid(VkCommandBuffer cmd, LinDispatch disp, std::size_t N, std::size_t M) const noexcept {
+        switch (disp) {
+            case LinDispatch::Tile64x128:
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 127) / 128),
+                                  static_cast<std::uint32_t>((M + 63) / 64), 1);
+                break;
+            case LinDispatch::Tile64x64:
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 63) / 64),
+                                  static_cast<std::uint32_t>((M + 63) / 64), 1);
+                break;
+            case LinDispatch::Gemv8Row:
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 7) / 8), 1, 1);
+                break;
+            case LinDispatch::Gemv4Row:
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 3) / 4), 1, 1);
+                break;
+            case LinDispatch::Gemv1Row:
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>(N), 1, 1);
+                break;
+            case LinDispatch::Tile16x16:
+            default:
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 15) / 16),
+                                  static_cast<std::uint32_t>((M + 15) / 16), 1);
+                break;
+        }
     }
 
     static std::string vendor_name(std::uint32_t id) {
@@ -674,31 +989,83 @@ private:
         return false;
     }
 
-    std::uint32_t find_mem_type(std::uint32_t bits, VkFlags req) const noexcept {
+    std::uint32_t find_mem_type(std::uint32_t bits, VkFlags req, VkFlags forbid = 0) const noexcept {
         for (std::uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i) {
-            if ((bits & (1u << i)) != 0 && (mem_props_.memoryTypes[i].propertyFlags & req) == req) return i;
+            const VkFlags pf = mem_props_.memoryTypes[i].propertyFlags;
+            if ((bits & (1u << i)) != 0 && (pf & req) == req && (pf & forbid) == 0) return i;
         }
         return UINT32_MAX;
     }
 
-    VkBufAlloc alloc_buf(std::size_t bytes) {
+    VkBufAlloc alloc_buf(std::size_t bytes, bool host_cached = false) {
         VkBufAlloc out{};
         out.sz = std::max<std::size_t>(16, (bytes + 15u) & ~std::size_t(15));
         VkBufferCreateInfo bci{};
         bci.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size        = out.sz;
-        bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bci.usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         if (vk_.vkCreateBuffer(dev_, &bci, nullptr, &out.buf) != VK_SUCCESS) return {};
         VkMemoryRequirements mr{};
         vk_.vkGetBufferMemoryRequirements(dev_, out.buf, &mr);
-        std::uint32_t mt = find_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        const VkFlags vis_coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const VkFlags dev_loc = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        const VkFlags cached  = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        std::uint32_t mt = UINT32_MAX;
+        if (host_cached) {
+            mt = find_mem_type(mr.memoryTypeBits, dev_loc | vis_coh | cached);
+            if (mt == UINT32_MAX) mt = find_mem_type(mr.memoryTypeBits, vis_coh | cached);
+        } else {
+            mt = find_mem_type(mr.memoryTypeBits, dev_loc | vis_coh, cached);
+            if (mt == UINT32_MAX) mt = find_mem_type(mr.memoryTypeBits, dev_loc | vis_coh);
+        }
+        if (mt == UINT32_MAX) mt = find_mem_type(mr.memoryTypeBits, vis_coh);
         if (mt == UINT32_MAX) { vk_.vkDestroyBuffer(dev_, out.buf, nullptr); return {}; }
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, mr.size, mt};
         if (vk_.vkAllocateMemory(dev_, &mai, nullptr, &out.mem) != VK_SUCCESS) { vk_.vkDestroyBuffer(dev_, out.buf, nullptr); return {}; }
         vk_.vkBindBufferMemory(dev_, out.buf, out.mem, 0);
         vk_.vkMapMemory(dev_, out.mem, 0, out.sz, 0, &out.mapped);
         return out;
+    }
+
+    bool ensure_op_scratch_locked(std::size_t x_sz, std::size_t xq8_sz, std::size_t b_sz, std::size_t y_sz) {
+        if (op_x_.buf && op_x_.sz < x_sz) free_buf(op_x_);
+        if (!op_x_.buf) {
+            op_x_ = alloc_buf(std::max<std::size_t>(x_sz, 256ULL * 1024ULL), true);
+            if (!op_x_.buf) return false;
+        }
+        if (op_xq8_.buf && op_xq8_.sz < xq8_sz) free_buf(op_xq8_);
+        if (!op_xq8_.buf) {
+            op_xq8_ = alloc_buf(std::max<std::size_t>(xq8_sz, 256ULL * 1024ULL), false);
+            if (!op_xq8_.buf) return false;
+        }
+        if (op_b_.buf && op_b_.sz < b_sz) free_buf(op_b_);
+        if (!op_b_.buf) {
+            op_b_ = alloc_buf(std::max<std::size_t>(b_sz, 32ULL * 1024ULL), true);
+            if (!op_b_.buf) return false;
+        }
+        if (op_y_.buf && op_y_.sz < y_sz) free_buf(op_y_);
+        if (!op_y_.buf) {
+            op_y_ = alloc_buf(std::max<std::size_t>(y_sz, 2ULL * 1024ULL * 1024ULL), true);
+            if (!op_y_.buf) return false;
+        }
+        if (!op_dset_) {
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_4_};
+            if (vk_.vkAllocateDescriptorSets(dev_, &dsai, &op_dset_) != VK_SUCCESS) return false;
+        }
+        if (!op_q8_dset_) {
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_2_};
+            if (vk_.vkAllocateDescriptorSets(dev_, &dsai, &op_q8_dset_) != VK_SUCCESS) return false;
+        }
+        if (!op_cmd_) {
+            VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            if (vk_.vkAllocateCommandBuffers(dev_, &cbai, &op_cmd_) != VK_SUCCESS) return false;
+        }
+        if (!op_fence_) {
+            VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+            if (vk_.vkCreateFence(dev_, &fci, nullptr, &op_fence_) != VK_SUCCESS) return false;
+        }
+        return true;
     }
 
     void free_buf(VkBufAlloc& b) noexcept {
@@ -715,10 +1082,17 @@ private:
 
     void release_ticket(VkTicketState* st) noexcept {
         if (!st) return;
-        if (st->fence) { vk_.vkDestroyFence(dev_, st->fence, nullptr); st->fence = 0; }
-        if (st->cmd)   { vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &st->cmd); st->cmd = nullptr; }
-        if (st->dset)  { vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &st->dset); st->dset = 0; }
+        if (st->uses_persistent) {
+            op_in_flight_ = false;
+            if (st->owns_w) free_buf(st->w_b);
+            return;
+        }
+        if (st->fence)   { vk_.vkDestroyFence(dev_, st->fence, nullptr); st->fence = 0; }
+        if (st->cmd)     { vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &st->cmd); st->cmd = nullptr; }
+        if (st->dset)    { vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &st->dset); st->dset = 0; }
+        if (st->q8_dset) { vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &st->q8_dset); st->q8_dset = 0; }
         free_buf(st->x_b);
+        free_buf(st->xq8_b);
         if (st->owns_w) free_buf(st->w_b);
         free_buf(st->b_b);
         free_buf(st->y_b);
@@ -782,7 +1156,28 @@ private:
         pipe_bf16_      = make_pipe(vkspirv::k_drex_gemm_bf16, vkspirv::k_drex_gemm_bf16_bytes, pl_4_);
         pipe_gemv_bf16_ = make_pipe(vkspirv::k_drex_gemv_bf16, vkspirv::k_drex_gemv_bf16_bytes, pl_4_);
         pipe_q8_        = make_pipe(vkspirv::k_drex_gemm_q8_0, vkspirv::k_drex_gemm_q8_0_bytes, pl_4_);
+        pipe_gemv_q8_   = make_pipe(vkspirv::k_drex_gemv_q8_0, vkspirv::k_drex_gemv_q8_0_bytes, pl_4_);
         pipe_q4_        = make_pipe(vkspirv::k_drex_gemm_q4_0, vkspirv::k_drex_gemm_q4_0_bytes, pl_4_);
+        pipe_gemv_q4_   = make_pipe(vkspirv::k_drex_gemv_q4_0, vkspirv::k_drex_gemv_q4_0_bytes, pl_4_);
+        if (has_fp16_compute_) {
+            pipe_bf16_f16_ = make_pipe(vkspirv::k_drex_gemm_bf16_f16, vkspirv::k_drex_gemm_bf16_f16_bytes, pl_4_);
+            pipe_q4_f16_   = make_pipe(vkspirv::k_drex_gemm_q4_0_f16, vkspirv::k_drex_gemm_q4_0_f16_bytes, pl_4_);
+            if (!pipe_bf16_f16_ || !pipe_q4_f16_) {
+                if (pipe_bf16_f16_) { vk_.vkDestroyPipeline(dev_, pipe_bf16_f16_, nullptr); pipe_bf16_f16_ = 0; }
+                if (pipe_q4_f16_)   { vk_.vkDestroyPipeline(dev_, pipe_q4_f16_, nullptr);   pipe_q4_f16_ = 0; }
+                has_fp16_compute_ = false;
+            }
+        }
+        pipe_quant_q8_1_ = make_pipe(vkspirv::k_drex_quantize_q8_1, vkspirv::k_drex_quantize_q8_1_bytes, pl_argmax_2_);
+        if (has_dp4a_) {
+            pipe_q4_dp4a_         = make_pipe(vkspirv::k_drex_gemm_q4_0_dp4a, vkspirv::k_drex_gemm_q4_0_dp4a_bytes, pl_4_);
+            pipe_gemv_q4_q8_dp4a_ = make_pipe(vkspirv::k_drex_gemv_q4_0_q8_dp4a, vkspirv::k_drex_gemv_q4_0_q8_dp4a_bytes, pl_4_);
+            if (!pipe_quant_q8_1_ || !pipe_q4_dp4a_ || !pipe_gemv_q4_q8_dp4a_) {
+                if (pipe_q4_dp4a_)         { vk_.vkDestroyPipeline(dev_, pipe_q4_dp4a_, nullptr);         pipe_q4_dp4a_ = 0; }
+                if (pipe_gemv_q4_q8_dp4a_) { vk_.vkDestroyPipeline(dev_, pipe_gemv_q4_q8_dp4a_, nullptr); pipe_gemv_q4_q8_dp4a_ = 0; }
+                has_dp4a_ = false;
+            }
+        }
         pipe_q5_0_      = make_pipe(vkspirv::k_drex_gemm_q5_0, vkspirv::k_drex_gemm_q5_0_bytes, pl_4_);
         pipe_q4k_       = make_pipe(vkspirv::k_drex_gemm_q4_k, vkspirv::k_drex_gemm_q4_k_bytes, pl_4_);
         pipe_q5k_       = make_pipe(vkspirv::k_drex_gemm_q5_k, vkspirv::k_drex_gemm_q5_k_bytes, pl_4_);
@@ -793,13 +1188,16 @@ private:
         pipe_flash_gqa_ = make_pipe(vkspirv::k_drex_flash_gqa_bf16, vkspirv::k_drex_flash_gqa_bf16_bytes, pl_flash_);
         pipe_res_rmsnorm_   = make_pipe(vkspirv::k_drex_res_rmsnorm, vkspirv::k_drex_res_rmsnorm_bytes, pl_4_);
         pipe_res_elemwise_  = make_pipe(vkspirv::k_drex_res_elemwise, vkspirv::k_drex_res_elemwise_bytes, pl_elem_);
-        pipe_res_rope_kv_   = make_pipe(vkspirv::k_drex_res_rope_kv, vkspirv::k_drex_res_rope_kv_bytes, pl_rope_8_);
-        pipe_res_flash_gqa_ = make_pipe(vkspirv::k_drex_res_flash_gqa, vkspirv::k_drex_res_flash_gqa_bytes, pl_flash_8_);
-        pipe_res_argmax_    = make_pipe(vkspirv::k_drex_res_argmax, vkspirv::k_drex_res_argmax_bytes, pl_argmax_2_);
-        return pipe_nop_ && pipe_bw_ && pipe_bf16_ && pipe_gemv_bf16_ && pipe_q8_ && pipe_q4_ &&
+        pipe_res_rope_kv_           = make_pipe(vkspirv::k_drex_res_rope_kv, vkspirv::k_drex_res_rope_kv_bytes, pl_rope_8_);
+        pipe_res_flash_gqa_         = make_pipe(vkspirv::k_drex_res_flash_gqa, vkspirv::k_drex_res_flash_gqa_bytes, pl_flash_8_);
+        pipe_res_flash_gqa_prefill_     = make_pipe(vkspirv::k_drex_res_flash_gqa_prefill, vkspirv::k_drex_res_flash_gqa_prefill_bytes, pl_flash_8_);
+        pipe_res_flash_gqa_prefill_f16_ = make_pipe(vkspirv::k_drex_res_flash_gqa_prefill_f16, vkspirv::k_drex_res_flash_gqa_prefill_f16_bytes, pl_flash_8_);
+        pipe_res_argmax_                = make_pipe(vkspirv::k_drex_res_argmax, vkspirv::k_drex_res_argmax_bytes, pl_argmax_2_);
+        return pipe_nop_ && pipe_bw_ && pipe_bf16_ && pipe_gemv_bf16_ && pipe_q8_ && pipe_gemv_q8_ &&
+               pipe_q4_ && pipe_gemv_q4_ &&
                pipe_q5_0_ && pipe_q4k_ && pipe_q5k_ && pipe_q6k_ && pipe_f16_ && pipe_fp8_ &&
                pipe_int8_ && pipe_flash_gqa_ && pipe_res_rmsnorm_ && pipe_res_elemwise_ &&
-               pipe_res_rope_kv_ && pipe_res_flash_gqa_ && pipe_res_argmax_;
+               pipe_res_rope_kv_ && pipe_res_flash_gqa_ && pipe_res_flash_gqa_prefill_ && pipe_res_argmax_;
     }
 
     bool dispatch_1buf(VkPipeline pipe, VkBuffer b0, std::uint32_t gx) {
@@ -882,11 +1280,19 @@ private:
 
     void shutdown_locked() noexcept {
         if (dev_) {
+            if (op_fence_)   { vk_.vkDestroyFence(dev_, op_fence_, nullptr); op_fence_ = 0; }
+            if (op_cmd_)     { vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &op_cmd_); op_cmd_ = nullptr; }
+            if (op_dset_)    { vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &op_dset_); op_dset_ = 0; }
+            if (op_q8_dset_) { vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &op_q8_dset_); op_q8_dset_ = 0; }
+            free_buf(op_x_); free_buf(op_xq8_); free_buf(op_b_); free_buf(op_y_);
+            op_in_flight_ = false;
             auto dp = [&](VkPipeline& p) { if (p) { vk_.vkDestroyPipeline(dev_, p, nullptr); p = 0; } };
-            dp(pipe_nop_); dp(pipe_bw_); dp(pipe_bf16_); dp(pipe_gemv_bf16_);
-            dp(pipe_q8_); dp(pipe_q4_); dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
+            dp(pipe_nop_); dp(pipe_bw_); dp(pipe_bf16_); dp(pipe_bf16_f16_); dp(pipe_gemv_bf16_);
+            dp(pipe_q8_); dp(pipe_gemv_q8_); dp(pipe_q4_); dp(pipe_q4_f16_); dp(pipe_q4_dp4a_);
+            dp(pipe_gemv_q4_); dp(pipe_gemv_q4_q8_dp4a_); dp(pipe_quant_q8_1_);
+            dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
             dp(pipe_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
-            dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_argmax_);
+            dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_flash_gqa_prefill_); dp(pipe_res_flash_gqa_prefill_f16_); dp(pipe_res_argmax_);
             auto dpl = [&](VkPipelineLayout& l) { if (l) { vk_.vkDestroyPipelineLayout(dev_, l, nullptr); l = 0; } };
             dpl(pl_1_); dpl(pl_2_); dpl(pl_4_); dpl(pl_4_scaled_); dpl(pl_flash_);
             dpl(pl_elem_); dpl(pl_rope_8_); dpl(pl_flash_8_); dpl(pl_argmax_2_);
@@ -900,6 +1306,8 @@ private:
         if (inst_) { vk_.vkDestroyInstance(inst_, nullptr); inst_ = nullptr; }
         vk_.unload();
         available_ = false;
+        has_fp16_compute_ = false;
+        has_dp4a_ = false;
         caps_.available = false;
     }
 
@@ -907,6 +1315,8 @@ private:
     VulkanLib vk_;
     AcceleratorCaps caps_;
     bool available_ = false;
+    bool has_fp16_compute_ = false;
+    bool has_dp4a_ = false;
     VkInstance inst_ = nullptr;
     VkPhysicalDevice phys_ = nullptr;
     VkPhysicalDeviceMemoryProperties mem_props_{};
@@ -918,11 +1328,20 @@ private:
     VkDescriptorSetLayout dsl_1_ = 0, dsl_2_ = 0, dsl_4_ = 0, dsl_flash_ = 0, dsl_8_ = 0;
     VkPipelineLayout pl_1_ = 0, pl_2_ = 0, pl_4_ = 0, pl_4_scaled_ = 0, pl_flash_ = 0;
     VkPipelineLayout pl_elem_ = 0, pl_rope_8_ = 0, pl_flash_8_ = 0, pl_argmax_2_ = 0;
-    VkPipeline pipe_nop_ = 0, pipe_bw_ = 0, pipe_bf16_ = 0, pipe_gemv_bf16_ = 0;
-    VkPipeline pipe_q8_ = 0, pipe_q4_ = 0, pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
+    VkPipeline pipe_nop_ = 0, pipe_bw_ = 0, pipe_bf16_ = 0, pipe_bf16_f16_ = 0, pipe_gemv_bf16_ = 0;
+    VkPipeline pipe_q8_ = 0, pipe_gemv_q8_ = 0, pipe_q4_ = 0, pipe_q4_f16_ = 0, pipe_q4_dp4a_ = 0, pipe_gemv_q4_ = 0;
+    VkPipeline pipe_gemv_q4_q8_dp4a_ = 0, pipe_quant_q8_1_ = 0;
+    VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
     VkPipeline pipe_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
     VkPipeline pipe_res_rmsnorm_ = 0, pipe_res_elemwise_ = 0, pipe_res_rope_kv_ = 0;
-    VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_argmax_ = 0;
+    VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_flash_gqa_prefill_ = 0, pipe_res_flash_gqa_prefill_f16_ = 0, pipe_res_argmax_ = 0;
+
+    VkBufAlloc op_x_{}, op_xq8_{}, op_b_{}, op_y_{};
+    VkDescriptorSet op_dset_ = 0;
+    VkDescriptorSet op_q8_dset_ = 0;
+    VkCommandBuffer op_cmd_ = nullptr;
+    VkFence op_fence_ = 0;
+    bool op_in_flight_ = false;
 };
 
 class VulkanResidentTransformer final : public IResidentTransformer {
@@ -969,17 +1388,17 @@ public:
         final_zc_    = desc.final_norm_zero_centered ? 1 : 0;
         rope_interleaved_ = desc.rope_interleaved ? 1 : 0;
 
-        auto up_raw = [&](const void* src, std::size_t bytes) -> VkBufAlloc {
-            VkBufAlloc b = backend_.alloc_buf(bytes);
+        auto up_raw = [&](const void* src, std::size_t bytes, bool host_cached = false) -> VkBufAlloc {
+            VkBufAlloc b = backend_.alloc_buf(bytes, host_cached);
             if (b.buf && b.mapped && src && bytes > 0) std::memcpy(b.mapped, src, bytes);
             return b;
         };
         auto up_w = [&](const QuantLinearWeight& w, VkBufAlloc& out_b, QuantLinearWeight& meta) -> bool {
-            VkPipeline p = 0; bool ug = false, sc = false;
-            if (!backend_.select_linear_pipe(w, 1, w.cols, p, ug, sc)) return false;
+            VkPipeline p = 0; LinDispatch disp = LinDispatch::Tile16x16; bool sc = false, ob = false, nq8 = false;
+            if (!backend_.select_linear_pipe(w, 1, w.cols, p, disp, sc, ob, nq8)) return false;
             std::size_t off = 0, len = 0;
             if (!VulkanBackend::slice_bytes(w, 0, w.rows, off, len)) return false;
-            out_b = up_raw(w.ptr + off, len);
+            out_b = up_raw(w.ptr + off, len, false);
             if (!out_b.buf) return false;
             meta = w;
             meta.ptr = nullptr;
@@ -1039,8 +1458,8 @@ public:
         }
 
         const std::size_t kv_elems = desc_B_max_ * desc_layers_ * desc_nkv_ * desc_max_ * desc_hd_;
-        d_k_cache_ = backend_.alloc_buf(kv_elems * sizeof(bf16));
-        d_v_cache_ = backend_.alloc_buf(kv_elems * sizeof(bf16));
+        d_k_cache_ = backend_.alloc_buf(kv_elems * sizeof(bf16), false);
+        d_v_cache_ = backend_.alloc_buf(kv_elems * sizeof(bf16), false);
         if (!d_k_cache_.buf || !d_v_cache_.buf || !d_k_cache_.mapped || !d_v_cache_.mapped) {
             destroy_locked();
             return fail(ErrorCode::OutOfDeviceMemory, "Vulkan KV cache alloc failed");
@@ -1048,7 +1467,7 @@ public:
         std::memset(d_k_cache_.mapped, 0, d_k_cache_.sz);
         std::memset(d_v_cache_.mapped, 0, d_v_cache_.sz);
 
-        const std::uint32_t max_sets = std::max<std::uint32_t>(512u, static_cast<std::uint32_t>(desc_layers_ * 24 + 32));
+        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * 40 + 48));
         VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets * 8u};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, max_sets, 1, &dps};
         if (backend_.vk_.vkCreateDescriptorPool(backend_.dev_, &dpci, nullptr, &res_desc_pool_) != VK_SUCCESS) {
@@ -1076,6 +1495,7 @@ public:
     std::size_t num_resident_layers() const noexcept override { return desc_layers_; }
     bool has_lm_head() const noexcept override { return has_lm_head_; }
     bool graph_enabled() const noexcept override { return false; }
+    bool supports_kv_sync() const noexcept override { return true; }
 
     void reset() noexcept override {
         std::lock_guard<std::mutex> lk(backend_.mu_);
@@ -1085,13 +1505,122 @@ public:
 
     void rewind(std::size_t /*new_seq_len*/, std::size_t /*batch_idx*/) noexcept override {}
 
+    Status export_kv_to_host(KVCache& dst, std::size_t seq_begin, std::size_t seq_count, std::size_t batch_idx) override {
+        if (seq_count == 0) return {};
+        if (dst.dtype() != KvCacheDtype::BF16 || batch_idx >= desc_B_max_ || batch_idx >= dst.batch_size() ||
+            dst.num_layers() < desc_layers_ || dst.num_kv_heads() != desc_nkv_ ||
+            dst.head_dim() != desc_hd_ || dst.max_seq_len() != desc_max_ ||
+            seq_begin + seq_count > desc_max_) {
+            return fail(ErrorCode::InvalidDimension, "KV cache layout mismatch on Vulkan export");
+        }
+        std::lock_guard<std::mutex> lk(backend_.mu_);
+        if (!d_k_cache_.buf || !d_v_cache_.buf) {
+            return fail(ErrorCode::InternalError, "Vulkan KV cache not allocated");
+        }
+        const std::size_t copy_bytes = seq_count * desc_hd_ * sizeof(bf16);
+        const std::size_t l_stride = desc_nkv_ * desc_max_ * desc_hd_;
+        const std::size_t b_off    = batch_idx * desc_layers_ * l_stride;
+
+        if (backend_.vk_.vkCmdCopyBuffer != nullptr && res_cmd_ && res_fence_) {
+            const std::size_t half_stage_bytes = desc_layers_ * desc_nkv_ * copy_bytes;
+            const std::size_t need_stage_bytes = 2 * half_stage_bytes;
+            if (d_kv_stage_.buf && d_kv_stage_.sz < need_stage_bytes) backend_.free_buf(d_kv_stage_);
+            if (!d_kv_stage_.buf) d_kv_stage_ = backend_.alloc_buf(need_stage_bytes, true);
+            if (d_kv_stage_.buf && d_kv_stage_.mapped) {
+                std::vector<VkBufferCopy> k_copies, v_copies;
+                k_copies.reserve(desc_layers_ * desc_nkv_);
+                v_copies.reserve(desc_layers_ * desc_nkv_);
+                for (std::size_t li = 0; li < desc_layers_; ++li) {
+                    for (std::size_t kvh = 0; kvh < desc_nkv_; ++kvh) {
+                        const std::size_t local_off = (kvh * desc_max_ + seq_begin) * desc_hd_;
+                        const std::size_t src_byte  = (b_off + li * l_stride + local_off) * sizeof(bf16);
+                        const std::size_t st_idx    = (li * desc_nkv_ + kvh) * copy_bytes;
+                        k_copies.push_back(VkBufferCopy{static_cast<VkDeviceSize>(src_byte), static_cast<VkDeviceSize>(st_idx), static_cast<VkDeviceSize>(copy_bytes)});
+                        v_copies.push_back(VkBufferCopy{static_cast<VkDeviceSize>(src_byte), static_cast<VkDeviceSize>(half_stage_bytes + st_idx), static_cast<VkDeviceSize>(copy_bytes)});
+                    }
+                }
+                if (backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) == VK_SUCCESS &&
+                    backend_.vk_.vkResetFences(backend_.dev_, 1, &res_fence_) == VK_SUCCESS) {
+                    VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                    backend_.vk_.vkBeginCommandBuffer(res_cmd_, &cbbi);
+                    backend_.vk_.vkCmdCopyBuffer(res_cmd_, d_k_cache_.buf, d_kv_stage_.buf, static_cast<std::uint32_t>(k_copies.size()), k_copies.data());
+                    backend_.vk_.vkCmdCopyBuffer(res_cmd_, d_v_cache_.buf, d_kv_stage_.buf, static_cast<std::uint32_t>(v_copies.size()), v_copies.data());
+                    backend_.vk_.vkEndCommandBuffer(res_cmd_);
+                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &res_cmd_, 0, nullptr};
+                    if (backend_.vk_.vkQueueSubmit(backend_.queue_, 1, &si, res_fence_) == VK_SUCCESS &&
+                        backend_.vk_.vkWaitForFences(backend_.dev_, 1, &res_fence_, 1, UINT64_MAX) == VK_SUCCESS) {
+                        const auto* stage_bytes = static_cast<const std::uint8_t*>(d_kv_stage_.mapped);
+                        for (std::size_t li = 0; li < desc_layers_; ++li) {
+                            auto dk = dst.k_layer(li, batch_idx);
+                            auto dv = dst.v_layer(li, batch_idx);
+                            for (std::size_t kvh = 0; kvh < desc_nkv_; ++kvh) {
+                                const std::size_t local_off = (kvh * desc_max_ + seq_begin) * desc_hd_;
+                                const std::size_t st_idx    = (li * desc_nkv_ + kvh) * copy_bytes;
+                                std::memcpy(dk.data_handle() + local_off, stage_bytes + st_idx, copy_bytes);
+                                std::memcpy(dv.data_handle() + local_off, stage_bytes + half_stage_bytes + st_idx, copy_bytes);
+                            }
+                        }
+                        return {};
+                    }
+                }
+            }
+        }
+
+        if (!d_k_cache_.mapped || !d_v_cache_.mapped) {
+            return fail(ErrorCode::InternalError, "Vulkan KV cache not mapped");
+        }
+        const auto* src_k = static_cast<const bf16*>(d_k_cache_.mapped);
+        const auto* src_v = static_cast<const bf16*>(d_v_cache_.mapped);
+        for (std::size_t li = 0; li < desc_layers_; ++li) {
+            auto dk = dst.k_layer(li, batch_idx);
+            auto dv = dst.v_layer(li, batch_idx);
+            for (std::size_t kvh = 0; kvh < desc_nkv_; ++kvh) {
+                const std::size_t local_off = (kvh * desc_max_ + seq_begin) * desc_hd_;
+                const std::size_t src_off   = b_off + li * l_stride + local_off;
+                std::memcpy(dk.data_handle() + local_off, src_k + src_off, copy_bytes);
+                std::memcpy(dv.data_handle() + local_off, src_v + src_off, copy_bytes);
+            }
+        }
+        return {};
+    }
+
+    Status import_kv_from_host(const KVCache& src, std::size_t seq_begin, std::size_t seq_count, std::size_t batch_idx) override {
+        if (seq_count == 0) return {};
+        if (src.dtype() != KvCacheDtype::BF16 || batch_idx >= desc_B_max_ || batch_idx >= src.batch_size() ||
+            src.num_layers() < desc_layers_ || src.num_kv_heads() != desc_nkv_ ||
+            src.head_dim() != desc_hd_ || src.max_seq_len() != desc_max_ ||
+            seq_begin + seq_count > desc_max_) {
+            return fail(ErrorCode::InvalidDimension, "KV cache layout mismatch on Vulkan import");
+        }
+        std::lock_guard<std::mutex> lk(backend_.mu_);
+        if (!d_k_cache_.mapped || !d_v_cache_.mapped) {
+            return fail(ErrorCode::InternalError, "Vulkan KV cache not mapped");
+        }
+        auto* dst_k = static_cast<bf16*>(d_k_cache_.mapped);
+        auto* dst_v = static_cast<bf16*>(d_v_cache_.mapped);
+        const std::size_t copy_bytes = seq_count * desc_hd_ * sizeof(bf16);
+        const std::size_t l_stride = desc_nkv_ * desc_max_ * desc_hd_;
+        const std::size_t b_off    = batch_idx * desc_layers_ * l_stride;
+        for (std::size_t li = 0; li < desc_layers_; ++li) {
+            auto sk = src.k_layer_const(li, batch_idx);
+            auto sv = src.v_layer_const(li, batch_idx);
+            for (std::size_t kvh = 0; kvh < desc_nkv_; ++kvh) {
+                const std::size_t local_off = (kvh * desc_max_ + seq_begin) * desc_hd_;
+                const std::size_t dst_off   = b_off + li * l_stride + local_off;
+                std::memcpy(dst_k + dst_off, sk.data_handle() + local_off, copy_bytes);
+                std::memcpy(dst_v + dst_off, sv.data_handle() + local_off, copy_bytes);
+            }
+        }
+        return {};
+    }
+
     Status ensure_batch_capacity(std::size_t batch_size) override {
         if (batch_size <= desc_B_max_) return {};
         std::lock_guard<std::mutex> lk(backend_.mu_);
         const std::size_t old_b_stride = desc_layers_ * desc_nkv_ * desc_max_ * desc_hd_ * sizeof(bf16);
         const std::size_t new_kv_bytes = batch_size * old_b_stride;
-        VkBufAlloc nk = backend_.alloc_buf(new_kv_bytes);
-        VkBufAlloc nv = backend_.alloc_buf(new_kv_bytes);
+        VkBufAlloc nk = backend_.alloc_buf(new_kv_bytes, false);
+        VkBufAlloc nv = backend_.alloc_buf(new_kv_bytes, false);
         if (!nk.buf || !nv.buf) {
             backend_.free_buf(nk); backend_.free_buf(nv);
             return fail(ErrorCode::OutOfDeviceMemory, "Vulkan KV resize failed");
@@ -1169,43 +1698,194 @@ public:
     }
 
 private:
-    bool ensure_scratch_locked(std::size_t max_tok, std::size_t max_b) {
-        if (max_tok <= tok_cap_ && max_b <= b_cap_ && d_hidden_.buf) return true;
-        max_tok = std::max(max_tok, tok_cap_);
-        max_b   = std::max(max_b, b_cap_);
+    struct LayerDescSets {
+        VkDescriptorSet rmsnorm_in = 0;
+        VkDescriptorSet wq_f32 = 0, wq_bf16 = 0, wq_q8_f32 = 0, wq_q8_bf16 = 0;
+        VkDescriptorSet wk_f32 = 0, wk_bf16 = 0, wk_q8_f32 = 0, wk_q8_bf16 = 0;
+        VkDescriptorSet wv_f32 = 0, wv_bf16 = 0, wv_q8_f32 = 0, wv_q8_bf16 = 0;
+        VkDescriptorSet rope_kv = 0;
+        VkDescriptorSet flash_gqa = 0;
+        VkDescriptorSet wo_f32 = 0, wo_bf16 = 0, wo_q8_f32 = 0, wo_q8_bf16 = 0;
+        VkDescriptorSet rmsnorm_ffn = 0;
+        VkDescriptorSet w_gate_f32 = 0, w_gate_bf16 = 0, w_gate_q8_f32 = 0, w_gate_q8_bf16 = 0;
+        VkDescriptorSet w_up_f32 = 0, w_up_bf16 = 0, w_up_q8_f32 = 0, w_up_q8_bf16 = 0;
+        VkDescriptorSet swiglu = 0;
+        VkDescriptorSet w_down_f32 = 0, w_down_bf16 = 0, w_down_q8_f32 = 0, w_down_q8_bf16 = 0;
+        VkDescriptorSet res_add = 0;
+    };
+
+    bool rebuild_desc_sets_locked() {
+        if (!res_desc_pool_) return false;
+        if (backend_.vk_.vkResetDescriptorPool(backend_.dev_, res_desc_pool_, 0) != VK_SUCCESS) return false;
+
+        auto alloc_update = [&](VkDescriptorSetLayout dsl, const VkBufAlloc* bufs, int n) -> VkDescriptorSet {
+            VkDescriptorSet ds = 0;
+            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, res_desc_pool_, 1, &dsl};
+            if (backend_.vk_.vkAllocateDescriptorSets(backend_.dev_, &dsai, &ds) != VK_SUCCESS) return 0;
+            VkDescriptorBufferInfo bi[8]{};
+            VkWriteDescriptorSet w[8]{};
+            for (int i = 0; i < n; ++i) {
+                const VkBufAlloc& src = (bufs[i].buf ? bufs[i] : d_dummy_);
+                bi[i] = {src.buf, 0, src.sz};
+                w[i]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, static_cast<std::uint32_t>(i),
+                         0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi[i], nullptr};
+            }
+            backend_.vk_.vkUpdateDescriptorSets(backend_.dev_, static_cast<std::uint32_t>(n), w, 0, nullptr);
+            return ds;
+        };
+
+        auto mk2 = [&](const VkBufAlloc& b0, const VkBufAlloc& b1) {
+            VkBufAlloc b[2] = {b0, b1};
+            return alloc_update(backend_.dsl_2_, b, 2);
+        };
+        auto mk4 = [&](const VkBufAlloc& b0, const VkBufAlloc& b1, const VkBufAlloc& b2, const VkBufAlloc& b3) {
+            VkBufAlloc b[4] = {b0, b1, b2, b3};
+            return alloc_update(backend_.dsl_4_, b, 4);
+        };
+
+        layer_dsets_.resize(desc_layers_);
+        for (std::size_t li = 0; li < desc_layers_; ++li) {
+            const auto& l = layers_[li];
+            auto& ds = layer_dsets_[li];
+            ds.rmsnorm_in  = mk4(d_dummy_, d_hidden_, l.attn_norm, d_normed_);
+            ds.wq_f32      = mk4(d_normed_, l.wq, l.bq, d_tmp_f32_);
+            ds.wq_bf16     = mk4(d_normed_, l.wq, l.bq, d_q_);
+            ds.wq_q8_f32   = mk4(d_xq8_,    l.wq, l.bq, d_tmp_f32_);
+            ds.wq_q8_bf16  = mk4(d_xq8_,    l.wq, l.bq, d_q_);
+            ds.wk_f32      = mk4(d_normed_, l.wk, l.bk, d_tmp_f32_);
+            ds.wk_bf16     = mk4(d_normed_, l.wk, l.bk, d_k_);
+            ds.wk_q8_f32   = mk4(d_xq8_,    l.wk, l.bk, d_tmp_f32_);
+            ds.wk_q8_bf16  = mk4(d_xq8_,    l.wk, l.bk, d_k_);
+            ds.wv_f32      = mk4(d_normed_, l.wv, l.bv, d_tmp_f32_);
+            ds.wv_bf16     = mk4(d_normed_, l.wv, l.bv, d_v_);
+            ds.wv_q8_f32   = mk4(d_xq8_,    l.wv, l.bv, d_tmp_f32_);
+            ds.wv_q8_bf16  = mk4(d_xq8_,    l.wv, l.bv, d_v_);
+            {
+                VkBufAlloc b[8] = {d_q_, d_k_, d_v_, d_k_cache_, d_v_cache_, l.qk_norm, d_rope_tbl_, d_meta_u32_};
+                ds.rope_kv = alloc_update(backend_.dsl_8_, b, 8);
+            }
+            {
+                VkBufAlloc b[8] = {d_q_, d_k_cache_, d_v_cache_, d_attn_, d_meta_u32_, d_dummy_, d_dummy_, d_dummy_};
+                ds.flash_gqa = alloc_update(backend_.dsl_8_, b, 8);
+            }
+            ds.wo_f32         = mk4(d_attn_,   l.wo,     d_dummy_,    d_tmp_f32_);
+            ds.wo_bf16        = mk4(d_attn_,   l.wo,     d_dummy_,    d_delta_);
+            ds.wo_q8_f32      = mk4(d_xq8_,    l.wo,     d_dummy_,    d_tmp_f32_);
+            ds.wo_q8_bf16     = mk4(d_xq8_,    l.wo,     d_dummy_,    d_delta_);
+            ds.rmsnorm_ffn    = mk4(d_hidden_, d_delta_, l.ffn_norm,  d_normed_);
+            ds.w_gate_f32     = mk4(d_normed_, l.w_gate, d_dummy_,    d_tmp_f32_);
+            ds.w_gate_bf16    = mk4(d_normed_, l.w_gate, d_dummy_,    d_gate_);
+            ds.w_gate_q8_f32  = mk4(d_xq8_,    l.w_gate, d_dummy_,    d_tmp_f32_);
+            ds.w_gate_q8_bf16 = mk4(d_xq8_,    l.w_gate, d_dummy_,    d_gate_);
+            ds.w_up_f32       = mk4(d_normed_, l.w_up,   d_dummy_,    d_tmp_f32_);
+            ds.w_up_bf16      = mk4(d_normed_, l.w_up,   d_dummy_,    d_up_);
+            ds.w_up_q8_f32    = mk4(d_xq8_,    l.w_up,   d_dummy_,    d_tmp_f32_);
+            ds.w_up_q8_bf16   = mk4(d_xq8_,    l.w_up,   d_dummy_,    d_up_);
+            ds.swiglu         = mk4(d_gate_,   d_up_,    d_dummy_,    d_dummy_);
+            ds.w_down_f32     = mk4(d_gate_,   l.w_down, d_dummy_,    d_tmp_f32_);
+            ds.w_down_bf16    = mk4(d_gate_,   l.w_down, d_dummy_,    d_delta_);
+            ds.w_down_q8_f32  = mk4(d_xq8_,    l.w_down, d_dummy_,    d_tmp_f32_);
+            ds.w_down_q8_bf16 = mk4(d_xq8_,    l.w_down, d_dummy_,    d_delta_);
+            ds.res_add        = mk4(d_hidden_, d_delta_, d_dummy_,    d_dummy_);
+            if (!ds.rmsnorm_in || !ds.wq_f32 || !ds.wq_bf16 || !ds.wq_q8_f32 || !ds.wq_q8_bf16 ||
+                !ds.wk_f32 || !ds.wk_bf16 || !ds.wk_q8_f32 || !ds.wk_q8_bf16 ||
+                !ds.wv_f32 || !ds.wv_bf16 || !ds.wv_q8_f32 || !ds.wv_q8_bf16 ||
+                !ds.rope_kv || !ds.flash_gqa ||
+                !ds.wo_f32 || !ds.wo_bf16 || !ds.wo_q8_f32 || !ds.wo_q8_bf16 ||
+                !ds.rmsnorm_ffn ||
+                !ds.w_gate_f32 || !ds.w_gate_bf16 || !ds.w_gate_q8_f32 || !ds.w_gate_q8_bf16 ||
+                !ds.w_up_f32 || !ds.w_up_bf16 || !ds.w_up_q8_f32 || !ds.w_up_q8_bf16 ||
+                !ds.swiglu ||
+                !ds.w_down_f32 || !ds.w_down_bf16 || !ds.w_down_q8_f32 || !ds.w_down_q8_bf16 ||
+                !ds.res_add) {
+                return false;
+            }
+        }
+
+        ds_quant_normed_ = mk2(d_normed_, d_xq8_);
+        ds_quant_attn_   = mk2(d_attn_,   d_xq8_);
+        ds_quant_gate_   = mk2(d_gate_,   d_xq8_);
+        ds_cvt_q_        = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_q_);
+        ds_cvt_k_        = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_k_);
+        ds_cvt_v_        = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_v_);
+        ds_cvt_delta_    = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_delta_);
+        ds_cvt_gate_     = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_gate_);
+        ds_cvt_up_       = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_up_);
+        if (!ds_quant_normed_ || !ds_quant_attn_ || !ds_quant_gate_ ||
+            !ds_cvt_q_ || !ds_cvt_k_ || !ds_cvt_v_ || !ds_cvt_delta_ || !ds_cvt_gate_ || !ds_cvt_up_) {
+            return false;
+        }
+
+        if (has_lm_head_) {
+            ds_gather_last_       = mk4(d_dummy_, d_hidden_, d_last_idx_, d_gather_);
+            ds_final_norm_gather_ = mk4(d_dummy_, d_gather_, d_final_norm_, d_normed_);
+            ds_final_norm_all_    = mk4(d_dummy_, d_hidden_, d_final_norm_, d_normed_);
+            ds_lm_head_f32_       = mk4(d_normed_, d_lm_head_, d_dummy_, d_tmp_f32_);
+            ds_lm_head_bf16_      = mk4(d_normed_, d_lm_head_, d_dummy_, d_logits_);
+            ds_lm_head_q8_f32_    = mk4(d_xq8_,    d_lm_head_, d_dummy_, d_tmp_f32_);
+            ds_lm_head_q8_bf16_   = mk4(d_xq8_,    d_lm_head_, d_dummy_, d_logits_);
+            ds_cvt_logits_        = mk4(d_dummy_, d_tmp_f32_, d_dummy_, d_logits_);
+            ds_argmax_            = mk2(d_logits_, d_argmax_);
+            if (!ds_gather_last_ || !ds_final_norm_gather_ || !ds_final_norm_all_ ||
+                !ds_lm_head_f32_ || !ds_lm_head_bf16_ || !ds_lm_head_q8_f32_ || !ds_lm_head_q8_bf16_ ||
+                !ds_cvt_logits_ || !ds_argmax_) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ensure_scratch_locked(std::size_t max_tok, std::size_t max_b, std::size_t min_logits_tok = 0) {
+        if (min_logits_tok == 0) min_logits_tok = max_b;
+        if (max_tok <= tok_cap_ && max_b <= b_cap_ && min_logits_tok <= verify_cap_ && d_hidden_.buf) return true;
+        max_tok        = std::max(max_tok, tok_cap_);
+        max_b          = std::max(max_b, b_cap_);
+        min_logits_tok = std::max({min_logits_tok, max_b, verify_cap_});
         free_scratch_locked();
 
-        const std::size_t max_cols = std::max({desc_H_, desc_I_, desc_nh_ * desc_hd_, desc_V_});
-        d_hidden_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16));
-        d_normed_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16));
-        d_delta_    = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16));
-        d_q_        = backend_.alloc_buf(max_tok * desc_nh_ * desc_hd_ * sizeof(bf16));
-        d_k_        = backend_.alloc_buf(max_tok * desc_nkv_ * desc_hd_ * sizeof(bf16));
-        d_v_        = backend_.alloc_buf(max_tok * desc_nkv_ * desc_hd_ * sizeof(bf16));
-        d_attn_     = backend_.alloc_buf(max_tok * desc_nh_ * desc_hd_ * sizeof(bf16));
-        d_gate_     = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16));
-        d_up_       = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16));
-        d_gather_   = backend_.alloc_buf(max_b * desc_H_ * sizeof(bf16));
-        d_tmp_f32_  = backend_.alloc_buf(max_tok * max_cols * sizeof(float));
-        d_meta_u32_ = backend_.alloc_buf(max_b * 3 * sizeof(std::uint32_t));
-        d_last_idx_ = backend_.alloc_buf(max_b * sizeof(std::uint32_t));
+        const std::size_t max_layer_cols = std::max({desc_H_, desc_I_, desc_nh_ * desc_hd_});
+        const std::size_t max_q8_blks = (max_layer_cols + 31u) / 32u;
+        const std::size_t tmp_elems = has_lm_head_
+            ? std::max(max_tok * max_layer_cols, min_logits_tok * desc_V_)
+            : (max_tok * max_layer_cols);
+
+        d_hidden_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), true);
+        d_normed_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), false);
+        d_xq8_      = backend_.alloc_buf(max_tok * max_q8_blks * 36u, false);
+        d_delta_    = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), false);
+        d_q_        = backend_.alloc_buf(max_tok * desc_nh_ * desc_hd_ * sizeof(bf16), false);
+        d_k_        = backend_.alloc_buf(max_tok * desc_nkv_ * desc_hd_ * sizeof(bf16), false);
+        d_v_        = backend_.alloc_buf(max_tok * desc_nkv_ * desc_hd_ * sizeof(bf16), false);
+        d_attn_     = backend_.alloc_buf(max_tok * desc_nh_ * desc_hd_ * sizeof(bf16), false);
+        d_gate_     = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16), false);
+        d_up_       = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16), false);
+        d_gather_   = backend_.alloc_buf(max_b * desc_H_ * sizeof(bf16), false);
+        d_tmp_f32_  = backend_.alloc_buf(tmp_elems * sizeof(float), true);
+        d_meta_u32_ = backend_.alloc_buf(max_b * 3 * sizeof(std::uint32_t), true);
+        d_last_idx_ = backend_.alloc_buf(max_b * sizeof(std::uint32_t), true);
         if (has_lm_head_) {
-            d_logits_ = backend_.alloc_buf(max_tok * desc_V_ * sizeof(bf16));
-            d_argmax_ = backend_.alloc_buf(max_tok * sizeof(std::uint32_t));
+            d_logits_ = backend_.alloc_buf(min_logits_tok * desc_V_ * sizeof(bf16), false);
+            d_argmax_ = backend_.alloc_buf(min_logits_tok * sizeof(std::uint32_t), true);
         }
-        bool ok = d_hidden_.buf && d_normed_.buf && d_delta_.buf && d_q_.buf && d_k_.buf &&
+        bool ok = d_hidden_.buf && d_normed_.buf && d_xq8_.buf && d_delta_.buf && d_q_.buf && d_k_.buf &&
                   d_v_.buf && d_attn_.buf && d_gate_.buf && d_up_.buf && d_gather_.buf &&
                   d_tmp_f32_.buf && d_meta_u32_.buf && d_last_idx_.buf &&
                   (!has_lm_head_ || (d_logits_.buf && d_argmax_.buf));
         if (!ok) { free_scratch_locked(); return false; }
-        tok_cap_ = max_tok;
-        b_cap_   = max_b;
+        tok_cap_    = max_tok;
+        b_cap_      = max_b;
+        verify_cap_ = min_logits_tok;
+        if (!rebuild_desc_sets_locked()) {
+            free_scratch_locked();
+            return false;
+        }
         return true;
     }
 
     void free_scratch_locked() noexcept {
         backend_.free_buf(d_hidden_);
         backend_.free_buf(d_normed_);
+        backend_.free_buf(d_xq8_);
         backend_.free_buf(d_delta_);
         backend_.free_buf(d_q_);
         backend_.free_buf(d_k_);
@@ -1219,8 +1899,9 @@ private:
         backend_.free_buf(d_last_idx_);
         backend_.free_buf(d_logits_);
         backend_.free_buf(d_argmax_);
-        tok_cap_ = 0;
-        b_cap_   = 0;
+        tok_cap_    = 0;
+        b_cap_      = 0;
+        verify_cap_ = 0;
     }
 
     void destroy_locked() noexcept {
@@ -1242,6 +1923,7 @@ private:
         backend_.free_buf(d_lm_head_);
         backend_.free_buf(d_k_cache_);
         backend_.free_buf(d_v_cache_);
+        backend_.free_buf(d_kv_stage_);
         backend_.free_buf(d_rope_tbl_);
         backend_.free_buf(d_dummy_);
     }
@@ -1272,7 +1954,7 @@ private:
         }
 
         std::lock_guard<std::mutex> lk(backend_.mu_);
-        if (!ensure_scratch_locked(total_tok, B)) {
+        if (!ensure_scratch_locked(total_tok, B, verify_all ? total_tok : B)) {
             return fail(ErrorCode::OutOfDeviceMemory, "Vulkan resident scratch expansion failed");
         }
 
@@ -1288,8 +1970,7 @@ private:
             off += static_cast<std::uint32_t>(seq_lens[b]);
         }
 
-        if (backend_.vk_.vkResetDescriptorPool(backend_.dev_, res_desc_pool_, 0) != VK_SUCCESS ||
-            backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) != VK_SUCCESS ||
+        if (backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) != VK_SUCCESS ||
             backend_.vk_.vkResetFences(backend_.dev_, 1, &res_fence_) != VK_SUCCESS) {
             return fail(ErrorCode::InternalError, "Vulkan resident reset failed");
         }
@@ -1310,29 +1991,9 @@ private:
                 0, 1, &mb, 0, nullptr, 0, nullptr);
         };
 
-        auto alloc_update_dset = [&](VkDescriptorSetLayout dsl, const VkBufAlloc* bufs, int n) -> VkDescriptorSet {
-            VkDescriptorSet ds = 0;
-            VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, res_desc_pool_, 1, &dsl};
-            if (backend_.vk_.vkAllocateDescriptorSets(backend_.dev_, &dsai, &ds) != VK_SUCCESS) return 0;
-            VkDescriptorBufferInfo bi[8]{};
-            VkWriteDescriptorSet w[8]{};
-            for (int i = 0; i < n; ++i) {
-                const VkBufAlloc& src = (bufs[i].buf ? bufs[i] : d_dummy_);
-                bi[i] = {src.buf, 0, src.sz};
-                w[i]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds, static_cast<std::uint32_t>(i),
-                         0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi[i], nullptr};
-            }
-            backend_.vk_.vkUpdateDescriptorSets(backend_.dev_, static_cast<std::uint32_t>(n), w, 0, nullptr);
-            return ds;
-        };
-
         bool rec_ok = true;
-        auto rec_rmsnorm = [&](const VkBufAlloc& res, const VkBufAlloc& delta, const VkBufAlloc& gamma,
-                               const VkBufAlloc& out, std::size_t M, float eps, int zc, std::uint32_t mode) {
-            if (!rec_ok) return;
-            VkBufAlloc b[4] = {res, delta, gamma, out};
-            VkDescriptorSet ds = alloc_update_dset(backend_.dsl_4_, b, 4);
-            if (!ds) { rec_ok = false; return; }
+        auto rec_rmsnorm = [&](VkDescriptorSet ds, std::size_t M, float eps, int zc, std::uint32_t mode) {
+            if (!rec_ok || !ds) { rec_ok = false; return; }
             backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_rmsnorm_);
             backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_4_, 0, 1, &ds, 0, nullptr);
             VkResNormPC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(desc_H_), eps, zc, mode};
@@ -1341,13 +2002,9 @@ private:
             barrier();
         };
 
-        auto rec_elem = [&](const VkBufAlloc& b0, const VkBufAlloc& b1, const VkBufAlloc& b2, const VkBufAlloc& b3,
-                            std::uint32_t n_items, std::uint32_t p1, std::uint32_t mode,
+        auto rec_elem = [&](VkDescriptorSet ds, std::uint32_t n_items, std::uint32_t p1, std::uint32_t mode,
                             std::uint32_t gx, std::uint32_t gy = 1) {
-            if (!rec_ok) return;
-            VkBufAlloc b[4] = {b0, b1, b2, b3};
-            VkDescriptorSet ds = alloc_update_dset(backend_.dsl_4_, b, 4);
-            if (!ds) { rec_ok = false; return; }
+            if (!rec_ok || !ds) { rec_ok = false; return; }
             backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_elemwise_);
             backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_elem_, 0, 1, &ds, 0, nullptr);
             VkResElemPC pc{n_items, p1, mode};
@@ -1357,18 +2014,40 @@ private:
         };
 
         std::uint64_t ops = 0, rows = 0;
-        auto rec_linear = [&](const VkBufAlloc& X, const VkBufAlloc& W, const QuantLinearWeight& wmeta,
-                              const VkBufAlloc& bias, const VkBufAlloc* out_bf16, std::size_t M) {
+        auto op_needs_q8 = [&](const QuantLinearWeight& wmeta, std::size_t M) -> bool {
+            VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
+            bool is_scaled = false, supports_out_bf16 = false, needs_q8 = false;
+            return backend_.select_linear_pipe(wmeta, M, wmeta.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8) && needs_q8;
+        };
+        auto rec_quant_q8 = [&](VkDescriptorSet ds, std::size_t M, std::size_t K) {
+            if (!rec_ok || !ds || !backend_.pipe_quant_q8_1_) { rec_ok = false; return; }
+            backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_quant_q8_1_);
+            backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_argmax_2_, 0, 1, &ds, 0, nullptr);
+            VkQuantQ8PC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(K)};
+            backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_argmax_2_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+            const std::uint32_t nb = static_cast<std::uint32_t>((K + 31u) / 32u);
+            const std::uint32_t total_blks = static_cast<std::uint32_t>(M) * nb;
+            backend_.vk_.vkCmdDispatch(res_cmd_, (total_blks + 15u) / 16u, 1, 1);
+            barrier();
+        };
+        auto rec_linear = [&](const QuantLinearWeight& wmeta, const VkBufAlloc& bias,
+                              VkDescriptorSet ds_bf16, VkDescriptorSet ds_f32,
+                              VkDescriptorSet ds_q8_bf16, VkDescriptorSet ds_q8_f32,
+                              VkDescriptorSet ds_cvt,
+                              bool want_bf16_out, std::size_t M, bool emit_barrier) {
             if (!rec_ok) return;
-            VkPipeline pipe = 0; bool use_gemv = false, is_scaled = false;
-            if (!backend_.select_linear_pipe(wmeta, M, wmeta.cols, pipe, use_gemv, is_scaled)) {
+            VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
+            bool is_scaled = false, supports_out_bf16 = false, needs_q8 = false;
+            if (!backend_.select_linear_pipe(wmeta, M, wmeta.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8)) {
                 rec_ok = false;
                 return;
             }
-            const std::int32_t hb = bias.buf ? 1 : 0;
-            VkBufAlloc b[4] = {X, W, bias, d_tmp_f32_};
-            VkDescriptorSet ds = alloc_update_dset(backend_.dsl_4_, b, 4);
+            const bool direct_bf16 = want_bf16_out && supports_out_bf16;
+            VkDescriptorSet ds = needs_q8
+                ? (direct_bf16 ? ds_q8_bf16 : ds_q8_f32)
+                : (direct_bf16 ? ds_bf16    : ds_f32);
             if (!ds) { rec_ok = false; return; }
+            const std::int32_t hb = bias.buf ? 1 : 0;
             backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
             if (is_scaled) {
                 backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_4_scaled_, 0, 1, &ds, 0, nullptr);
@@ -1378,19 +2057,16 @@ private:
             } else {
                 backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_4_, 0, 1, &ds, 0, nullptr);
                 VkLinearPC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(wmeta.rows),
-                              static_cast<std::uint32_t>(wmeta.cols), 0u, hb};
+                              static_cast<std::uint32_t>(wmeta.cols), 0u, hb, direct_bf16 ? 1 : 0};
                 backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_4_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             }
-            if (use_gemv) {
-                backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(wmeta.rows), 1, 1);
-            } else {
-                backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>((wmeta.rows + 15) / 16),
-                                           static_cast<std::uint32_t>((M + 15) / 16), 1);
-            }
-            barrier();
-            if (out_bf16) {
+            backend_.dispatch_linear_grid(res_cmd_, disp, wmeta.rows, M);
+            if (!direct_bf16 && want_bf16_out) {
+                barrier();
                 const std::uint32_t np = static_cast<std::uint32_t>((M * wmeta.rows) / 2);
-                rec_elem(d_dummy_, d_tmp_f32_, d_dummy_, *out_bf16, np, 0u, 3u, (np + 63u) / 64u);
+                rec_elem(ds_cvt, np, 0u, 3u, (np + 63u) / 64u);
+            } else if (emit_barrier) {
+                barrier();
             }
             ++ops;
             rows += wmeta.rows;
@@ -1398,18 +2074,20 @@ private:
 
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(desc_hd_));
         for (std::size_t li = 0; li < desc_layers_ && rec_ok; ++li) {
-            const auto& l = layers_[li];
-            rec_rmsnorm(d_dummy_, d_hidden_, l.attn_norm, d_normed_, total_tok, l.eps, l.zero_centered, 0u);
-            rec_linear(d_normed_, l.wq, l.q_meta, l.bq, &d_q_, total_tok);
-            rec_linear(d_normed_, l.wk, l.k_meta, l.bk, &d_k_, total_tok);
-            rec_linear(d_normed_, l.wv, l.v_meta, l.bv, &d_v_, total_tok);
+            const auto& l   = layers_[li];
+            const auto& dsl = layer_dsets_[li];
+            rec_rmsnorm(dsl.rmsnorm_in, total_tok, l.eps, l.zero_centered, 0u);
+            if (op_needs_q8(l.q_meta, total_tok) || op_needs_q8(l.k_meta, total_tok) || op_needs_q8(l.v_meta, total_tok)) {
+                rec_quant_q8(ds_quant_normed_, total_tok, l.q_meta.cols);
+            }
+            // Q, K, V read the same d_normed_ / d_xq8_ and write disjoint d_q_, d_k_, d_v_ -> share one barrier after Wv!
+            rec_linear(l.q_meta, l.bq, dsl.wq_bf16, dsl.wq_f32, dsl.wq_q8_bf16, dsl.wq_q8_f32, ds_cvt_q_, true, total_tok, false);
+            rec_linear(l.k_meta, l.bk, dsl.wk_bf16, dsl.wk_f32, dsl.wk_q8_bf16, dsl.wk_q8_f32, ds_cvt_k_, true, total_tok, false);
+            rec_linear(l.v_meta, l.bv, dsl.wv_bf16, dsl.wv_f32, dsl.wv_q8_bf16, dsl.wv_q8_f32, ds_cvt_v_, true, total_tok, true);
 
             {
-                VkBufAlloc b[8] = {d_q_, d_k_, d_v_, d_k_cache_, d_v_cache_, l.qk_norm, d_rope_tbl_, d_meta_u32_};
-                VkDescriptorSet ds = alloc_update_dset(backend_.dsl_8_, b, 8);
-                if (!ds) { rec_ok = false; break; }
                 backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_rope_kv_);
-                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_rope_8_, 0, 1, &ds, 0, nullptr);
+                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_rope_8_, 0, 1, &dsl.rope_kv, 0, nullptr);
                 VkResRopePC pc{
                     static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(total_tok),
                     static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
@@ -1424,11 +2102,16 @@ private:
             }
 
             {
-                VkBufAlloc b[8] = {d_q_, d_k_cache_, d_v_cache_, d_attn_, d_meta_u32_, d_dummy_, d_dummy_, d_dummy_};
-                VkDescriptorSet ds = alloc_update_dset(backend_.dsl_8_, b, 8);
-                if (!ds) { rec_ok = false; break; }
-                backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_flash_gqa_);
-                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_flash_8_, 0, 1, &ds, 0, nullptr);
+                const bool use_f16_tiled   = (B == 1u && total_tok >= 32u && desc_hd_ == 64u && backend_.pipe_res_flash_gqa_prefill_f16_ != 0);
+                const bool use_tiled_prefill = (!use_f16_tiled && B == 1u && total_tok >= 16u && desc_hd_ <= 128u && backend_.pipe_res_flash_gqa_prefill_ != 0);
+                VkPipeline flash_pipe = use_f16_tiled
+                    ? backend_.pipe_res_flash_gqa_prefill_f16_
+                    : (use_tiled_prefill ? backend_.pipe_res_flash_gqa_prefill_ : backend_.pipe_res_flash_gqa_);
+                const std::uint32_t gy = use_f16_tiled
+                    ? static_cast<std::uint32_t>((total_tok + 63u) / 64u)
+                    : static_cast<std::uint32_t>(use_tiled_prefill ? ((total_tok + 15u) / 16u) : total_tok);
+                backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, flash_pipe);
+                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_flash_8_, 0, 1, &dsl.flash_gqa, 0, nullptr);
                 VkResFlashPC pc{
                     static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(total_tok),
                     static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
@@ -1436,50 +2119,58 @@ private:
                     static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(desc_layers_), attn_scale
                 };
                 backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_flash_8_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-                backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(total_tok), 1);
+                backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(desc_nh_), gy, 1);
                 barrier();
             }
 
-            rec_linear(d_attn_, l.wo, l.o_meta, d_dummy_, &d_delta_, total_tok);
-            rec_rmsnorm(d_hidden_, d_delta_, l.ffn_norm, d_normed_, total_tok, l.eps, l.zero_centered, 1u);
-            rec_linear(d_normed_, l.w_gate, l.gate_meta, d_dummy_, &d_gate_, total_tok);
-            rec_linear(d_normed_, l.w_up, l.up_meta, d_dummy_, &d_up_, total_tok);
+            if (op_needs_q8(l.o_meta, total_tok)) {
+                rec_quant_q8(ds_quant_attn_, total_tok, l.o_meta.cols);
+            }
+            rec_linear(l.o_meta, d_dummy_, dsl.wo_bf16, dsl.wo_f32, dsl.wo_q8_bf16, dsl.wo_q8_f32, ds_cvt_delta_, true, total_tok, true);
+            rec_rmsnorm(dsl.rmsnorm_ffn, total_tok, l.eps, l.zero_centered, 1u);
+            if (op_needs_q8(l.gate_meta, total_tok) || op_needs_q8(l.up_meta, total_tok)) {
+                rec_quant_q8(ds_quant_normed_, total_tok, l.gate_meta.cols);
+            }
+            // Gate and Up share d_normed_ / d_xq8_ and write disjoint d_gate_ / d_up_ -> share one barrier after w_up!
+            rec_linear(l.gate_meta, d_dummy_, dsl.w_gate_bf16, dsl.w_gate_f32, dsl.w_gate_q8_bf16, dsl.w_gate_q8_f32, ds_cvt_gate_, true, total_tok, false);
+            rec_linear(l.up_meta,   d_dummy_, dsl.w_up_bf16,   dsl.w_up_f32,   dsl.w_up_q8_bf16,   dsl.w_up_q8_f32,   ds_cvt_up_,   true, total_tok, true);
             {
                 const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_I_) / 2);
-                rec_elem(d_gate_, d_up_, d_dummy_, d_dummy_, np, 0u, 1u, (np + 63u) / 64u);
+                rec_elem(dsl.swiglu, np, 0u, 1u, (np + 63u) / 64u);
             }
-            rec_linear(d_gate_, l.w_down, l.down_meta, d_dummy_, &d_delta_, total_tok);
+            if (op_needs_q8(l.down_meta, total_tok)) {
+                rec_quant_q8(ds_quant_gate_, total_tok, l.down_meta.cols);
+            }
+            rec_linear(l.down_meta, d_dummy_, dsl.w_down_bf16, dsl.w_down_f32, dsl.w_down_q8_bf16, dsl.w_down_q8_f32, ds_cvt_delta_, true, total_tok, true);
             {
                 const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_H_) / 2);
-                rec_elem(d_hidden_, d_delta_, d_dummy_, d_dummy_, np, 0u, 0u, (np + 63u) / 64u);
+                rec_elem(dsl.res_add, np, 0u, 0u, (np + 63u) / 64u);
             }
         }
 
         const std::size_t n_out = verify_all ? total_tok : B;
         if (has_lm_head_ && rec_ok) {
-            const VkBufAlloc* norm_in = &d_hidden_;
             if (!verify_all) {
                 const std::uint32_t hp = static_cast<std::uint32_t>(desc_H_ / 2);
-                rec_elem(d_dummy_, d_hidden_, d_last_idx_, d_gather_,
-                         static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(desc_H_),
+                rec_elem(ds_gather_last_, static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(desc_H_),
                          2u, (hp + 63u) / 64u, static_cast<std::uint32_t>(B));
-                norm_in = &d_gather_;
+                rec_rmsnorm(ds_final_norm_gather_, n_out, final_eps_, final_zc_, 0u);
+            } else {
+                rec_rmsnorm(ds_final_norm_all_, n_out, final_eps_, final_zc_, 0u);
             }
-            rec_rmsnorm(d_dummy_, *norm_in, d_final_norm_, d_normed_, n_out, final_eps_, final_zc_, 0u);
-            rec_linear(d_normed_, d_lm_head_, lm_head_meta_, d_dummy_,
-                       logits_out ? nullptr : &d_logits_, n_out);
-            if (!logits_out && rec_ok) {
-                VkBufAlloc b[2] = {d_logits_, d_argmax_};
-                VkDescriptorSet ds = alloc_update_dset(backend_.dsl_2_, b, 2);
-                if (!ds) {
-                    rec_ok = false;
-                } else {
-                    backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_argmax_);
-                    backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_argmax_2_, 0, 1, &ds, 0, nullptr);
-                    VkResArgmaxPC pc{static_cast<std::uint32_t>(n_out), static_cast<std::uint32_t>(desc_V_)};
-                    backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_argmax_2_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-                    backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(n_out), 1, 1);
-                }
+            if (op_needs_q8(lm_head_meta_, n_out)) {
+                rec_quant_q8(ds_quant_normed_, n_out, lm_head_meta_.cols);
+            }
+            const bool want_bf16_logits = (logits_out == nullptr);
+            rec_linear(lm_head_meta_, d_dummy_, ds_lm_head_bf16_, ds_lm_head_f32_,
+                       ds_lm_head_q8_bf16_, ds_lm_head_q8_f32_, ds_cvt_logits_,
+                       want_bf16_logits, n_out, true);
+            if (want_bf16_logits && rec_ok) {
+                backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_argmax_);
+                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_argmax_2_, 0, 1, &ds_argmax_, 0, nullptr);
+                VkResArgmaxPC pc{static_cast<std::uint32_t>(n_out), static_cast<std::uint32_t>(desc_V_)};
+                backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_argmax_2_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(n_out), 1, 1);
             }
         }
 
@@ -1522,14 +2213,22 @@ private:
 
     std::vector<LayerBufs> layers_;
     VkBufAlloc d_final_norm_, d_lm_head_;
-    VkBufAlloc d_k_cache_, d_v_cache_, d_rope_tbl_, d_dummy_;
+    VkBufAlloc d_k_cache_, d_v_cache_, d_kv_stage_, d_rope_tbl_, d_dummy_;
 
-    VkBufAlloc d_hidden_, d_normed_, d_delta_, d_q_, d_k_, d_v_, d_attn_;
+    VkBufAlloc d_hidden_, d_normed_, d_xq8_, d_delta_, d_q_, d_k_, d_v_, d_attn_;
     VkBufAlloc d_gate_, d_up_, d_gather_, d_tmp_f32_, d_meta_u32_, d_last_idx_;
     VkBufAlloc d_logits_, d_argmax_;
-    std::size_t tok_cap_ = 0, b_cap_ = 0;
+    std::size_t tok_cap_ = 0, b_cap_ = 0, verify_cap_ = 0;
 
     QuantLinearWeight lm_head_meta_{};
+    std::vector<LayerDescSets> layer_dsets_;
+    VkDescriptorSet ds_quant_normed_ = 0, ds_quant_attn_ = 0, ds_quant_gate_ = 0;
+    VkDescriptorSet ds_cvt_q_ = 0, ds_cvt_k_ = 0, ds_cvt_v_ = 0;
+    VkDescriptorSet ds_cvt_delta_ = 0, ds_cvt_gate_ = 0, ds_cvt_up_ = 0;
+    VkDescriptorSet ds_gather_last_ = 0, ds_final_norm_gather_ = 0, ds_final_norm_all_ = 0;
+    VkDescriptorSet ds_lm_head_f32_ = 0, ds_lm_head_bf16_ = 0;
+    VkDescriptorSet ds_lm_head_q8_f32_ = 0, ds_lm_head_q8_bf16_ = 0;
+    VkDescriptorSet ds_cvt_logits_ = 0, ds_argmax_ = 0;
     VkDescriptorPool res_desc_pool_ = 0;
     VkCommandBuffer  res_cmd_ = nullptr;
     VkFence          res_fence_ = 0;

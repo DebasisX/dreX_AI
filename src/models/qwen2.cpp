@@ -1243,6 +1243,9 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         }
         const auto& gw = lay.full_attn.weights();
         const auto& fw = lay.dense_ffn.weights();
+        if (fp.layer_weight_bytes.empty()) {
+            fp.primary_weight_fmt = gw.wq.format;
+        }
         if (!gpu_supports_wt(gw.wq) || !gpu_supports_wt(gw.wk) || !gpu_supports_wt(gw.wv) || !gpu_supports_wt(gw.wo) ||
             !gpu_supports_wt(fw.w_gate) || !gpu_supports_wt(fw.w_up) || !gpu_supports_wt(fw.w_down)) {
             break;
@@ -1353,8 +1356,20 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         placement_ = hal::ModelPlacementPlan{};
         return false;
     }
+    if (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode && !(*res)->supports_kv_sync()) {
+        placement_ = hal::ModelPlacementPlan{};
+        return false;
+    }
     resident_ = std::move(*res);
     return true;
+}
+
+void Qwen2Model::sync_gpu_kv_to_cpu(std::size_t batch_idx) {
+    if (resident_ && gpu_kv_len_ > cpu_kv_len_ && kv_cache_.dtype() == KvCacheDtype::BF16) {
+        if (resident_->export_kv_to_host(kv_cache_, cpu_kv_len_, gpu_kv_len_ - cpu_kv_len_, batch_idx)) {
+            cpu_kv_len_ = gpu_kv_len_;
+        }
+    }
 }
 
 std::string Qwen2Model::placement_summary(const RuntimePlanner* planner) const {
@@ -1373,6 +1388,9 @@ std::string Qwen2Model::placement_summary(const RuntimePlanner* planner) const {
           + std::to_string(layers_.size()) + " layers + LM Head";
         if (resident_->graph_enabled()) s += ", CUDA Graph";
         s += ")";
+    } else if (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode) {
+        s = "Phase-Aware Hybrid (" + std::string(hal::backend_kind_name(placement_.gpu_backend))
+          + " Prefill M>=" + std::to_string(placement_.prefill_gpu_min_seq) + " + CPU Decode)";
     } else {
         s = "Tiered (GPU " + std::to_string(placement_.gpu_layers)
           + " -> NPU " + std::to_string(placement_.npu_layers)
@@ -1398,7 +1416,9 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
     }
 
     std::size_t start_layer = 0;
-    if (pos3d.empty() && ensure_resident_ready(planner) && resident_ && resident_->num_resident_layers() > 0 &&
+    if (pos3d.empty() && ensure_resident_ready(planner) &&
+        placement_.mode != hal::PlacementMode::GpuPrefillCpuDecode &&
+        resident_ && resident_->num_resident_layers() > 0 &&
         resident_->ensure_batch_capacity(B)) {
         std::vector<std::size_t> past_lens(B);
         for (std::size_t b = 0; b < B; ++b) past_lens[b] = kv_cache_.seq_len(b);
@@ -1517,13 +1537,18 @@ Result<std::size_t> Qwen2Model::prefill(
     embedding_.lookup(tokens, hidden);
     maybe_scale_embeddings(seq);
 
-    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
-        placement_.mode == hal::PlacementMode::GpuResidentFull) {
+    const bool res_ready = !cpu_kv_only_seq_ && ensure_resident_ready(planner);
+    if (res_ready && placement_.mode == hal::PlacementMode::GpuResidentFull) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+        const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
         const std::size_t past = kv_cache_.seq_len();
         std::uint64_t ops = 0, rows = 0;
         if (sampling.is_plain_greedy()) {
-            auto r = resident_->forward_greedy(hidden_.data(), seq, past, ops, rows);
+            Result<std::size_t> r = fail(ErrorCode::InternalError, "");
+            {
+                ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+                r = resident_->forward_greedy(hidden_.data(), seq, past, ops, rows);
+            }
             if (r) {
                 kv_cache_.advance(seq);
                 if (hp) hp->record_resident_forward(ops, rows);
@@ -1535,7 +1560,12 @@ Result<std::size_t> Qwen2Model::prefill(
             const std::size_t V = cfg_.vocab_size;
             if (logits_scratch_.size() < V) logits_scratch_.resize(V);
             std::array<std::size_t, 1> sl{seq}, pl{past};
-            if (resident_->forward_logits(hidden_.data(), sl, pl, logits_scratch_.data(), ops, rows)) {
+            Status st = fail(ErrorCode::InternalError, "");
+            {
+                ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+                st = resident_->forward_logits(hidden_.data(), sl, pl, logits_scratch_.data(), ops, rows);
+            }
+            if (st) {
                 kv_cache_.advance(seq);
                 if (hp) hp->record_resident_forward(ops, rows);
                 rng_.seed(sampling.seed);
@@ -1547,7 +1577,39 @@ Result<std::size_t> Qwen2Model::prefill(
         }
     }
 
-    run_layers(seq, planner, pool);
+    bool ran_layers = false;
+    if (res_ready && placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode &&
+        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= placement_.prefill_gpu_min_seq) {
+        auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+        const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
+        const std::size_t past = kv_cache_.seq_len();
+        bool kv_ok = true;
+        if (past > gpu_kv_len_) {
+            kv_ok = static_cast<bool>(resident_->import_kv_from_host(kv_cache_, gpu_kv_len_, past - gpu_kv_len_, 0));
+            if (kv_ok) gpu_kv_len_ = past;
+        }
+        if (kv_ok) {
+            std::array<std::size_t, 1> sl{seq}, pl{past};
+            std::uint64_t ops = 0, rows = 0;
+            Status st = fail(ErrorCode::InternalError, "");
+            {
+                ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+                st = resident_->forward_layers(hidden_.data(), hidden_.data(), sl, pl, ops, rows);
+            }
+            if (st) {
+                kv_cache_.advance(seq);
+                gpu_kv_len_ = past + seq;
+                if (hp) hp->record_resident_forward(ops, rows);
+                ran_layers = true;
+            }
+        }
+    }
+
+    if (!ran_layers) {
+        sync_gpu_kv_to_cpu(0);
+        run_layers(seq, planner, pool);
+        cpu_kv_len_ = kv_cache_.seq_len();
+    }
 
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (seq - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
@@ -1790,10 +1852,15 @@ Result<std::size_t> Qwen2Model::decode_next(
     if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
         placement_.mode == hal::PlacementMode::GpuResidentFull) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+        const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
         const std::size_t past = kv_cache_.seq_len();
         std::uint64_t ops = 0, rows = 0;
         if (sampling.is_plain_greedy()) {
-            auto r = resident_->forward_greedy(hidden_.data(), 1, past, ops, rows);
+            Result<std::size_t> r = fail(ErrorCode::InternalError, "");
+            {
+                ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+                r = resident_->forward_greedy(hidden_.data(), 1, past, ops, rows);
+            }
             if (r) {
                 kv_cache_.advance(1);
                 if (hp) hp->record_resident_forward(ops, rows);
@@ -1804,7 +1871,12 @@ Result<std::size_t> Qwen2Model::decode_next(
             const std::size_t V = cfg_.vocab_size;
             if (logits_scratch_.size() < V) logits_scratch_.resize(V);
             std::array<std::size_t, 1> sl{1}, pl{past};
-            if (resident_->forward_logits(hidden_.data(), sl, pl, logits_scratch_.data(), ops, rows)) {
+            Status st = fail(ErrorCode::InternalError, "");
+            {
+                ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+                st = resident_->forward_logits(hidden_.data(), sl, pl, logits_scratch_.data(), ops, rows);
+            }
+            if (st) {
                 kv_cache_.advance(1);
                 if (hp) hp->record_resident_forward(ops, rows);
                 std::size_t tok = lm_head_.sample_from_logits(
@@ -1815,7 +1887,9 @@ Result<std::size_t> Qwen2Model::decode_next(
         }
     }
 
+    sync_gpu_kv_to_cpu(0);
     run_layers(1, planner, pool);
+    cpu_kv_len_ = kv_cache_.seq_len();
 
     mdspan2d<const bf16> last_in_2d(hidden_.data(), 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
@@ -1960,7 +2034,9 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
             return std::move(*res);
         }
     }
+    sync_gpu_kv_to_cpu(0);
     run_layers(M, planner, pool);
+    cpu_kv_len_ = kv_cache_.seq_len();
 
     final_norm_.forward(mdspan2d<const bf16>(hidden_.data(), M, H),
                         mdspan2d<bf16>(norm_buf_.data(), M, H), planner, pool);
@@ -2002,8 +2078,8 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
     maybe_scale_embeddings(seq);
-    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
-        placement_.mode == hal::PlacementMode::GpuResidentFull) {
+    const bool res_ready = !cpu_kv_only_seq_ && ensure_resident_ready(planner);
+    if (res_ready && placement_.mode == hal::PlacementMode::GpuResidentFull) {
         aligned_vector<float> logits(cfg_.vocab_size);
         std::array<std::size_t, 1> sl{seq}, pl{kv_cache_.seq_len()};
         std::uint64_t ops = 0, rows = 0;
@@ -2015,7 +2091,38 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
             return logits;
         }
     }
-    run_layers(seq, planner, pool);
+    bool ran_layers = false;
+    if (res_ready && placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode &&
+        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= placement_.prefill_gpu_min_seq) {
+        auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+        const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
+        const std::size_t past = kv_cache_.seq_len();
+        bool kv_ok = true;
+        if (past > gpu_kv_len_) {
+            kv_ok = static_cast<bool>(resident_->import_kv_from_host(kv_cache_, gpu_kv_len_, past - gpu_kv_len_, 0));
+            if (kv_ok) gpu_kv_len_ = past;
+        }
+        if (kv_ok) {
+            std::array<std::size_t, 1> sl{seq}, pl{past};
+            std::uint64_t ops = 0, rows = 0;
+            Status st = fail(ErrorCode::InternalError, "");
+            {
+                ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+                st = resident_->forward_layers(hidden_.data(), hidden_.data(), sl, pl, ops, rows);
+            }
+            if (st) {
+                kv_cache_.advance(seq);
+                gpu_kv_len_ = past + seq;
+                if (hp) hp->record_resident_forward(ops, rows);
+                ran_layers = true;
+            }
+        }
+    }
+    if (!ran_layers) {
+        sync_gpu_kv_to_cpu(0);
+        run_layers(seq, planner, pool);
+        cpu_kv_len_ = kv_cache_.seq_len();
+    }
 
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (seq - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
@@ -2094,6 +2201,8 @@ void Qwen2Model::reset() noexcept {
     paged_recent_tokens_.clear();
     cpu_kv_only_seq_ = false;
     paged_kv_on_gpu_ = false;
+    gpu_kv_len_      = 0;
+    cpu_kv_len_      = 0;
 }
 
 Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(

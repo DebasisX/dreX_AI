@@ -23,10 +23,11 @@ namespace drex::hal {
 // layers run natively resident on the accelerator.
 // ============================================================================
 enum class PlacementMode : std::uint8_t {
-    CpuOnly         = 0,
-    GpuResidentFull = 1,
-    TieredGpuNpuCpu = 2,
-    NpuResidentFull = 4,
+    CpuOnly             = 0,
+    GpuResidentFull     = 1,
+    TieredGpuNpuCpu     = 2,
+    GpuPrefillCpuDecode = 3,
+    NpuResidentFull     = 4,
 };
 
 inline bool is_cpu_packed_format(WeightFormat fmt) noexcept {
@@ -50,6 +51,7 @@ struct ModelMemoryFootprint {
     std::size_t intermediate_size          = 0;
     std::size_t vocab_size                 = 0;
     std::size_t max_seq_len                = 0;
+    WeightFormat primary_weight_fmt        = WeightFormat::BF16;
     bool        all_layers_gpu_supported   = true;
     bool        lm_head_gpu_supported      = true;
 };
@@ -60,6 +62,7 @@ struct ModelPlacementPlan {
     std::size_t   gpu_layers           = 0;
     std::size_t   npu_layers           = 0;
     std::size_t   cpu_layers           = 0;
+    std::size_t   prefill_gpu_min_seq  = 0;
     bool          lm_head_on_gpu       = false;
     std::size_t   gpu_budget_bytes     = 0;
     std::size_t   gpu_used_bytes       = 0;
@@ -153,7 +156,8 @@ public:
             if (!ap.caps.available) continue;
             if (ap.caps.device_class == DeviceClass::GPU) {
                 int tier = gpu_backend_tier(ap.caps);
-                double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 5.0;
+                double score = std::max({ap.peak_fp16_gflops, ap.peak_fp32_gflops, ap.peak_int4_gops})
+                             + ap.mem_bw_gbps * 5.0;
                 if (!has_gpu_ || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                     gpu_prof_       = ap;
                     has_gpu_        = true;
@@ -291,22 +295,59 @@ public:
         const bool use_npu_hw = npu_allowed();
         const bool use_cpu_hw = cpu_allowed();
 
-        const double cpu_bw = std::max(1.0, hw_.mem_bw_gbps);
-        const double cpu_gf = std::max(1.0, std::max(hw_.peak_gflops, hw_.vnni_peak_gflops));
+        const double cpu_bw_raw = std::max(1.0, hw_.mem_bw_gbps);
+        const double cpu_gf_raw = std::max(1.0, std::max(hw_.peak_gflops, hw_.vnni_peak_gflops));
+        const auto*  dr_fmt     = find_dtype_roofline(fp.primary_weight_fmt);
 
-        std::size_t total_model_bytes = fp.lm_head_bytes;
-        for (std::size_t b : fp.layer_weight_bytes) total_model_bytes += b;
+        // Include packed CPU VNNI roofline if pack_vnni is active for this format
+        double cpu_prefill_gf = cpu_gf_raw;
+        double cpu_decode_bw  = cpu_bw_raw;
+        if (dr_fmt) {
+            if (dr_fmt->cpu_prefill_gflops > 0.0) cpu_prefill_gf = std::max(hw_.peak_gflops, dr_fmt->cpu_prefill_gflops);
+            if (dr_fmt->cpu_decode_gbps > 0.0)    cpu_decode_bw  = std::max(cpu_bw_raw * 0.5, dr_fmt->cpu_decode_gbps);
+        }
+        if (hw_.pack_vnni) {
+            const char* vnni_key = nullptr;
+            if (is_q4_quant(fp.primary_weight_fmt)) vnni_key = "q4_vnni4";
+            else if (fp.primary_weight_fmt == WeightFormat::GGUF_Q8_0) vnni_key = "q8_vnni4";
+            else if (fp.primary_weight_fmt == WeightFormat::BF16 || fp.primary_weight_fmt == WeightFormat::F16) vnni_key = "bf16_vnni2";
+            if (vnni_key) {
+                for (const auto& dr : hw_.dtype_rooflines) {
+                    if (dr.dtype == vnni_key && dr.cpu_prefill_gflops > 0.0) {
+                        cpu_prefill_gf = std::max(cpu_prefill_gf, dr.cpu_prefill_gflops);
+                        break;
+                    }
+                }
+            }
+        }
 
-        const double gpu_bw = use_gpu_hw ? std::max(1.0, gpu_prof_.mem_bw_gbps * std::clamp(gpu_prof_.thermal_derate, 0.4, 1.0)) : 0.0;
-        const double gpu_gf = use_gpu_hw ? std::max({1.0, gpu_prof_.peak_fp16_gflops, gpu_prof_.peak_bf16_gflops, gpu_prof_.peak_fp32_gflops}) : 0.0;
-        const bool gpu_faster_than_cpu = use_gpu_hw && (!use_cpu_hw || (gpu_bw > cpu_bw * 1.15) || (gpu_gf > cpu_gf * 1.15));
+        std::size_t total_layer_bytes = 0;
+        for (std::size_t b : fp.layer_weight_bytes) total_layer_bytes += b;
+        const std::size_t total_model_bytes = fp.lm_head_bytes + total_layer_bytes;
+
+        const double gpu_derate = use_gpu_hw ? std::clamp(gpu_prof_.thermal_derate, 0.4, 1.0) : 1.0;
+        const double gpu_bw = use_gpu_hw ? std::max(1.0, gpu_prof_.mem_bw_gbps * gpu_derate) : 0.0;
+        double gpu_gf = use_gpu_hw
+            ? std::max({1.0, gpu_prof_.peak_fp16_gflops, gpu_prof_.peak_bf16_gflops, gpu_prof_.peak_fp32_gflops,
+                        is_q4_quant(fp.primary_weight_fmt) ? gpu_prof_.peak_int4_gops : 0.0,
+                        is_int_quant(fp.primary_weight_fmt) ? gpu_prof_.peak_int8_gops : 0.0})
+            : 0.0;
+        double gpu_dec_eff_bw = gpu_bw;
+        if (use_gpu_hw && dr_fmt) {
+            if (dr_fmt->gpu_prefill_gflops > 0.0) gpu_gf = std::max(gpu_gf, dr_fmt->gpu_prefill_gflops);
+            if (dr_fmt->gpu_decode_gbps > 0.0)    gpu_dec_eff_bw = std::min(gpu_bw, std::max(gpu_bw * 0.5, dr_fmt->gpu_decode_gbps));
+        }
+
+        const bool gpu_wins_decode  = use_gpu_hw && (!use_cpu_hw || (gpu_dec_eff_bw > cpu_decode_bw * 1.08));
+        const bool gpu_wins_prefill = use_gpu_hw && (!use_cpu_hw || (gpu_gf > cpu_prefill_gf * 1.05));
+        const bool gpu_faster_than_cpu = use_gpu_hw && (!use_cpu_hw || gpu_wins_decode || gpu_wins_prefill);
 
         const double npu_bw = use_npu_hw ? std::max(1.0, npu_prof_.mem_bw_gbps) : 0.0;
         const double npu_gf = use_npu_hw ? std::max({1.0, npu_prof_.peak_int8_gops, npu_prof_.peak_fp16_gflops}) : 0.0;
-        const bool npu_faster_than_cpu = use_npu_hw && (!use_cpu_hw || (npu_bw > cpu_bw * 1.15) || (npu_gf > cpu_gf * 1.15));
+        const bool npu_faster_than_cpu = use_npu_hw && (!use_cpu_hw || (npu_bw > cpu_decode_bw * 1.15) || (npu_gf > cpu_prefill_gf * 1.15));
 
         if (!gpu_faster_than_cpu && !npu_faster_than_cpu) {
-            plan.predicted_decode_ms  = (static_cast<double>(total_model_bytes) / (cpu_bw * 1e9)) * 1e3;
+            plan.predicted_decode_ms  = (static_cast<double>(total_model_bytes) / (cpu_bw_raw * 1e9)) * 1e3;
             plan.predicted_prefill_ms = plan.predicted_decode_ms;
             return plan;
         }
@@ -326,6 +367,43 @@ public:
             plan.npu_budget_bytes = (free_npu_bytes > 0)
                 ? (free_npu_bytes * 80ull) / 100ull
                 : (cap_bytes * 80ull) / 100ull;
+        }
+
+        // Phase-Aware UMA Hybrid: when CPU wins memory-bound M=1 decode (cpu_decode_bw >= gpu_dec_eff_bw),
+        // while GPU wins compute-bound prefill (gpu_gf > cpu_prefill_gf * 1.15) and all L layers + KV fit in GPU budget,
+        // run long prefill (M >= prefill_gpu_min_seq) resident on GPU and decode (M=1) on CPU via zero-copy KV sync!
+        if (use_cpu_hw && gpu_wins_prefill && !gpu_wins_decode && (!npu_faster_than_cpu || gpu_gf >= npu_gf)) {
+            if (plan.gpu_budget_bytes > fp.activation_workspace_bytes) {
+                std::size_t used = fp.activation_workspace_bytes;
+                std::size_t fit  = 0;
+                for (std::size_t i = 0; i < L; ++i) {
+                    const std::size_t need = fp.layer_weight_bytes[i] + fp.kv_bytes_per_layer;
+                    if (used + need > plan.gpu_budget_bytes) break;
+                    used += need;
+                    ++fit;
+                }
+                if (fit == L) {
+                    const double bpe = std::max(0.25, weight_bytes_per_elem(fp.primary_weight_fmt));
+                    const double flops_per_tok = 2.0 * (static_cast<double>(total_layer_bytes) / bpe);
+                    const double c_gpu_us = gpu_prof_.launch_latency_us + gpu_prof_.sync_latency_us + 2500.0;
+                    const double s_cpu_us_per_tok = (flops_per_tok / (cpu_prefill_gf * 1e9)) * 1e6;
+                    const double s_gpu_us_per_tok = (flops_per_tok / (gpu_gf * 1e9)) * 1e6;
+                    std::size_t min_seq = 128;
+                    if (s_cpu_us_per_tok > s_gpu_us_per_tok * 1.05) {
+                        const double raw_m = c_gpu_us / (s_cpu_us_per_tok - s_gpu_us_per_tok);
+                        min_seq = static_cast<std::size_t>(std::clamp(std::llround(raw_m), 96LL, 384LL));
+                    }
+                    plan.mode                = PlacementMode::GpuPrefillCpuDecode;
+                    plan.gpu_layers          = L;
+                    plan.cpu_layers          = L;
+                    plan.lm_head_on_gpu      = false;
+                    plan.gpu_used_bytes      = used;
+                    plan.prefill_gpu_min_seq = min_seq;
+                    plan.predicted_decode_ms = (static_cast<double>(total_model_bytes) / (cpu_decode_bw * 1e9)) * 1e3;
+                    plan.predicted_prefill_ms = (flops_per_tok * 45.0 / (gpu_gf * 1e9)) * 1e3;
+                    return plan;
+                }
+            }
         }
 
         const bool prefer_npu_first = npu_faster_than_cpu &&
@@ -396,18 +474,18 @@ public:
         std::size_t cpu_wt = plan.lm_head_on_gpu ? 0 : fp.lm_head_bytes;
         for (std::size_t i = plan.gpu_layers + plan.npu_layers; i < L; ++i) cpu_wt += fp.layer_weight_bytes[i];
 
-        const double eff_npu_bw = (npu_bw > 0.0) ? npu_bw : cpu_bw;
+        const double eff_npu_bw = (npu_bw > 0.0) ? npu_bw : cpu_bw_raw;
         const double t_gpu_dec_ms = (gpu_wt > 0 && gpu_bw > 0.0) ? (static_cast<double>(gpu_wt) / (gpu_bw * 1e9)) * 1e3 : 0.0;
         const double t_npu_dec_ms = (npu_wt > 0) ? (static_cast<double>(npu_wt) / (eff_npu_bw * 1e9)) * 1e3 : 0.0;
-        const double t_cpu_dec_ms = (cpu_wt > 0) ? (static_cast<double>(cpu_wt) / (cpu_bw * 1e9)) * 1e3 : 0.0;
+        const double t_cpu_dec_ms = (cpu_wt > 0) ? (static_cast<double>(cpu_wt) / (cpu_bw_raw * 1e9)) * 1e3 : 0.0;
         plan.predicted_decode_ms  = t_gpu_dec_ms + t_npu_dec_ms + t_cpu_dec_ms;
 
-        const double gpu_pref_gf = (gpu_gf > 0.0) ? gpu_gf : cpu_gf;
-        const double npu_pref_gf = (npu_gf > 0.0) ? npu_gf : cpu_gf;
+        const double gpu_pref_gf = (gpu_gf > 0.0) ? gpu_gf : cpu_prefill_gf;
+        const double npu_pref_gf = (npu_gf > 0.0) ? npu_gf : cpu_prefill_gf;
         plan.predicted_prefill_ms = std::max(plan.predicted_decode_ms,
             (gpu_wt > 0 ? (static_cast<double>(gpu_wt) * 2.0 * 45.0 / (gpu_pref_gf * 1e9)) * 1e3 : 0.0)
             + (npu_wt > 0 ? (static_cast<double>(npu_wt) * 2.0 * 45.0 / (npu_pref_gf * 1e9)) * 1e3 : 0.0)
-            + (cpu_wt > 0 ? (static_cast<double>(cpu_wt) * 2.0 * 45.0 / (cpu_gf * 1e9)) * 1e3 : 0.0));
+            + (cpu_wt > 0 ? (static_cast<double>(cpu_wt) * 2.0 * 45.0 / (cpu_prefill_gf * 1e9)) * 1e3 : 0.0));
         return plan;
     }
 
@@ -882,7 +960,7 @@ private:
             const double ce_bw = (d == 1) ? ce->gpu_eff_bw_gbps : ce->npu_eff_bw_gbps;
             const double base_gf = std::max(1.0, ap.peak_fp16_gflops > 0.0 ? ap.peak_fp16_gflops : ap.peak_fp32_gflops);
             if (ce_gf > 0.0) peak_gf *= std::clamp(ce_gf / base_gf, 0.25, 1.0);
-            if (ce_bw > 0.0) bw_gbps = ce_bw;
+            if (ce_bw > 0.0) bw_gbps *= std::clamp(ce_bw / std::max(1.0, ap.mem_bw_gbps), 0.25, 1.0);
         } else if (ap.caps.is_uma && active_mask != (1u << d)) {
             int n_uma = ((active_mask & kMaskCPU) ? 1 : 0)
                       + (((active_mask & kMaskGPU) && gpu_prof_.caps.is_uma) ? 1 : 0)
@@ -934,6 +1012,20 @@ private:
             if (dr && dr->cpu_prefill_gflops > 0.0) {
                 peak_gf = dr->cpu_prefill_gflops;
             }
+            if (hw_.pack_vnni && M >= 4) {
+                const char* vnni_key = nullptr;
+                if (is_q4_quant(fmt)) vnni_key = "q4_vnni4";
+                else if (fmt == WeightFormat::GGUF_Q8_0) vnni_key = "q8_vnni4";
+                else if (fmt == WeightFormat::BF16 || fmt == WeightFormat::F16) vnni_key = "bf16_vnni2";
+                if (vnni_key) {
+                    for (const auto& dr_v : hw_.dtype_rooflines) {
+                        if (dr_v.dtype == vnni_key && dr_v.cpu_prefill_gflops > 0.0) {
+                            peak_gf = std::max(peak_gf, dr_v.cpu_prefill_gflops);
+                            break;
+                        }
+                    }
+                }
+            }
             double bw_gbps = std::max(1.0, hw_.mem_bw_gbps);
             if (dr && dr->cpu_decode_gbps > 0.0) {
                 bw_gbps = std::max(bw_gbps * 0.5, dr->cpu_decode_gbps);
@@ -944,7 +1036,9 @@ private:
                     const double ratio = ce->cpu_eff_gflops / std::max(1.0, hw_.peak_gflops);
                     peak_gf *= std::clamp(ratio, 0.25, 1.0);
                 }
-                if (ce->cpu_eff_bw_gbps > 0.0) bw_gbps = ce->cpu_eff_bw_gbps;
+                if (ce->cpu_eff_bw_gbps > 0.0) {
+                    bw_gbps *= std::clamp(ce->cpu_eff_bw_gbps / std::max(1.0, hw_.mem_bw_gbps), 0.25, 1.0);
+                }
             } else if ((active_mask & (kMaskGPU | kMaskNPU)) != 0) {
                 const bool uma_active = ((active_mask & kMaskGPU) && gpu_prof_.caps.is_uma) ||
                                         ((active_mask & kMaskNPU) && npu_prof_.caps.is_uma);

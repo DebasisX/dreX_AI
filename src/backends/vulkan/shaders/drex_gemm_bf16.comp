@@ -4,7 +4,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };
 layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };
 layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
-layout(std430, binding = 3) writeonly buffer YBuf { float y_out[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { uint y_u32[]; };
 
 layout(push_constant) uniform PC {
     uint M;
@@ -12,41 +12,141 @@ layout(push_constant) uniform PC {
     uint K;
     uint row_begin;
     int  has_bias;
+    int  out_bf16;
 } pc;
 
-shared float As[16][16];
-shared float Bs[16][16];
+shared float As[32][65];
+shared float Bs[32][65];
 
-float load_bf16_x(uint idx) {
-    uint word = x_u32[idx >> 1u];
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+float load_bf16(uint buf_kind, uint idx) {
+    uint word = (buf_kind == 0u) ? x_u32[idx >> 1u] : w_u32[idx >> 1u];
     uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
     return uintBitsToFloat(bits << 16u);
 }
 
-float load_bf16_w(uint idx) {
-    uint word = w_u32[idx >> 1u];
-    uint bits = ((idx & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
-    return uintBitsToFloat(bits << 16u);
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
 }
 
 void main() {
-    uint lx = gl_LocalInvocationID.x;
-    uint ly = gl_LocalInvocationID.y;
-    uint n  = gl_WorkGroupID.x * 16u + lx;
-    uint m  = gl_WorkGroupID.y * 16u + ly;
+    uint lx  = gl_LocalInvocationID.x;
+    uint ly  = gl_LocalInvocationID.y;
+    uint tid = ly * 16u + lx;
 
-    float acc = (n < pc.N_slice && m < pc.M && pc.has_bias != 0) ? bias[pc.row_begin + n] : 0.0;
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    uint n0     = n_base + lx * 4u;
+    uint m0     = m_base + ly * 4u;
 
-    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
-        As[ly][lx] = (m < pc.M && (k0 + lx) < pc.K) ? load_bf16_x(m * pc.K + (k0 + lx)) : 0.0;
-        Bs[lx][ly] = (n < pc.N_slice && (k0 + ly) < pc.K) ? load_bf16_w(n * pc.K + (k0 + ly)) : 0.0;
-        barrier();
-        for (uint kk = 0u; kk < 16u; ++kk) {
-            acc = fma(As[ly][kk], Bs[lx][kk], acc);
+    vec4 b_vec = vec4(0.0);
+    if (pc.has_bias != 0) {
+        if (n0 + 0u < pc.N_slice) b_vec.x = bias[pc.row_begin + n0 + 0u];
+        if (n0 + 1u < pc.N_slice) b_vec.y = bias[pc.row_begin + n0 + 1u];
+        if (n0 + 2u < pc.N_slice) b_vec.z = bias[pc.row_begin + n0 + 2u];
+        if (n0 + 3u < pc.N_slice) b_vec.w = bias[pc.row_begin + n0 + 3u];
+    }
+
+    vec4 acc0 = b_vec;
+    vec4 acc1 = b_vec;
+    vec4 acc2 = b_vec;
+    vec4 acc3 = b_vec;
+
+    uint r  = tid >> 2u;
+    uint q  = tid & 3u;
+    bool even_stride = ((pc.K & 1u) == 0u);
+    uint m_loc = ly * 4u;
+    uint n_loc = lx * 4u;
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+        uint ks = k0 + q * 8u;
+        uint kk = q * 8u;
+
+        {
+            uint m = m_base + r;
+            if (m < pc.M && (ks + 8u) <= pc.K && even_stride) {
+                uint base_w = (m * pc.K + ks) >> 1u;
+                vec2 p0 = unpack_bf16x2(x_u32[base_w + 0u]);
+                vec2 p1 = unpack_bf16x2(x_u32[base_w + 1u]);
+                vec2 p2 = unpack_bf16x2(x_u32[base_w + 2u]);
+                vec2 p3 = unpack_bf16x2(x_u32[base_w + 3u]);
+                As[kk + 0u][r] = p0.x; As[kk + 1u][r] = p0.y;
+                As[kk + 2u][r] = p1.x; As[kk + 3u][r] = p1.y;
+                As[kk + 4u][r] = p2.x; As[kk + 5u][r] = p2.y;
+                As[kk + 6u][r] = p3.x; As[kk + 7u][r] = p3.y;
+            } else if (m < pc.M) {
+                uint x_row = m * pc.K;
+                for (uint j = 0u; j < 8u; ++j) {
+                    As[kk + j][r] = (ks + j < pc.K) ? load_bf16(0u, x_row + ks + j) : 0.0;
+                }
+            } else {
+                for (uint j = 0u; j < 8u; ++j) As[kk + j][r] = 0.0;
+            }
         }
+
+        {
+            uint n = n_base + r;
+            if (n < pc.N_slice && (ks + 8u) <= pc.K && even_stride) {
+                uint base_w = (n * pc.K + ks) >> 1u;
+                vec2 p0 = unpack_bf16x2(w_u32[base_w + 0u]);
+                vec2 p1 = unpack_bf16x2(w_u32[base_w + 1u]);
+                vec2 p2 = unpack_bf16x2(w_u32[base_w + 2u]);
+                vec2 p3 = unpack_bf16x2(w_u32[base_w + 3u]);
+                Bs[kk + 0u][r] = p0.x; Bs[kk + 1u][r] = p0.y;
+                Bs[kk + 2u][r] = p1.x; Bs[kk + 3u][r] = p1.y;
+                Bs[kk + 4u][r] = p2.x; Bs[kk + 5u][r] = p2.y;
+                Bs[kk + 6u][r] = p3.x; Bs[kk + 7u][r] = p3.y;
+            } else if (n < pc.N_slice) {
+                uint w_row = n * pc.K;
+                for (uint j = 0u; j < 8u; ++j) {
+                    Bs[kk + j][r] = (ks + j < pc.K) ? load_bf16(1u, w_row + ks + j) : 0.0;
+                }
+            } else {
+                for (uint j = 0u; j < 8u; ++j) Bs[kk + j][r] = 0.0;
+            }
+        }
+
+        barrier();
+
+        for (uint k = 0u; k < 32u; ++k) {
+            vec4 bv = vec4(Bs[k][n_loc], Bs[k][n_loc + 1u], Bs[k][n_loc + 2u], Bs[k][n_loc + 3u]);
+            acc0 = fma(vec4(As[k][m_loc + 0u]), bv, acc0);
+            acc1 = fma(vec4(As[k][m_loc + 1u]), bv, acc1);
+            acc2 = fma(vec4(As[k][m_loc + 2u]), bv, acc2);
+            acc3 = fma(vec4(As[k][m_loc + 3u]), bv, acc3);
+        }
+
         barrier();
     }
-    if (n < pc.N_slice && m < pc.M) {
-        y_out[m * pc.N_slice + n] = acc;
+
+    if (pc.out_bf16 != 0 && ((pc.N_slice & 1u) == 0u)) {
+        if (m0 + 0u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 0u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc0.xy);
+        if (m0 + 0u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 0u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc0.zw);
+        if (m0 + 1u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 1u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc1.xy);
+        if (m0 + 1u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 1u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc1.zw);
+        if (m0 + 2u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 2u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc2.xy);
+        if (m0 + 2u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 2u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc2.zw);
+        if (m0 + 3u < pc.M && n0 + 1u < pc.N_slice) y_u32[((m0 + 3u) * pc.N_slice + n0) >> 1u] = pack_bf16x2(acc3.xy);
+        if (m0 + 3u < pc.M && n0 + 3u < pc.N_slice) y_u32[((m0 + 3u) * pc.N_slice + n0 + 2u) >> 1u] = pack_bf16x2(acc3.zw);
+    } else {
+        vec4 rows[4] = vec4[4](acc0, acc1, acc2, acc3);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint m = m0 + i;
+            if (m < pc.M) {
+                if (n0 + 0u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 0u] = floatBitsToUint(rows[i].x);
+                if (n0 + 1u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 1u] = floatBitsToUint(rows[i].y);
+                if (n0 + 2u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 2u] = floatBitsToUint(rows[i].z);
+                if (n0 + 3u < pc.N_slice) y_u32[m * pc.N_slice + n0 + 3u] = floatBitsToUint(rows[i].w);
+            }
+        }
     }
 }

@@ -1,0 +1,233 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer QBuf { uint Q[]; };
+layout(std430, binding = 1) readonly  buffer KCB  { uint K_cache[]; };
+layout(std430, binding = 2) readonly  buffer VCB  { uint V_cache[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { uint Out[]; };
+layout(std430, binding = 4) readonly  buffer MTB  { uint meta_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint  B;
+    uint  total_tok;
+    uint  num_heads;
+    uint  num_kv_heads;
+    uint  head_dim;
+    uint  max_seq;
+    uint  layer_idx;
+    uint  num_layers;
+    float scale;
+} pc;
+
+shared uint  Ks_u32[16][64];
+shared uint  Vs_u32[16][64];
+shared float sm_dot[16][16];
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+float reduce16(float psum, uint lx, uint ly) {
+    if (gl_SubgroupSize >= 16u) {
+        float s = psum;
+        s += subgroupShuffleXor(s, 8u);
+        s += subgroupShuffleXor(s, 4u);
+        s += subgroupShuffleXor(s, 2u);
+        s += subgroupShuffleXor(s, 1u);
+        return s;
+    }
+    sm_dot[ly][lx] = psum;
+    barrier();
+    if (lx < 8u) sm_dot[ly][lx] += sm_dot[ly][lx + 8u];
+    barrier();
+    if (lx < 4u) sm_dot[ly][lx] += sm_dot[ly][lx + 4u];
+    barrier();
+    if (lx < 2u) sm_dot[ly][lx] += sm_dot[ly][lx + 2u];
+    barrier();
+    float s = sm_dot[ly][0u] + sm_dot[ly][1u];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint h      = gl_WorkGroupID.x;
+    uint q_tile = gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y;
+    uint lx     = gl_LocalInvocationID.x; // 0..15 across head_dim/2 pairs
+    uint ly     = gl_LocalInvocationID.y; // 0..15 across 16 query tokens in tile
+    if (h >= pc.num_heads) return;
+
+    uint gt          = q_tile * 16u + ly;
+    bool valid_q     = (gt < pc.total_tok);
+    uint past        = meta_u32[0];
+    uint kvh         = h / (pc.num_heads / pc.num_kv_heads);
+    uint kv_len      = valid_q ? min(pc.max_seq, past + gt + 1u) : 0u;
+    uint tile_max_kv = min(pc.max_seq, past + min(pc.total_tok, q_tile * 16u + 16u));
+
+    uint hd_p    = pc.head_dim >> 1u;
+    uint q_off_p = (gt * pc.num_heads + h) * hd_p;
+    uint l_str   = pc.num_kv_heads * pc.max_seq * hd_p;
+    uint kv_p    = pc.layer_idx * l_str + kvh * pc.max_seq * hd_p;
+
+    float m_loc = -3.402823466e+38;
+    float l_loc = 0.0;
+
+    if (hd_p <= 32u) {
+        vec2 q0 = (valid_q && lx < hd_p)         ? unpack_bf16x2(Q[q_off_p + lx]) * pc.scale         : vec2(0.0);
+        vec2 q1 = (valid_q && (lx + 16u) < hd_p) ? unpack_bf16x2(Q[q_off_p + lx + 16u]) * pc.scale   : vec2(0.0);
+        vec2 a0 = vec2(0.0);
+        vec2 a1 = vec2(0.0);
+
+        for (uint t0 = 0u; t0 < tile_max_kv; t0 += 16u) {
+            uint t_load = t0 + ly;
+            if (t_load < tile_max_kv) {
+                uint row_p = kv_p + t_load * hd_p;
+                Ks_u32[ly][lx]       = (lx < hd_p)         ? K_cache[row_p + lx]       : 0u;
+                Vs_u32[ly][lx]       = (lx < hd_p)         ? V_cache[row_p + lx]       : 0u;
+                Ks_u32[ly][lx + 16u] = ((lx + 16u) < hd_p) ? K_cache[row_p + lx + 16u] : 0u;
+                Vs_u32[ly][lx + 16u] = ((lx + 16u) < hd_p) ? V_cache[row_p + lx + 16u] : 0u;
+            }
+            barrier();
+
+            uint j_lim = min(16u, tile_max_kv - t0);
+            for (uint j = 0u; j < j_lim; ++j) {
+                float psum = 0.0;
+                if (lx < hd_p) {
+                    vec2 k0 = unpack_bf16x2(Ks_u32[j][lx]);
+                    psum = fma(q0.x, k0.x, psum);
+                    psum = fma(q0.y, k0.y, psum);
+                }
+                if ((lx + 16u) < hd_p) {
+                    vec2 k1 = unpack_bf16x2(Ks_u32[j][lx + 16u]);
+                    psum = fma(q1.x, k1.x, psum);
+                    psum = fma(q1.y, k1.y, psum);
+                }
+                float score = reduce16(psum, lx, ly);
+                if (valid_q && (t0 + j) < kv_len) {
+                    float rescale = 0.0;
+                    float prob    = 0.0;
+                    if (gl_SubgroupSize >= 16u) {
+                        if (lx == 0u) {
+                            float m_new = max(m_loc, score);
+                            rescale = (l_loc > 0.0) ? exp(m_loc - m_new) : 0.0;
+                            prob    = exp(score - m_new);
+                            l_loc   = l_loc * rescale + prob;
+                            m_loc   = m_new;
+                        }
+                        uint base_lane = gl_SubgroupInvocationID & ~15u;
+                        rescale = subgroupShuffle(rescale, base_lane);
+                        prob    = subgroupShuffle(prob, base_lane);
+                    } else {
+                        float m_new = max(m_loc, score);
+                        rescale = (l_loc > 0.0) ? exp(m_loc - m_new) : 0.0;
+                        prob    = exp(score - m_new);
+                        l_loc   = l_loc * rescale + prob;
+                        m_loc   = m_new;
+                    }
+                    if (lx < hd_p)         a0 = a0 * rescale + prob * unpack_bf16x2(Vs_u32[j][lx]);
+                    if ((lx + 16u) < hd_p) a1 = a1 * rescale + prob * unpack_bf16x2(Vs_u32[j][lx + 16u]);
+                }
+            }
+            barrier();
+        }
+
+        if (valid_q) {
+            float l_b = (gl_SubgroupSize >= 16u) ? subgroupShuffle(l_loc, gl_SubgroupInvocationID & ~15u) : l_loc;
+            float inv_l = (l_b > 0.0) ? (1.0 / l_b) : 0.0;
+            if (lx < hd_p)         Out[q_off_p + lx]       = pack_bf16x2(a0 * inv_l);
+            if ((lx + 16u) < hd_p) Out[q_off_p + lx + 16u] = pack_bf16x2(a1 * inv_l);
+        }
+        return;
+    }
+
+    vec2 q0 = (valid_q && lx < hd_p)         ? unpack_bf16x2(Q[q_off_p + lx]) * pc.scale         : vec2(0.0);
+    vec2 q1 = (valid_q && (lx + 16u) < hd_p) ? unpack_bf16x2(Q[q_off_p + lx + 16u]) * pc.scale   : vec2(0.0);
+    vec2 q2 = (valid_q && (lx + 32u) < hd_p) ? unpack_bf16x2(Q[q_off_p + lx + 32u]) * pc.scale   : vec2(0.0);
+    vec2 q3 = (valid_q && (lx + 48u) < hd_p) ? unpack_bf16x2(Q[q_off_p + lx + 48u]) * pc.scale   : vec2(0.0);
+    vec2 a0 = vec2(0.0), a1 = vec2(0.0), a2 = vec2(0.0), a3 = vec2(0.0);
+
+    for (uint t0 = 0u; t0 < tile_max_kv; t0 += 16u) {
+        uint t_load = t0 + ly;
+        if (t_load < tile_max_kv) {
+            uint row_p = kv_p + t_load * hd_p;
+            Ks_u32[ly][lx]       = (lx < hd_p)         ? K_cache[row_p + lx]       : 0u;
+            Vs_u32[ly][lx]       = (lx < hd_p)         ? V_cache[row_p + lx]       : 0u;
+            Ks_u32[ly][lx + 16u] = ((lx + 16u) < hd_p) ? K_cache[row_p + lx + 16u] : 0u;
+            Vs_u32[ly][lx + 16u] = ((lx + 16u) < hd_p) ? V_cache[row_p + lx + 16u] : 0u;
+            Ks_u32[ly][lx + 32u] = ((lx + 32u) < hd_p) ? K_cache[row_p + lx + 32u] : 0u;
+            Vs_u32[ly][lx + 32u] = ((lx + 32u) < hd_p) ? V_cache[row_p + lx + 32u] : 0u;
+            Ks_u32[ly][lx + 48u] = ((lx + 48u) < hd_p) ? K_cache[row_p + lx + 48u] : 0u;
+            Vs_u32[ly][lx + 48u] = ((lx + 48u) < hd_p) ? V_cache[row_p + lx + 48u] : 0u;
+        }
+        barrier();
+
+        uint j_lim = min(16u, tile_max_kv - t0);
+        for (uint j = 0u; j < j_lim; ++j) {
+            float psum = 0.0;
+            if (lx < hd_p) {
+                vec2 k0 = unpack_bf16x2(Ks_u32[j][lx]);
+                psum = fma(q0.x, k0.x, psum); psum = fma(q0.y, k0.y, psum);
+            }
+            if ((lx + 16u) < hd_p) {
+                vec2 k1 = unpack_bf16x2(Ks_u32[j][lx + 16u]);
+                psum = fma(q1.x, k1.x, psum); psum = fma(q1.y, k1.y, psum);
+            }
+            if ((lx + 32u) < hd_p) {
+                vec2 k2 = unpack_bf16x2(Ks_u32[j][lx + 32u]);
+                psum = fma(q2.x, k2.x, psum); psum = fma(q2.y, k2.y, psum);
+            }
+            if ((lx + 48u) < hd_p) {
+                vec2 k3 = unpack_bf16x2(Ks_u32[j][lx + 48u]);
+                psum = fma(q3.x, k3.x, psum); psum = fma(q3.y, k3.y, psum);
+            }
+            float score = reduce16(psum, lx, ly);
+            if (valid_q && (t0 + j) < kv_len) {
+                float rescale = 0.0;
+                float prob    = 0.0;
+                if (gl_SubgroupSize >= 16u) {
+                    if (lx == 0u) {
+                        float m_new = max(m_loc, score);
+                        rescale = (l_loc > 0.0) ? exp(m_loc - m_new) : 0.0;
+                        prob    = exp(score - m_new);
+                        l_loc   = l_loc * rescale + prob;
+                        m_loc   = m_new;
+                    }
+                    uint base_lane = gl_SubgroupInvocationID & ~15u;
+                    rescale = subgroupShuffle(rescale, base_lane);
+                    prob    = subgroupShuffle(prob, base_lane);
+                } else {
+                    float m_new = max(m_loc, score);
+                    rescale = (l_loc > 0.0) ? exp(m_loc - m_new) : 0.0;
+                    prob    = exp(score - m_new);
+                    l_loc   = l_loc * rescale + prob;
+                    m_loc   = m_new;
+                }
+                if (lx < hd_p)         a0 = a0 * rescale + prob * unpack_bf16x2(Vs_u32[j][lx]);
+                if ((lx + 16u) < hd_p) a1 = a1 * rescale + prob * unpack_bf16x2(Vs_u32[j][lx + 16u]);
+                if ((lx + 32u) < hd_p) a2 = a2 * rescale + prob * unpack_bf16x2(Vs_u32[j][lx + 32u]);
+                if ((lx + 48u) < hd_p) a3 = a3 * rescale + prob * unpack_bf16x2(Vs_u32[j][lx + 48u]);
+            }
+        }
+        barrier();
+    }
+
+    if (valid_q) {
+        float l_b = (gl_SubgroupSize >= 16u) ? subgroupShuffle(l_loc, gl_SubgroupInvocationID & ~15u) : l_loc;
+        float inv_l = (l_b > 0.0) ? (1.0 / l_b) : 0.0;
+        if (lx < hd_p)         Out[q_off_p + lx]       = pack_bf16x2(a0 * inv_l);
+        if ((lx + 16u) < hd_p) Out[q_off_p + lx + 16u] = pack_bf16x2(a1 * inv_l);
+        if ((lx + 32u) < hd_p) Out[q_off_p + lx + 32u] = pack_bf16x2(a2 * inv_l);
+        if ((lx + 48u) < hd_p) Out[q_off_p + lx + 48u] = pack_bf16x2(a3 * inv_l);
+    }
+}

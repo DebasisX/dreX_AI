@@ -161,6 +161,28 @@ public:
         std::span<const std::size_t> past_lens,
         std::uint64_t& out_linear_ops,
         std::uint64_t& out_linear_rows) = 0;
+
+    // Optional host <-> device KV cache synchronization for phase-aware hybrid execution
+    // (e.g. GpuPrefillCpuDecode: GPU prefills prompt tokens and lazily exports KV to CPU decode)
+    virtual bool supports_kv_sync() const noexcept { return false; }
+
+    virtual Status export_kv_to_host(
+        KVCache& /*dst*/,
+        std::size_t /*seq_begin*/,
+        std::size_t /*seq_count*/,
+        std::size_t /*batch_idx*/ = 0)
+    {
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not support host KV cache export");
+    }
+
+    virtual Status import_kv_from_host(
+        const KVCache& /*src*/,
+        std::size_t /*seq_begin*/,
+        std::size_t /*seq_count*/,
+        std::size_t /*batch_idx*/ = 0)
+    {
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not support host KV cache import");
+    }
 };
 
 } // namespace drex::hal
