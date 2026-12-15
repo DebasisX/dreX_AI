@@ -198,3 +198,14 @@ Dive into the full 14-book technical reference in [`docs/`](docs/00_INDEX.md):
 - [**Models, Dtypes & Hardware Matrix (`BOOK_13`)**](docs/BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md) — Exact kernel & offload paths per device and precision
 - [**Roofline Optimization & `llama.cpp` Benchmark (`BOOK_14`)**](docs/BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md) — End-to-end hardware roofline engineering case study & reproducible PDF benchmark suite
 - [**C ABI Header (`c_api.h`)**](include/drex/runtime/c_api.h) & [**Repository Architecture (`02_ARCHITECTURE.md`)**](docs/02_ARCHITECTURE.md)
+
+---
+
+## License & Commercial Licensing
+
+**Copyright (c) 2026 Debasis Sikdar. All Rights Reserved.**
+
+- **License ([`LICENSE`](LICENSE)):** Source-available for **personal, non-commercial evaluation and benchmarking only**. **Commercial, production, enterprise, OEM/embedded, redistribution, or hosted/SaaS use requires a paid Commercial License** from Debasis Sikdar (contact: debasis.sikder123@gmail.com).
+- **Attribution & Third-Party Notices ([`NOTICE`](NOTICE)):** Preserves required attribution and documents dynamically loaded third-party vendor runtimes.
+- **Brand Protection ([`TRADEMARKS.md`](TRADEMARKS.md)):** Reserves `dreX_AI` and `DREX` marks exclusively.
+- **Contributions ([`CLA.md`](CLA.md)):** All external contributions require agreement to the CLA so full commercial licensing rights remain with the author.

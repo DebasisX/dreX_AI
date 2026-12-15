@@ -1,0 +1,99 @@
+DREX (dreX_AI) Source-Available Evaluation & Commercial License
+Copyright (c) 2026 Debasis Sikdar. All Rights Reserved.
+
+===============================================================================
+1. OWNERSHIP & RESERVATION OF RIGHTS
+===============================================================================
+This software and all associated source code, microkernels, shaders, scripts,
+documentation, build files, and artifacts (collectively, the "Software") are
+the exclusive proprietary property of Debasis Sikdar (the "Licensor").
+
+All copyright, patent, trademark, trade-secret, distribution, and commercial
+exploitation rights remain strictly and exclusively with the Licensor. The
+Licensor retains the unrestricted right to license, sell, sublicense,
+dual-license, or relicense the Software to any party on any commercial or
+custom terms at will.
+
+===============================================================================
+2. PERMITTED NON-COMMERCIAL EVALUATION USE (LIMITED GRANT)
+===============================================================================
+Subject to full compliance with this License, the Licensor grants you a
+limited, non-exclusive, non-transferable, revocable, royalty-free right to:
+
+  (a) View, clone, compile, and run the Software locally SOLELY for personal,
+      academic, or internal non-commercial evaluation and benchmarking.
+
+This limited evaluation grant does NOT include any right to use the Software
+in production, in any commercial product or workflow, or to redistribute the
+Software in source or binary form.
+
+===============================================================================
+3. COMMERCIAL LICENSE REQUIRED (PROHIBITED WITHOUT WRITTEN AGREEMENT)
+===============================================================================
+You may NOT, without first obtaining a valid, paid written Commercial License
+from the Licensor:
+
+  (a) Use the Software (in whole or in part) for any commercial purpose,
+      revenue-generating activity, or production deployment;
+  (b) Use the Software internally within any for-profit company, commercial
+      organization, or government/enterprise production environment beyond
+      initial non-production evaluation;
+  (c) Embed, link, bundle, or ship the Software (including `drex_lib`,
+      `drex_cli`, `drex_serve`, Android/mobile libraries, or any compiled
+      kernels/shaders) inside any commercial, closed-source, or third-party
+      application, SDK, hardware device, or OEM product;
+  (d) Offer, operate, or provide the Software as a hosted service, API,
+      SaaS, cloud inference endpoint, or managed platform to third parties;
+  (e) Distribute, sublicense, sell, rent, lease, or publish copies or
+      derivative works of the Software (in source or binary form); or
+  (f) Remove, alter, or obscure any copyright, trademark, or attribution
+      notices contained in the Software or the NOTICE file.
+
+===============================================================================
+4. NO PATENT OR TRADEMARK GRANT
+===============================================================================
+Nothing in this License grants any license or right under any patent, patent
+application, trademark, service mark, or trade name of the Licensor (including
+"dreX_AI" and "DREX"). See TRADEMARKS.md for brand usage rules.
+
+===============================================================================
+5. CONTRIBUTIONS
+===============================================================================
+Any pull request, patch, issue suggestion, or other contribution submitted to
+this repository is governed by CLA.md, ensuring the Licensor retains full
+ownership and unrestricted commercial licensing rights over the entire project.
+
+===============================================================================
+6. THIRD-PARTY COMPONENTS
+===============================================================================
+The Software may dynamically load or interface with third-party drivers, SDKs,
+or model files (see NOTICE). Such third-party components remain subject to
+their respective owners' licenses and are not licensed by the Licensor.
+
+===============================================================================
+7. TERMINATION
+===============================================================================
+Any breach of Sections 2, 3, or 4 automatically terminates your limited
+evaluation rights under this License. Upon termination, you must immediately
+cease all use of the Software and destroy all copies in your possession.
+
+===============================================================================
+8. DISCLAIMER OF WARRANTY & LIMITATION OF LIABILITY
+===============================================================================
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. IN NO EVENT
+SHALL THE LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF,
+OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+9. COMMERCIAL LICENSING INQUIRIES
+===============================================================================
+To purchase a Commercial License (enterprise deployment, SaaS/API hosting,
+OEM/mobile/edge embedding, or custom hardware tuning), contact the Licensor:
+
+  Copyright Holder : Debasis Sikdar
+  Email            : debasis.sikder123@gmail.com
+  GitHub           : https://github.com/DebasisX/infer-faster
