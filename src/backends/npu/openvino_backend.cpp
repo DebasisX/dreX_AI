@@ -3,6 +3,7 @@
 #include "drex/core/quant_weights.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -183,22 +184,44 @@ public:
             shutdown_locked();
             return fail(ErrorCode::BackendUnavailable, "OpenVINO present, but no NPU or Data Center GPU device found");
         }
-        if (target_dev_.rfind("GPU", 0) == 0) {
-            caps_.device_class  = DeviceClass::GPU;
-            caps_.memory_domain = MemoryDomain::DeviceLocalVRAM;
-        } else {
-            caps_.device_class  = DeviceClass::NPU;
-            caps_.memory_domain = MemoryDomain::UnifiedZeroCopy;
-        }
-
         std::string full_name = "Intel OpenVINO " + target_dev_;
+        std::string dev_type;
         if (ov_core_get_property_) {
             char* val = nullptr;
             if (ov_core_get_property_(core_, target_dev_.c_str(), "FULL_DEVICE_NAME", &val) == 0 && val) {
                 full_name = val;
                 if (ov_free_) ov_free_(val);
             }
+            char* tval = nullptr;
+            if (ov_core_get_property_(core_, target_dev_.c_str(), "DEVICE_TYPE", &tval) == 0 && tval) {
+                dev_type = tval;
+                if (ov_free_) ov_free_(tval);
+            }
         }
+        bool is_integrated_gpu = false;
+        if (target_dev_.rfind("GPU", 0) == 0) {
+            std::string upper_type = dev_type;
+            for (char& ch : upper_type) {
+                ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+            }
+            if (upper_type.find("INTEGRATED") != std::string::npos) {
+                is_integrated_gpu = true;
+            } else if (upper_type.find("DISCRETE") == std::string::npos) {
+                if (full_name.find("(iGPU)") != std::string::npos ||
+                    full_name.find("Iris") != std::string::npos ||
+                    full_name.find("UHD Graphics") != std::string::npos ||
+                    full_name.find("HD Graphics") != std::string::npos) {
+                    is_integrated_gpu = true;
+                }
+            }
+            caps_.device_class  = DeviceClass::GPU;
+            caps_.memory_domain = is_integrated_gpu ? MemoryDomain::UnifiedZeroCopy
+                                                    : MemoryDomain::DeviceLocalVRAM;
+        } else {
+            caps_.device_class  = DeviceClass::NPU;
+            caps_.memory_domain = MemoryDomain::UnifiedZeroCopy;
+        }
+
         caps_.name               = std::move(full_name);
         if (ov_core_set_property_) {
             const auto cdir = npu::NpuBinaryCache::cache_dir();
@@ -209,7 +232,7 @@ public:
             }
         }
         caps_.driver_ver         = "OpenVINO-2.0 (" + target_dev_ + ")";
-        caps_.is_uma             = (target_dev_ == "NPU");
+        caps_.is_uma             = (target_dev_ == "NPU") || is_integrated_gpu;
         caps_.supports_zero_copy = caps_.is_uma;
         caps_.supports_fp16      = true;
         caps_.supports_int8_dp4a = true;

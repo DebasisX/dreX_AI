@@ -89,9 +89,34 @@ void DrexRuntime::configure_hetero_hooks() {
     planner_->set_hetero_hook(nullptr, nullptr);
     planner_->set_flash_gqa_hook(nullptr, nullptr);
     planner_->set_hetero_planner_ptr(nullptr);
+    planner_->set_cpu_vnni_hook(nullptr, nullptr);
+    planner_->set_prefer_fused_cpu_hook(nullptr, nullptr);
+
+    auto register_cpu_vnni = [&]() {
+        if (!hw.pack_vnni) return;
+        if (!shard_cache_) shard_cache_ = std::make_unique<hal::WeightShardCache>();
+        hetero_ctx_.cache = shard_cache_.get();
+        planner_->set_cpu_vnni_hook(
+            &hetero_ctx_,
+            [](void* vctx, const void* vw, std::size_t M,
+               const RuntimePlanner& pl, void* vpool) -> const void* {
+                auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                auto* W   = static_cast<const QuantLinearWeight*>(vw);
+                auto* p   = static_cast<ThreadPool*>(vpool);
+                if (ctx && ctx->cache && hal::MultiDeviceDispatcher::should_use_cpu_vnni_shard(*W, M, pl.hw())) {
+                    if (const QuantLinearWeight* packed_cpu = ctx->cache->get_or_pack_cpu_shard(
+                            *W, 0, W->rows, pl.hw().pack_b, true, 0, p)) {
+                        return packed_cpu;
+                    }
+                }
+                return vw;
+            });
+    };
 
     if ((opts_.hw_mask & (hal::kMaskGPU | hal::kMaskNPU)) == 0 || hw.accelerators.empty()) {
         if (hetero_planner_) hetero_planner_->set_allowed_mask(hal::kMaskCPU);
+        hetero_ctx_.planner = nullptr;
+        register_cpu_vnni();
         return;
     }
 
@@ -106,7 +131,7 @@ void DrexRuntime::configure_hetero_hooks() {
     for (const auto& ap : hw.accelerators) {
         if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
         if (!reg.get(ap.caps.backend)) continue;
-        int tier = (ap.caps.backend == hal::BackendKind::CUDA) ? 2 : (!ap.caps.is_uma ? 1 : 0);
+        int tier = hal::gpu_backend_tier(ap.caps);
         double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
         if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
             best_gpu_tier  = tier;
@@ -131,7 +156,20 @@ void DrexRuntime::configure_hetero_hooks() {
         }
         hetero_ctx_.planner = hetero_planner_.get();
         hetero_ctx_.cache   = shard_cache_.get();
+        register_cpu_vnni();
         planner_->set_hetero_planner_ptr(hetero_planner_.get());
+        planner_->set_prefer_fused_cpu_hook(
+            &hetero_ctx_,
+            [](void* vctx, std::size_t M, std::size_t N, std::size_t K, std::uint8_t fmt) -> bool {
+                auto* ctx = static_cast<HeteroHookCtx*>(vctx);
+                if (!ctx || !ctx->planner) return true;
+                auto& r = hal::BackendRegistry::instance();
+                const bool has_gpu = (r.best_for_class(hal::DeviceClass::GPU) != nullptr);
+                const bool has_npu = (r.best_for_class(hal::DeviceClass::NPU) != nullptr);
+                const auto plan = ctx->planner->plan_linear(
+                    M, N, K, static_cast<WeightFormat>(fmt), has_gpu, has_npu);
+                return !plan.uses_gpu() && !plan.uses_npu();
+            });
         planner_->set_hetero_hook(
             &hetero_ctx_,
             [](void* vctx, void* vc, void* va, const void* vw, const float* bias,

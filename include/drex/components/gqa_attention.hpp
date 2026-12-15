@@ -83,8 +83,10 @@ public:
         mdspan2d<bf16> V(scratch.v_buf.data(), seq_q, kv_dim);
         mdspan2d<bf16> A(scratch.attn_out.data(), seq_q, q_dim);
 
-        // 1. Q + K + V projection (routed via MultiDeviceDispatcher when GPU/NPU is active)
-        if (planner.hetero_fn() != nullptr) {
+        // 1. Q + K + V projection (routed via MultiDeviceDispatcher only when GPU/NPU actually participates)
+        const bool use_fused_cpu = planner.prefers_fused_cpu(
+            seq_q, q_proj_dim + 2 * kv_dim, x.extent(1), static_cast<std::uint8_t>(w_.wq.format));
+        if (!use_fused_cpu) {
             ops::linear_quant_bf16_out(Q_raw, x, w_.wq, w_.bq, planner, pool);
             ops::linear_quant_bf16_out(K,     x, w_.wk, w_.bk, planner, pool);
             ops::linear_quant_bf16_out(V,     x, w_.wv, w_.bv, planner, pool);

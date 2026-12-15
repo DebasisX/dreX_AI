@@ -148,14 +148,17 @@ inline double bench_quant_gemm(const HardwareProfile& hw, ThreadPool& pool,
     mdspan2d<const bf16> a_v(A.data(), M, K);
     mdspan2d<bf16>       c_v(C.data(), M, N);
     ops::linear_quant_bf16_out(c_v, a_v, W, nullptr, planner, pool);
-    auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i) {
+    double best_sec = 1e30;
+    const int n_reps = std::max(1, iters);
+    for (int i = 0; i < n_reps; ++i) {
+        auto t0 = std::chrono::steady_clock::now();
         ops::linear_quant_bf16_out(c_v, a_v, W, nullptr, planner, pool);
+        auto t1 = std::chrono::steady_clock::now();
+        double s = std::chrono::duration<double>(t1 - t0).count();
+        if (s > 0.0 && s < best_sec) best_sec = s;
     }
-    auto t1 = std::chrono::steady_clock::now();
-    double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(std::max(1, iters));
     double flops = 2.0 * static_cast<double>(M) * static_cast<double>(N) * static_cast<double>(K);
-    return sec > 0.0 ? (flops / sec) / 1e9 : 0.0;
+    return (best_sec < 1e29 && best_sec > 0.0) ? (flops / best_sec) / 1e9 : 0.0;
 }
 
 inline double bench_accel_quant_gops(hal::IComputeBackend* b, WeightFormat fmt,
@@ -239,6 +242,21 @@ inline QuantLinearWeight make_bench_weight(
         QuantLinearWeight base(WeightFormat::GGUF_Q8_0, ptr, rows, cols);
         if (fmt == WeightFormat::GGUF_Q8_0) return base;
         return convert_and_pack_weight(base, WeightFormat::Q8_VNNI4, true, arena, tp);
+    }
+    if (fmt == WeightFormat::GGUF_Q4_0 || fmt == WeightFormat::Q4_VNNI4) {
+        const std::size_t nb = cols / 32;
+        aligned_vector<std::uint8_t> raw(rows * nb * 18, 0);
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t bi = 0; bi < nb; ++bi) {
+                std::uint8_t* bp = raw.data() + (r * nb + bi) * 18;
+                bp[0] = 0x66u; bp[1] = 0x2Eu;
+            }
+        }
+        const std::uint8_t* ptr = raw.data();
+        arena.push_back(std::move(raw));
+        QuantLinearWeight base(WeightFormat::GGUF_Q4_0, ptr, rows, cols);
+        if (fmt == WeightFormat::GGUF_Q4_0) return base;
+        return convert_and_pack_weight(base, WeightFormat::Q4_VNNI4, true, arena, tp);
     }
     std::size_t blk_elems = 32, blk_bytes = 18;
     if (fmt == WeightFormat::GGUF_Q5_0)      { blk_elems = 32;  blk_bytes = 22; }
@@ -502,10 +520,10 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
     }
     hw.optimal_gemm_threads = hw.physical_cores;
 
-    // 6. VNNI-2 (BF16) & VNNI-4 (Q8 broadcast-A) GEMM sweep
-    double gf_bf16 = 0.0, gf_v2 = 0.0, gf_q8rm = 0.0, gf_v4 = 0.0;
+    // 6. VNNI-2 (BF16) & VNNI-4 (Q8 & Q4 broadcast-A) GEMM sweep
+    double gf_bf16 = 0.0, gf_v2 = 0.0, gf_q8rm = 0.0, gf_v4 = 0.0, gf_q4rm = 0.0, gf_q4v4 = 0.0;
     {
-        const std::size_t VM = 32;
+        const std::size_t VM = opts.mobile_dims ? 32 : 64;
         const std::size_t VN = opts.mobile_dims ? 896 : 1024;
         const std::size_t VK = opts.mobile_dims ? 896 : 1024;
         aligned_vector<bf16> VA(VM * VK, bf16::from_float(0.01f));
@@ -513,25 +531,30 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         aligned_vector<bf16> VC(VM * VN);
         std::vector<aligned_vector<std::uint8_t>> arena;
         QuantLinearWeight w_raw(mdspan2d<const bf16>(VW.data(), VN, VK));
-        QuantLinearWeight w_vnni2 = convert_and_pack_weight(w_raw, WeightFormat::BF16_VNNI2, true, arena, pool_ptr.get());
-        QuantLinearWeight w_q8    = convert_and_pack_weight(w_raw, WeightFormat::GGUF_Q8_0,  false, arena, pool_ptr.get());
-        QuantLinearWeight w_vnni4 = convert_and_pack_weight(w_q8,  WeightFormat::Q8_VNNI4,   true, arena, pool_ptr.get());
+        QuantLinearWeight w_vnni2   = convert_and_pack_weight(w_raw, WeightFormat::BF16_VNNI2, true,  arena, pool_ptr.get());
+        QuantLinearWeight w_q8      = convert_and_pack_weight(w_raw, WeightFormat::GGUF_Q8_0,  false, arena, pool_ptr.get());
+        QuantLinearWeight w_vnni4   = convert_and_pack_weight(w_q8,  WeightFormat::Q8_VNNI4,   true,  arena, pool_ptr.get());
+        QuantLinearWeight w_q4      = convert_and_pack_weight(w_raw, WeightFormat::GGUF_Q4_0,  false, arena, pool_ptr.get());
+        QuantLinearWeight w_q4vnni4 = convert_and_pack_weight(w_q4,  WeightFormat::Q4_VNNI4,   true,  arena, pool_ptr.get());
 
-        const int viters = (opts.quick || opts.mobile_dims) ? 2 : 4;
-        gf_bf16 = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_raw,   VC, viters);
-        gf_v2   = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_vnni2, VC, viters);
-        gf_q8rm = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_q8,    VC, viters);
-        gf_v4   = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_vnni4, VC, viters);
-        hw.pack_vnni = (gf_v2 > gf_bf16 * 1.02) || (gf_v4 > gf_q8rm * 1.02);
+        const int viters = (opts.quick || opts.mobile_dims) ? 3 : 6;
+        gf_bf16 = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_raw,     VC, viters);
+        gf_v2   = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_vnni2,   VC, viters);
+        gf_q8rm = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_q8,      VC, viters);
+        gf_v4   = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_vnni4,   VC, viters);
+        gf_q4rm = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_q4,      VC, viters);
+        gf_q4v4 = autotune_detail::bench_quant_gemm(hw, *pool_ptr, VM, VN, VK, VA, w_q4vnni4, VC, viters);
+        hw.pack_vnni = (gf_v2 > gf_bf16 * 1.02) || (gf_v4 > gf_q8rm * 1.02) || (gf_q4v4 > gf_q4rm * 1.02);
         if (opts.verbose_stdout) {
             std::cout << "  VNNI-2 BF16 GEMM   : unpacked=" << gf_bf16 << " GFLOP/s, vnni2=" << gf_v2 << " GFLOP/s\n";
-            std::cout << "  VNNI-4 Q8 GEMM     : row_major=" << gf_q8rm << " GFLOP/s, vnni4=" << gf_v4
+            std::cout << "  VNNI-4 Q8 GEMM     : row_major=" << gf_q8rm << " GFLOP/s, vnni4=" << gf_v4 << " GFLOP/s\n";
+            std::cout << "  VNNI-4 Q4 GEMM     : row_major=" << gf_q4rm << " GFLOP/s, vnni4=" << gf_q4v4
                       << " GFLOP/s -> pack_vnni=" << (hw.pack_vnni ? "true" : "false") << "\n";
         }
     }
 
     hw.peak_gflops = std::max({best_gflops, gf_bf16, gf_v2});
-    hw.vnni_peak_gflops = std::max({hw.peak_gflops, gf_q8rm, gf_v4});
+    hw.vnni_peak_gflops = std::max({hw.peak_gflops, gf_q8rm, gf_v4, gf_q4v4});
     hw.compute_roofline_metrics();
 
     // 7. Heterogeneous GPU & NPU Discovery + Quant Profiling + Contention Matrix
@@ -572,7 +595,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
                 ap->ridge_ai_q8 = ap->peak_int8_gops / bws;
                 ap->ridge_ai_q4 = ap->peak_int4_gops / bws;
 
-                int tier = (b->kind() == hal::BackendKind::CUDA) ? 2 : (!ap->caps.is_uma ? 1 : 0);
+                int tier = hal::gpu_backend_tier(ap->caps);
                 double score = std::max(ap->peak_fp16_gflops, ap->peak_fp32_gflops) + ap->mem_bw_gbps * 5.0;
                 if (!best_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                     best_gpu       = b;
@@ -739,6 +762,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         {"q8_vnni4",   WeightFormat::Q8_VNNI4,   1.1250, true,  false},
         {"q5_0",       WeightFormat::GGUF_Q5_0,  0.6875, true,  false},
         {"q4_0",       WeightFormat::GGUF_Q4_0,  0.5625, true,  true},
+        {"q4_vnni4",   WeightFormat::Q4_VNNI4,   0.7500, true,  true},
         {"q4_k",       WeightFormat::GGUF_Q4_K,  0.5625, true,  true},
         {"q5_k",       WeightFormat::GGUF_Q5_K,  0.6875, true,  false},
         {"q6_k",       WeightFormat::GGUF_Q6_K,  0.8203, true,  false},
@@ -759,7 +783,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
 
     auto cpu_pool = std::make_unique<ThreadPool>(hw);
     RuntimePlanner cpu_planner(hw);
-    const int d_reps = (opts.quick || opts.mobile_dims) ? 2 : 3;
+    const int d_reps = (opts.quick || opts.mobile_dims) ? 3 : 6;
 
     for (const auto& sp : specs) {
         d_arena.clear();
@@ -772,13 +796,16 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
             mdspan2d<const bf16> a_v(dA_pre.data(), DM, DK);
             mdspan2d<bf16>       c_v(dC_pre.data(), DM, DN);
             ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
-            auto t0 = std::chrono::steady_clock::now();
+            ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
+            double best_sec = 1e30;
             for (int r = 0; r < d_reps; ++r) {
+                auto t0 = std::chrono::steady_clock::now();
                 ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
+                auto t1 = std::chrono::steady_clock::now();
+                double s = std::chrono::duration<double>(t1 - t0).count();
+                if (s > 0.0 && s < best_sec) best_sec = s;
             }
-            auto t1 = std::chrono::steady_clock::now();
-            double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(d_reps);
-            entry.cpu_prefill_gflops = sec > 0.0 ? (2.0 * DM * DN * DK / sec) / 1e9 : 0.0;
+            entry.cpu_prefill_gflops = (best_sec < 1e29 && best_sec > 0.0) ? (2.0 * DM * DN * DK / best_sec) / 1e9 : 0.0;
         }
 
         std::size_t n_dec_rows = static_cast<std::size_t>(
@@ -828,7 +855,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
             const auto& sp = specs[idx];
             auto& entry = hw.dtype_rooflines[idx];
             if (sp.fmt == WeightFormat::F32 || sp.fmt == WeightFormat::BF16_VNNI2 ||
-                sp.fmt == WeightFormat::Q8_VNNI4) {
+                sp.fmt == WeightFormat::Q8_VNNI4 || sp.fmt == WeightFormat::Q4_VNNI4) {
                 continue;
             }
             if (sp.fmt == WeightFormat::BF16) {

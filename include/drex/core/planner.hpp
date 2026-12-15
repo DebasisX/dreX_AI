@@ -216,6 +216,29 @@ public:
     void  set_hetero_planner_ptr(void* p) noexcept { hetero_planner_ptr_ = p; }
     void* hetero_planner_ptr() const noexcept { return hetero_planner_ptr_; }
 
+    // Profile-guided CPU VNNI-4 weight resolver (used by fused QKV, fused SwiGLU, and linear ops)
+    using CpuVnniResolveFn = const void* (*)(void* ctx, const void* weight, std::size_t M,
+                                             const RuntimePlanner& planner, void* pool);
+    void set_cpu_vnni_hook(void* ctx, CpuVnniResolveFn fn) noexcept {
+        cpu_vnni_ctx_ = ctx;
+        cpu_vnni_fn_  = fn;
+    }
+    const void* resolve_cpu_vnni(const void* weight, std::size_t M, void* pool) const noexcept {
+        return cpu_vnni_fn_ ? cpu_vnni_fn_(cpu_vnni_ctx_, weight, M, *this, pool) : weight;
+    }
+
+    // Returns true when an op should execute via fused CPU kernels (QKV / Gate+Up+SwiGLU)
+    // instead of splitting into separate multi-device dispatches.
+    using PreferFusedCpuFn = bool (*)(void* ctx, std::size_t M, std::size_t N, std::size_t K, std::uint8_t fmt);
+    void set_prefer_fused_cpu_hook(void* ctx, PreferFusedCpuFn fn) noexcept {
+        prefer_fused_cpu_ctx_ = ctx;
+        prefer_fused_cpu_fn_  = fn;
+    }
+    bool prefers_fused_cpu(std::size_t M, std::size_t N, std::size_t K, std::uint8_t fmt) const noexcept {
+        if (hetero_fn_ == nullptr) return true;
+        return prefer_fused_cpu_fn_ ? prefer_fused_cpu_fn_(prefer_fused_cpu_ctx_, M, N, K, fmt) : false;
+    }
+
 private:
     HardwareProfile hw_;
     void* hetero_ctx_ = nullptr;
@@ -223,6 +246,10 @@ private:
     void*          flash_gqa_ctx_ = nullptr;
     FlashGqaHookFn flash_gqa_fn_  = nullptr;
     void*          hetero_planner_ptr_ = nullptr;
+    void*            cpu_vnni_ctx_ = nullptr;
+    CpuVnniResolveFn cpu_vnni_fn_  = nullptr;
+    void*            prefer_fused_cpu_ctx_ = nullptr;
+    PreferFusedCpuFn prefer_fused_cpu_fn_  = nullptr;
 };
 
 } // namespace drex

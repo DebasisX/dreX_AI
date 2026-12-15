@@ -248,8 +248,11 @@ struct QuantLinearWeight {
         return QuantLinearWeight(WeightFormat::Q8_VNNI4, p, r, c, 1.0f, nullptr, pnr);
     }
 
-    static QuantLinearWeight from_q4_vnni4(const std::uint8_t* p, std::size_t r, std::size_t c, std::size_t pnr) noexcept {
-        return QuantLinearWeight(WeightFormat::Q4_VNNI4, p, r, c, 1.0f, nullptr, pnr);
+    static QuantLinearWeight from_q4_vnni4(const std::uint8_t* p, std::size_t r, std::size_t c, std::size_t pnr,
+                                           bool sym_q4_0 = false) noexcept {
+        QuantLinearWeight q(WeightFormat::Q4_VNNI4, p, r, c, 1.0f, nullptr, pnr);
+        q.aux_dtype = sym_q4_0 ? 1u : 0u;
+        return q;
     }
 
     static QuantLinearWeight from_awq_int4(const std::uint32_t* qweight, const std::uint8_t* scales,
@@ -517,7 +520,7 @@ inline QuantLinearWeight convert_and_pack_weight(
         const std::size_t nr = pick_vnni_nr();
         BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q4_vnni4(R, K, nr));
         pack::pack_b_q4_vnni4_from_q4_0(src.ptr, R, K, nr, packed_buf.data(), fp16_to_f32, pool);
-        return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr);
+        return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr, true);
     }
     if (src.format == WeightFormat::GGUF_Q4_K && eff_fmt == WeightFormat::GGUF_Q4_K &&
         (want_q4_vnni4 || (pack_b && (requested_nr == 0 || requested_nr == 8 || requested_nr == 16))) &&
@@ -644,7 +647,7 @@ inline QuantLinearWeight convert_and_pack_weight(
             const std::size_t nr = pick_vnni_nr();
             BufT packed_buf = alloc_weight_buf(pack::packed_b_bytes_q4_vnni4(R, K, nr));
             pack::pack_b_q4_vnni4_from_q4_0(buf.data(), R, K, nr, packed_buf.data(), fp16_to_f32, pool);
-            return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr);
+            return QuantLinearWeight::from_q4_vnni4(shard_and_store(packed_buf), R, K, nr, true);
         }
 
         return QuantLinearWeight(eff_fmt, shard_and_store(buf), R, K);
@@ -953,10 +956,43 @@ using ActBlockQ8 = pack::VnniActBlockQ8;
 
 inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restrict dst, std::size_t K) noexcept {
     const std::size_t nb = K / 32;
+#if defined(__AVX512F__)
+    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+    for (std::size_t b = 0; b < nb; ++b) {
+        const float* x = src + b * 32;
+        __m512 x0 = _mm512_loadu_ps(x);
+        __m512 x1 = _mm512_loadu_ps(x + 16);
+        __m512 m0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x0), abs_mask));
+        __m512 m1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x1), abs_mask));
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(m0, m1));
+        if (amax < 1e-30f) {
+            dst[b].d = 0.0f;
+            dst[b].d_sum8 = 0.0f;
+            dst[b].d_sum128 = 0.0f;
+            dst[b].sum8 = 0;
+            dst[b].sum128 = 0;
+            std::memset(dst[b].qs, 0, 32);
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = 127.0f / amax;
+        __m512 vinv = _mm512_set1_ps(inv_d);
+        __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(x0, vinv));
+        __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(x1, vinv));
+        std::int32_t isum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst[b].qs),      _mm512_cvtsepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst[b].qs + 16), _mm512_cvtsepi32_epi8(q1));
+        dst[b].d        = d;
+        dst[b].d_sum8   = d * 8.0f   * static_cast<float>(isum);
+        dst[b].d_sum128 = d * 128.0f * static_cast<float>(isum);
+        dst[b].sum8     = isum * 8;
+        dst[b].sum128   = isum * 128;
+    }
+#else
     for (std::size_t b = 0; b < nb; ++b) {
         const float* x = src + b * 32;
         float amax = 0.0f;
-#if defined(__AVX2__)
+#  if defined(__AVX2__)
         __m256 m0 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x));
         __m256 m1 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + 8));
         __m256 m2 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + 16));
@@ -966,7 +1002,7 @@ inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restr
         h = _mm_max_ps(h, _mm_movehl_ps(h, h));
         h = _mm_max_ss(h, _mm_movehdup_ps(h));
         amax = _mm_cvtss_f32(h);
-#elif defined(__ARM_NEON) || defined(__aarch64__)
+#  elif defined(__ARM_NEON) || defined(__aarch64__)
         float32x4_t mm = vmaxq_f32(
             vmaxq_f32(vabsq_f32(vld1q_f32(x)),      vabsq_f32(vld1q_f32(x + 4))),
             vmaxq_f32(vabsq_f32(vld1q_f32(x + 8)),  vabsq_f32(vld1q_f32(x + 12))));
@@ -974,27 +1010,29 @@ inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restr
             vmaxq_f32(vabsq_f32(vld1q_f32(x + 16)), vabsq_f32(vld1q_f32(x + 20))),
             vmaxq_f32(vabsq_f32(vld1q_f32(x + 24)), vabsq_f32(vld1q_f32(x + 28))));
         mm = vmaxq_f32(mm, mm2);
-#  if defined(__aarch64__)
+#    if defined(__aarch64__)
         amax = vmaxvq_f32(mm);
-#  else
+#    else
         float32x2_t h = vpmax_f32(vget_low_f32(mm), vget_high_f32(mm));
         h = vpmax_f32(h, h);
         amax = vget_lane_f32(h, 0);
-#  endif
-#else
+#    endif
+#  else
         for (int j = 0; j < 32; ++j) amax = std::max(amax, std::abs(x[j]));
-#endif
+#  endif
         if (amax < 1e-30f) {
             dst[b].d = 0.0f;
             dst[b].d_sum8 = 0.0f;
             dst[b].d_sum128 = 0.0f;
+            dst[b].sum8 = 0;
+            dst[b].sum128 = 0;
             std::memset(dst[b].qs, 0, 32);
             continue;
         }
         const float d = amax / 127.0f;
         const float inv_d = 127.0f / amax;
         std::int32_t isum = 0;
-#if defined(__AVX2__)
+#  if defined(__AVX2__)
         __m256 vinv = _mm256_set1_ps(inv_d);
         __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x),      vinv));
         __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + 8),  vinv));
@@ -1012,7 +1050,7 @@ inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restr
         p23 = _mm256_permute4x64_epi64(p23, 0xD8);
         __m256i p8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst[b].qs), p8);
-#elif defined(__aarch64__)
+#  elif defined(__aarch64__)
         float32x4_t vinv = vdupq_n_f32(inv_d);
         int32x4_t vs = vdupq_n_s32(0);
         for (int c = 0; c < 32; c += 8) {
@@ -1023,17 +1061,131 @@ inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restr
             vst1_s8(dst[b].qs + c, vqmovn_s16(p16));
         }
         isum = vaddvq_s32(vs);
-#else
+#  else
         for (int j = 0; j < 32; ++j) {
             int q = static_cast<int>(std::round(x[j] * inv_d));
             q = std::clamp(q, -127, 127);
             dst[b].qs[j] = static_cast<std::int8_t>(q);
             isum += q;
         }
-#endif
+#  endif
         dst[b].d        = d;
         dst[b].d_sum8   = d * 8.0f   * static_cast<float>(isum);
         dst[b].d_sum128 = d * 128.0f * static_cast<float>(isum);
+        dst[b].sum8     = isum * 8;
+        dst[b].sum128   = isum * 128;
+    }
+#endif
+}
+
+// Direct BF16 -> ActBlockQ8 quantization (eliminates intermediate M*K FP32 buffer & L2 flush!)
+inline void quantize_bf16_row_act_q8(const bf16* __restrict src, ActBlockQ8* __restrict dst, std::size_t K) noexcept {
+    const std::size_t nb = K / 32;
+#if defined(__AVX512F__)
+    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint16_t* bp = reinterpret_cast<const std::uint16_t*>(src + b * 32);
+        __m512 x0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp))),      16));
+        __m512 x1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp + 16))), 16));
+        __m512 m0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x0), abs_mask));
+        __m512 m1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x1), abs_mask));
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(m0, m1));
+        if (amax < 1e-30f) {
+            dst[b].d = 0.0f;
+            dst[b].d_sum8 = 0.0f;
+            dst[b].d_sum128 = 0.0f;
+            dst[b].sum8 = 0;
+            dst[b].sum128 = 0;
+            std::memset(dst[b].qs, 0, 32);
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = 127.0f / amax;
+        __m512 vinv = _mm512_set1_ps(inv_d);
+        __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(x0, vinv));
+        __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(x1, vinv));
+        std::int32_t isum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst[b].qs),      _mm512_cvtsepi32_epi8(q0));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst[b].qs + 16), _mm512_cvtsepi32_epi8(q1));
+        dst[b].d        = d;
+        dst[b].d_sum8   = d * 8.0f   * static_cast<float>(isum);
+        dst[b].d_sum128 = d * 128.0f * static_cast<float>(isum);
+        dst[b].sum8     = isum * 8;
+        dst[b].sum128   = isum * 128;
+    }
+#elif defined(__AVX2__)
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint16_t* bp = reinterpret_cast<const std::uint16_t*>(src + b * 32);
+        __m256 x0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp))),      16));
+        __m256 x1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 8))),  16));
+        __m256 x2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 16))), 16));
+        __m256 x3 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 24))), 16));
+        __m256 mm = _mm256_max_ps(
+            _mm256_max_ps(_mm256_andnot_ps(sign_mask, x0), _mm256_andnot_ps(sign_mask, x1)),
+            _mm256_max_ps(_mm256_andnot_ps(sign_mask, x2), _mm256_andnot_ps(sign_mask, x3)));
+        __m128 h  = _mm_max_ps(_mm256_castps256_ps128(mm), _mm256_extractf128_ps(mm, 1));
+        h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+        h = _mm_max_ss(h, _mm_movehdup_ps(h));
+        const float amax = _mm_cvtss_f32(h);
+        if (amax < 1e-30f) {
+            dst[b].d = 0.0f;
+            dst[b].d_sum8 = 0.0f;
+            dst[b].d_sum128 = 0.0f;
+            dst[b].sum8 = 0;
+            dst[b].sum128 = 0;
+            std::memset(dst[b].qs, 0, 32);
+            continue;
+        }
+        const float d = amax / 127.0f;
+        const float inv_d = 127.0f / amax;
+        __m256 vinv = _mm256_set1_ps(inv_d);
+        __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(x0, vinv));
+        __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(x1, vinv));
+        __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(x2, vinv));
+        __m256i q3 = _mm256_cvtps_epi32(_mm256_mul_ps(x3, vinv));
+        __m256i s01 = _mm256_add_epi32(_mm256_add_epi32(q0, q1), _mm256_add_epi32(q2, q3));
+        __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(s01), _mm256_extracti128_si256(s01, 1));
+        s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
+        s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
+        std::int32_t isum = _mm_cvtsi128_si32(s128);
+
+        __m256i p01 = _mm256_packs_epi32(q0, q1);
+        __m256i p23 = _mm256_packs_epi32(q2, q3);
+        p01 = _mm256_permute4x64_epi64(p01, 0xD8);
+        p23 = _mm256_permute4x64_epi64(p23, 0xD8);
+        __m256i p8 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst[b].qs), p8);
+        dst[b].d        = d;
+        dst[b].d_sum8   = d * 8.0f   * static_cast<float>(isum);
+        dst[b].d_sum128 = d * 128.0f * static_cast<float>(isum);
+        dst[b].sum8     = isum * 8;
+        dst[b].sum128   = isum * 128;
+    }
+#else
+    alignas(64) float tmp[32];
+    for (std::size_t b = 0; b < nb; ++b) {
+        simd::bf16_to_f32_row(src + b * 32, tmp, 32);
+        quantize_row_act_q8(tmp, dst + b, 32);
+    }
+#endif
+}
+
+inline void quantize_bf16_act_q8_parallel(
+    const bf16* __restrict src, ActBlockQ8* __restrict dst,
+    std::size_t M, std::size_t K, ThreadPool& pool, std::size_t num_threads)
+{
+    const std::size_t nb = K / 32;
+    if (M >= 2 && num_threads > 1 && M * K >= 16384) {
+        pool.parallel_for_static(M, 1, num_threads, [&](std::size_t m0, std::size_t m1, std::size_t) {
+            for (std::size_t m = m0; m < m1; ++m) {
+                quantize_bf16_row_act_q8(src + m * K, dst + m * nb, K);
+            }
+        });
+    } else {
+        for (std::size_t m = 0; m < M; ++m) {
+            quantize_bf16_row_act_q8(src + m * K, dst + m * nb, K);
+        }
     }
 }
 
@@ -3824,6 +3976,28 @@ inline bool format_needs_act_q8(WeightFormat f, std::size_t K) noexcept {
     return is_act_q8_unpacked_fmt(f, K);
 }
 
+inline bool format_only_needs_act_q8(WeightFormat f, std::size_t K) noexcept {
+    if ((f == WeightFormat::Q8_VNNI4 || f == WeightFormat::Q4_VNNI4) && (K % 32) == 0) return true;
+    return is_act_q8_unpacked_fmt(f, K);
+}
+
+// Profile-guided M-tile size keeping the active ActBlockQ8 slice strictly L2-resident
+// across all weight panels (prevents L2 thrashing at long context M = 512, 1024, 2048+).
+inline std::size_t pick_vnni_mc_tile(std::size_t M, std::size_t K, std::size_t l2_bytes) noexcept {
+    if (M <= 32) return M;
+    const std::size_t row_q8_bytes = std::max<std::size_t>(64, (K / 32) * sizeof(vnni::ActBlockQ8));
+    const std::size_t l2_budget = std::max<std::size_t>(128 * 1024, (l2_bytes * 4) / 10);
+    std::size_t mc = l2_budget / row_q8_bytes;
+#if defined(__AVX512F__)
+    mc = (mc / 12) * 12;
+    mc = std::clamp<std::size_t>(mc, 36, 120);
+#else
+    mc = (mc / 8) * 8;
+    mc = std::clamp<std::size_t>(mc, 32, 128);
+#endif
+    return std::min(M, mc);
+}
+
 inline void eval_packed_rows(
     float* __restrict dst, std::size_t ldc,
     const float* __restrict a_wide, const vnni::ActBlockQ8* __restrict a_q8,
@@ -3845,7 +4019,7 @@ inline void eval_packed_rows(
     } else if (W.format == WeightFormat::Q8_VNNI4 && a_q8 != nullptr) {
         pack::eval_q8_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1);
     } else if (W.format == WeightFormat::Q4_VNNI4 && a_q8 != nullptr) {
-        pack::eval_q4_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1);
+        pack::eval_q4_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1, W.aux_dtype == 1u);
     } else {
         for (std::size_t m = 0; m < M; ++m) {
             for (std::size_t j = 0; j < nb; ++j) {
@@ -3919,10 +4093,33 @@ inline void compute_quant_rows_bf16(
     std::size_t n0, std::size_t n1,
     const OpPlan& plan,
     const bf16* __restrict a_bf16 = nullptr,
-    std::size_t lda_bf16 = 0)
+    std::size_t lda_bf16 = 0,
+    std::size_t l2_bytes = 1024 * 1024)
 {
     if (n0 >= n1) return;
     if (is_packed_format(W.format)) {
+        if ((W.format == WeightFormat::Q4_VNNI4 || W.format == WeightFormat::Q8_VNNI4) && a_q8 != nullptr) {
+            const std::size_t nbk = K / 32;
+            const std::size_t base_nr = (W.pack_nr == 16 || W.pack_nr == 8) ? W.pack_nr : 16;
+            const std::size_t panel_step = (M >= 4 && nbk <= 80) ? std::max<std::size_t>(base_nr, 32) : base_nr;
+            // Outer-N / Inner-M: streams every cold weight panel from DRAM/L3 ONCE while keeping
+            // panel weights L1d-resident (via KB=64 for wide K) and c_tile tiny in L1d/L2!
+            const std::size_t mc = (nbk > 80) ? M : pick_vnni_mc_tile(M, K, l2_bytes);
+            auto& c_tile = ops::detail::tls_c_scratch(mc * panel_step);
+            for (std::size_t n = n0; n < n1; ) {
+                const std::size_t step = std::min(panel_step - (n % panel_step), n1 - n);
+                for (std::size_t m0 = 0; m0 < M; m0 += mc) {
+                    const std::size_t mb = std::min(mc, M - m0);
+                    const vnni::ActBlockQ8* aq_tile = a_q8 + m0 * nbk;
+                    eval_packed_rows(c_tile.data(), step, nullptr, aq_tile, mb, K, W, bias, n, n + step, nullptr, 0);
+                    for (std::size_t i = 0; i < mb; ++i) {
+                        simd::f32_to_bf16_row(c_tile.data() + i * step, c_base + (m0 + i) * out_stride + out_col_offset + n, step);
+                    }
+                }
+                n += step;
+            }
+            return;
+        }
         const std::size_t nb = n1 - n0;
         auto& c_tile = ops::detail::tls_c_scratch(M * nb);
         eval_packed_rows(c_tile.data(), nb, a_wide, a_q8, M, K, W, bias, n0, n1, a_bf16, lda_bf16);
@@ -4065,41 +4262,47 @@ inline void linear_quant_bf16_out(
         }
     }
 
-    if (W.is_pure_bf16()) {
-        linear_bf16_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W.ptr), W.rows, W.cols),
+    const std::size_t M = A.extent(0);
+    const std::size_t K = A.extent(1);
+    const QuantLinearWeight& W_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
+    if (W_eff.is_pure_bf16()) {
+        linear_bf16_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_eff.ptr), W_eff.rows, W_eff.cols),
                         bias, planner, pool);
         return;
     }
 
-    const std::size_t M = A.extent(0);
-    const std::size_t K = A.extent(1);
-    const std::size_t N = W.rows;
-    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W.row_bytes()) : planner.plan_gemm(M, N, K);
+    const std::size_t N = W_eff.rows;
+    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W_eff.row_bytes()) : planner.plan_gemm(M, N, K);
 
-    auto& a_wide = detail::tls_a_scratch(M * K);
-    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
-    const float* a_ptr = a_wide.data();
+    const float* a_ptr = nullptr;
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    if (detail::format_needs_act_q8(W.format, K)) {
+    const bool only_q8 = detail::format_only_needs_act_q8(W_eff.format, K);
+    if (!only_q8) {
+        auto& a_wide = detail::tls_a_scratch(M * K);
+        simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+        a_ptr = a_wide.data();
+    }
+    if (only_q8 || detail::format_needs_act_q8(W_eff.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
-        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+        vnni::quantize_bf16_act_q8_parallel(A.data_handle(), qbuf.data(), M, K, pool, plan.num_threads);
         a_q8 = qbuf.data();
     }
     bf16* c_base = C.data_handle();
     const bf16* a_bf16 = A.data_handle();
+    const std::size_t l2_bytes = planner.hw().l2_bytes;
 
-    const std::size_t pack_g = W.pack_nr ? W.pack_nr : 4;
+    const std::size_t pack_g = W_eff.pack_nr ? W_eff.pack_nr : 4;
     if (M == 1) {
         pool.parallel_for_static(N, pack_g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, 1, K, W, bias, n0, n1, plan, a_bf16, K);
+            detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, 1, K, W_eff, bias, n0, n1, plan, a_bf16, K, l2_bytes);
         });
     } else {
         // grain is a whole number of packed panels, so thread ranges never start inside a panel
-        std::size_t g = W.pack_nr
-            ? ((std::max(plan.min_grain, W.pack_nr) + W.pack_nr - 1) / W.pack_nr) * W.pack_nr
+        std::size_t g = W_eff.pack_nr
+            ? ((std::max(plan.min_grain, W_eff.pack_nr) + W_eff.pack_nr - 1) / W_eff.pack_nr) * W_eff.pack_nr
             : plan.min_grain;
         pool.parallel_for(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, M, K, W, bias, n0, n1, plan, a_bf16, K);
+            detail::compute_quant_rows_bf16(c_base, N, 0, a_ptr, a_q8, M, K, W_eff, bias, n0, n1, plan, a_bf16, K, l2_bytes);
         });
     }
 }
@@ -4112,33 +4315,48 @@ inline void linear_quant_f32_out(
     const RuntimePlanner& planner,
     ThreadPool& pool)
 {
-    if (W.is_pure_bf16()) {
-        linear_f32_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W.ptr), W.rows, W.cols),
+    const std::size_t M = A.extent(0);
+    const std::size_t K = A.extent(1);
+    const QuantLinearWeight& W_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
+    if (W_eff.is_pure_bf16()) {
+        linear_f32_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_eff.ptr), W_eff.rows, W_eff.cols),
                        bias, planner, pool);
         return;
     }
 
-    const std::size_t M = A.extent(0);
-    const std::size_t K = A.extent(1);
-    const std::size_t N = W.rows;
-    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W.row_bytes()) : planner.plan_gemm(M, N, K);
+    const std::size_t N = W_eff.rows;
+    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W_eff.row_bytes()) : planner.plan_gemm(M, N, K);
 
-    auto& a_wide = detail::tls_a_scratch(M * K);
-    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
-    const float* a_ptr = a_wide.data();
+    const bool only_q8 = detail::format_only_needs_act_q8(W_eff.format, K);
+    const float* a_ptr = nullptr;
+    if (!only_q8) {
+        auto& a_wide = detail::tls_a_scratch(M * K);
+        simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+        a_ptr = a_wide.data();
+    }
     const bf16* a_bf16 = A.data_handle();
     float* c_base = C.data_handle();
 
-    if (detail::is_packed_format(W.format)) {
+    if (detail::is_packed_format(W_eff.format)) {
         const vnni::ActBlockQ8* a_q8 = nullptr;
-        if ((W.format == WeightFormat::Q8_VNNI4 || W.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) {
+        if ((W_eff.format == WeightFormat::Q8_VNNI4 || W_eff.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) {
             auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
-            for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+            vnni::quantize_bf16_act_q8_parallel(a_bf16, qbuf.data(), M, K, pool, plan.num_threads);
             a_q8 = qbuf.data();
         }
-        const std::size_t g = W.pack_nr ? W.pack_nr : 4;
+        const std::size_t g = W_eff.pack_nr ? W_eff.pack_nr : 4;
+        const std::size_t l2_bytes = planner.hw().l2_bytes;
         pool.parallel_for_static(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            detail::eval_packed_rows(c_base + n0, N, a_ptr, a_q8, M, K, W, bias, n0, n1, a_bf16, K);
+            if ((W_eff.format == WeightFormat::Q4_VNNI4 || W_eff.format == WeightFormat::Q8_VNNI4) && a_q8 != nullptr && M > 32) {
+                const std::size_t nbk = K / 32;
+                const std::size_t mc = detail::pick_vnni_mc_tile(M, K, l2_bytes);
+                for (std::size_t m0 = 0; m0 < M; m0 += mc) {
+                    const std::size_t mb = std::min(mc, M - m0);
+                    detail::eval_packed_rows(c_base + m0 * N + n0, N, nullptr, a_q8 + m0 * nbk, mb, K, W_eff, bias, n0, n1, nullptr, 0);
+                }
+            } else {
+                detail::eval_packed_rows(c_base + n0, N, a_ptr, a_q8, M, K, W_eff, bias, n0, n1, a_bf16, K);
+            }
         });
         return;
     }
@@ -4146,26 +4364,26 @@ inline void linear_quant_f32_out(
 #if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
     // Same integer act-Q8 kernels as linear_quant_bf16_out / linear_argmax_quant: logits used for sampling,
     // forward_logits and batched greedy decode must equal the ones the B=1 greedy path ranks.
-    if (detail::format_needs_act_q8(W.format, K) && detail::is_act_q8_unpacked_fmt(W.format, K)) {
+    if (detail::format_needs_act_q8(W_eff.format, K) && detail::is_act_q8_unpacked_fmt(W_eff.format, K)) {
         const std::size_t nbk = K / 32;
         auto& qbuf = vnni::tls_act_q8_scratch(M * nbk);
-        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * nbk, K);
+        vnni::quantize_bf16_act_q8_parallel(a_bf16, qbuf.data(), M, K, pool, plan.num_threads);
         const vnni::ActBlockQ8* a_q8 = qbuf.data();
-        const std::size_t stride = W.row_bytes();
+        const std::size_t stride = W_eff.row_bytes();
         auto run_q8 = [&](std::size_t n0, std::size_t n1, std::size_t) {
             alignas(16) float tmp4[4];
             std::size_t n = n0;
             for (; n + 4 <= n1; n += 4) {
                 const float* b4 = bias ? (bias + n) : nullptr;
                 for (std::size_t m = 0; m < M; ++m) {
-                    detail::eval_dot4_act_q8(W.format, a_q8 + m * nbk, nbk, W.ptr + n * stride, stride, b4, tmp4);
+                    detail::eval_dot4_act_q8(W_eff.format, a_q8 + m * nbk, nbk, W_eff.ptr + n * stride, stride, b4, tmp4);
                     std::memcpy(c_base + m * N + n, tmp4, 4 * sizeof(float));
                 }
             }
             for (; n < n1; ++n) {
                 const float bn = bias ? bias[n] : 0.0f;
                 for (std::size_t m = 0; m < M; ++m) {
-                    c_base[m * N + n] = detail::eval_dot1_act_q8(W.format, a_q8 + m * nbk, nbk, W.ptr + n * stride) + bn;
+                    c_base[m * N + n] = detail::eval_dot1_act_q8(W_eff.format, a_q8 + m * nbk, nbk, W_eff.ptr + n * stride) + bn;
                 }
             }
         };
@@ -4214,29 +4432,41 @@ inline void fused_qkv_quant_bf16_out(
 {
     const std::size_t M  = A.extent(0);
     const std::size_t K  = A.extent(1);
-    const std::size_t Nq = Wq.rows;
-    const std::size_t Nk = Wk.rows;
-    const std::size_t Nv = Wv.rows;
+    const QuantLinearWeight& Wq_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&Wq, M, &pool));
+    const QuantLinearWeight& Wk_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&Wk, M, &pool));
+    const QuantLinearWeight& Wv_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&Wv, M, &pool));
+    const std::size_t Nq = Wq_eff.rows;
+    const std::size_t Nk = Wk_eff.rows;
+    const std::size_t Nv = Wv_eff.rows;
     const std::size_t N_tot = Nq + Nk + Nv;
 
-    const std::size_t avg_row_bytes = (Wq.row_bytes() + Wk.row_bytes() + Wv.row_bytes()) / 3;
+    const std::size_t avg_row_bytes = (Wq_eff.row_bytes() + Wk_eff.row_bytes() + Wv_eff.row_bytes()) / 3;
     const OpPlan plan = (M == 1)
         ? planner.plan_gemv_bytes(N_tot, K, avg_row_bytes)
         : planner.plan_gemm(M, N_tot, K);
 
-    auto& a_wide = detail::tls_a_scratch(M * K);
-    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
-    const float* a_ptr = a_wide.data();
+    const bool all_only_q8 =
+        detail::format_only_needs_act_q8(Wq_eff.format, K) &&
+        detail::format_only_needs_act_q8(Wk_eff.format, K) &&
+        detail::format_only_needs_act_q8(Wv_eff.format, K);
+    const float* a_ptr = nullptr;
+    if (!all_only_q8) {
+        auto& a_wide = detail::tls_a_scratch(M * K);
+        simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+        a_ptr = a_wide.data();
+    }
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    if (detail::format_needs_act_q8(Wq.format, K) ||
-        detail::format_needs_act_q8(Wk.format, K) ||
-        detail::format_needs_act_q8(Wv.format, K)) {
+    if (all_only_q8 ||
+        detail::format_needs_act_q8(Wq_eff.format, K) ||
+        detail::format_needs_act_q8(Wk_eff.format, K) ||
+        detail::format_needs_act_q8(Wv_eff.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
-        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+        vnni::quantize_bf16_act_q8_parallel(A.data_handle(), qbuf.data(), M, K, pool, plan.num_threads);
         a_q8 = qbuf.data();
     }
 
     const bf16* a_bf16 = A.data_handle();
+    const std::size_t l2_bytes = planner.hw().l2_bytes;
     bf16* qp = Q_out.data_handle();
     bf16* kp = K_out.data_handle();
     bf16* vp = V_out.data_handle();
@@ -4244,21 +4474,21 @@ inline void fused_qkv_quant_bf16_out(
     auto run_range = [&](std::size_t g0, std::size_t g1, std::size_t) {
         if (g0 < Nq) {
             std::size_t e = std::min(g1, Nq);
-            detail::compute_quant_rows_bf16(qp, Nq, 0, a_ptr, a_q8, M, K, Wq, bq, g0, e, plan, a_bf16, K);
+            detail::compute_quant_rows_bf16(qp, Nq, 0, a_ptr, a_q8, M, K, Wq_eff, bq, g0, e, plan, a_bf16, K, l2_bytes);
         }
         if (g1 > Nq && g0 < Nq + Nk) {
             std::size_t s = (g0 > Nq) ? (g0 - Nq) : 0;
             std::size_t e = std::min(g1, Nq + Nk) - Nq;
-            detail::compute_quant_rows_bf16(kp, Nk, 0, a_ptr, a_q8, M, K, Wk, bk, s, e, plan, a_bf16, K);
+            detail::compute_quant_rows_bf16(kp, Nk, 0, a_ptr, a_q8, M, K, Wk_eff, bk, s, e, plan, a_bf16, K, l2_bytes);
         }
         if (g1 > Nq + Nk) {
             std::size_t s = (g0 > Nq + Nk) ? (g0 - (Nq + Nk)) : 0;
             std::size_t e = g1 - (Nq + Nk);
-            detail::compute_quant_rows_bf16(vp, Nv, 0, a_ptr, a_q8, M, K, Wv, bv, s, e, plan, a_bf16, K);
+            detail::compute_quant_rows_bf16(vp, Nv, 0, a_ptr, a_q8, M, K, Wv_eff, bv, s, e, plan, a_bf16, K, l2_bytes);
         }
     };
 
-    const std::size_t g_step = std::max<std::size_t>({std::size_t{4}, plan.nr, Wq.pack_nr, Wk.pack_nr, Wv.pack_nr});
+    const std::size_t g_step = std::max<std::size_t>({std::size_t{4}, plan.nr, Wq_eff.pack_nr, Wk_eff.pack_nr, Wv_eff.pack_nr});
     if (M == 1) pool.parallel_for_static(N_tot, g_step, plan.num_threads, run_range);
     else        pool.parallel_for(N_tot, ((std::max(plan.min_grain, g_step) + g_step - 1) / g_step) * g_step,
                                   plan.num_threads, run_range);
@@ -4275,44 +4505,81 @@ inline void fused_gate_up_swiglu_quant_bf16(
     const RuntimePlanner& planner,
     ThreadPool& pool)
 {
-    if (W_gate.is_pure_bf16() && W_up.is_pure_bf16()) {
+    const std::size_t M = A.extent(0);
+    const std::size_t K = A.extent(1);
+    const QuantLinearWeight& Wg_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W_gate, M, &pool));
+    const QuantLinearWeight& Wu_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W_up,   M, &pool));
+
+    if (Wg_eff.is_pure_bf16() && Wu_eff.is_pure_bf16()) {
         fused_gate_up_swiglu_bf16(
             out, A,
-            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_gate.ptr), W_gate.rows, W_gate.cols),
-            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_up.ptr),   W_up.rows,   W_up.cols),
+            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(Wg_eff.ptr), Wg_eff.rows, Wg_eff.cols),
+            mdspan2d<const bf16>(reinterpret_cast<const bf16*>(Wu_eff.ptr), Wu_eff.rows, Wu_eff.cols),
             planner, pool);
         return;
     }
 
-    const std::size_t M = A.extent(0);
-    const std::size_t K = A.extent(1);
-    const std::size_t N = W_gate.rows;
+    const std::size_t N = Wg_eff.rows;
     // Account for streaming BOTH gate and up rows per output element!
     const OpPlan plan = (M == 1)
-        ? planner.plan_gemv_bytes(N, K, W_gate.row_bytes() + W_up.row_bytes())
+        ? planner.plan_gemv_bytes(N, K, Wg_eff.row_bytes() + Wu_eff.row_bytes())
         : planner.plan_gemm(M, N, K);
 
-    auto& a_wide = detail::tls_a_scratch(M * K);
-    simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
-    const float* a_ptr = a_wide.data();
+    const bool both_only_q8 =
+        detail::format_only_needs_act_q8(Wg_eff.format, K) &&
+        detail::format_only_needs_act_q8(Wu_eff.format, K);
+    const float* a_ptr = nullptr;
+    if (!both_only_q8) {
+        auto& a_wide = detail::tls_a_scratch(M * K);
+        simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
+        a_ptr = a_wide.data();
+    }
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    if (detail::format_needs_act_q8(W_gate.format, K) || detail::format_needs_act_q8(W_up.format, K)) {
+    if (both_only_q8 || detail::format_needs_act_q8(Wg_eff.format, K) || detail::format_needs_act_q8(Wu_eff.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
-        for (std::size_t m = 0; m < M; ++m) vnni::quantize_row_act_q8(a_ptr + m * K, qbuf.data() + m * (K / 32), K);
+        vnni::quantize_bf16_act_q8_parallel(A.data_handle(), qbuf.data(), M, K, pool, plan.num_threads);
         a_q8 = qbuf.data();
     }
     const bf16* a_bf16 = A.data_handle();
     bf16* o_base = out.data_handle();
 
-    if (detail::is_packed_format(W_gate.format) || detail::is_packed_format(W_up.format)) {
-        const std::size_t g = std::max<std::size_t>({std::size_t{4}, W_gate.pack_nr, W_up.pack_nr});
+    if (detail::is_packed_format(Wg_eff.format) || detail::is_packed_format(Wu_eff.format)) {
+        const std::size_t g = std::max<std::size_t>({std::size_t{4}, Wg_eff.pack_nr, Wu_eff.pack_nr});
+        const bool both_vnni4 =
+            a_q8 != nullptr &&
+            (Wg_eff.format == WeightFormat::Q4_VNNI4 || Wg_eff.format == WeightFormat::Q8_VNNI4) &&
+            (Wu_eff.format == WeightFormat::Q4_VNNI4 || Wu_eff.format == WeightFormat::Q8_VNNI4);
+        if (both_vnni4) {
+            const std::size_t nbk = K / 32;
+            const std::size_t panel_step = (M >= 4 && nbk <= 80) ? std::max<std::size_t>(std::size_t{32}, g) : std::max<std::size_t>(std::size_t{16}, g);
+            const std::size_t mc = (nbk > 80) ? M : detail::pick_vnni_mc_tile(M, K, planner.hw().l2_bytes);
+            pool.parallel_for_static(N, panel_step, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
+                auto& gu_buf = detail::tls_c_scratch(mc * panel_step * 2);
+                for (std::size_t n = n0; n < n1; ) {
+                    const std::size_t step = std::min(panel_step - (n % panel_step), n1 - n);
+                    for (std::size_t m0 = 0; m0 < M; m0 += mc) {
+                        const std::size_t mb = std::min(mc, M - m0);
+                        const vnni::ActBlockQ8* aq_tile = a_q8 + m0 * nbk;
+                        float* gp = gu_buf.data();
+                        float* up = gu_buf.data() + mb * step;
+                        detail::eval_packed_rows(gp, step, nullptr, aq_tile, mb, K, Wg_eff, nullptr, n, n + step, nullptr, 0);
+                        detail::eval_packed_rows(up, step, nullptr, aq_tile, mb, K, Wu_eff, nullptr, n, n + step, nullptr, 0);
+                        for (std::size_t i = 0; i < mb; ++i) {
+                            detail::apply_swiglu_f32_to_bf16(gp + i * step, up + i * step, o_base + (m0 + i) * N + n, step);
+                        }
+                    }
+                    n += step;
+                }
+            });
+            return;
+        }
         pool.parallel_for_static(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
             const std::size_t nb = n1 - n0;
             auto& gu_buf = detail::tls_c_scratch(M * nb * 2);
             float* gp = gu_buf.data();
             float* up = gu_buf.data() + M * nb;
-            detail::eval_packed_rows(gp, nb, a_ptr, a_q8, M, K, W_gate, nullptr, n0, n1, a_bf16, K);
-            detail::eval_packed_rows(up, nb, a_ptr, a_q8, M, K, W_up,   nullptr, n0, n1, a_bf16, K);
+            detail::eval_packed_rows(gp, nb, a_ptr, a_q8, M, K, Wg_eff, nullptr, n0, n1, a_bf16, K);
+            detail::eval_packed_rows(up, nb, a_ptr, a_q8, M, K, Wu_eff, nullptr, n0, n1, a_bf16, K);
             for (std::size_t m = 0; m < M; ++m) {
                 detail::apply_swiglu_f32_to_bf16(gp + m * nb, up + m * nb, o_base + m * N + n0, nb);
             }
@@ -4323,26 +4590,26 @@ inline void fused_gate_up_swiglu_quant_bf16(
     auto run_slice = [&](std::size_t n0, std::size_t n1, std::size_t) {
 #if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
         if (a_q8 != nullptr &&
-            detail::is_act_q8_unpacked_fmt(W_gate.format, K) &&
-            detail::is_act_q8_unpacked_fmt(W_up.format, K)) {
+            detail::is_act_q8_unpacked_fmt(Wg_eff.format, K) &&
+            detail::is_act_q8_unpacked_fmt(Wu_eff.format, K)) {
             const std::size_t nb = K / 32;
-            const std::size_t g_str = W_gate.row_bytes();
-            const std::size_t u_str = W_up.row_bytes();
+            const std::size_t g_str = Wg_eff.row_bytes();
+            const std::size_t u_str = Wu_eff.row_bytes();
             alignas(16) float g4[4], u4[4];
             std::size_t n = n0;
             for (; n + 4 <= n1; n += 4) {
                 for (std::size_t m = 0; m < M; ++m) {
                     const auto* aq = a_q8 + m * nb;
-                    detail::eval_dot4_act_q8(W_gate.format, aq, nb, W_gate.ptr + n * g_str, g_str, nullptr, g4);
-                    detail::eval_dot4_act_q8(W_up.format,   aq, nb, W_up.ptr   + n * u_str, u_str, nullptr, u4);
+                    detail::eval_dot4_act_q8(Wg_eff.format, aq, nb, Wg_eff.ptr + n * g_str, g_str, nullptr, g4);
+                    detail::eval_dot4_act_q8(Wu_eff.format, aq, nb, Wu_eff.ptr + n * u_str, u_str, nullptr, u4);
                     detail::apply_swiglu_f32_to_bf16(g4, u4, o_base + m * N + n, 4);
                 }
             }
             for (; n < n1; ++n) {
                 for (std::size_t m = 0; m < M; ++m) {
                     const auto* aq = a_q8 + m * nb;
-                    float g = detail::eval_dot1_act_q8(W_gate.format, aq, nb, W_gate.ptr + n * g_str);
-                    float u = detail::eval_dot1_act_q8(W_up.format,   aq, nb, W_up.ptr   + n * u_str);
+                    float g = detail::eval_dot1_act_q8(Wg_eff.format, aq, nb, Wg_eff.ptr + n * g_str);
+                    float u = detail::eval_dot1_act_q8(Wu_eff.format, aq, nb, Wu_eff.ptr + n * u_str);
                     detail::apply_swiglu_f32_to_bf16(&g, &u, o_base + m * N + n, 1);
                 }
             }
@@ -4354,8 +4621,8 @@ inline void fused_gate_up_swiglu_quant_bf16(
         float* u_ptr = g_m4.data() + M * 4;
         std::size_t n = n0;
         for (; n + 4 <= n1; n += 4) {
-            detail::compute_quant_m_by_4_f32(g_ptr, a_ptr, M, K, W_gate, n, nullptr);
-            detail::compute_quant_m_by_4_f32(u_ptr, a_ptr, M, K, W_up,   n, nullptr);
+            detail::compute_quant_m_by_4_f32(g_ptr, a_ptr, M, K, Wg_eff, n, nullptr);
+            detail::compute_quant_m_by_4_f32(u_ptr, a_ptr, M, K, Wu_eff, n, nullptr);
             for (std::size_t m = 0; m < M; ++m) {
                 detail::apply_swiglu_f32_to_bf16(g_ptr + m * 4, u_ptr + m * 4, o_base + m * N + n, 4);
             }
@@ -4363,8 +4630,8 @@ inline void fused_gate_up_swiglu_quant_bf16(
         for (; n < n1; ++n) {
             for (std::size_t m = 0; m < M; ++m) {
                 const float* am = a_ptr + m * K;
-                float g = dot_f32_quant_row(am, W_gate, n);
-                float u = dot_f32_quant_row(am, W_up,   n);
+                float g = dot_f32_quant_row(am, Wg_eff, n);
+                float u = dot_f32_quant_row(am, Wu_eff, n);
                 detail::apply_swiglu_f32_to_bf16(&g, &u, o_base + m * N + n, 1);
             }
         }
@@ -4396,13 +4663,17 @@ inline std::size_t linear_argmax_quant(
     if (V == 0) return 0;
     const OpPlan plan = planner.plan_gemv_bytes(V, K, W_vocab.row_bytes());
 
-    auto& a_f32 = detail::tls_a_scratch(K);
-    simd::bf16_to_f32_row(hidden_row.data(), a_f32.data(), K);
-    const float* a_ptr = a_f32.data();
+    const bool only_q8 = detail::format_only_needs_act_q8(W_vocab.format, K);
+    const float* a_ptr = nullptr;
+    if (!only_q8) {
+        auto& a_f32 = detail::tls_a_scratch(K);
+        simd::bf16_to_f32_row(hidden_row.data(), a_f32.data(), K);
+        a_ptr = a_f32.data();
+    }
     const vnni::ActBlockQ8* a_q8 = nullptr;
-    if (detail::format_needs_act_q8(W_vocab.format, K)) {
+    if (only_q8 || detail::format_needs_act_q8(W_vocab.format, K)) {
         auto& qbuf = vnni::tls_act_q8_scratch(K / 32);
-        vnni::quantize_row_act_q8(a_ptr, qbuf.data(), K);
+        vnni::quantize_bf16_row_act_q8(hidden_row.data(), qbuf.data(), K);
         a_q8 = qbuf.data();
     }
 

@@ -836,7 +836,7 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
         for (const auto& ap : hw.accelerators) {
             if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
             if (!reg.get(ap.caps.backend)) continue;
-            int tier = (ap.caps.backend == hal::BackendKind::CUDA) ? 2 : (!ap.caps.is_uma ? 1 : 0);
+            int tier = hal::gpu_backend_tier(ap.caps);
             double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
             if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                 best_gpu_tier  = tier;

@@ -224,7 +224,7 @@ void print_usage() {
         "  --speculative            Enable Speculative Decoding (uses --draft-model or N-gram lookup)\n"
         "  --draft-k <K>            Draft tokens per speculative step (default: 4)\n"
         "  --tokens <id1,id2,...>   Raw token IDs (bypasses Python tokenizer)\n"
-        "  --max-tokens <N>         Max new tokens to generate (default: 64)\n"
+        "  --max-tokens <N>         Max new tokens to generate (default: dynamic until EOS; bench: 64)\n"
         "  --max-seq <N>            KV cache capacity (default: 2048)\n"
         "  --kv-dtype <fmt>         KV cache precision (bf16, int8, fp8, q4_0; default: bf16)\n"
         "  --temp <T>               Sampling temperature (0.0 = greedy argmax)\n"
@@ -253,7 +253,7 @@ std::vector<fs::path> discover_local_models(const fs::path& root) {
             if (ec) { ec.clear(); continue; }
             if (it.depth() > depth) { it.disable_recursion_pending(); continue; }
             std::string name = it->path().filename().string();
-            if (it->is_directory(ec) && (name == ".git" || name.rfind("build", 0) == 0 || name == "android" || name == "env")) {
+            if (it->is_directory(ec) && ((!name.empty() && name[0] == '.') || name.rfind("build", 0) == 0 || name == "android" || name == "env" || name == "__pycache__")) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -429,7 +429,8 @@ void print_chat_help() {
         "  /hetero on|off   Toggle Heterogeneous CPU+GPU+NPU execution\n"
         "  /spec on|off     Toggle N-gram Speculative Decoding\n"
         "  /temp <val>      Set sampling temperature (0.0 = greedy, 0.7 = creative)\n"
-        "  /max <N>         Set max tokens per reply\n"
+        "  /rep <val>       Set repeat penalty (1.0 = off, default chat: 1.1)\n"
+        "  /max <N|auto>    Set max tokens per reply (default: dynamic until EOS)\n"
         "  /clear           Reset conversation history & KV cache\n"
         "  /help            Show this command menu\n"
         "  /exit            Quit DREX Chat\n"
@@ -480,7 +481,8 @@ int main(int argc, char** argv) {
     float strength      = 0.75f;
     std::uint64_t seed  = 42;
 
-    std::size_t max_new    = 64;
+    std::size_t max_new    = 0;     // 0 = dynamic (until EOS / remaining max_seq)
+    bool max_new_explicit  = false; // true only when user passes --max-tokens <N> or /max <N>
     std::size_t max_seq    = 2048;
     std::size_t batch_size = drex::cfg::kDefaultBatchSize;
     if (const char* eb = std::getenv("DREX_BATCH_SIZE"); eb && eb[0]) {
@@ -490,6 +492,7 @@ int main(int argc, char** argv) {
     int pack_b_cli           = -1; // -1 = inherit from compiled config / env
     drex::SamplingParams sp_cli;
     sp_cli.seed              = seed;
+    bool repeat_penalty_explicit = false;
     bool speculative         = false;
     bool hw_flag_seen        = false;
     std::uint8_t hw_mask_cli = 0;
@@ -572,6 +575,7 @@ int main(int argc, char** argv) {
             sp_cli.seed = seed;
         } else if (std::strcmp(a, "--max-tokens") == 0 && i + 1 < argc) {
             if (!parse_u64_strict(argv[++i], max_new)) { std::cerr << "Invalid --max-tokens\n"; return 1; }
+            max_new_explicit = (max_new > 0);
         } else if (std::strcmp(a, "--max-seq") == 0 && i + 1 < argc) {
             if (!parse_u64_strict(argv[++i], max_seq)) { std::cerr << "Invalid --max-seq\n"; return 1; }
         } else if (std::strcmp(a, "--kv-dtype") == 0 && i + 1 < argc) {
@@ -586,6 +590,7 @@ int main(int argc, char** argv) {
             if (!parse_f32_strict(argv[++i], sp_cli.min_p)) { std::cerr << "Invalid --min-p\n"; return 1; }
         } else if (std::strcmp(a, "--repeat-penalty") == 0 && i + 1 < argc) {
             if (!parse_f32_strict(argv[++i], sp_cli.repeat_penalty)) { std::cerr << "Invalid --repeat-penalty\n"; return 1; }
+            repeat_penalty_explicit = true;
         } else if (std::strcmp(a, "--repeat-last-n") == 0 && i + 1 < argc) {
             if (!parse_u64_strict(argv[++i], sp_cli.repeat_last_n)) { std::cerr << "Invalid --repeat-last-n\n"; return 1; }
         } else if (std::strcmp(a, "--presence-penalty") == 0 && i + 1 < argc) {
@@ -621,6 +626,13 @@ int main(int argc, char** argv) {
         print_usage();
         return 1;
     }
+
+    auto resolve_max_new = [&](std::size_t prompt_len, std::size_t model_max_pos) -> std::size_t {
+        const std::size_t cap = (model_max_pos > 0) ? std::min(max_seq, model_max_pos) : max_seq;
+        const std::size_t avail = (cap > prompt_len) ? (cap - prompt_len) : 1;
+        if (max_new_explicit && max_new > 0) return std::min(max_new, avail);
+        return avail;
+    };
 
     // Auto-pick first local GGUF model if launching --mode chat / --mode bench without --model
     if (model_dir.empty() && (mode == "chat" || mode == "bench")) {
@@ -828,11 +840,17 @@ int main(int argc, char** argv) {
         print_peak_telemetry(*rt, opts, model_dir);
 
         if (mode == "bench") {
-            run_benchmark_suite(*rt, tok, max_new, sp_cli);
+            const std::size_t bench_tok = (max_new_explicit && max_new > 0) ? max_new : 64;
+            run_benchmark_suite(*rt, tok, bench_tok, sp_cli);
             return 0;
         }
 
         print_chat_help();
+        // Interactive chat defaults to mild repeat_penalty=1.1 (matching Qwen/llama.cpp chat defaults)
+        // so small quantized models don't enter infinite greedy loops when max-tokens is dynamic.
+        if (!repeat_penalty_explicit && sp_cli.repeat_penalty <= 1.0001f) {
+            sp_cli.repeat_penalty = 1.1f;
+        }
         std::vector<std::pair<std::string, std::string>> history; // (user, assistant)
         std::string line;
 
@@ -872,7 +890,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line == "/bench" || line.rfind("/bench ", 0) == 0) {
-                std::size_t n_tok = max_new;
+                std::size_t n_tok = (max_new_explicit && max_new > 0) ? max_new : 64;
                 if (line.size() > 7) {
                     try { n_tok = std::max<std::size_t>(8, std::stoull(line.substr(7))); } catch (...) {}
                 }
@@ -915,9 +933,34 @@ int main(int argc, char** argv) {
                 std::cout << "[Temperature = " << sp_cli.temperature << "]\n";
                 continue;
             }
-            if (line.rfind("/max ", 0) == 0) {
-                try { max_new = std::max<std::size_t>(1, std::stoull(line.substr(5))); } catch (...) {}
-                std::cout << "[Max tokens = " << max_new << "]\n";
+            if (line.rfind("/rep ", 0) == 0) {
+                try { sp_cli.repeat_penalty = std::stof(line.substr(5)); } catch (...) {}
+                std::cout << "[Repeat penalty = " << sp_cli.repeat_penalty << "]\n";
+                continue;
+            }
+            if (line == "/max" || line.rfind("/max ", 0) == 0) {
+                if (line.size() > 5) {
+                    std::string arg = line.substr(5);
+                    while (!arg.empty() && arg.front() == ' ') arg.erase(arg.begin());
+                    if (arg == "auto" || arg == "dynamic" || arg == "none" || arg == "0") {
+                        max_new_explicit = false;
+                        max_new = 0;
+                    } else {
+                        std::size_t v = 0;
+                        if (parse_u64_strict(arg.c_str(), v) && v > 0) {
+                            max_new = v;
+                            max_new_explicit = true;
+                        } else {
+                            std::cout << "[Usage: /max <N> or /max auto]\n";
+                            continue;
+                        }
+                    }
+                }
+                if (max_new_explicit && max_new > 0) {
+                    std::cout << "[Max tokens = " << max_new << "]\n";
+                } else {
+                    std::cout << "[Max tokens = dynamic (until EOS / max-seq=" << max_seq << ")]\n";
+                }
                 continue;
             }
 
@@ -963,9 +1006,12 @@ int main(int argc, char** argv) {
                 }
             };
 
+            const std::size_t model_max_pos = rt->model() ? rt->model()->config().max_position_embeddings : max_seq;
+            const std::size_t eff_max_new = resolve_max_new(prompt_ids.size(), model_max_pos);
+
             auto gen = speculative
-                ? rt->generate_speculative(prompt_ids, max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
-                : rt->generate(prompt_ids, max_new, sp, on_tok, &stats);
+                ? rt->generate_speculative(prompt_ids, eff_max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
+                : rt->generate(prompt_ids, eff_max_new, sp, on_tok, &stats);
 
             std::string tail = sdec.flush();
             if (!tail.empty()) {
@@ -1096,6 +1142,9 @@ int main(int argc, char** argv) {
     drex::SamplingParams sp = sp_cli;
     sp.seed = seed;
 
+    const std::size_t model_max_pos = rt.model() ? rt.model()->config().max_position_embeddings : max_seq;
+    const std::size_t eff_max_new = resolve_max_new(prompt.size(), model_max_pos);
+
     if (!vlm_patches.empty()) {
         auto first = rt.prefill_multimodal(
             prompt,
@@ -1107,7 +1156,7 @@ int main(int argc, char** argv) {
         }
         std::vector<std::size_t> gen_ids = {*first};
         std::size_t tok = *first;
-        while (gen_ids.size() < max_new && !rt.model()->is_eos(tok)) {
+        while (gen_ids.size() < eff_max_new && !rt.model()->is_eos(tok)) {
             auto nxt = rt.decode_next(tok, sp);
             if (!nxt) break;
             tok = *nxt;
@@ -1120,7 +1169,7 @@ int main(int argc, char** argv) {
     drex::GenerationStats stats;
     if (batch_size > 1) {
         std::vector<std::span<const std::size_t>> batch_prompts(batch_size, prompt);
-        auto bgen = rt.generate_batch(batch_prompts, max_new, sp, &stats);
+        auto bgen = rt.generate_batch(batch_prompts, eff_max_new, sp, &stats);
         if (!bgen) {
             std::cerr << "[DREX] Batched generation error: " << bgen.error().message << "\n";
             return 1;
@@ -1135,8 +1184,8 @@ int main(int argc, char** argv) {
         std::cout << "[DREX] Generated token IDs: ";
         auto on_tok = [](std::size_t id) { std::cout << id << " " << std::flush; };
         drex::Result<std::vector<std::size_t>> gen = speculative
-            ? rt.generate_speculative(prompt, max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
-            : rt.generate(prompt, max_new, sp, on_tok, &stats);
+            ? rt.generate_speculative(prompt, eff_max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
+            : rt.generate(prompt, eff_max_new, sp, on_tok, &stats);
         std::cout << "\n";
 
         if (!gen) {

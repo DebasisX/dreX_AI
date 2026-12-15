@@ -23,6 +23,11 @@ drex_hw_profile.json
 *.qnnbin
 drex_ptx_cache/
 drex_npu_cache/
+kernel.errors.txt
+
+# Benchmark reports
+benchmark_report.pdf
+benchmark_report.json
 
 # Android Gradle / CMake local caches
 android/.gradle/

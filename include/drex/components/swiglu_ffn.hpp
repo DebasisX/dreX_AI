@@ -60,8 +60,10 @@ public:
 
         mdspan2d<bf16> mid(scratch.mid.data(), M, inter);
 
-        // Phase 1: Gate + Up + (SwiGLU or GeGLU) (routed through MultiDeviceDispatcher when GPU/NPU is active)
-        if (planner.hetero_fn() != nullptr || w_.use_geglu) {
+        // Phase 1: Gate + Up + (SwiGLU or GeGLU) (routed through MultiDeviceDispatcher only when GPU/NPU participates)
+        const bool use_fused_cpu = !w_.use_geglu && planner.prefers_fused_cpu(
+            M, inter, x.extent(1), static_cast<std::uint8_t>(w_.w_gate.format));
+        if (!use_fused_cpu) {
             static thread_local aligned_vector<bf16> up_buf;
             if (up_buf.size() < M * inter) up_buf.resize(M * inter);
             mdspan2d<bf16> up_view(up_buf.data(), M, inter);

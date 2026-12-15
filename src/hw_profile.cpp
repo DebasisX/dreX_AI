@@ -1207,7 +1207,7 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
     for (const auto& a : accelerators) {
         if (!a.caps.available) continue;
         if (a.caps.device_class == hal::DeviceClass::GPU) {
-            int tier = (a.caps.backend == hal::BackendKind::CUDA) ? 2 : (!a.caps.is_uma ? 1 : 0);
+            int tier = hal::gpu_backend_tier(a.caps);
             double score = a.peak_fp16_gflops + a.mem_bw_gbps * 5.0;
             if (!best_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                 best_gpu       = &a;

@@ -161,6 +161,19 @@ struct AcceleratorCaps {
     std::size_t   max_workgroup_size  = 256;
 };
 
+// Priority tier for selecting the primary DeviceClass::GPU backend:
+//   4: NVIDIA CUDA (native cuBLAS/NVRTC + CUDA Graphs + IResidentTransformer)
+//   3: AMD ROCm/HIP (native rocBLAS/hipRTC + IResidentTransformer)
+//   2: Discrete GPU via native compute API (OpenCL / Vulkan / Metal on dedicated VRAM)
+//   1: Integrated UMA GPU via native compute API (OpenCL / Vulkan / Metal; supports IResidentTransformer)
+//   0: Per-op graph wrappers (OpenVINO / DirectML on GPU; lack IResidentTransformer & compile per-shape)
+inline int gpu_backend_tier(const AcceleratorCaps& caps) noexcept {
+    if (caps.backend == BackendKind::CUDA) return 4;
+    if (caps.backend == BackendKind::ROCm) return 3;
+    if (caps.backend == BackendKind::OpenVino || caps.backend == BackendKind::DirectML) return 0;
+    return !caps.is_uma ? 2 : 1;
+}
+
 // Measured & autotuned per-accelerator performance metrics (persisted in drex_hw_profile.json v4)
 struct AcceleratorProfile {
     AcceleratorCaps caps;

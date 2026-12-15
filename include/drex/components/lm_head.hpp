@@ -44,7 +44,7 @@ public:
     std::size_t forward_argmax(std::span<const bf16> last_hidden,
                                const RuntimePlanner& planner,
                                ThreadPool& pool) const {
-        if (planner.hetero_fn() != nullptr && weight_.rows > 0) {
+        if (!planner.prefers_fused_cpu(1, weight_.rows, last_hidden.size(), static_cast<std::uint8_t>(weight_.format)) && weight_.rows > 0) {
             static thread_local aligned_vector<bf16> logits_bf16;
             if (logits_bf16.size() < weight_.rows) logits_bf16.resize(weight_.rows);
             mdspan2d<const bf16> A(last_hidden.data(), 1, last_hidden.size());
@@ -66,7 +66,7 @@ public:
                               std::span<std::size_t> out_ids,
                               const RuntimePlanner& planner,
                               ThreadPool& pool) const {
-        if (planner.hetero_fn() != nullptr && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
+        if (!planner.prefers_fused_cpu(hidden_rows.extent(0), weight_.rows, hidden_rows.extent(1), static_cast<std::uint8_t>(weight_.format)) && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
             const std::size_t M = hidden_rows.extent(0);
             const std::size_t V = weight_.rows;
             static thread_local aligned_vector<bf16> logits_bf16;
@@ -94,12 +94,12 @@ public:
                         const RuntimePlanner& planner,
                         ThreadPool& pool) const {
         mdspan2d<const bf16> A(last_hidden.data(), 1, last_hidden.size());
-        if (planner.hetero_fn() != nullptr && weight_.rows > 0) {
+        if (!planner.prefers_fused_cpu(1, weight_.rows, last_hidden.size(), static_cast<std::uint8_t>(weight_.format)) && weight_.rows > 0) {
             static thread_local aligned_vector<bf16> logits_bf16;
             if (logits_bf16.size() < weight_.rows) logits_bf16.resize(weight_.rows);
             mdspan2d<bf16> C(logits_bf16.data(), 1, weight_.rows);
             ops::linear_quant_bf16_out(C, A, weight_, nullptr, planner, pool);
-            for (std::size_t i = 0; i < weight_.rows; ++i) logits_out[i] = logits_bf16[i].to_float();
+            simd::bf16_to_f32_row(logits_bf16.data(), logits_out.data(), weight_.rows);
             return;
         }
         mdspan2d<float> C(logits_out.data(), 1, weight_.rows);
@@ -110,15 +110,14 @@ public:
                               mdspan2d<float> logits_out,
                               const RuntimePlanner& planner,
                               ThreadPool& pool) const {
-        if (planner.hetero_fn() != nullptr && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
+        if (!planner.prefers_fused_cpu(hidden_rows.extent(0), weight_.rows, hidden_rows.extent(1), static_cast<std::uint8_t>(weight_.format)) && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
             const std::size_t M = hidden_rows.extent(0);
             const std::size_t V = weight_.rows;
             static thread_local aligned_vector<bf16> logits_bf16;
             if (logits_bf16.size() < M * V) logits_bf16.resize(M * V);
             mdspan2d<bf16> C(logits_bf16.data(), M, V);
             ops::linear_quant_bf16_out(C, hidden_rows, weight_, nullptr, planner, pool);
-            float* dst = logits_out.data_handle();
-            for (std::size_t i = 0; i < M * V; ++i) dst[i] = logits_bf16[i].to_float();
+            simd::bf16_to_f32_row(logits_bf16.data(), logits_out.data_handle(), M * V);
             return;
         }
         ops::linear_quant_f32_out(logits_out, hidden_rows, weight_, nullptr, planner, pool);

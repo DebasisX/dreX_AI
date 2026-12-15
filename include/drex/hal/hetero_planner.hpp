@@ -146,18 +146,13 @@ public:
         gpu_profs_.clear();
         npu_prof_ = AcceleratorProfile{};
 
-        auto gpu_tier = [](const AcceleratorProfile& ap) noexcept -> int {
-            if (ap.caps.backend == BackendKind::CUDA) return 2;
-            if (ap.caps.backend == BackendKind::ROCm || !ap.caps.is_uma) return 1; // discrete GPU
-            return 0;                                                               // integrated GPU (UMA)
-        };
         int best_gpu_tier = -1;
         double best_gpu_score = -1.0;
 
         for (const auto& ap : hw_.accelerators) {
             if (!ap.caps.available) continue;
             if (ap.caps.device_class == DeviceClass::GPU) {
-                int tier = gpu_tier(ap);
+                int tier = gpu_backend_tier(ap.caps);
                 double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 5.0;
                 if (!has_gpu_ || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                     gpu_prof_       = ap;

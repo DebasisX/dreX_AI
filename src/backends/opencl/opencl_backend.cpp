@@ -310,6 +310,56 @@ __kernel void drex_gemm_bf16_tiled(
     }
 }
 
+// 16x16x32 Shared-Memory (__local) Tiled GGUF Q4_0 GEMM for Prefill!
+__kernel void drex_gemm_q4_0_tiled(
+    __global const ushort* X,
+    __global const uchar*  W_q4,
+    __global const float*  bias,
+    __global ushort*       Y,
+    uint M, uint N_slice, uint K, uint N_total, uint row_begin, int has_bias)
+{
+    __local float As[16][32];
+    __local float Bs[16][32];
+
+    uint lx = get_local_id(0);
+    uint ly = get_local_id(1);
+    uint n  = get_group_id(0) * 16u + lx;
+    uint m  = get_group_id(1) * 16u + ly;
+
+    const uint nb = K / 32u;
+    float acc = (n < N_slice && m < M && has_bias) ? bias[row_begin + n] : 0.0f;
+
+    for (uint b = 0u; b < nb; ++b) {
+        uint k_base = b * 32u;
+        if (m < M) {
+            As[ly][lx]       = bf16_to_f32(X[(ulong)m * K + k_base + lx]);
+            As[ly][lx + 16u] = bf16_to_f32(X[(ulong)m * K + k_base + lx + 16u]);
+        } else {
+            As[ly][lx] = 0.0f;
+            As[ly][lx + 16u] = 0.0f;
+        }
+        if (n < N_slice) {
+            const __global uchar* blk = W_q4 + ((ulong)n * nb + b) * 18ul;
+            float scale = fp16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
+            uchar bv = blk[2u + ly];
+            Bs[lx][ly]       = scale * (float)((int)(bv & 0x0Fu) - 8);
+            Bs[lx][ly + 16u] = scale * (float)((int)(bv >> 4) - 8);
+        } else {
+            Bs[lx][ly] = 0.0f;
+            Bs[lx][ly + 16u] = 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        #pragma unroll
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            acc = fma(As[ly][kk], Bs[lx][kk], acc);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (n < N_slice && m < M) {
+        Y[(ulong)m * N_total + (row_begin + n)] = f32_to_bf16(acc);
+    }
+}
+
 // 64-Thread Workgroup-Reduced Decode GEMV (M == 1): coalesced 64-wide streaming along K!
 __kernel void drex_gemv_bf16_wg(
     __global const ushort* X,
@@ -384,37 +434,37 @@ __kernel void drex_gemv_q4_0_wg(
     __global ushort*       Y,
     uint M, uint N_slice, uint K, uint N_total, uint row_begin, int has_bias)
 {
-    __local float smem[64];
-    uint n   = get_group_id(0);
-    uint lid = get_local_id(0);
-    if (n >= N_slice) return;
+    __local float smem[4][16];
+    uint lid       = get_local_id(0);
+    uint row_in_wg = lid >> 4;
+    uint lane      = lid & 15u;
+    uint n         = get_group_id(0) * 4u + row_in_wg;
 
     const uint nb = (K + 31u) / 32u;
-    const __global uchar* w_row = W_q4 + (ulong)n * nb * 18ul;
     float sum = 0.0f;
-    for (uint b = lid; b < nb; b += 64u) {
-        const __global uchar* blk = w_row + (ulong)b * 18ul;
-        float scale = fp16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
-        const __global uchar* qs = blk + 2;
-        uint base = b * 32u;
-        float sub = 0.0f;
-        for (uint j = 0; j < 16u; ++j) {
-            uchar bv = qs[j];
+    if (n < N_slice) {
+        const __global uchar* w_row = W_q4 + (ulong)n * nb * 18ul;
+        for (uint b = 0u; b < nb; ++b) {
+            const __global uchar* blk = w_row + (ulong)b * 18ul;
+            float scale = fp16_to_f32((ushort)blk[0] | ((ushort)blk[1] << 8));
+            uchar bv = blk[2u + lane];
             int q0 = (int)(bv & 0x0Fu) - 8;
             int q1 = (int)(bv >> 4) - 8;
-            if (base + j < K)       sub = fma(bf16_to_f32(X[base + j]),       (float)q0, sub);
-            if (base + j + 16u < K) sub = fma(bf16_to_f32(X[base + j + 16u]), (float)q1, sub);
+            uint base = b * 32u;
+            float sub = 0.0f;
+            if (base + lane < K)       sub = fma(bf16_to_f32(X[base + lane]),       (float)q0, sub);
+            if (base + lane + 16u < K) sub = fma(bf16_to_f32(X[base + lane + 16u]), (float)q1, sub);
+            sum = fma(scale, sub, sum);
         }
-        sum = fma(scale, sub, sum);
     }
-    smem[lid] = sum;
+    smem[row_in_wg][lane] = sum;
     barrier(CLK_LOCAL_MEM_FENCE);
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (lid < s) smem[lid] += smem[lid + s];
+    for (uint s = 8u; s > 0u; s >>= 1u) {
+        if (lane < s) smem[row_in_wg][lane] += smem[row_in_wg][lane + s];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (lid == 0u) {
-        float acc = smem[0] + (has_bias ? bias[row_begin + n] : 0.0f);
+    if (lane == 0u && n < N_slice) {
+        float acc = smem[row_in_wg][0] + (has_bias ? bias[row_begin + n] : 0.0f);
         Y[row_begin + n] = f32_to_bf16(acc);
     }
 }
@@ -1266,6 +1316,7 @@ public:
         k_gemv_q4_    = cl_.clCreateKernel(prog_, "drex_gemv_q4_0_wg", &err);
         k_q8_         = cl_.clCreateKernel(prog_, "drex_gemm_q8_0", &err);
         k_q4_         = cl_.clCreateKernel(prog_, "drex_gemm_q4_0", &err);
+        k_q4_tiled_   = cl_.clCreateKernel(prog_, "drex_gemm_q4_0_tiled", &err);
         k_q5_0_       = cl_.clCreateKernel(prog_, "drex_gemm_q5_0", &err);
         k_q4k_        = cl_.clCreateKernel(prog_, "drex_gemm_q4_k", &err);
         k_q5k_        = cl_.clCreateKernel(prog_, "drex_gemm_q5_k", &err);
@@ -1493,6 +1544,7 @@ public:
 
         cl_kernel kern = nullptr;
         bool is_wg_gemv = false;
+        bool is_wg_gemv_q4 = false;
         bool is_tiled_16 = false;
         if (desc.weight->format == WeightFormat::BF16) {
             if (cached_weight_shard && cached_weight_shard->is_image2d && k_img2d_) {
@@ -1510,7 +1562,8 @@ public:
             if (desc.M == 1 && k_gemv_q8_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q8_; is_wg_gemv = true; }
             else kern = k_q8_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q4_0) {
-            if (desc.M == 1 && k_gemv_q4_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q4_; is_wg_gemv = true; }
+            if (desc.M == 1 && k_gemv_q4_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q4_; is_wg_gemv = true; is_wg_gemv_q4 = true; }
+            else if (desc.M >= 8 && use_tiled_ && k_q4_tiled_ && caps_.max_workgroup_size >= 256 && (desc.K % 32) == 0) { kern = k_q4_tiled_; is_tiled_16 = true; }
             else kern = k_q4_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q5_0 && k_q5_0_) {
             kern = k_q5_0_;
@@ -1615,7 +1668,7 @@ public:
 
         if (is_wg_gemv) {
             std::size_t local1  = 64;
-            std::size_t global1 = desc.row_count * 64;
+            std::size_t global1 = is_wg_gemv_q4 ? (((desc.row_count + 3) / 4) * 64) : (desc.row_count * 64);
             err = cl_.clEnqueueNDRangeKernel(queue_, kern, 1, nullptr, &global1, &local1, 0, nullptr, &st->ev);
         } else {
             std::size_t local[2] = {
@@ -1982,6 +2035,7 @@ private:
         if (k_gemv_q4_)    { cl_.clReleaseKernel(k_gemv_q4_);    k_gemv_q4_    = nullptr; }
         if (k_q8_)         { cl_.clReleaseKernel(k_q8_);         k_q8_         = nullptr; }
         if (k_q4_)         { cl_.clReleaseKernel(k_q4_);         k_q4_         = nullptr; }
+        if (k_q4_tiled_)   { cl_.clReleaseKernel(k_q4_tiled_);   k_q4_tiled_   = nullptr; }
         if (k_q5_0_)       { cl_.clReleaseKernel(k_q5_0_);       k_q5_0_       = nullptr; }
         if (k_q4k_)        { cl_.clReleaseKernel(k_q4k_);        k_q4k_        = nullptr; }
         if (k_q5k_)        { cl_.clReleaseKernel(k_q5k_);        k_q5k_        = nullptr; }
@@ -2025,6 +2079,7 @@ private:
     cl_kernel        k_gemv_q4_    = nullptr;
     cl_kernel        k_q8_         = nullptr;
     cl_kernel        k_q4_         = nullptr;
+    cl_kernel        k_q4_tiled_   = nullptr;
     cl_kernel        k_q5_0_       = nullptr;
     cl_kernel        k_q4k_        = nullptr;
     cl_kernel        k_q5k_        = nullptr;
@@ -2404,7 +2459,7 @@ private:
 
     bool enqueue_linear(cl_mem dX, const OpenCLDeviceWeight& W, cl_mem dY, std::size_t M) noexcept {
         cl_kernel kern = nullptr;
-        bool is_wg_gemv = false, is_tiled_16 = false;
+        bool is_wg_gemv = false, is_wg_gemv_q4 = false, is_tiled_16 = false;
         if (W.fmt == WeightFormat::BF16) {
             if (M == 1 && parent_.k_gemv_bf16_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_bf16_; is_wg_gemv = true; }
             else if (M >= 16 && parent_.use_tiled_ && parent_.k_bf16_tiled_ && parent_.caps_.max_workgroup_size >= 256) { kern = parent_.k_bf16_tiled_; is_tiled_16 = true; }
@@ -2413,7 +2468,8 @@ private:
             if (M == 1 && parent_.k_gemv_q8_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_q8_; is_wg_gemv = true; }
             else kern = parent_.k_q8_;
         } else if (W.fmt == WeightFormat::GGUF_Q4_0) {
-            if (M == 1 && parent_.k_gemv_q4_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_q4_; is_wg_gemv = true; }
+            if (M == 1 && parent_.k_gemv_q4_ && parent_.caps_.max_workgroup_size >= 64) { kern = parent_.k_gemv_q4_; is_wg_gemv = true; is_wg_gemv_q4 = true; }
+            else if (M >= 8 && parent_.use_tiled_ && parent_.k_q4_tiled_ && parent_.caps_.max_workgroup_size >= 256 && (W.K % 32) == 0) { kern = parent_.k_q4_tiled_; is_tiled_16 = true; }
             else kern = parent_.k_q4_;
         } else if (W.fmt == WeightFormat::GGUF_Q5_0) kern = parent_.k_q5_0_;
         else if (W.fmt == WeightFormat::GGUF_Q4_K && (W.K % 256) == 0) kern = parent_.k_q4k_;
@@ -2441,7 +2497,8 @@ private:
             parent_.cl_.clSetKernelArg(kern, 10, sizeof(float), &ts);
         }
         if (is_wg_gemv) {
-            std::size_t local1 = 64, global1 = W.N * 64;
+            std::size_t local1 = 64;
+            std::size_t global1 = is_wg_gemv_q4 ? (((W.N + 3) / 4) * 64) : (W.N * 64);
             return parent_.cl_.clEnqueueNDRangeKernel(parent_.queue_, kern, 1, nullptr, &global1, &local1, 0, nullptr, nullptr) == CL_SUCCESS;
         }
         std::size_t local[2] = {

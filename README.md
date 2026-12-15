@@ -55,6 +55,7 @@ drex_AI/
 ├── profile.bat / .sh                # 8-stage hardware probe -> drex_hw_profile.json & compile headers
 ├── build_lib.bat / .sh              # Optimized lib/drex_lib (.dll/.so) + drex_cli build
 ├── bench.bat / .sh                  # Shared-library benchmarks (--dtype, --batch, --hw-*)
+├── bench_vs_llamacpp.bat            # End-to-end apples-to-apples dreX_AI vs llama.cpp benchmark & PDF report generator
 ├── chat_win.bat / chat_linux.sh     # Interactive chat, /bench, /peak, /tune, /hw launcher
 ├── include/drex/
 │   ├── core/                        # SIMD/AMX/NEON/SVE kernels, Pack-B, quant_weights, hw_autotuner, planner, ThreadPool
@@ -68,11 +69,11 @@ drex_AI/
 │   └── models/                      # qwen2.cpp, qwen_image.cpp (+ runtime.cpp, hw_profile.cpp, parallel.cpp)
 ├── tools/                           # drex_probe.cpp, drex_cli.cpp, drex_serve.cpp
 ├── tests/                           # core/ models/ hardware/ devices/ suites + run_all.py (see tests/README.md), legacy test_drex_core/test_drex_hetero/test_python_shared
-├── scripts/                         # win_env.bat, persist_win_env.ps1, install_qnn_libs.bat, synth_models.py, bench_models.py, hailo_export_linear_hef.py
+├── scripts/                         # win_env.bat, persist_win_env.ps1, install_qnn_libs.bat, bench_vs_llamacpp.py, synth_models.py, bench_models.py, hailo_export_linear_hef.py
 ├── python/                          # Zero-dependency ctypes SDK (drex.py)
 ├── android/                         # Jetpack Compose + Kotlin app, JNI bridge, & Qualcomm QAIRT/Vulkan integration
 ├── lib/                             # Canonical shared-library output (drex_lib.dll / libdrex_lib.so)
-└── docs/                            # 13-Book technical guide, single-file guide.md, & quick-reference manuals
+└── docs/                            # 14-Book technical guide, single-file guide.md, & quick-reference manuals
 ```
 
 ---
@@ -100,8 +101,9 @@ DREX compiles cleanly and runs natively across **9 hardware backends** with dyna
 # 1. One-shot setup: installs compilers/SDKs/Git/Python deps, persists PATH & env vars, probes HW, builds & tests
 .\machine_setup.bat --auto
 
-# 2. Run benchmarks, HTTP server, interactive chat, or Android APK build
+# 2. Run benchmarks, llama.cpp PDF comparison, interactive chat, or Android APK build
 .\bench.bat models\your-model.gguf --dtype auto --hw-all
+.\bench_vs_llamacpp.bat
 .\chat_win.bat
 .\build-android.bat apk
 ```
@@ -171,23 +173,28 @@ ctest --test-dir build --output-on-failure -V
 - **`test_drex_hetero`:** $O(1)$ water-filling & capacity-tiered planner, `--hw-*` subsets, CPU VNNI K-quant parity, live GPU (`OpenCL` / `Vulkan` / `DirectML` / `CUDA`) parity across all quants + FlashAttention-2, GPU-resident decode/batch/speculative checks, quantized KV-cache, True PagedAttention, Grouped MoE, Llama/Gemma/DeepSeek MLA components, VAE Conv2D hook, and NPU QNN/DirectML/OpenVINO/Hailo tests.
 - **`test_python_shared` (11 checks):** End-to-end C ABI + `ctypes` validation across `DrexRuntime`, `DrexImagePipeline`, `SamplingParams`, and batching (`B=1` vs `B=3`).
 
-### Full Benchmarks — Coming Soon
-Comprehensive cross-platform benchmarks — comparing **DREX v4.1** head-to-head against `llama.cpp` and `vLLM` on **TTFT, decode tok/s, batched throughput, long-context Split-KV scaling, and VRAM/RAM efficiency** across:
-- **Android Flagships** (Snapdragon 8 Elite / Adreno 830 + Hexagon HTP v79, Snapdragon 8s Gen 4 + HTP v73)
-- **Windows Laptops & Copilot+ PCs** (NVIDIA RTX CUDA Graphs, Intel Iris Xe / Core Ultra, DirectML NPU)
-- **macOS Apple Silicon** (Metal UMA)
-- **Multi-GPU Linux Servers & Raspberry Pi AI HAT+**
+### Verified Apples-to-Apples Benchmark vs. `llama.cpp`
+Measured on **11th Gen Intel Core i7-1165G7** (4P/8T, `avx512_vnni`, 16 GB RAM, Iris Xe iGPU) with `Qwen2.5-0.5B-Instruct` (`qwen2.5-0.5b-q4_0.gguf`), `r=3`, `t=4`, `temp=0.0`, `dtype=auto` against official `llama.cpp` `b13333` (`ggml-cpu-icelake` & `ggml-vulkan`). Run `.\bench_vs_llamacpp.bat` to reproduce and generate `benchmark_report.pdf`:
 
-Stay tuned — verified cross-hardware benchmark tables will be published right here shortly.
+| Metric | `dreX_AI` (`--hw all`) | `dreX_AI` (`--hw cpu`) | `llama.cpp` CPU (`-ngl 0`) | `llama.cpp` Vulkan (`-ngl 99`) | `dreX` vs `llama.cpp` CPU |
+|---|---:|---:|---:|---:|---:|
+| **`pp64`** (tok/s) | **1,087.71 ± 4.37** | **1,167.49 ± 7.70** | 463.80 ± 22.55 | 959.66 ± 1.33 | **2.35× (`all`) / 2.52× (`cpu`)** |
+| **`pp512`** (tok/s) | **1,024.13 ± 8.78** | **1,094.69 ± 9.72** | 803.63 ± 39.16 | 1,552.02 ± 12.53 | **1.27× (`all`) / 1.36× (`cpu`)** |
+| **`tg128`** (tok/s) | **89.70 ± 1.20** | **82.07 ± 12.22** | 52.73 ± 0.73 | 51.05 ± 0.52 | **1.70× (`all`)** |
+| **`pg64,128`** (tok/s) | **112.63 ± 4.53** | **101.43 ± 1.46** | 71.84 ± 1.61 | 72.27 ± 0.53 | **1.57× (`all`)** |
+| **`pg512,128`** (tok/s) | **266.00 ± 0.97** | **244.80 ± 2.12** | 173.82 ± 15.54 | 205.45 ± 2.75 | **1.53× (`all`)** |
+
+See the complete roofline math, kernel breakdown (`MR=12` AVX-512 VNNI-4 + INT32 zero-point cancellation, L1d/L2 cache blocking, multi-head Flash-GQA, OpenCL tiled Q4_0), and progression from baseline to roofline in [**Book 14 (`BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md`)**](docs/BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md). Additional multi-platform benchmark tables (Android Snapdragon 8 Elite / HTP, Apple Silicon Metal, CUDA Graphs) will follow.
 
 ---
 
 ## Documentation & Architecture Guides
 
-Dive into the full 13-book technical reference in [`docs/`](docs/00_INDEX.md):
-- [**Complete Book Index**](docs/00_INDEX.md) — Reading guide across all 13 deep-dive books
+Dive into the full 14-book technical reference in [`docs/`](docs/00_INDEX.md):
+- [**Complete Book Index**](docs/00_INDEX.md) — Reading guide across all 14 deep-dive books
 - [**All-in-One Complete Book (`guide.md`)**](docs/guide.md) — Everything in one single reference document
 - [**Setup, Build & Run Guide (`BOOK_10`)**](docs/BOOK_10_SETUP_BUILD_AND_RUN.md) — Step-by-step instructions for Windows, Linux, macOS, Android, Servers, and Raspberry Pi
 - [**DREX v4.1 Heterogeneous Architecture (`BOOK_11`)**](docs/BOOK_11_HETEROGENEOUS_V4.md) — Roofline solver, Resident Engines, PagedAttention, and Continuous Batching
 - [**Models, Dtypes & Hardware Matrix (`BOOK_13`)**](docs/BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md) — Exact kernel & offload paths per device and precision
+- [**Roofline Optimization & `llama.cpp` Benchmark (`BOOK_14`)**](docs/BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md) — End-to-end hardware roofline engineering case study & reproducible PDF benchmark suite
 - [**C ABI Header (`c_api.h`)**](include/drex/runtime/c_api.h) & [**Repository Architecture (`02_ARCHITECTURE.md`)**](docs/02_ARCHITECTURE.md)

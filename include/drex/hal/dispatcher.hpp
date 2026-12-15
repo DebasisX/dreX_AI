@@ -66,7 +66,7 @@ public:
                                                    bool enable_vnni,
                                                    std::size_t pack_nr,
                                                    ThreadPool* pool) {
-        if (!enable_pack_b || !W.ptr || row_count == 0) return nullptr;
+        if ((!enable_pack_b && !enable_vnni) || !W.ptr || row_count == 0) return nullptr;
         if (W.format != WeightFormat::BF16 && W.format != WeightFormat::GGUF_Q8_0 &&
             W.format != WeightFormat::GGUF_Q4_0 && W.format != WeightFormat::GGUF_Q4_K) {
             return nullptr;
@@ -86,17 +86,23 @@ public:
 
         WeightFormat dst_fmt = W.format;
         if (W.format == WeightFormat::BF16) {
+            if (!enable_pack_b) return nullptr;
             dst_fmt = enable_vnni ? WeightFormat::BF16_VNNI2 : WeightFormat::BF16_PACKED;
-        } else if (W.format == WeightFormat::GGUF_Q8_0 && enable_vnni) {
+        } else if (W.format == WeightFormat::GGUF_Q8_0 && enable_vnni && (W.cols % 32) == 0) {
             dst_fmt = WeightFormat::Q8_VNNI4;
-        } else if ((W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q4_K) && enable_vnni) {
+        } else if ((W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q4_K) &&
+                   enable_vnni && (W.cols % 32) == 0) {
             dst_fmt = WeightFormat::Q4_VNNI4;
         } else {
             return nullptr;
         }
 
         auto arena = std::make_unique<std::vector<aligned_vector<std::uint8_t>>>();
-        QuantLinearWeight packed = convert_and_pack_weight(sub, dst_fmt, true, *arena, pool, pack_nr);
+        // Always let VNNI-4 pick the ISA-native full vector width (NR=16 on AVX-512, NR=8 on AVX2/NEON)
+        // instead of constraining it to the BF16 GEMV NR!
+        const std::size_t req_nr =
+            (dst_fmt == WeightFormat::Q8_VNNI4 || dst_fmt == WeightFormat::Q4_VNNI4) ? 0 : pack_nr;
+        QuantLinearWeight packed = convert_and_pack_weight(sub, dst_fmt, true, *arena, pool, req_nr);
         if (!packed.valid()) return nullptr;
 
         std::lock_guard<std::mutex> lk(mu_);
@@ -150,6 +156,17 @@ private:
 // ============================================================================
 class MultiDeviceDispatcher {
 public:
+    static bool should_use_cpu_vnni_shard(const QuantLinearWeight& W, std::size_t M,
+                                          const HardwareProfile& hw) noexcept {
+        if (!hw.pack_vnni || !W.ptr || (W.cols % 32) != 0) return false;
+        if (W.format == WeightFormat::GGUF_Q8_0) return true;
+        if (W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q4_K) {
+            if (W.format == WeightFormat::GGUF_Q4_K && (W.cols % 256) != 0) return false;
+            return M >= 4; // Q4_VNNI4 (24B/32w) wins compute-bound prefill; raw Q4_0 (18B/32w) wins M=1 decode
+        }
+        return false;
+    }
+
     static void execute_linear_bf16_out(
         mdspan2d<bf16> out_y,
         mdspan2d<const bf16> in_x,
@@ -190,6 +207,13 @@ public:
 
         // Fast path: small ops or CPU-winning ops pay ZERO accelerator dispatch overhead!
         if (!plan.uses_gpu() && !plan.uses_npu()) {
+            if (shard_cache && should_use_cpu_vnni_shard(W, M, cpu_planner.hw())) {
+                if (const QuantLinearWeight* packed_cpu = shard_cache->get_or_pack_cpu_shard(
+                        W, 0, N, cpu_planner.hw().pack_b, true, cpu_planner.hw().gemv_nr, &pool)) {
+                    drex::ops::linear_quant_bf16_out(out_y, in_x, *packed_cpu, bias_f32, cpu_planner, pool);
+                    return;
+                }
+            }
             drex::ops::linear_quant_bf16_out(out_y, in_x, W, bias_f32, cpu_planner, pool);
             return;
         }
@@ -379,16 +403,24 @@ public:
         const std::size_t K = in_x.extent(1);
         const std::size_t N = W.rows;
 
+        const bool want_vnni = should_use_cpu_vnni_shard(W, M, cpu_planner.hw());
         if (row_begin == 0 && row_count == N) {
+            if (shard_cache && want_vnni) {
+                if (const QuantLinearWeight* packed_cpu = shard_cache->get_or_pack_cpu_shard(
+                        W, 0, N, cpu_planner.hw().pack_b, true, cpu_planner.hw().gemv_nr, &pool)) {
+                    drex::ops::linear_quant_bf16_out(out_y, in_x, *packed_cpu, bias_f32, cpu_planner, pool);
+                    return;
+                }
+            }
             drex::ops::linear_quant_bf16_out(out_y, in_x, W, bias_f32, cpu_planner, pool);
             return;
         }
 
         // Per-shard CPU Pack-B / VNNI fast path (packs ONLY this CPU slice once!)
         const QuantLinearWeight* packed_cpu = nullptr;
-        if (shard_cache && cpu_planner.hw().pack_b) {
+        if (shard_cache && (cpu_planner.hw().pack_b || want_vnni)) {
             packed_cpu = shard_cache->get_or_pack_cpu_shard(
-                W, row_begin, row_count, true, cpu_planner.hw().pack_vnni,
+                W, row_begin, row_count, cpu_planner.hw().pack_b, want_vnni,
                 cpu_planner.hw().gemv_nr, &pool);
         }
         if (packed_cpu) {

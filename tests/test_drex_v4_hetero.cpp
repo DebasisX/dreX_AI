@@ -893,6 +893,38 @@ int main() {
               parse_hw_mask("rocm+openvino") == (kMaskGPU | kMaskNPU),
               "ROCm & OpenVINO backend taxonomy and --hw mask parser work cleanly");
 
+        {
+            AcceleratorCaps cuda_c;     cuda_c.backend = BackendKind::CUDA;     cuda_c.is_uma = false;
+            AcceleratorCaps rocm_c;     rocm_c.backend = BackendKind::ROCm;     rocm_c.is_uma = false;
+            AcceleratorCaps ocl_disc;   ocl_disc.backend = BackendKind::OpenCL; ocl_disc.is_uma = false;
+            AcceleratorCaps ocl_igpu;   ocl_igpu.backend = BackendKind::OpenCL; ocl_igpu.is_uma = true;
+            AcceleratorCaps ov_disc;    ov_disc.backend = BackendKind::OpenVino; ov_disc.is_uma = false;
+            AcceleratorCaps ov_igpu;    ov_igpu.backend = BackendKind::OpenVino; ov_igpu.is_uma = true;
+            AcceleratorCaps dml_c;      dml_c.backend = BackendKind::DirectML;  dml_c.is_uma = true;
+            check(gpu_backend_tier(cuda_c) > gpu_backend_tier(rocm_c) &&
+                  gpu_backend_tier(rocm_c) > gpu_backend_tier(ocl_disc) &&
+                  gpu_backend_tier(ocl_disc) > gpu_backend_tier(ocl_igpu) &&
+                  gpu_backend_tier(ocl_igpu) > gpu_backend_tier(ov_disc) &&
+                  gpu_backend_tier(ov_disc) == gpu_backend_tier(ov_igpu) &&
+                  gpu_backend_tier(ov_igpu) == gpu_backend_tier(dml_c),
+                  "gpu_backend_tier ranks native resident backends above OpenVINO/DirectML wrappers");
+
+            HardwareProfile hp_order;
+            AcceleratorProfile ov_ap;
+            ov_ap.caps.available = true; ov_ap.caps.device_class = DeviceClass::GPU;
+            ov_ap.caps.backend = BackendKind::OpenVino; ov_ap.caps.is_uma = false;
+            ov_ap.peak_fp16_gflops = 500.0; ov_ap.mem_bw_gbps = 50.0;
+            AcceleratorProfile ocl_ap;
+            ocl_ap.caps.available = true; ocl_ap.caps.device_class = DeviceClass::GPU;
+            ocl_ap.caps.backend = BackendKind::OpenCL; ocl_ap.caps.is_uma = true;
+            ocl_ap.peak_fp16_gflops = 150.0; ocl_ap.mem_bw_gbps = 20.0;
+            hp_order.accelerators.push_back(ov_ap);
+            hp_order.accelerators.push_back(ocl_ap);
+            HeterogeneousPlanner planner_order(hp_order);
+            check(planner_order.has_gpu() && planner_order.gpu_profile().caps.backend == BackendKind::OpenCL,
+                  "HeterogeneousPlanner prefers native OpenCL iGPU over OpenVINO GPU wrapper");
+        }
+
         ContinuousBatchScheduler sched(nullptr, nullptr, 4, 256, 16, 16);
         sched.start();
         auto sm = sched.metrics();
