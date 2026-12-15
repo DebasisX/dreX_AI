@@ -69,7 +69,10 @@ Builds a prompt of **exactly `inputTokens`** by cycling a base ChatML prompt, ru
 * `decode_token_raw` reverses GPT-2 symbols or SentencePiece `▁`/`<0xXX>` back to raw UTF-8 bytes; `StreamDecoder` buffers incomplete multi-byte UTF-8 sequences before emitting complete characters.
 * Stop tokens: matches `eos_id_`, `im_end_id_` (`<|im_end|>`, `<|endoftext|>`), and `eot_id_` (`<|eot_id|>`, `<end_of_turn>`, `<|end|>`), alongside `</s>` / `<eos>`.
 
-Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters or any byte ≥0x80 (fine for English and major UTF-8 scripts). Also `ChatRepository.kt` currently formats turns with ChatML tags (`<|im_start|>...<|im_end|>`), so non-ChatML models work best when switched or prompted cleanly.
+* Chat templates: the app formats every conversation with the loaded model's own template through `nativeFormatChat` → `BpeTokenizer::format_messages` (ChatML for Qwen, Llama 3, Phi-3/4, Gemma, Mistral, DeepSeek-R1/V3 with its full-width `<｜User｜>` tokens). These are the same templates the server uses and `drex_test_tokenizer` checks. Earlier assistant turns are sent back **without** their `<think>…</think>` reasoning, as in the official Qwen3 / DeepSeek-R1 templates. The Kotlin templates in `ChatRepository.kt` are only a fallback.
+* Reasoning output: `<think>` / `</think>` are control tokens; the JNI emits them as text so the chat screen can show the reasoning muted above the answer.
+
+Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters or any byte ≥0x80 (fine for English and major UTF-8 scripts).
 
 ## 6.5 In-app profiler (`hw_profiler_bridge.hpp` -> `include/drex/core/hw_autotuner.hpp`)
 `run_device_profiler(out_json, on_progress)` mirrors `tools/drex_probe.cpp` for mobile:
@@ -85,7 +88,21 @@ Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters o
 * **`MainActivity`**: `Scaffold` + `NavigationBar`, `AnimatedContent` tab transitions, snackbar host.
 
 ### Chat & context
-`ChatRepository` persists each `ChatSession` as `filesDir/chats/<id>.json` and builds the ChatML prompt (`buildChatMlPrompt`): system block + all turns, trimmed from the **oldest** side to a character budget (≈5500 chars ≈ 1.4–2k tokens), skipping empty replies and `[Engine error:` messages. Metrics (TTFT/ITL/tok/s) are stored per assistant message.
+`ChatRepository` persists each `ChatSession` as `filesDir/chats/<id>.json` and builds the prompt (`buildChatPrompt`, using the model's template as above): system block + all turns, trimmed from the **oldest** side to a character budget (≈5500 chars ≈ 1.4–2k tokens), skipping empty replies and `[Engine error:` messages. Metrics (TTFT/ITL/tok/s) are stored per assistant message.
+
+### Sampling (per model family)
+Low-temperature sampling with no repetition control makes small quantised models loop, so on load the app picks the publisher's recommended settings from the GGUF architecture and template (`SamplingSettings.forModel` in `Models.kt`) and sends all of them with every reply (`nativeGenerateChat`):
+
+| Family | temp | top_k | top_p | min_p | repeat penalty | presence penalty |
+|---|---|---|---|---|---|---|
+| Qwen3 / Qwen3.5 | 0.6 | 20 | 0.95 | 0 | 1.0 | 1.0 (Qwen: 0–2 against endless repetition) |
+| Qwen2.5 | 0.7 | 20 | 0.8 | 0 | 1.05 | 0 |
+| DeepSeek-R1 + distills | 0.6 | 40 | 0.95 | 0 | 1.0 | 0 |
+| Gemma 3 | 1.0 | 64 | 0.95 | 0 | 1.0 | 0 |
+| Llama 3.x | 0.6 | 40 | 0.9 | 0.05 | 1.05 | 0 |
+| Phi-3 / Phi-4-mini, Mistral, other | 0.7 | 40 | 0.95 | 0.05 | 1.05 | 0 |
+
+The repeat penalty is multiplicative over the last 256 tokens of prompt + reply (HF / llama.cpp). Presence and frequency penalties (OpenAI / vLLM style) count only the reply, so the template's own tokens such as `<|im_end|>` are never penalised. Each reply uses a fresh seed.
 
 ### Chat scrolling
 `ChatScreen` keeps `autoScrollEnabled`. While the list is being dragged (`isScrollInProgress && canScrollForward`) auto-scroll turns off; when `!canScrollForward` (bottom reached) or the user sends a message it turns on. A floating "scroll to bottom" button appears while off. During streaming, `scrollToItem(last, 100_000)` keeps the newest token in view.

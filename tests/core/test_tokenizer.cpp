@@ -167,6 +167,49 @@ DREX_TEST(tokenizer_chat_template_and_stop_tokens, "core,tokenizer,chat") {
     if (checked == 0) t.skip("no reference vocabs present");
 }
 
+// DeepSeek-R1 / R1-Distill vocabularies have no <|im_start|>; their control tokens use full-width bars.
+// No llama.cpp reference vocab exists for them, so build a minimal tokenizer.json with those tokens.
+DREX_TEST(tokenizer_deepseek_r1_template_and_reasoning_strip, "core,tokenizer,chat,deepseek") {
+    const fs::path path = fs::temp_directory_path() / "drex_test_deepseek_tokenizer.json";
+    {
+        std::ofstream f(path, std::ios::binary);
+        f << R"({"model":{"type":"BPE","vocab":{)";
+        const char* specials[] = {"<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>",
+                                  "<think>", "</think>"};
+        std::size_t id = 0;
+        for (const char* sp : specials) f << (id ? "," : "") << "\"" << sp << "\":" << id++;
+        for (char c = 'a'; c <= 'z'; ++c) f << ",\"" << c << "\":" << id++;
+        for (char c = 'A'; c <= 'Z'; ++c) f << ",\"" << c << "\":" << id++;
+        f << R"(,"Ġ":)" << id++ << R"(,"Ċ":)" << id++ << R"(,".":)" << id++;
+        f << R"(},"merges":[]}})";
+    }
+    BpeTokenizer tok;
+    if (!t.expect(tok.load_from_tokenizer_json(path), "load synthetic DeepSeek tokenizer.json")) return;
+    t.expect(std::string(tok.chat_template_name()) == "deepseek",
+             std::string("detected '") + tok.chat_template_name() + "', want 'deepseek'");
+    std::vector<BpeTokenizer::ChatMessage> msgs = {
+        {"user", "Hi"}, {"assistant", "<think>\nlong reasoning\n</think>\n\nHello."}, {"user", "Bye"}};
+    const std::string got = tok.format_messages(msgs, "Be brief.");
+    const std::string want = "<｜begin▁of▁sentence｜>Be brief.<｜User｜>Hi<｜Assistant｜>Hello.<｜end▁of▁sentence｜>"
+                             "<｜User｜>Bye<｜Assistant｜>";
+    t.expect(got == want, "DeepSeek-R1 prompt mismatch: " + printable(got));
+    std::size_t specials = 0;
+    for (auto id : tok.encode(got)) specials += tok.decode_token_raw(id).empty();
+    t.expect(specials == 6, "full-width control tokens encode as single ids (" + std::to_string(specials) + ")");
+    t.expect(tok.is_stop_token(1), "<｜end▁of▁sentence｜> stops generation");
+    fs::remove(path);
+}
+
+DREX_TEST(tokenizer_chatml_drops_previous_reasoning, "core,tokenizer,chat") {
+    auto vc = load_vocab(t, "qwen2");
+    std::vector<BpeTokenizer::ChatMessage> msgs = {
+        {"user", "Hi"}, {"assistant", "<think>\nplan\n</think>\n\nHello."}, {"user", "Bye"}};
+    const std::string want = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nHello.<|im_end|>\n"
+                             "<|im_start|>user\nBye<|im_end|>\n<|im_start|>assistant\n";
+    const std::string got = vc->tok.format_messages(msgs);
+    t.expect(got == want, "Qwen3-style templates drop earlier turns' <think> reasoning; got: " + printable(got));
+}
+
 DREX_TEST(tokenizer_llama3_chat_prompt_exact, "core,tokenizer,chat,llama3") {
     auto vc = load_vocab(t, "llama-bpe");
     const std::string want = "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nBe brief.<|eot_id|>"

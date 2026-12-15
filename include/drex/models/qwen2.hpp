@@ -143,6 +143,7 @@ public:
         paged_kv_on_gpu_    = false;
         cpu_kv_only_seq_    = false;
         paged_recent_tokens_.clear();
+        paged_generated_tokens_.clear();
         placement_ = hal::ModelPlacementPlan{};
     }
     void set_kv_dtype(KvCacheDtype dt) override {
@@ -181,6 +182,10 @@ private:
     void ensure_hidden_scratch(std::size_t seq_len);
     void ensure_batch_capacity(std::size_t batch_size);
     void record_recent_token(std::size_t slot, std::size_t tok);
+    // Called once the prompt tokens of `slot` are recorded: tokens recorded after this are output tokens.
+    void mark_prompt_end(std::size_t slot);
+    // Output tokens of `slot` still in the recent window (what presence/frequency penalties count).
+    std::span<const std::size_t> generated_recent(std::size_t slot) const noexcept;
     void maybe_scale_embeddings(std::size_t num_tokens) noexcept;
     void apply_final_softcap(std::span<float> logits) const noexcept;
 
@@ -214,6 +219,8 @@ private:
     std::mt19937_64 rng_{42};
     std::vector<std::vector<std::size_t>> recent_tokens_;
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_recent_tokens_;
+    std::vector<std::size_t> recent_gen_start_;  // per slot: index in recent_tokens_[slot] where output begins
+    std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_generated_tokens_;
 
     std::unique_ptr<hal::IResidentTransformer> resident_;
     hal::ModelPlacementPlan                    placement_;

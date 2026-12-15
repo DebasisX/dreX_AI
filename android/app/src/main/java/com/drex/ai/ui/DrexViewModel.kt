@@ -24,7 +24,7 @@ data class DrexUiState(
     val currentSessionId: String = "",
     val isGenerating: Boolean = false,
     val streamingText: String = "",
-    val temperature: Float = 0.3f,
+    val sampling: SamplingSettings = SamplingSettings(),
     val maxNewTokens: Int = 384,
 
     val activeModel: ActiveModelState = ActiveModelState(),
@@ -181,7 +181,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun setTemperature(temp: Float) {
-        _ui.update { it.copy(temperature = temp) }
+        _ui.update { it.copy(sampling = it.sampling.copy(temperature = temp)) }
     }
 
     fun sendMessage(userText: String) {
@@ -203,7 +203,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
         replaceSession(withUser)
 
         val prompt = repo.buildChatPrompt(withUser, _ui.value.activeModel.chatTemplate)
-        val temp = _ui.value.temperature
+        val sp = _ui.value.sampling
         val maxNew = _ui.value.maxNewTokens
 
         _ui.update { it.copy(isGenerating = true, streamingText = "") }
@@ -215,7 +215,14 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             val resJson = DrexNativeEngine.nativeGenerateChat(
                 prompt = prompt,
                 maxNewTokens = maxNew,
-                temperature = temp,
+                temperature = sp.temperature,
+                topK = sp.topK,
+                topP = sp.topP,
+                minP = sp.minP,
+                repeatPenalty = sp.repeatPenalty,
+                repeatLastN = sp.repeatLastN,
+                presencePenalty = sp.presencePenalty,
+                frequencyPenalty = sp.frequencyPenalty,
                 callback = DrexNativeEngine.TokenCallback { piece ->
                     acc.append(piece)
                     _ui.update { it.copy(streamingText = acc.toString()) }
@@ -431,6 +438,9 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
                             packB = obj.optBoolean("packB"),
                             peakMode = obj.optBoolean("peakMode"),
                             chatTemplate = obj.optString("chatTemplate", "chatml")
+                        ),
+                        sampling = SamplingSettings.forModel(
+                            obj.optString("arch"), obj.optString("chatTemplate", "chatml")
                         )
                     )
                 }

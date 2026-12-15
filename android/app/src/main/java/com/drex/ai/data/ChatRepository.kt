@@ -1,5 +1,7 @@
 package com.drex.ai.data
 
+import com.drex.ai.engine.DrexNativeEngine
+
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -49,7 +51,7 @@ class ChatRepository(private val rootDir: File) {
             when (chatTemplate) {
                 "llama3" -> {
                     val tag = if (role == MessageRole.USER) "user" else "assistant"
-                    "<|start_of_header_id|>$tag<|end_of_header_id|>\n\n$content<|eot_id|>"
+                    "<|start_header_id|>$tag<|end_header_id|>\n\n$content<|eot_id|>"
                 }
                 "phi" -> {
                     val tag = if (role == MessageRole.USER) "<|user|>" else "<|assistant|>"
@@ -79,7 +81,7 @@ class ChatRepository(private val rootDir: File) {
             }
 
         val header = when (chatTemplate) {
-            "llama3" -> if (sys.isNotEmpty()) "<|begin_of_text|><|start_of_header_id|>system<|end_of_header_id|>\n\n$sys<|eot_id|>" else "<|begin_of_text|>"
+            "llama3" -> if (sys.isNotEmpty()) "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n$sys<|eot_id|>" else "<|begin_of_text|>"
             "phi" -> if (sys.isNotEmpty()) "<|system|>$sys<|end|>" else ""
             "gemma" -> "<bos>"
             "mistral" -> "<s>"
@@ -87,7 +89,7 @@ class ChatRepository(private val rootDir: File) {
             else -> if (sys.isNotEmpty()) "<|im_start|>system\n$sys<|im_end|>\n" else ""
         }
         val footer = when (chatTemplate) {
-            "llama3" -> "<|start_of_header_id|>assistant<|end_of_header_id|>\n\n"
+            "llama3" -> "<|start_header_id|>assistant<|end_header_id|>\n\n"
             "phi" -> "<|assistant|>"
             "gemma" -> "<start_of_turn>model\n"
             "mistral" -> ""
@@ -100,11 +102,22 @@ class ChatRepository(private val rootDir: File) {
         var totalChars = header.length + footer.length
         for (i in rawMsgs.indices.reversed()) {
             val m = rawMsgs[i]
-            val est = formatTurn(m.role, m.content, null).length
+            val est = formatTurn(m.role, splitThinking(m.content).second, null).length
             if (keptMsgs.isNotEmpty() && totalChars + est > maxCharBudget) break
             keptMsgs.addFirst(m)
             totalChars += est
         }
+
+        // Preferred: the loaded model's own chat template from the engine (exact per family, tested against HF;
+        // also drops earlier turns' <think> reasoning). The Kotlin templates below are only a fallback.
+        val native = runCatching {
+            DrexNativeEngine.nativeFormatChat(
+                sys,
+                keptMsgs.map { if (it.role == MessageRole.USER) "user" else "assistant" }.toTypedArray(),
+                keptMsgs.map { it.content }.toTypedArray()
+            )
+        }.getOrNull()
+        if (!native.isNullOrEmpty()) return native
 
         val sb = StringBuilder(totalChars + sys.length + 32)
         sb.append(header)
@@ -114,7 +127,8 @@ class ChatRepository(private val rootDir: File) {
                 sysPending = false
                 sys
             } else null
-            sb.append(formatTurn(m.role, m.content, useSys))
+            val content = if (m.role == MessageRole.ASSISTANT) splitThinking(m.content).second else m.content
+            sb.append(formatTurn(m.role, content, useSys))
         }
         sb.append(footer)
         return sb.toString()

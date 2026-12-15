@@ -233,6 +233,8 @@ void print_usage() {
         "  --min-p <P>              Min-P probability cutoff (default: 0.0 = off)\n"
         "  --repeat-penalty <R>     Repetition penalty (default: 1.0 = off)\n"
         "  --repeat-last-n <N>      Repetition penalty lookback window (default: 64)\n"
+        "  --presence-penalty <P>   Subtract P from tokens already generated (default: 0.0 = off)\n"
+        "  --frequency-penalty <F>  Subtract F x times-generated from each token (default: 0.0 = off)\n"
         "  --hw-cpu / --hw-gpu / --hw-npu / --hw-all  Composable hardware mask flags\n"
         "  --hw <cpu|gpu|npu|cpu+gpu|all>             Explicit hardware combination\n"
         "  --no-hetero              Alias for --hw-cpu (CPU-only execution)\n";
@@ -586,6 +588,10 @@ int main(int argc, char** argv) {
             if (!parse_f32_strict(argv[++i], sp_cli.repeat_penalty)) { std::cerr << "Invalid --repeat-penalty\n"; return 1; }
         } else if (std::strcmp(a, "--repeat-last-n") == 0 && i + 1 < argc) {
             if (!parse_u64_strict(argv[++i], sp_cli.repeat_last_n)) { std::cerr << "Invalid --repeat-last-n\n"; return 1; }
+        } else if (std::strcmp(a, "--presence-penalty") == 0 && i + 1 < argc) {
+            if (!parse_f32_strict(argv[++i], sp_cli.presence_penalty)) { std::cerr << "Invalid --presence-penalty\n"; return 1; }
+        } else if (std::strcmp(a, "--frequency-penalty") == 0 && i + 1 < argc) {
+            if (!parse_f32_strict(argv[++i], sp_cli.frequency_penalty)) { std::cerr << "Invalid --frequency-penalty\n"; return 1; }
         } else if (std::strcmp(a, "--hw-cpu") == 0) {
             hw_flag_seen = true;
             hw_mask_cli |= drex::hal::kMaskCPU;

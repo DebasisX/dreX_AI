@@ -1155,9 +1155,28 @@ void Qwen2Model::apply_final_softcap(std::span<float> logits) const noexcept {
 
 void Qwen2Model::record_recent_token(std::size_t slot, std::size_t tok) {
     if (recent_tokens_.size() <= slot) recent_tokens_.resize(slot + 1);
+    if (recent_gen_start_.size() <= slot) recent_gen_start_.resize(slot + 1, 0);
     auto& v = recent_tokens_[slot];
     v.push_back(tok);
-    if (v.size() > 256) v.erase(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() - 256));
+    constexpr std::size_t kWindow = 512;
+    if (v.size() > kWindow) {
+        const std::size_t drop = v.size() - kWindow;
+        v.erase(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(drop));
+        auto& g = recent_gen_start_[slot];
+        g = (g > drop) ? (g - drop) : 0;
+    }
+}
+
+void Qwen2Model::mark_prompt_end(std::size_t slot) {
+    if (recent_gen_start_.size() <= slot) recent_gen_start_.resize(slot + 1, 0);
+    recent_gen_start_[slot] = (slot < recent_tokens_.size()) ? recent_tokens_[slot].size() : 0;
+}
+
+std::span<const std::size_t> Qwen2Model::generated_recent(std::size_t slot) const noexcept {
+    if (slot >= recent_tokens_.size()) return {};
+    const auto& v = recent_tokens_[slot];
+    const std::size_t g = (slot < recent_gen_start_.size()) ? std::min(recent_gen_start_[slot], v.size()) : 0;
+    return std::span<const std::size_t>(v.data() + g, v.size() - g);
 }
 
 bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
@@ -1492,6 +1511,7 @@ Result<std::size_t> Qwen2Model::prefill(
     if (recent_tokens_.empty()) recent_tokens_.resize(1);
     recent_tokens_[0].clear();
     for (std::size_t t : tokens) record_recent_token(0, t);
+    mark_prompt_end(0);
 
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
@@ -1502,7 +1522,7 @@ Result<std::size_t> Qwen2Model::prefill(
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const std::size_t past = kv_cache_.seq_len();
         std::uint64_t ops = 0, rows = 0;
-        if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+        if (sampling.is_plain_greedy()) {
             auto r = resident_->forward_greedy(hidden_.data(), seq, past, ops, rows);
             if (r) {
                 kv_cache_.advance(seq);
@@ -1520,7 +1540,7 @@ Result<std::size_t> Qwen2Model::prefill(
                 if (hp) hp->record_resident_forward(ops, rows);
                 rng_.seed(sampling.seed);
                 std::size_t tok = lm_head_.sample_from_logits(
-                    std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+                    std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
                 record_recent_token(0, tok);
                 return tok;
             }
@@ -1536,17 +1556,17 @@ Result<std::size_t> Qwen2Model::prefill(
     rng_.seed(sampling.seed);
     std::size_t tok = 0;
     if (cfg_.final_logit_softcapping > 0.0f &&
-        !(sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f)) {
+        !(sampling.is_plain_greedy())) {
         const std::size_t V = cfg_.vocab_size;
         if (logits_scratch_.size() < V) logits_scratch_.resize(V);
         lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
                                 std::span<float>(logits_scratch_.data(), V), planner, pool);
         apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
         tok = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
     } else {
         tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
     }
     record_recent_token(0, tok);
     return tok;
@@ -1584,6 +1604,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
     for (std::size_t b = 0; b < B; ++b) {
         recent_tokens_[b].clear();
         for (std::size_t t : sequences[b]) record_recent_token(b, t);
+        mark_prompt_end(b);
     }
 
     std::size_t off = 0;
@@ -1599,7 +1620,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
         std::vector<std::size_t> past_lens(B);
         for (std::size_t b = 0; b < B; ++b) past_lens[b] = kv_cache_.seq_len(b);
         std::uint64_t ops = 0, rows = 0;
-        if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+        if (sampling.is_plain_greedy()) {
             auto r = resident_->forward_batch_greedy(hidden_.data(), seq_lens, past_lens, ops, rows);
             if (r) {
                 for (std::size_t b = 0; b < B; ++b) {
@@ -1620,7 +1641,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
                 std::vector<std::size_t> next_tokens(B);
                 for (std::size_t b = 0; b < B; ++b) {
                     next_tokens[b] = lm_head_.sample_from_logits(
-                        std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b]);
+                        std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b], generated_recent(b));
                     record_recent_token(b, next_tokens[b]);
                 }
                 return next_tokens;
@@ -1642,7 +1663,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
 
     rng_.seed(sampling.seed);
     std::vector<std::size_t> next_tokens(B);
-    if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+    if (sampling.is_plain_greedy()) {
         lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
         for (std::size_t b = 0; b < B; ++b) record_recent_token(b, next_tokens[b]);
         return next_tokens;
@@ -1655,7 +1676,7 @@ Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
     apply_final_softcap(std::span<float>(logits_scratch_.data(), B * V));
     for (std::size_t b = 0; b < B; ++b) {
         next_tokens[b] = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b]);
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b], generated_recent(b));
         record_recent_token(b, next_tokens[b]);
     }
     return next_tokens;
@@ -1684,6 +1705,7 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
     if (recent_tokens_.empty()) recent_tokens_.resize(1);
     recent_tokens_[0].clear();
     for (std::size_t t : tokens) record_recent_token(0, t);
+    mark_prompt_end(0);
 
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
@@ -1729,17 +1751,17 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
     rng_.seed(sampling.seed);
     std::size_t tok = 0;
     if (cfg_.final_logit_softcapping > 0.0f &&
-        !(sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f)) {
+        !(sampling.is_plain_greedy())) {
         const std::size_t V = cfg_.vocab_size;
         if (logits_scratch_.size() < V) logits_scratch_.resize(V);
         lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
                                 std::span<float>(logits_scratch_.data(), V), planner, pool);
         apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
         tok = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
     } else {
         tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
     }
     record_recent_token(0, tok);
     return tok;
@@ -1770,7 +1792,7 @@ Result<std::size_t> Qwen2Model::decode_next(
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const std::size_t past = kv_cache_.seq_len();
         std::uint64_t ops = 0, rows = 0;
-        if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+        if (sampling.is_plain_greedy()) {
             auto r = resident_->forward_greedy(hidden_.data(), 1, past, ops, rows);
             if (r) {
                 kv_cache_.advance(1);
@@ -1786,7 +1808,7 @@ Result<std::size_t> Qwen2Model::decode_next(
                 kv_cache_.advance(1);
                 if (hp) hp->record_resident_forward(ops, rows);
                 std::size_t tok = lm_head_.sample_from_logits(
-                    std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+                    std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
                 record_recent_token(0, tok);
                 return tok;
             }
@@ -1801,17 +1823,17 @@ Result<std::size_t> Qwen2Model::decode_next(
 
     std::size_t tok = 0;
     if (cfg_.final_logit_softcapping > 0.0f &&
-        !(sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f)) {
+        !(sampling.is_plain_greedy())) {
         const std::size_t V = cfg_.vocab_size;
         if (logits_scratch_.size() < V) logits_scratch_.resize(V);
         lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
                                 std::span<float>(logits_scratch_.data(), V), planner, pool);
         apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
         tok = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0]);
+            std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
     } else {
         tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0]);
+                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
     }
     record_recent_token(0, tok);
     return tok;
@@ -1857,7 +1879,7 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
         std::vector<std::size_t> past_lens(B);
         for (std::size_t b = 0; b < B; ++b) past_lens[b] = kv_cache_.seq_len(b);
         std::uint64_t ops = 0, rows = 0;
-        if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+        if (sampling.is_plain_greedy()) {
             auto r = resident_->forward_batch_greedy(hidden_.data(), ones, past_lens, ops, rows);
             if (r) {
                 for (std::size_t b = 0; b < B; ++b) {
@@ -1876,7 +1898,7 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
                 std::vector<std::size_t> next_tokens(B);
                 for (std::size_t b = 0; b < B; ++b) {
                     next_tokens[b] = lm_head_.sample_from_logits(
-                        std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b]);
+                        std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b], generated_recent(b));
                     record_recent_token(b, next_tokens[b]);
                 }
                 return next_tokens;
@@ -1890,7 +1912,7 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
                         mdspan2d<bf16>(norm_buf_.data(), B, H), planner, pool);
 
     std::vector<std::size_t> next_tokens(B);
-    if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+    if (sampling.is_plain_greedy()) {
         lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
         for (std::size_t b = 0; b < B; ++b) record_recent_token(b, next_tokens[b]);
         return next_tokens;
@@ -1903,7 +1925,7 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
     apply_final_softcap(std::span<float>(logits_scratch_.data(), B * V));
     for (std::size_t b = 0; b < B; ++b) {
         next_tokens[b] = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b]);
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, recent_tokens_[b], generated_recent(b));
         record_recent_token(b, next_tokens[b]);
     }
     return next_tokens;
@@ -2118,7 +2140,10 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
         std::size_t tok_off = 0;
         for (std::size_t b = 0; b < B; ++b) {
             const std::uint32_t skey = seq_key_for(b);
-            if (past_lens[b] == 0) paged_recent_tokens_[skey].clear();
+            if (past_lens[b] == 0) {
+                paged_recent_tokens_[skey].clear();
+                paged_generated_tokens_[skey].clear();
+            }
             for (std::size_t j = 0; j < seq_lens[b]; ++j) {
                 push_paged_recent(skey, tokens_packed[tok_off + j]);
             }
@@ -2128,7 +2153,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     embedding_.lookup(tokens_packed, mdspan2d<bf16>(hidden_.data(), total_tok, H));
     maybe_scale_embeddings(total_tok);
 
-    const bool is_greedy = (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f);
+    const bool is_greedy = (sampling.is_plain_greedy());
     bool any_past = false;
     for (std::size_t p : past_lens) if (p > 0) { any_past = true; break; }
     if (!is_greedy && !any_past) paged_kv_on_gpu_ = false;
@@ -2209,7 +2234,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     }
 
     std::vector<std::size_t> next_tokens(B);
-    if (sampling.temperature <= 1e-6f && sampling.repeat_penalty <= 1.0001f) {
+    if (sampling.is_plain_greedy()) {
         lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
         return next_tokens;
     }
@@ -2223,8 +2248,14 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     for (std::size_t b = 0; b < B; ++b) {
         const std::uint32_t skey = seq_key_for(b);
         next_tokens[b] = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, paged_recent_tokens_[skey]);
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, paged_recent_tokens_[skey],
+            paged_generated_tokens_[skey]);
         push_paged_recent(skey, next_tokens[b]);
+        // Sampled tokens are this sequence's output (a sample taken at the end of a non-final prefill chunk is
+        // discarded by the scheduler but still counted here; at most one token per chunk).
+        auto& gen = paged_generated_tokens_[skey];
+        gen.push_back(next_tokens[b]);
+        if (gen.size() > 512) gen.erase(gen.begin(), gen.begin() + static_cast<std::ptrdiff_t>(gen.size() - 512));
     }
     return next_tokens;
 }

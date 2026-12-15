@@ -29,10 +29,23 @@ object DrexNativeEngine {
     external fun nativeUnloadModel()
     external fun nativeStopGeneration()
     external fun nativeSetThermalHeadroom(headroom: Float)
+    /** Formats a conversation with the loaded model's own chat template ("" if no model is loaded). */
+    external fun nativeFormatChat(
+        systemPrompt: String,
+        roles: Array<String>,
+        contents: Array<String>
+    ): String
     external fun nativeGenerateChat(
         prompt: String,
         maxNewTokens: Int,
         temperature: Float,
+        topK: Int,
+        topP: Float,
+        minP: Float,
+        repeatPenalty: Float,
+        repeatLastN: Int,
+        presencePenalty: Float,
+        frequencyPenalty: Float,
         callback: TokenCallback?
     ): String
     external fun nativeRunBenchmark(

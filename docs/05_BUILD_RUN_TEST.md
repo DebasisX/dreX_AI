@@ -53,7 +53,7 @@ On Linux / macOS / Raspberry Pi, run `./machine_setup.sh --auto` (add `--with-ha
 
 ```
 drex_cli --mode chat|bench|llm --model <dir|file.gguf> --prompt "text" --max-tokens 64 --temp 0.0
-         [--top-k 40 --top-p 0.9 --min-p 0.0 --repeat-penalty 1.0 --seed 42]
+         [--top-k 40 --top-p 0.9 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0 --frequency-penalty 0 --seed 42]
          [--tokenizer <dir>] [--tokens 1,2,3] [--batch N] [--dtype auto|f32|bf16|bf16_vnni2|q8_0|q8_vnni4|q4_0] [--pack-b]
          [--hw-cpu | --hw-gpu | --hw-npu | --hw-all | --hw cpu+gpu] [--no-hetero]
          [--speculative] [--draft-model <gguf>] [--draft-k 4] [--max-seq 2048] [--profile drex_hw_profile.json]
@@ -112,7 +112,7 @@ Benchmarking rules: warm up once; fix `--temp 0`; use identical prompts; run 3+ 
 
 ```python
 from python.drex import DrexRuntime, SamplingParams, HW_CPU, HW_ALL, compiled_config
-sp = SamplingParams(temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, repeat_penalty=1.1, seed=42)
+sp = SamplingParams(temperature=0.7, top_k=40, top_p=0.9, min_p=0.05, repeat_penalty=1.1, presence_penalty=0.0, seed=42)
 with DrexRuntime(max_seq_len=512, max_batch_size=4, dtype="auto", hw_mask=HW_ALL) as rt:
     rt.load_model("./models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
     out = rt.generate([1, 2, 3], max_new_tokens=32, sampling=sp)

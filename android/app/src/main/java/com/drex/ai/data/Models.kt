@@ -172,3 +172,65 @@ data class TunedProfileInfo(
     val aggCpuGpuGflops: Double = 0.0,
     val aggCpuGpuBwGbps: Double = 0.0
 )
+
+/**
+ * Sampling settings sent with every reply. Low-temperature sampling with no repetition control makes small
+ * quantised models loop, so each family gets its publisher's recommended settings (see [SamplingSettings.forModel]).
+ */
+data class SamplingSettings(
+    val temperature: Float = 0.7f,
+    val topK: Int = 40,
+    val topP: Float = 0.95f,
+    val minP: Float = 0.05f,
+    /** Multiplicative (HF / llama.cpp) over the last [repeatLastN] tokens of prompt + reply; 1.0 = off. */
+    val repeatPenalty: Float = 1.05f,
+    val repeatLastN: Int = 256,
+    /** OpenAI / vLLM style, counted over the reply only; 0 = off. */
+    val presencePenalty: Float = 0f,
+    val frequencyPenalty: Float = 0f,
+    val presetName: String = "Default"
+) {
+    companion object {
+        /**
+         * @param arch GGUF architecture as reported by the engine (qwen2, qwen3, llama, gemma3, phi3, ...)
+         * @param chatTemplate the tokenizer's template family (chatml, llama3, phi, gemma, mistral, deepseek, plain)
+         */
+        fun forModel(arch: String, chatTemplate: String): SamplingSettings = when {
+            // DeepSeek-R1 + distills: model card - temperature 0.5-0.7 (0.6), top_p 0.95, no extra penalties.
+            chatTemplate == "deepseek" ->
+                SamplingSettings(0.6f, 40, 0.95f, 0.0f, 1.0f, 256, 0f, 0f, "DeepSeek-R1")
+            // Qwen3 / Qwen3.5: model card - temperature 0.6, top_p 0.95, top_k 20, min_p 0 (thinking mode);
+            // "DO NOT use greedy decoding"; presence_penalty 0-2 to reduce endless repetition.
+            arch.startsWith("qwen3") ->
+                SamplingSettings(0.6f, 20, 0.95f, 0.0f, 1.0f, 256, 1.0f, 0f, "Qwen3")
+            // Qwen2 / Qwen2.5: generation_config.json - temperature 0.7, top_p 0.8, top_k 20, repetition_penalty 1.05.
+            arch.startsWith("qwen2") ->
+                SamplingSettings(0.7f, 20, 0.8f, 0.0f, 1.05f, 256, 0f, 0f, "Qwen2.5")
+            // Gemma 3: Google - temperature 1.0, top_k 64, top_p 0.95, min_p 0, repetition_penalty 1.0.
+            chatTemplate == "gemma" || arch.startsWith("gemma") ->
+                SamplingSettings(1.0f, 64, 0.95f, 0.0f, 1.0f, 256, 0f, 0f, "Gemma")
+            // Llama 3.x: generation_config.json - temperature 0.6, top_p 0.9 (+ mild repetition penalty).
+            chatTemplate == "llama3" ->
+                SamplingSettings(0.6f, 40, 0.9f, 0.05f, 1.05f, 256, 0f, 0f, "Llama 3")
+            // Phi-4-mini / Phi-3: no published sampling defaults (examples are greedy, which loops) - general settings.
+            chatTemplate == "phi" || arch.startsWith("phi") ->
+                SamplingSettings(0.7f, 40, 0.95f, 0.05f, 1.05f, 256, 0f, 0f, "Phi")
+            chatTemplate == "mistral" ->
+                SamplingSettings(0.7f, 40, 0.95f, 0.05f, 1.05f, 256, 0f, 0f, "Mistral")
+            else -> SamplingSettings()
+        }
+    }
+}
+
+/** Splits a reasoning model's reply into (thinking, answer). Thinking is null when the reply has none. */
+fun splitThinking(text: String): Pair<String?, String> {
+    val open = text.indexOf("<think>")
+    val close = text.indexOf("</think>")
+    if (open < 0 && close < 0) return null to text
+    val start = if (open >= 0) open + "<think>".length else 0
+    return if (close >= 0 && close >= start) {
+        text.substring(start, close).trim() to text.substring(close + "</think>".length).trim()
+    } else {
+        text.substring(start).trim() to ""
+    }
+}

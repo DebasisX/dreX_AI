@@ -26,7 +26,7 @@ class BpeTokenizer {
 public:
     static constexpr std::size_t kInvalidToken = std::numeric_limits<std::size_t>::max();
 
-    enum class ChatTemplateKind { ChatML, Llama3, Phi, Gemma, Mistral, Plain };
+    enum class ChatTemplateKind { ChatML, Llama3, Phi, Gemma, Mistral, DeepSeek, Plain };
 
     struct ChatMessage {
         std::string role;
@@ -49,6 +49,10 @@ public:
     }
 
     ChatTemplateKind detect_chat_template() const noexcept {
+        // DeepSeek-R1 (incl. the Qwen/Llama distills, which drop <|im_start|>) and DeepSeek-V3: full-width bars.
+        if (token_to_id_.contains("<｜User｜>") && token_to_id_.contains("<｜Assistant｜>")) {
+            return ChatTemplateKind::DeepSeek;
+        }
         if (token_to_id_.contains("<|start_header_id|>") && token_to_id_.contains("<|eot_id|>")) {
             return ChatTemplateKind::Llama3;
         }
@@ -74,13 +78,29 @@ public:
             case ChatTemplateKind::Phi:     return "phi";
             case ChatTemplateKind::Gemma:   return "gemma";
             case ChatTemplateKind::Mistral: return "mistral";
+            case ChatTemplateKind::DeepSeek: return "deepseek";
             case ChatTemplateKind::ChatML:  return "chatml";
             default:                        return "plain";
         }
     }
 
-    std::string format_messages(const std::vector<ChatMessage>& msgs,
+    // Earlier assistant turns go back into the prompt without their reasoning, like the official Qwen3 and
+    // DeepSeek-R1 templates (content.split('</think>')[-1].lstrip('\n')). Feeding old reasoning back in
+    // bloats the context and makes reasoning models loop.
+    static std::string strip_reasoning(std::string_view content) {
+        const auto pos = content.rfind("</think>");
+        if (pos == std::string_view::npos) return std::string(content);
+        std::string_view rest = content.substr(pos + 8);
+        while (!rest.empty() && (rest.front() == '\n' || rest.front() == '\r' || rest.front() == ' ')) rest.remove_prefix(1);
+        return std::string(rest);
+    }
+
+    std::string format_messages(const std::vector<ChatMessage>& in_msgs,
                                 std::string_view system_prompt = "") const {
+        std::vector<ChatMessage> msgs = in_msgs;
+        for (auto& m : msgs) {
+            if (m.role == "assistant" || m.role == "model") m.content = strip_reasoning(m.content);
+        }
         std::string eff_sys(system_prompt);
         for (const auto& m : msgs) {
             if (m.role == "system" && !m.content.empty()) {
@@ -147,6 +167,23 @@ public:
                         ss << m.content << " [/INST]";
                     }
                 }
+                break;
+            }
+            case ChatTemplateKind::DeepSeek: {
+                // tokenizer_config.json chat_template of DeepSeek-R1 / R1-Distill (system text goes right after BOS).
+                const std::string bos = "<｜begin▁of▁sentence｜>";
+                const std::string eos = "<｜end▁of▁sentence｜>";
+                if (token_to_id_.contains(bos)) ss << bos;
+                ss << eff_sys;
+                for (const auto& m : msgs) {
+                    if (m.role == "system") continue;
+                    if (m.role == "assistant") {
+                        ss << "<｜Assistant｜>" << m.content << eos;
+                    } else {
+                        ss << "<｜User｜>" << m.content;
+                    }
+                }
+                ss << "<｜Assistant｜>";
                 break;
             }
             case ChatTemplateKind::ChatML: {
@@ -568,6 +605,8 @@ private:
     void register_if_special(const std::string& tok, std::size_t id) {
         if (tok.size() >= 5 && tok.starts_with("<|") && tok.ends_with("|>")) {
             register_special(tok, id);
+        } else if (tok.size() >= 7 && tok.starts_with("<\xef\xbd\x9c") && tok.ends_with("\xef\xbd\x9c>")) {
+            register_special(tok, id);  // DeepSeek full-width control tokens: <｜User｜>, <｜end▁of▁sentence｜> ...
         } else if (tok == "<tool_call>" || tok == "</tool_call>" ||
                    tok == "<think>" || tok == "</think>" ||
                    tok == "<s>" || tok == "</s>" ||
@@ -627,7 +666,8 @@ private:
         }
         if (eos_id_ != kInvalidToken) stop_ids_.insert(eos_id_);
         for (const char* st : {"<|im_end|>", "<|eot_id|>", "<|end|>", "<end_of_turn>",
-                               "<|end_of_text|>", "<|endoftext|>", "<eos>", "</s>"}) {
+                               "<|end_of_text|>", "<|endoftext|>", "<eos>", "</s>",
+                               "<\xef\xbd\x9c" "end\xe2\x96\x81of\xe2\x96\x81sentence\xef\xbd\x9c>"}) {
             if (auto it = token_to_id_.find(st); it != token_to_id_.end()) {
                 stop_ids_.insert(it->second);
             }

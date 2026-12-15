@@ -378,9 +378,32 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeSetThermalHeadroom(JNIEnv* /*env*
     }
 }
 
+// Formats a conversation with the loaded model's own chat template (same code the server and tests use),
+// so every model family gets its exact prompt format. roles[i] is "user" or "assistant".
+JNIEXPORT jstring JNICALL
+Java_com_drex_ai_engine_DrexNativeEngine_nativeFormatChat(
+    JNIEnv* env, jobject /*thiz*/, jstring jSystem, jobjectArray jRoles, jobjectArray jContents)
+{
+    std::lock_guard<std::mutex> lock(engine().mu);
+    if (!engine().tokenizer.is_loaded()) return to_jstring(env, "");
+    std::vector<drex::BpeTokenizer::ChatMessage> msgs;
+    const jsize n = (jRoles && jContents) ? std::min(env->GetArrayLength(jRoles), env->GetArrayLength(jContents)) : 0;
+    msgs.reserve(static_cast<std::size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        auto jr = static_cast<jstring>(env->GetObjectArrayElement(jRoles, i));
+        auto jc = static_cast<jstring>(env->GetObjectArrayElement(jContents, i));
+        msgs.push_back({from_jstring(env, jr), from_jstring(env, jc)});
+        if (jr) env->DeleteLocalRef(jr);
+        if (jc) env->DeleteLocalRef(jc);
+    }
+    return to_jstring(env, engine().tokenizer.format_messages(msgs, from_jstring(env, jSystem)));
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
-    JNIEnv* env, jobject /*thiz*/, jstring jPrompt, jint jMaxNewTokens, jfloat jTemperature, jobject callback)
+    JNIEnv* env, jobject /*thiz*/, jstring jPrompt, jint jMaxNewTokens, jfloat jTemperature,
+    jint jTopK, jfloat jTopP, jfloat jMinP, jfloat jRepeatPenalty, jint jRepeatLastN,
+    jfloat jPresencePenalty, jfloat jFrequencyPenalty, jobject callback)
 {
     std::lock_guard<std::mutex> lock(engine().mu);
     if (!engine().runtime || !engine().runtime->model() || !engine().tokenizer.is_loaded()) {
@@ -417,7 +440,16 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     }
 
     drex::SamplingParams sp;
-    sp.temperature = static_cast<float>(jTemperature);
+    sp.temperature       = static_cast<float>(jTemperature);
+    if (jTopK > 0) sp.top_k = static_cast<std::size_t>(jTopK);
+    if (jTopP > 0.0f && jTopP <= 1.0f) sp.top_p = static_cast<float>(jTopP);
+    sp.min_p             = std::clamp(static_cast<float>(jMinP), 0.0f, 1.0f);
+    sp.repeat_penalty    = jRepeatPenalty > 0.0f ? static_cast<float>(jRepeatPenalty) : 1.0f;
+    if (jRepeatLastN > 0) sp.repeat_last_n = static_cast<std::size_t>(jRepeatLastN);
+    sp.presence_penalty  = static_cast<float>(jPresencePenalty);
+    sp.frequency_penalty = static_cast<float>(jFrequencyPenalty);
+    // Fresh seed per reply, so regenerating the same prompt does not give the same sample every time.
+    sp.seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
 
     auto* rt = engine().runtime.get();
     rt->set_thermal_headroom(engine().thermal_headroom.load(std::memory_order_relaxed));
@@ -437,7 +469,21 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
     std::size_t decode_steps = 0;
     double decode_ms_total = 0.0;
 
+    // <think> / </think> are control tokens and decode to nothing. Emit them as text so the app can tell a
+    // reasoning model's thinking from its answer (and drop the thinking from later prompts).
+    auto single_special = [&](const char* text) -> std::size_t {
+        auto ids = engine().tokenizer.encode(text);
+        return (ids.size() == 1 && engine().tokenizer.decode_token_raw(ids[0]).empty()) ? ids[0] : SIZE_MAX;
+    };
+    const std::size_t think_open  = single_special("<think>");
+    const std::size_t think_close = single_special("</think>");
+
     drex::BpeTokenizer::StreamDecoder decoder;
+    auto decode_tok = [&](std::size_t id) -> std::string {
+        if (id == think_open)  return decoder.flush() + "<think>";
+        if (id == think_close) return decoder.flush() + "</think>";
+        return decoder.push(engine().tokenizer, id);
+    };
     auto emit_piece = [&](const std::string& piece) {
         if (!piece.empty() && callback && on_token) {
             jstring jp = to_jstring(env, piece);
@@ -452,7 +498,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
 
     if (!engine().tokenizer.is_stop_token(tok) && !rt->model()->is_eos(tok)) {
         ++generated_count;
-        emit_piece(decoder.push(engine().tokenizer, tok));
+        emit_piece(decode_tok(tok));
 
         while (generated_count < max_new && !engine().stop_requested.load(std::memory_order_relaxed)) {
             auto d0 = clock::now();
@@ -466,7 +512,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeGenerateChat(
             tok = *nxt;
             if (engine().tokenizer.is_stop_token(tok) || rt->model()->is_eos(tok)) break;
             ++generated_count;
-            emit_piece(decoder.push(engine().tokenizer, tok));
+            emit_piece(decode_tok(tok));
         }
     }
     emit_piece(decoder.flush());

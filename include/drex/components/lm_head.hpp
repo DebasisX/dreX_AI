@@ -19,9 +19,19 @@ struct SamplingParams {
     std::size_t top_k         = 40;
     float top_p               = 0.9f;
     float min_p               = 0.0f; // 0.0 = disabled
-    float repeat_penalty      = 1.0f; // 1.0 = disabled
+    float repeat_penalty      = 1.0f; // 1.0 = disabled. Multiplicative (HF / llama.cpp), over the last
+                                      // repeat_last_n tokens of prompt + output.
     std::size_t repeat_last_n = 64;
+    float presence_penalty    = 0.0f; // 0.0 = disabled. OpenAI/vLLM style: logit -= presence if the token was
+                                      // generated before, over generated tokens only (not the prompt).
+    float frequency_penalty   = 0.0f; // 0.0 = disabled. logit -= frequency * (times generated so far).
     std::uint64_t seed        = 42;
+
+    bool has_penalties() const noexcept {
+        return repeat_penalty > 1.0001f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
+    }
+    // Greedy with no penalties: the LM head can take the zero-logits argmax fast path.
+    bool is_plain_greedy() const noexcept { return temperature <= 1e-6f && !has_penalties(); }
 };
 
 class LmHead {
@@ -117,15 +127,21 @@ public:
     std::size_t sample_from_logits(std::span<const float> logits,
                                    const SamplingParams& params,
                                    std::mt19937_64& rng,
-                                   std::span<const std::size_t> recent_tokens = {}) const {
+                                   std::span<const std::size_t> recent_tokens = {},
+                                   std::span<const std::size_t> generated_tokens = {}) const {
         const std::size_t V = logits.size();
         if (V == 0) return 0;
         const bool use_rp = (params.repeat_penalty > 1.0001f && !recent_tokens.empty());
+        const bool use_pf = ((params.presence_penalty != 0.0f || params.frequency_penalty != 0.0f) &&
+                             !generated_tokens.empty());
         const float* active_logits = logits.data();
         static thread_local std::vector<float> penalized_buf;
         static thread_local std::vector<std::size_t> unique_recent;
-        if (use_rp) {
+        if (use_rp || use_pf) {
             penalized_buf.assign(logits.begin(), logits.end());
+            active_logits = penalized_buf.data();
+        }
+        if (use_rp) {
             const std::size_t win = std::min(recent_tokens.size(), params.repeat_last_n > 0 ? params.repeat_last_n : recent_tokens.size());
             const std::size_t start = recent_tokens.size() - win;
             unique_recent.assign(recent_tokens.begin() + start, recent_tokens.end());
@@ -138,7 +154,21 @@ public:
                     sc = (sc > 0.0f) ? (sc / rp) : (sc * rp);
                 }
             }
-            active_logits = penalized_buf.data();
+        }
+        if (use_pf) {
+            // Sort a copy so equal ids are adjacent; each run gives the token's count.
+            unique_recent.assign(generated_tokens.begin(), generated_tokens.end());
+            std::sort(unique_recent.begin(), unique_recent.end());
+            for (std::size_t i = 0; i < unique_recent.size();) {
+                std::size_t j = i;
+                while (j < unique_recent.size() && unique_recent[j] == unique_recent[i]) ++j;
+                const std::size_t tid = unique_recent[i];
+                if (tid < V) {
+                    penalized_buf[tid] -= params.presence_penalty +
+                                          params.frequency_penalty * static_cast<float>(j - i);
+                }
+                i = j;
+            }
         }
 
         if (params.temperature <= 1e-6f) {
@@ -197,15 +227,16 @@ public:
                        aligned_vector<float>& logits_scratch,
                        const RuntimePlanner& planner,
                        ThreadPool& pool,
-                       std::span<const std::size_t> recent_tokens = {}) const {
-        const bool use_rp = (params.repeat_penalty > 1.0001f && !recent_tokens.empty());
-        if (params.temperature <= 1e-6f && !use_rp) {
+                       std::span<const std::size_t> recent_tokens = {},
+                       std::span<const std::size_t> generated_tokens = {}) const {
+        if (params.is_plain_greedy()) {
             return forward_argmax(last_hidden, planner, pool);
         }
         const std::size_t V = weight_.rows;
         if (logits_scratch.size() < V) logits_scratch.resize(V);
         forward_logits(last_hidden, std::span<float>(logits_scratch.data(), V), planner, pool);
-        return sample_from_logits(std::span<const float>(logits_scratch.data(), V), params, rng, recent_tokens);
+        return sample_from_logits(std::span<const float>(logits_scratch.data(), V), params, rng, recent_tokens,
+                                  generated_tokens);
     }
 
     std::size_t vocab_size() const noexcept { return weight_.rows; }

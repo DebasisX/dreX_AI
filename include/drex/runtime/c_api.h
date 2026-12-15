@@ -37,6 +37,8 @@ typedef struct drex_sampling_params {
     float    repeat_penalty;
     uint32_t repeat_last_n;
     uint64_t seed;
+    float    presence_penalty;   /* 0 = off; subtracted from tokens already generated (output only) */
+    float    frequency_penalty;  /* 0 = off; subtracted once per previous occurrence in the output */
 } drex_sampling_params_t;
 
 typedef void (*drex_token_callback_t)(uint64_t token_id, void* user_data);
