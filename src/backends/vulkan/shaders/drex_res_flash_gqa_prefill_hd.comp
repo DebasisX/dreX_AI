@@ -1,0 +1,258 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer QBuf { uint Q[]; };
+layout(std430, binding = 1) readonly  buffer KCB  { uint K_cache[]; };
+layout(std430, binding = 2) readonly  buffer VCB  { uint V_cache[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { uint Out[]; };
+layout(std430, binding = 4) readonly  buffer MTB  { uint meta_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint  B;
+    uint  total_tok;
+    uint  num_heads;
+    uint  num_kv_heads;
+    uint  head_dim;
+    uint  max_seq;
+    uint  layer_idx;
+    uint  num_layers;
+    float scale;
+    uint  sliding_window;
+} pc;
+
+// BQ=32, BKV=32 tiled FlashAttention-2 for head_dim=128/256 (~11.2 KB SLM, BF16x2 storage + FP32 SSA compute)
+shared uint  Qs[32][32];
+shared uint  KVs[32][33];
+shared uint  Ps[32][16];
+shared float sm_red[16][16];
+
+vec2 unpack_bf16x2(uint w) {
+    return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
+}
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+float reduce16_max(float v, uint lx, uint ly) {
+    sm_red[ly][lx] = v;
+    barrier();
+    if (lx < 8u) sm_red[ly][lx] = max(sm_red[ly][lx], sm_red[ly][lx + 8u]);
+    barrier();
+    if (lx < 4u) sm_red[ly][lx] = max(sm_red[ly][lx], sm_red[ly][lx + 4u]);
+    barrier();
+    if (lx < 2u) sm_red[ly][lx] = max(sm_red[ly][lx], sm_red[ly][lx + 2u]);
+    barrier();
+    float m = max(sm_red[ly][0u], sm_red[ly][1u]);
+    barrier();
+    return m;
+}
+
+float reduce16_sum(float v, uint lx, uint ly) {
+    sm_red[ly][lx] = v;
+    barrier();
+    if (lx < 8u) sm_red[ly][lx] += sm_red[ly][lx + 8u];
+    barrier();
+    if (lx < 4u) sm_red[ly][lx] += sm_red[ly][lx + 4u];
+    barrier();
+    if (lx < 2u) sm_red[ly][lx] += sm_red[ly][lx + 2u];
+    barrier();
+    float s = sm_red[ly][0u] + sm_red[ly][1u];
+    barrier();
+    return s;
+}
+
+float softmax_row_hd(uint r_loc, vec2 s, uint t0, uint ks, uint kv_len, uint lx, uint ly,
+                     inout float m_cur, inout float l_cur) {
+    uint j0 = t0 + lx * 2u;
+    uint j1 = j0 + 1u;
+    bool ok0 = (j0 >= ks && j0 < kv_len);
+    bool ok1 = (j1 >= ks && j1 < kv_len);
+    float v0 = ok0 ? s.x : -3.402823466e+38;
+    float v1 = ok1 ? s.y : -3.402823466e+38;
+    float rmax = reduce16_max(max(v0, v1), lx, ly);
+    bool has_v = (rmax > -1e30);
+    float p0 = 0.0, p1 = 0.0;
+    float m_new = m_cur;
+    float rescale = 1.0;
+    if (has_v) {
+        m_new   = max(m_cur, rmax);
+        rescale = (l_cur > 0.0) ? exp(m_cur - m_new) : 0.0;
+        p0      = ok0 ? exp(v0 - m_new) : 0.0;
+        p1      = ok1 ? exp(v1 - m_new) : 0.0;
+    }
+    float psum = reduce16_sum(p0 + p1, lx, ly);
+    if (has_v) {
+        l_cur = l_cur * rescale + psum;
+        m_cur = m_new;
+    }
+    Ps[r_loc][lx] = packHalf2x16(vec2(p0, p1));
+    return rescale;
+}
+
+void accum_v_chunk(uint d_off, uint t0, uint tile_max_kv, uint kv_p, uint hd_p,
+                   uint lx, uint ly, uint m0, uint m1,
+                   inout vec4 a0, inout vec4 a1) {
+    for (uint u = 0u; u < 2u; ++u) {
+        uint r      = u * 16u + ly;
+        uint t_load = t0 + r;
+        if (t_load < tile_max_kv) {
+            uint rp = kv_p + t_load * hd_p + d_off + lx * 2u;
+            KVs[r][lx * 2u + 0u] = V_cache[rp + 0u];
+            KVs[r][lx * 2u + 1u] = V_cache[rp + 1u];
+        } else {
+            KVs[r][lx * 2u + 0u] = 0u;
+            KVs[r][lx * 2u + 1u] = 0u;
+        }
+    }
+    barrier();
+
+    uint col_p0 = lx * 2u;
+    uint col_p1 = col_p0 + 1u;
+    vec4 acc0 = a0;
+    vec4 acc1 = a1;
+    for (uint jp = 0u; jp < 16u; ++jp) {
+        uint j_a = jp * 2u;
+        uint j_b = j_a + 1u;
+        vec4 va = vec4(unpack_bf16x2(KVs[j_a][col_p0]), unpack_bf16x2(KVs[j_a][col_p1]));
+        vec4 vb = vec4(unpack_bf16x2(KVs[j_b][col_p0]), unpack_bf16x2(KVs[j_b][col_p1]));
+        vec2 p_0 = unpackHalf2x16(Ps[m0][jp]); acc0 = fma(vec4(p_0.x), va, fma(vec4(p_0.y), vb, acc0));
+        vec2 p_1 = unpackHalf2x16(Ps[m1][jp]); acc1 = fma(vec4(p_1.x), va, fma(vec4(p_1.y), vb, acc1));
+    }
+    a0 = acc0;
+    a1 = acc1;
+    barrier();
+}
+
+void main() {
+    uint h      = gl_WorkGroupID.x;
+    uint q_tile = gl_NumWorkGroups.y - 1u - gl_WorkGroupID.y;
+    uint lx     = gl_LocalInvocationID.x; // 0..15
+    uint ly     = gl_LocalInvocationID.y; // 0..15 -> 2 Q rows per thread (m0 = ly*2, m1 = ly*2+1)
+    if (h >= pc.num_heads) return;
+
+    uint q_base      = q_tile * 32u;
+    uint past        = meta_u32[0];
+    uint kvh         = h / (pc.num_heads / pc.num_kv_heads);
+    uint hd_p        = pc.head_dim >> 1u;
+    uint n_chunks    = min(4u, hd_p >> 5u);
+    uint l_str       = pc.num_kv_heads * pc.max_seq * hd_p;
+    uint kv_p        = pc.layer_idx * l_str + kvh * pc.max_seq * hd_p;
+
+    uint m0  = ly * 2u;
+    uint m1  = m0 + 1u;
+    uint gt0 = q_base + m0;
+    uint gt1 = q_base + m1;
+    bool v0_q = (gt0 < pc.total_tok);
+    bool v1_q = (gt1 < pc.total_tok);
+    uint kv0 = v0_q ? min(pc.max_seq, past + gt0 + 1u) : 0u;
+    uint kv1 = v1_q ? min(pc.max_seq, past + gt1 + 1u) : 0u;
+    uint ks0 = (v0_q && pc.sliding_window > 0u && kv0 > pc.sliding_window) ? (kv0 - pc.sliding_window) : 0u;
+    uint ks1 = (v1_q && pc.sliding_window > 0u && kv1 > pc.sliding_window) ? (kv1 - pc.sliding_window) : 0u;
+
+    uint first_kv_len = min(pc.max_seq, past + q_base + 1u);
+    uint tile_min_kv  = (pc.sliding_window > 0u && first_kv_len > pc.sliding_window) ? (first_kv_len - pc.sliding_window) : 0u;
+    uint tile_max_kv  = min(pc.max_seq, past + min(pc.total_tok, q_base + 32u));
+
+    float m_0 = -3.402823466e+38, m_1 = -3.402823466e+38;
+    float l_0 = 0.0, l_1 = 0.0;
+    vec4 o0_0 = vec4(0.0), o0_1 = vec4(0.0), o0_2 = vec4(0.0), o0_3 = vec4(0.0);
+    vec4 o1_0 = vec4(0.0), o1_1 = vec4(0.0), o1_2 = vec4(0.0), o1_3 = vec4(0.0);
+
+    uint j0 = lx * 2u;
+    uint j1 = j0 + 1u;
+
+    for (uint t0 = tile_min_kv; t0 < tile_max_kv; t0 += 32u) {
+        vec2 s0 = vec2(0.0);
+        vec2 s1 = vec2(0.0);
+
+        // Phase 1: Q * K^T accumulated over n_chunks x 64 dims in 32-row SLM tiles
+        for (uint c = 0u; c < n_chunks; ++c) {
+            uint d_off = c * 32u;
+            for (uint u = 0u; u < 2u; ++u) {
+                uint r  = u * 16u + ly;
+                uint gt = q_base + r;
+                if (gt < pc.total_tok) {
+                    uint qp = (gt * pc.num_heads + h) * hd_p + d_off + lx * 2u;
+                    Qs[r][lx * 2u + 0u] = Q[qp + 0u];
+                    Qs[r][lx * 2u + 1u] = Q[qp + 1u];
+                } else {
+                    Qs[r][lx * 2u + 0u] = 0u;
+                    Qs[r][lx * 2u + 1u] = 0u;
+                }
+                uint t_load = t0 + r;
+                if (t_load < tile_max_kv) {
+                    uint rp = kv_p + t_load * hd_p + d_off + lx * 2u;
+                    KVs[r][lx * 2u + 0u] = K_cache[rp + 0u];
+                    KVs[r][lx * 2u + 1u] = K_cache[rp + 1u];
+                } else {
+                    KVs[r][lx * 2u + 0u] = 0u;
+                    KVs[r][lx * 2u + 1u] = 0u;
+                }
+            }
+            barrier();
+
+            for (uint k = 0u; k < 32u; ++k) {
+                vec2 ka = unpack_bf16x2(KVs[j0][k]);
+                vec2 kb = unpack_bf16x2(KVs[j1][k]);
+                vec2 qa = unpack_bf16x2(Qs[m0][k]); s0 += vec2(dot(qa, ka), dot(qa, kb));
+                vec2 qb = unpack_bf16x2(Qs[m1][k]); s1 += vec2(dot(qb, ka), dot(qb, kb));
+            }
+            barrier();
+        }
+        s0 *= pc.scale;
+        s1 *= pc.scale;
+
+        // Phase 2: Online softmax for rows m0 and m1 (explicit SSA rescale, zero local array spill)
+        float rs0 = softmax_row_hd(m0, s0, t0, ks0, kv0, lx, ly, m_0, l_0);
+        o0_0 *= rs0; o0_1 *= rs0; o0_2 *= rs0; o0_3 *= rs0;
+        float rs1 = softmax_row_hd(m1, s1, t0, ks1, kv1, lx, ly, m_1, l_1);
+        o1_0 *= rs1; o1_1 *= rs1; o1_2 *= rs1; o1_3 *= rs1;
+        barrier();
+
+        // Phase 3: O += P * V over 64-dim SSA chunks (n_chunks=2 for hd=128, n_chunks=4 for hd=256)
+        accum_v_chunk(0u,  t0, tile_max_kv, kv_p, hd_p, lx, ly, m0, m1, o0_0, o1_0);
+        accum_v_chunk(32u, t0, tile_max_kv, kv_p, hd_p, lx, ly, m0, m1, o0_1, o1_1);
+        if (n_chunks > 2u) {
+            accum_v_chunk(64u, t0, tile_max_kv, kv_p, hd_p, lx, ly, m0, m1, o0_2, o1_2);
+            accum_v_chunk(96u, t0, tile_max_kv, kv_p, hd_p, lx, ly, m0, m1, o0_3, o1_3);
+        }
+    }
+
+    float inv_l0 = (l_0 > 0.0) ? (1.0 / l_0) : 0.0;
+    float inv_l1 = (l_1 > 0.0) ? (1.0 / l_1) : 0.0;
+    uint col_p0 = lx * 2u;
+    if (v0_q) {
+        uint op0 = (gt0 * pc.num_heads + h) * hd_p + col_p0;
+        Out[op0 + 0u] = pack_bf16x2(o0_0.xy * inv_l0);
+        Out[op0 + 1u] = pack_bf16x2(o0_0.zw * inv_l0);
+        Out[op0 + 32u] = pack_bf16x2(o0_1.xy * inv_l0);
+        Out[op0 + 33u] = pack_bf16x2(o0_1.zw * inv_l0);
+        if (n_chunks > 2u) {
+            Out[op0 + 64u] = pack_bf16x2(o0_2.xy * inv_l0);
+            Out[op0 + 65u] = pack_bf16x2(o0_2.zw * inv_l0);
+            Out[op0 + 96u] = pack_bf16x2(o0_3.xy * inv_l0);
+            Out[op0 + 97u] = pack_bf16x2(o0_3.zw * inv_l0);
+        }
+    }
+    if (v1_q) {
+        uint op1 = (gt1 * pc.num_heads + h) * hd_p + col_p0;
+        Out[op1 + 0u] = pack_bf16x2(o1_0.xy * inv_l1);
+        Out[op1 + 1u] = pack_bf16x2(o1_0.zw * inv_l1);
+        Out[op1 + 32u] = pack_bf16x2(o1_1.xy * inv_l1);
+        Out[op1 + 33u] = pack_bf16x2(o1_1.zw * inv_l1);
+        if (n_chunks > 2u) {
+            Out[op1 + 64u] = pack_bf16x2(o1_2.xy * inv_l1);
+            Out[op1 + 65u] = pack_bf16x2(o1_2.zw * inv_l1);
+            Out[op1 + 96u] = pack_bf16x2(o1_3.xy * inv_l1);
+            Out[op1 + 97u] = pack_bf16x2(o1_3.zw * inv_l1);
+        }
+    }
+}

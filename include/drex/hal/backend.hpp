@@ -86,6 +86,10 @@ public:
     // Run a sustained compute or bandwidth kernel of given iterations (for Stage 4 Contention Matrix)
     virtual Result<double> bench_compute_gflops(std::size_t M, std::size_t N, std::size_t K, int iters) = 0;
     virtual Result<double> bench_bandwidth_gbps(std::size_t N, std::size_t K, int iters) = 0;
+    virtual Result<double> bench_quant_prefill_gflops(
+        WeightFormat /*fmt*/, std::size_t /*M*/, std::size_t /*N*/, std::size_t /*K*/, int /*iters*/) {
+        return fail(ErrorCode::UnsupportedDtype, "Resident quantized prefill bench not implemented");
+    }
 
     // Weight shard preparation & caching (converts/uploads [row_begin, row_begin+row_count) once)
     virtual Result<DeviceBuffer> upload_weight_shard(

@@ -1608,7 +1608,9 @@ Result<std::size_t> Qwen2Model::prefill(
     std::size_t last_chunk_len = seq;
     if (!ran_layers) {
         sync_gpu_kv_to_cpu(0);
-        constexpr std::size_t kCpuPrefillChunk = 512;
+        const std::size_t bytes_per_tok_mid = std::max<std::size_t>(1, cfg_.intermediate_size * 4);
+        const std::size_t l3_budget = std::max<std::size_t>(4ull * 1024 * 1024, (planner.hw().l3_bytes * 45) / 100);
+        const std::size_t kCpuPrefillChunk = std::clamp<std::size_t>((l3_budget / bytes_per_tok_mid / 64) * 64, 256, 512);
         if (seq > kCpuPrefillChunk) {
             for (std::size_t off = 0; off < seq; off += kCpuPrefillChunk) {
                 const std::size_t cur = std::min(kCpuPrefillChunk, seq - off);
@@ -2134,7 +2136,9 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
     std::size_t last_chunk_len = seq;
     if (!ran_layers) {
         sync_gpu_kv_to_cpu(0);
-        constexpr std::size_t kCpuPrefillChunk = 512;
+        const std::size_t bytes_per_tok_mid = std::max<std::size_t>(1, cfg_.intermediate_size * 4);
+        const std::size_t l3_budget = std::max<std::size_t>(4ull * 1024 * 1024, (planner.hw().l3_bytes * 45) / 100);
+        const std::size_t kCpuPrefillChunk = std::clamp<std::size_t>((l3_budget / bytes_per_tok_mid / 64) * 64, 256, 512);
         if (seq > kCpuPrefillChunk) {
             for (std::size_t off = 0; off < seq; off += kCpuPrefillChunk) {
                 const std::size_t cur = std::min(kCpuPrefillChunk, seq - off);

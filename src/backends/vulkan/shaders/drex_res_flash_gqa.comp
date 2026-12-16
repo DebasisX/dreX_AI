@@ -1,7 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_shuffle : require
 
-layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer QBuf  { uint Q[]; };
 layout(std430, binding = 1) readonly buffer KCB   { uint K_cache[]; };
@@ -22,11 +22,11 @@ layout(push_constant) uniform PC {
     uint  sliding_window;
 } pc;
 
-shared float sm_dot[8][16];
-shared float sm_m[8];
-shared float sm_l[8];
-shared vec2  sm_a0[8][16];
-shared vec2  sm_a1[8][16];
+shared float sm_dot[16][16];
+shared float sm_m[16];
+shared float sm_l[16];
+shared vec2  sm_a0[16][16];
+shared vec2  sm_a1[16][16];
 
 vec2 unpack_bf16x2(uint w) {
     return vec2(uintBitsToFloat((w & 0xFFFFu) << 16u), uintBitsToFloat(w & 0xFFFF0000u));
@@ -68,7 +68,7 @@ void main() {
     uint h   = gl_WorkGroupID.x;
     uint gt  = gl_WorkGroupID.y;
     uint lx  = gl_LocalInvocationID.x; // 0..15 across head_dim/2 pairs
-    uint ly  = gl_LocalInvocationID.y; // 0..7  Split-KV workers across kv_len
+    uint ly  = gl_LocalInvocationID.y; // 0..15 Split-KV workers across kv_len
     if (h >= pc.num_heads || gt >= pc.total_tok) return;
 
     uint b = 0u, past = 0u, qi = gt;
@@ -85,7 +85,7 @@ void main() {
     uint kv_len   = min(pc.max_seq, past + qi + 1u);
     uint kv_start = (pc.sliding_window > 0u && kv_len > pc.sliding_window) ? (kv_len - pc.sliding_window) : 0u;
     uint span_len = (kv_len > kv_start) ? (kv_len - kv_start) : 0u;
-    uint t_end    = kv_start + ((span_len + 7u) & ~7u);
+    uint t_end    = kv_start + ((span_len + 15u) & ~15u);
 
     uint hd_p    = pc.head_dim >> 1u;
     uint q_off_p = (gt * pc.num_heads + h) * hd_p;
@@ -102,7 +102,7 @@ void main() {
         vec2 a0 = vec2(0.0);
         vec2 a1 = vec2(0.0);
 
-        for (uint t_base = kv_start; t_base < t_end; t_base += 8u) {
+        for (uint t_base = kv_start; t_base < t_end; t_base += 16u) {
             uint t = t_base + ly;
             bool valid_t = (t >= kv_start && t < kv_len);
             uint row_p = kv_p + t * hd_p;
@@ -140,13 +140,13 @@ void main() {
 
         if (ly == 0u) {
             float m_all = sm_m[0u];
-            for (uint j = 1u; j < 8u; ++j) {
+            for (uint j = 1u; j < 16u; ++j) {
                 if (sm_l[j] > 0.0) m_all = max(m_all, sm_m[j]);
             }
             float l_all = 0.0;
             vec2 sum0 = vec2(0.0);
             vec2 sum1 = vec2(0.0);
-            for (uint j = 0u; j < 8u; ++j) {
+            for (uint j = 0u; j < 16u; ++j) {
                 float lj = sm_l[j];
                 if (lj > 0.0) {
                     float w = exp(sm_m[j] - m_all);
@@ -170,7 +170,7 @@ void main() {
         acc_reg[r] = vec2(0.0);
     }
 
-    for (uint t_base = kv_start; t_base < t_end; t_base += 8u) {
+    for (uint t_base = kv_start; t_base < t_end; t_base += 16u) {
         uint t = t_base + ly;
         bool valid_t = (t >= kv_start && t < kv_len);
         uint row_p = kv_p + t * hd_p;
@@ -210,11 +210,11 @@ void main() {
     barrier();
 
     float m_all = sm_m[0u];
-    for (uint j = 1u; j < 8u; ++j) {
+    for (uint j = 1u; j < 16u; ++j) {
         if (sm_l[j] > 0.0) m_all = max(m_all, sm_m[j]);
     }
     float l_all = 0.0;
-    for (uint j = 0u; j < 8u; ++j) {
+    for (uint j = 0u; j < 16u; ++j) {
         float lj = sm_l[j];
         if (lj > 0.0) l_all += lj * exp(sm_m[j] - m_all);
     }
@@ -226,7 +226,7 @@ void main() {
         barrier();
         if (ly == 0u && p < hd_p) {
             vec2 sum_r = vec2(0.0);
-            for (uint j = 0u; j < 8u; ++j) {
+            for (uint j = 0u; j < 16u; ++j) {
                 if (sm_l[j] > 0.0) sum_r += sm_a0[j][lx] * exp(sm_m[j] - m_all);
             }
             Out[q_off_p + p] = pack_bf16x2(sum_r * inv_l);

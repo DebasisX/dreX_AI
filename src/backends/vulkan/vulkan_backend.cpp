@@ -447,6 +447,112 @@ public:
         return sec > 0.0 ? (2.0 * static_cast<double>(M) * N * K / sec) / 1e9 : 0.0;
     }
 
+    Result<double> bench_quant_prefill_gflops(
+        WeightFormat fmt, std::size_t M, std::size_t N, std::size_t K, int iters) override
+    {
+        if (!available_ || !has_dp4a_ || !pipe_quant_q8_1_ || M == 0 || N == 0 || K == 0 || (K % 32) != 0) {
+            return fail(ErrorCode::UnsupportedDtype, "Vulkan resident quant bench unavailable");
+        }
+        VkPipeline lin_pipe = 0;
+        if (fmt == WeightFormat::GGUF_Q8_0)      lin_pipe = pipe_q8_dp4a_;
+        else if (fmt == WeightFormat::GGUF_Q4_0) lin_pipe = pipe_q4_dp4a_;
+        if (!lin_pipe) return fail(ErrorCode::UnsupportedDtype, "Vulkan DP4A pipeline unavailable");
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const std::size_t nb = K / 32;
+        const std::size_t w_row_bytes = nb * ((fmt == WeightFormat::GGUF_Q8_0) ? 34ull : 18ull);
+        VkBufAlloc dX   = alloc_buf(M * K * sizeof(bf16));
+        VkBufAlloc dXq8 = alloc_buf(M * nb * 36);
+        VkBufAlloc dW   = alloc_buf(N * w_row_bytes);
+        VkBufAlloc dB   = alloc_buf(16);
+        VkBufAlloc dY   = alloc_buf(M * N * sizeof(float));
+        if (!dX.buf || !dXq8.buf || !dW.buf || !dB.buf || !dY.buf) {
+            free_buf(dX); free_buf(dXq8); free_buf(dW); free_buf(dB); free_buf(dY);
+            return fail(ErrorCode::OutOfDeviceMemory, "Vulkan resident quant bench alloc failed");
+        }
+        std::fill_n(static_cast<bf16*>(dX.mapped), M * K, bf16::from_float(0.01f));
+        std::memset(dW.mapped, 0, dW.sz);
+        std::memset(dB.mapped, 0, dB.sz);
+
+        VkDescriptorSet ds_q = 0, ds_l = 0;
+        VkDescriptorSetAllocateInfo dsai2{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_2_};
+        VkDescriptorSetAllocateInfo dsai4{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_4_};
+        if (vk_.vkAllocateDescriptorSets(dev_, &dsai2, &ds_q) != VK_SUCCESS ||
+            vk_.vkAllocateDescriptorSets(dev_, &dsai4, &ds_l) != VK_SUCCESS) {
+            if (ds_q) vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &ds_q);
+            if (ds_l) vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &ds_l);
+            free_buf(dX); free_buf(dXq8); free_buf(dW); free_buf(dB); free_buf(dY);
+            return fail(ErrorCode::OutOfDeviceMemory, "Vulkan resident quant bench dset failed");
+        }
+        VkDescriptorBufferInfo bi2[2] = {{dX.buf, 0, dX.sz}, {dXq8.buf, 0, dXq8.sz}};
+        VkWriteDescriptorSet w2[2]{};
+        for (int i = 0; i < 2; ++i) {
+            w2[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_q, static_cast<std::uint32_t>(i),
+                     0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi2[i], nullptr};
+        }
+        vk_.vkUpdateDescriptorSets(dev_, 2, w2, 0, nullptr);
+
+        VkDescriptorBufferInfo bi4[4] = {{dXq8.buf, 0, dXq8.sz}, {dW.buf, 0, dW.sz}, {dB.buf, 0, dB.sz}, {dY.buf, 0, dY.sz}};
+        VkWriteDescriptorSet w4[4]{};
+        for (int i = 0; i < 4; ++i) {
+            w4[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, ds_l, static_cast<std::uint32_t>(i),
+                     0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi4[i], nullptr};
+        }
+        vk_.vkUpdateDescriptorSets(dev_, 4, w4, 0, nullptr);
+
+        VkCommandBuffer cmd = nullptr;
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vk_.vkAllocateCommandBuffers(dev_, &cbai, &cmd);
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        vk_.vkBeginCommandBuffer(cmd, &cbbi);
+        vk_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_quant_q8_1_);
+        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_argmax_2_, 0, 1, &ds_q, 0, nullptr);
+        VkQuantQ8PC qpc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(K)};
+        vk_.vkCmdPushConstants(cmd, pl_argmax_2_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(qpc), &qpc);
+        vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((M * nb + 15u) / 16u), 1, 1);
+
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                           VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        vk_.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+
+        vk_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lin_pipe);
+        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_4_, 0, 1, &ds_l, 0, nullptr);
+        VkLinearPC lpc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(N), static_cast<std::uint32_t>(K), 0u, 0, 0};
+        vk_.vkCmdPushConstants(cmd, pl_4_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(lpc), &lpc);
+        dispatch_linear_grid(cmd, LinDispatch::Tile64x64, N, M);
+        vk_.vkEndCommandBuffer(cmd);
+
+        VkFence fence = 0;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        vk_.vkCreateFence(dev_, &fci, nullptr, &fence);
+        auto submit_wait = [&]() -> bool {
+            vk_.vkResetFences(dev_, 1, &fence);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+            return (vk_.vkQueueSubmit(queue_, 1, &si, fence) == VK_SUCCESS) &&
+                   (vk_.vkWaitForFences(dev_, 1, &fence, 1, UINT64_MAX) == VK_SUCCESS);
+        };
+
+        bool ok = submit_wait() && submit_wait();
+        const int n_reps = std::max(1, iters);
+        auto t0 = std::chrono::steady_clock::now();
+        if (ok) {
+            for (int i = 0; i < n_reps; ++i) {
+                if (!submit_wait()) { ok = false; break; }
+            }
+        }
+        auto t1 = std::chrono::steady_clock::now();
+
+        if (fence) vk_.vkDestroyFence(dev_, fence, nullptr);
+        if (cmd)   vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &cmd);
+        if (ds_q)  vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &ds_q);
+        if (ds_l)  vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &ds_l);
+        free_buf(dX); free_buf(dXq8); free_buf(dW); free_buf(dB); free_buf(dY);
+        if (!ok) return fail(ErrorCode::DeviceLost, "Vulkan resident quant bench failed");
+        double sec = std::chrono::duration<double>(t1 - t0).count() / static_cast<double>(n_reps);
+        return sec > 0.0 ? (2.0 * static_cast<double>(M) * N * K / sec) / 1e9 : 0.0;
+    }
+
     Result<double> bench_bandwidth_gbps(std::size_t N, std::size_t K, int iters) override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
         std::lock_guard<std::mutex> lk(mu_);
@@ -500,6 +606,14 @@ public:
         prof.peak_bf16_gflops = prof.peak_fp16_gflops;
         prof.peak_int8_gops   = prof.peak_fp16_gflops;
         prof.peak_int4_gops   = prof.peak_fp16_gflops;
+        if (has_dp4a_) {
+            if (auto q8 = bench_quant_prefill_gflops(WeightFormat::GGUF_Q8_0, 512, 2048, 2048, 4)) {
+                prof.peak_int8_gops = std::max(prof.peak_int8_gops, *q8);
+            }
+            if (auto q4 = bench_quant_prefill_gflops(WeightFormat::GGUF_Q4_0, 512, 2048, 2048, 4)) {
+                prof.peak_int4_gops = std::max(prof.peak_int4_gops, *q4);
+            }
+        }
         prof.mem_bw_gbps      = bw ? *bw : 20.0;
         prof.cache_flush_us   = caps_.is_uma ? 3.0 : 0.0;
         prof.h2d_bw_gbps      = caps_.is_uma ? 0.0 : 12.0;
@@ -1210,6 +1324,7 @@ private:
         pipe_res_flash_gqa_         = make_pipe(vkspirv::k_drex_res_flash_gqa, vkspirv::k_drex_res_flash_gqa_bytes, pl_flash_8_);
         pipe_res_flash_gqa_prefill_     = make_pipe(vkspirv::k_drex_res_flash_gqa_prefill, vkspirv::k_drex_res_flash_gqa_prefill_bytes, pl_flash_8_);
         pipe_res_flash_gqa_prefill_f16_ = make_pipe(vkspirv::k_drex_res_flash_gqa_prefill_f16, vkspirv::k_drex_res_flash_gqa_prefill_f16_bytes, pl_flash_8_);
+        pipe_res_flash_gqa_prefill_hd_  = make_pipe(vkspirv::k_drex_res_flash_gqa_prefill_hd, vkspirv::k_drex_res_flash_gqa_prefill_hd_bytes, pl_flash_8_);
         pipe_res_argmax_                = make_pipe(vkspirv::k_drex_res_argmax, vkspirv::k_drex_res_argmax_bytes, pl_argmax_2_);
         return pipe_nop_ && pipe_bw_ && pipe_bf16_ && pipe_gemv_bf16_ && pipe_q8_ && pipe_gemv_q8_ &&
                pipe_q4_ && pipe_gemv_q4_ &&
@@ -1311,7 +1426,7 @@ private:
             dp(pipe_gemv_q4_); dp(pipe_gemv_q4_q8_dp4a_); dp(pipe_quant_q8_1_);
             dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
             dp(pipe_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
-            dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_flash_gqa_prefill_); dp(pipe_res_flash_gqa_prefill_f16_); dp(pipe_res_argmax_);
+            dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_flash_gqa_prefill_); dp(pipe_res_flash_gqa_prefill_f16_); dp(pipe_res_flash_gqa_prefill_hd_); dp(pipe_res_argmax_);
             auto dpl = [&](VkPipelineLayout& l) { if (l) { vk_.vkDestroyPipelineLayout(dev_, l, nullptr); l = 0; } };
             dpl(pl_1_); dpl(pl_2_); dpl(pl_4_); dpl(pl_4_scaled_); dpl(pl_flash_);
             dpl(pl_elem_); dpl(pl_rope_8_); dpl(pl_flash_8_); dpl(pl_argmax_2_);
@@ -1354,7 +1469,7 @@ private:
     VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
     VkPipeline pipe_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
     VkPipeline pipe_res_rmsnorm_ = 0, pipe_res_elemwise_ = 0, pipe_res_rope_kv_ = 0;
-    VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_flash_gqa_prefill_ = 0, pipe_res_flash_gqa_prefill_f16_ = 0, pipe_res_argmax_ = 0;
+    VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_flash_gqa_prefill_ = 0, pipe_res_flash_gqa_prefill_f16_ = 0, pipe_res_flash_gqa_prefill_hd_ = 0, pipe_res_argmax_ = 0;
 
     VkBufAlloc op_x_{}, op_xq8_{}, op_b_{}, op_y_{};
     VkDescriptorSet op_dset_ = 0;
@@ -2196,14 +2311,19 @@ private:
 
             {
                 const float layer_scale = (l.attn_scale_override > 0.0f) ? l.attn_scale_override : attn_scale;
-                const bool use_f16_tiled   = (B == 1u && total_tok >= 32u && desc_hd_ == 64u && l.sliding_window == 0u && backend_.pipe_res_flash_gqa_prefill_f16_ != 0);
-                const bool use_tiled_prefill = (!use_f16_tiled && B == 1u && total_tok >= 16u && desc_hd_ <= 256u && backend_.pipe_res_flash_gqa_prefill_ != 0);
+                const bool use_f16_tiled     = (B == 1u && total_tok >= 32u && desc_hd_ == 64u && l.sliding_window == 0u && backend_.pipe_res_flash_gqa_prefill_f16_ != 0);
+                const bool use_hd_tiled      = (!use_f16_tiled && B == 1u && total_tok >= 16u && (desc_hd_ == 128u || desc_hd_ == 256u) && backend_.pipe_res_flash_gqa_prefill_hd_ != 0);
+                const bool use_tiled_prefill = (!use_f16_tiled && !use_hd_tiled && B == 1u && total_tok >= 16u && desc_hd_ <= 256u && backend_.pipe_res_flash_gqa_prefill_ != 0);
                 VkPipeline flash_pipe = use_f16_tiled
                     ? backend_.pipe_res_flash_gqa_prefill_f16_
-                    : (use_tiled_prefill ? backend_.pipe_res_flash_gqa_prefill_ : backend_.pipe_res_flash_gqa_);
+                    : (use_hd_tiled
+                        ? backend_.pipe_res_flash_gqa_prefill_hd_
+                        : (use_tiled_prefill ? backend_.pipe_res_flash_gqa_prefill_ : backend_.pipe_res_flash_gqa_));
                 const std::uint32_t gy = use_f16_tiled
                     ? static_cast<std::uint32_t>((total_tok + 63u) / 64u)
-                    : static_cast<std::uint32_t>(use_tiled_prefill ? ((total_tok + 15u) / 16u) : total_tok);
+                    : (use_hd_tiled
+                        ? static_cast<std::uint32_t>((total_tok + 31u) / 32u)
+                        : static_cast<std::uint32_t>(use_tiled_prefill ? ((total_tok + 15u) / 16u) : total_tok));
                 backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, flash_pipe);
                 backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_flash_8_, 0, 1, &dsl.flash_gqa, 0, nullptr);
                 VkResFlashPC pc{

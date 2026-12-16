@@ -1232,6 +1232,167 @@ int main() {
             }
         }
 
+        // 9a2. Vulkan head_dim=256 Multi-Tile Prefill (prefill_hd) + SWA + Long-KV Decode Parity
+        {
+            static constexpr std::size_t H2 = 256, I2 = 512, V2 = 64, nh2 = 4, nkv2 = 1, hd2 = 256, rd2 = 256, ms2 = 64, nl2 = 2;
+            ResidentModelDesc hd_desc;
+            hd_desc.hidden_size = H2; hd_desc.intermediate_size = I2; hd_desc.vocab_size = V2;
+            hd_desc.num_heads = nh2; hd_desc.num_kv_heads = nkv2; hd_desc.head_dim = hd2;
+            hd_desc.rotary_dim = rd2; hd_desc.max_seq_len = ms2; hd_desc.max_batch_size = 1;
+            hd_desc.has_lm_head = true; hd_desc.final_norm_eps = 1e-5f; hd_desc.final_norm_zero_centered = false;
+
+            const std::size_t half_rd2 = rd2 / 2;
+            std::vector<float> cos2(ms2 * half_rd2), sin2(ms2 * half_rd2);
+            for (std::size_t p = 0; p < ms2; ++p) {
+                for (std::size_t i = 0; i < half_rd2; ++i) {
+                    double th = static_cast<double>(p) * std::pow(10000.0, -2.0 * static_cast<double>(i) / static_cast<double>(rd2));
+                    cos2[p * half_rd2 + i] = static_cast<float>(std::cos(th));
+                    sin2[p * half_rd2 + i] = static_cast<float>(std::sin(th));
+                }
+            }
+            hd_desc.cos_table = cos2.data();
+            hd_desc.sin_table = sin2.data();
+
+            std::vector<std::vector<bf16>> wbufs, nbufs;
+            auto make_bf16_w = [&](std::size_t rows, std::size_t cols, std::uint32_t seed) -> QuantLinearWeight {
+                wbufs.emplace_back(rows * cols);
+                auto& buf = wbufs.back();
+                const float scale = 1.0f / std::sqrt(static_cast<float>(cols));
+                for (std::size_t i = 0; i < buf.size(); ++i) {
+                    buf[i] = bf16::from_float(scale * std::sin(0.17f * static_cast<float>(i + seed * 37u)));
+                }
+                return QuantLinearWeight(mdspan2d<const bf16>(buf.data(), rows, cols));
+            };
+
+            std::vector<bf16> fn2(H2, bf16::from_float(1.0f)), lmw2(V2 * H2);
+            for (std::size_t i = 0; i < lmw2.size(); ++i) {
+                lmw2[i] = bf16::from_float(0.08f * std::cos(0.21f * static_cast<float>(i)));
+            }
+            hd_desc.final_norm_w = fn2.data();
+            hd_desc.lm_head_w = QuantLinearWeight(mdspan2d<const bf16>(lmw2.data(), V2, H2));
+
+            for (std::size_t li = 0; li < nl2; ++li) {
+                ResidentLayerDesc ld;
+                ld.norm_eps = 1e-5f;
+                nbufs.emplace_back(H2, bf16::from_float(1.0f)); ld.in_norm_w = nbufs.back().data();
+                nbufs.emplace_back(H2, bf16::from_float(1.0f)); ld.post_norm_w = nbufs.back().data();
+                nbufs.emplace_back(hd2, bf16::from_float(1.0f)); ld.q_norm_w = nbufs.back().data();
+                nbufs.emplace_back(hd2, bf16::from_float(1.0f)); ld.k_norm_w = nbufs.back().data();
+                ld.sliding_window = (li == 0) ? 16 : 0; // Layer 0 SWA=16, Layer 1 full causal
+                ld.wq = make_bf16_w(nh2 * hd2, H2, static_cast<std::uint32_t>(li * 10 + 1));
+                ld.wk = make_bf16_w(nkv2 * hd2, H2, static_cast<std::uint32_t>(li * 10 + 2));
+                ld.wv = make_bf16_w(nkv2 * hd2, H2, static_cast<std::uint32_t>(li * 10 + 3));
+                ld.wo = make_bf16_w(H2, nh2 * hd2, static_cast<std::uint32_t>(li * 10 + 4));
+                ld.w_gate = make_bf16_w(I2, H2, static_cast<std::uint32_t>(li * 10 + 5));
+                ld.w_up   = make_bf16_w(I2, H2, static_cast<std::uint32_t>(li * 10 + 6));
+                ld.w_down = make_bf16_w(H2, I2, static_cast<std::uint32_t>(li * 10 + 7));
+                hd_desc.layers.push_back(ld);
+            }
+
+            const std::size_t l_str2 = nkv2 * ms2 * hd2;
+            std::vector<bf16> kc2(nl2 * l_str2, bf16::from_float(0.0f));
+            std::vector<bf16> vc2(nl2 * l_str2, bf16::from_float(0.0f));
+            auto cpu_hd_run = [&](const bf16* hin, std::size_t seq_len, std::size_t past_len, std::vector<float>& out_last) {
+                const HardwareProfile hw_l = HardwareProfile::probe_live();
+                RuntimePlanner cp_l(hw_l);
+                ThreadPool pool_l(hw_l);
+                std::vector<bf16> h(hin, hin + seq_len * H2), normed(seq_len * H2),
+                                  q(seq_len * nh2 * hd2), k(seq_len * nkv2 * hd2), v(seq_len * nkv2 * hd2),
+                                  attn(seq_len * nh2 * hd2), delta(seq_len * H2), gate(seq_len * I2), up(seq_len * I2);
+                for (std::size_t li = 0; li < nl2; ++li) {
+                    const auto& l = hd_desc.layers[li];
+                    for (std::size_t t = 0; t < seq_len; ++t) {
+                        drex::ops::rms_norm_row_bf16({h.data() + t * H2, H2}, {l.in_norm_w, H2}, {normed.data() + t * H2, H2}, l.norm_eps, false);
+                    }
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(q.data(), seq_len, nh2 * hd2), mdspan2d<const bf16>(normed.data(), seq_len, H2), l.wq, nullptr, cp_l, pool_l);
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(k.data(), seq_len, nkv2 * hd2), mdspan2d<const bf16>(normed.data(), seq_len, H2), l.wk, nullptr, cp_l, pool_l);
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(v.data(), seq_len, nkv2 * hd2), mdspan2d<const bf16>(normed.data(), seq_len, H2), l.wv, nullptr, cp_l, pool_l);
+                    for (std::size_t t = 0; t < seq_len; ++t) {
+                        std::size_t pos = std::min(ms2 - 1, past_len + t);
+                        for (std::size_t head = 0; head < nh2; ++head) {
+                            bf16* qh = q.data() + (t * nh2 + head) * hd2;
+                            drex::ops::rms_norm_row_bf16({qh, hd2}, {l.q_norm_w, hd2}, {qh, hd2}, l.norm_eps, false);
+                            drex::ops::apply_rope_half_split_bf16({qh, rd2}, {cos2.data() + pos * half_rd2, half_rd2}, {sin2.data() + pos * half_rd2, half_rd2});
+                        }
+                        for (std::size_t kvh = 0; kvh < nkv2; ++kvh) {
+                            bf16* kh = k.data() + (t * nkv2 + kvh) * hd2;
+                            bf16* vh = v.data() + (t * nkv2 + kvh) * hd2;
+                            drex::ops::rms_norm_row_bf16({kh, hd2}, {l.k_norm_w, hd2}, {kh, hd2}, l.norm_eps, false);
+                            drex::ops::apply_rope_half_split_bf16({kh, rd2}, {cos2.data() + pos * half_rd2, half_rd2}, {sin2.data() + pos * half_rd2, half_rd2});
+                            std::size_t dst = li * l_str2 + (kvh * ms2 + pos) * hd2;
+                            std::memcpy(kc2.data() + dst, kh, hd2 * sizeof(bf16));
+                            std::memcpy(vc2.data() + dst, vh, hd2 * sizeof(bf16));
+                        }
+                    }
+                    drex::ops::flash_gqa_bf16(
+                        mdspan2d<bf16>(attn.data(), seq_len, nh2 * hd2),
+                        mdspan2d<const bf16>(q.data(), seq_len, nh2 * hd2),
+                        mdspan3d<const bf16>(kc2.data() + li * l_str2, nkv2, ms2, hd2),
+                        mdspan3d<const bf16>(vc2.data() + li * l_str2, nkv2, ms2, hd2),
+                        past_len, nh2, nkv2, hd2, cp_l, pool_l, l.sliding_window);
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(delta.data(), seq_len, H2), mdspan2d<const bf16>(attn.data(), seq_len, nh2 * hd2), l.wo, nullptr, cp_l, pool_l);
+                    for (std::size_t t = 0; t < seq_len; ++t) {
+                        drex::ops::fused_residual_rms_norm_row_bf16({h.data() + t * H2, H2}, {delta.data() + t * H2, H2}, {l.post_norm_w, H2}, {normed.data() + t * H2, H2}, l.norm_eps, false);
+                    }
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(gate.data(), seq_len, I2), mdspan2d<const bf16>(normed.data(), seq_len, H2), l.w_gate, nullptr, cp_l, pool_l);
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(up.data(), seq_len, I2), mdspan2d<const bf16>(normed.data(), seq_len, H2), l.w_up, nullptr, cp_l, pool_l);
+                    for (std::size_t idx = 0; idx < gate.size(); ++idx) {
+                        float g = gate[idx].to_float(), u = up[idx].to_float();
+                        gate[idx] = bf16::from_float((g / (1.0f + std::exp(-g))) * u);
+                    }
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(delta.data(), seq_len, H2), mdspan2d<const bf16>(gate.data(), seq_len, I2), l.w_down, nullptr, cp_l, pool_l);
+                    drex::ops::residual_add_bf16(mdspan2d<bf16>(h.data(), seq_len, H2), mdspan2d<const bf16>(delta.data(), seq_len, H2), cp_l, pool_l);
+                }
+                std::vector<bf16> fn_out(H2), l_bf16(V2);
+                drex::ops::rms_norm_row_bf16({h.data() + (seq_len - 1) * H2, H2}, {hd_desc.final_norm_w, H2}, {fn_out.data(), H2}, hd_desc.final_norm_eps, false);
+                drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(l_bf16.data(), 1, V2), mdspan2d<const bf16>(fn_out.data(), 1, H2), hd_desc.lm_head_w, nullptr, cp_l, pool_l);
+                out_last.resize(V2);
+                for (std::size_t i = 0; i < V2; ++i) out_last[i] = l_bf16[i].to_float();
+            };
+
+            std::vector<bf16> x_pre36(36 * H2), x_dec1(H2);
+            for (std::size_t i = 0; i < x_pre36.size(); ++i) x_pre36[i] = bf16::from_float(0.25f * std::sin(0.11f * static_cast<float>(i)));
+            for (std::size_t i = 0; i < x_dec1.size(); ++i)  x_dec1[i]  = bf16::from_float(0.25f * std::cos(0.13f * static_cast<float>(i)));
+            std::vector<float> ref_pre36, ref_dec36;
+            cpu_hd_run(x_pre36.data(), 36, 0, ref_pre36);
+            cpu_hd_run(x_dec1.data(), 1, 36, ref_dec36);
+            std::size_t exp_dec = 0;
+            for (std::size_t i = 1; i < V2; ++i) if (ref_dec36[i] > ref_dec36[exp_dec]) exp_dec = i;
+
+            for (auto& gpu : live_gpus) {
+                if (gpu->caps().backend != BackendKind::Vulkan) continue;
+                auto eng_res = gpu->create_resident_transformer(hd_desc);
+                check(static_cast<bool>(eng_res), "Vulkan create_resident_transformer succeeds for head_dim=256 SWA");
+                if (!eng_res) continue;
+                auto& eng = **eng_res;
+                std::uint64_t ops = 0, rows = 0;
+                std::vector<float> gpu_pre1(V2), gpu_pre2(V2);
+                std::size_t sp = 36, pp = 0;
+                auto st_p = eng.forward_logits(x_pre36.data(), {&sp, 1}, {&pp, 1}, gpu_pre1.data(), ops, rows);
+                double max_err = 0.0;
+                if (st_p) {
+                    for (std::size_t i = 0; i < V2; ++i) {
+                        max_err = std::max(max_err, static_cast<double>(std::abs(gpu_pre1[i] - ref_pre36[i])));
+                    }
+                }
+                auto r_dec = eng.forward_greedy(x_dec1.data(), 1, 36, ops, rows);
+                eng.reset();
+                auto st_p2 = eng.forward_logits(x_pre36.data(), {&sp, 1}, {&pp, 1}, gpu_pre2.data(), ops, rows);
+                double rep_diff = 0.0;
+                if (st_p2) {
+                    for (std::size_t i = 0; i < V2; ++i) {
+                        rep_diff = std::max(rep_diff, static_cast<double>(std::abs(gpu_pre1[i] - gpu_pre2[i])));
+                    }
+                }
+                const bool dec_ok = r_dec && (*r_dec == exp_dec || std::abs(ref_dec36[*r_dec] - ref_dec36[exp_dec]) < 5e-3f);
+                std::cout << "  [" << gpu->caps().name << " hd=256 SWA] pre36_err=" << max_err
+                          << ", dec_ok=" << dec_ok << ", rep_diff=" << rep_diff << "\n";
+                check(st_p && max_err < 5e-2, "Vulkan head_dim=256 SWA prefill (M=36) matches CPU logits");
+                check(dec_ok, "Vulkan head_dim=256 SWA decode (past=36) matches CPU argmax");
+                check(st_p2 && rep_diff == 0.0, "Vulkan head_dim=256 prefill_hd is bit-for-bit deterministic");
+            }
+        }
+
         // 9b. High-K Mixed-Sign Vulkan Q4_0 Parity (M = 1, 4, 8, 64; K = 896 & K = 4864; full & row_begin=64)
         for (auto& gpu : live_gpus) {
             if (gpu->caps().backend != BackendKind::Vulkan) continue;

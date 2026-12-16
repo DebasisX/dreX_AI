@@ -4109,7 +4109,7 @@ inline void compute_quant_rows_bf16(
             const std::size_t panel_step = (M >= 4 && nbk <= 80) ? std::max<std::size_t>(base_nr, 32) : base_nr;
             // Outer-N / Inner-M: streams every cold weight panel from DRAM/L3 ONCE while keeping
             // panel weights L1d-resident (via KB=64 for wide K) and c_tile tiny in L1d/L2!
-            const std::size_t mc = (nbk > 80) ? M : pick_vnni_mc_tile(M, K, l2_bytes);
+            const std::size_t mc = (nbk > 80) ? std::min<std::size_t>(M, 192) : pick_vnni_mc_tile(M, K, l2_bytes);
             auto& c_tile = ops::detail::tls_c_scratch(mc * panel_step);
             for (std::size_t n = n0; n < n1; ) {
                 const std::size_t step = std::min(panel_step - (n % panel_step), n1 - n);
@@ -4560,7 +4560,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
         if (both_vnni4) {
             const std::size_t nbk = K / 32;
             const std::size_t panel_step = (M >= 4 && nbk <= 80) ? std::max<std::size_t>(std::size_t{32}, g) : std::max<std::size_t>(std::size_t{16}, g);
-            const std::size_t mc = (nbk > 80) ? M : detail::pick_vnni_mc_tile(M, K, planner.hw().l2_bytes);
+            const std::size_t mc = (nbk > 80) ? std::min<std::size_t>(M, 192) : detail::pick_vnni_mc_tile(M, K, planner.hw().l2_bytes);
             pool.parallel_for_static(N, panel_step, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
                 auto& gu_buf = detail::tls_c_scratch(mc * panel_step * 2);
                 for (std::size_t n = n0; n < n1; ) {

@@ -771,9 +771,12 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
     };
 
     const std::size_t DM = opts.mobile_dims ? 48 : 128;
-    const std::size_t DN_PRE = opts.mobile_dims ? 1024 : 4096;
     const std::size_t DK_PRE = opts.mobile_dims ? 1024 : 2048;
     constexpr std::size_t DK = 1024;
+    const std::size_t target_pre_bytes = std::clamp<std::size_t>(
+        2 * std::max<std::size_t>(4ull * 1024 * 1024, hw.l3_bytes),
+        opts.mobile_dims ? (8ull * 1024 * 1024) : (16ull * 1024 * 1024),
+        opts.mobile_dims ? (16ull * 1024 * 1024) : (32ull * 1024 * 1024));
     const std::size_t min_cold = opts.mobile_dims ? (16ull * 1024 * 1024) : (32ull * 1024 * 1024);
     const std::size_t max_cold = opts.mobile_dims ? (32ull * 1024 * 1024) : (96ull * 1024 * 1024);
     const std::size_t target_cold_bytes = std::max<std::size_t>(
@@ -782,7 +785,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
 
     aligned_vector<bf16> dA_pre(DM * DK_PRE, bf16::from_float(0.01f));
     aligned_vector<bf16> dA_dec(DK, bf16::from_float(0.01f));
-    aligned_vector<bf16> dC_pre(DM * DN_PRE);
+    aligned_vector<bf16> dC_pre(DM * 16384);
     std::vector<aligned_vector<std::uint8_t>> d_arena;
 
     auto cpu_pool = std::make_unique<ThreadPool>(hw);
@@ -795,21 +798,27 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         entry.dtype          = sp.name;
         entry.bytes_per_elem = sp.bpe;
 
-        QuantLinearWeight w_pre = autotune_detail::make_bench_weight(sp.fmt, DN_PRE, DK_PRE, d_arena, cpu_pool.get());
+        std::size_t dn_cpu_pre = static_cast<std::size_t>(
+            static_cast<double>(target_pre_bytes) / (static_cast<double>(DK_PRE) * sp.bpe));
+        dn_cpu_pre = std::clamp<std::size_t>(((dn_cpu_pre + 255) / 256) * 256,
+                                             opts.mobile_dims ? 1024 : 2048, 16384);
+        QuantLinearWeight w_pre = autotune_detail::make_bench_weight(sp.fmt, dn_cpu_pre, DK_PRE, d_arena, cpu_pool.get());
         {
             mdspan2d<const bf16> a_v(dA_pre.data(), DM, DK_PRE);
-            mdspan2d<bf16>       c_v(dC_pre.data(), DM, DN_PRE);
+            mdspan2d<bf16>       c_v(dC_pre.data(), DM, dn_cpu_pre);
             ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
             ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
-            double best_sec = 1e30;
-            for (int r = 0; r < d_reps; ++r) {
-                auto t0 = std::chrono::steady_clock::now();
+            auto t0 = std::chrono::steady_clock::now();
+            int reps_done = 0;
+            double total_sec = 0.0;
+            while (reps_done < 64 && (reps_done < d_reps || total_sec < 0.25)) {
                 ops::linear_quant_bf16_out(c_v, a_v, w_pre, nullptr, cpu_planner, *cpu_pool);
-                auto t1 = std::chrono::steady_clock::now();
-                double s = std::chrono::duration<double>(t1 - t0).count();
-                if (s > 0.0 && s < best_sec) best_sec = s;
+                ++reps_done;
+                total_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             }
-            entry.cpu_prefill_gflops = (best_sec < 1e29 && best_sec > 0.0) ? (2.0 * DM * DN_PRE * DK_PRE / best_sec) / 1e9 : 0.0;
+            entry.cpu_prefill_gflops = total_sec > 0.0
+                ? (2.0 * DM * dn_cpu_pre * DK_PRE * static_cast<double>(reps_done) / total_sec) / 1e9
+                : 0.0;
         }
 
         std::size_t n_dec_rows = static_cast<std::size_t>(
@@ -832,8 +841,8 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
             entry.cpu_decode_gbps = sec > 0.0 ? (bytes / sec) / 1e9 : 0.0;
         }
 
-        const double ai_cpu = (2.0 * DM * DN_PRE * DK_PRE) /
-            (static_cast<double>(DM * DK_PRE * 2) + static_cast<double>(DN_PRE * DK_PRE) * sp.bpe + static_cast<double>(DM * DN_PRE * 2));
+        const double ai_cpu = (2.0 * DM * dn_cpu_pre * DK_PRE) /
+            (static_cast<double>(DM * DK_PRE * 2) + static_cast<double>(dn_cpu_pre * DK_PRE) * sp.bpe + static_cast<double>(DM * dn_cpu_pre * 2));
         const double cpu_ceil = sp.is_int ? std::max(hw.peak_gflops, hw.vnni_peak_gflops) : hw.peak_gflops;
         entry.cpu_roofline_gflops = std::min(cpu_ceil, ai_cpu * std::max(1.0, hw.mem_bw_gbps));
         entry.cpu_prefill_eff_pct = entry.cpu_roofline_gflops > 0.0
@@ -870,32 +879,36 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
                     entry.gpu_decode_gbps = *r;
                 }
             } else {
-                d_arena.clear();
-                QuantLinearWeight w_pre = autotune_detail::make_bench_weight(sp.fmt, GN_PRE, GK_PRE, d_arena, nullptr);
-                if (auto shard = best_gpu->upload_weight_shard(w_pre, 0, GN_PRE)) {
-                    hal::LinearOpDesc gd;
-                    gd.input_x = gA_pre.data(); gd.output_y = gC_pre.data(); gd.weight = &w_pre;
-                    gd.M = GM_PRE; gd.N_total = GN_PRE; gd.K = GK_PRE; gd.row_begin = 0; gd.row_count = GN_PRE;
-                    if (auto wt = best_gpu->launch_linear_async(gd, &(*shard)); wt && best_gpu->wait(*wt)) {
-                        double best_sec = 1e30;
-                        bool ok = true;
-                        for (int r = 0; r < d_reps; ++r) {
-                            auto t0 = std::chrono::steady_clock::now();
-                            auto tk = best_gpu->launch_linear_async(gd, &(*shard));
-                            if (!tk || !best_gpu->wait(*tk)) { ok = false; break; }
-                            auto t1 = std::chrono::steady_clock::now();
-                            double s = std::chrono::duration<double>(t1 - t0).count();
-                            if (s > 0.0 && s < best_sec) best_sec = s;
+                if (auto r = best_gpu->bench_quant_prefill_gflops(sp.fmt, GM_PRE, GN_PRE, GK_PRE, d_reps)) {
+                    entry.gpu_prefill_gflops = *r;
+                } else {
+                    d_arena.clear();
+                    QuantLinearWeight w_pre = autotune_detail::make_bench_weight(sp.fmt, GN_PRE, GK_PRE, d_arena, nullptr);
+                    if (auto shard = best_gpu->upload_weight_shard(w_pre, 0, GN_PRE)) {
+                        hal::LinearOpDesc gd;
+                        gd.input_x = gA_pre.data(); gd.output_y = gC_pre.data(); gd.weight = &w_pre;
+                        gd.M = GM_PRE; gd.N_total = GN_PRE; gd.K = GK_PRE; gd.row_begin = 0; gd.row_count = GN_PRE;
+                        if (auto wt = best_gpu->launch_linear_async(gd, &(*shard)); wt && best_gpu->wait(*wt)) {
+                            double best_sec = 1e30;
+                            bool ok = true;
+                            for (int rr = 0; rr < d_reps; ++rr) {
+                                auto t0 = std::chrono::steady_clock::now();
+                                auto tk = best_gpu->launch_linear_async(gd, &(*shard));
+                                if (!tk || !best_gpu->wait(*tk)) { ok = false; break; }
+                                auto t1 = std::chrono::steady_clock::now();
+                                double s = std::chrono::duration<double>(t1 - t0).count();
+                                if (s > 0.0 && s < best_sec) best_sec = s;
+                            }
+                            if (ok && best_sec < 1e29 && best_sec > 0.0) {
+                                const double ovh_sec = std::min(
+                                    best_sec * 0.35,
+                                    (best_gpu_prof.launch_latency_us + best_gpu_prof.sync_latency_us) * 1e-6);
+                                const double eff_sec = std::max(1e-9, best_sec - ovh_sec);
+                                entry.gpu_prefill_gflops = (2.0 * GM_PRE * GN_PRE * GK_PRE / eff_sec) / 1e9;
+                            }
                         }
-                        if (ok && best_sec < 1e29 && best_sec > 0.0) {
-                            const double ovh_sec = std::min(
-                                best_sec * 0.35,
-                                (best_gpu_prof.launch_latency_us + best_gpu_prof.sync_latency_us) * 1e-6);
-                            const double eff_sec = std::max(1e-9, best_sec - ovh_sec);
-                            entry.gpu_prefill_gflops = (2.0 * GM_PRE * GN_PRE * GK_PRE / eff_sec) / 1e9;
-                        }
+                        best_gpu->free_buffer(*shard);
                     }
-                    best_gpu->free_buffer(*shard);
                 }
 
                 d_arena.clear();
