@@ -64,8 +64,10 @@ struct ResidentModelDesc {
     KvCacheDtype kv_dtype       = KvCacheDtype::BF16;
     bool        rope_interleaved = false;
 
-    const float* cos_table      = nullptr; // [max_seq_len, rotary_dim / 2]
-    const float* sin_table      = nullptr; // [max_seq_len, rotary_dim / 2]
+    const float* cos_table       = nullptr; // [max_seq_len, rotary_dim / 2]
+    const float* sin_table       = nullptr; // [max_seq_len, rotary_dim / 2]
+    const float* cos_table_local = nullptr; // Optional Gemma 3 sliding-window local RoPE
+    const float* sin_table_local = nullptr;
 
     std::vector<ResidentLayerDesc> layers;
 

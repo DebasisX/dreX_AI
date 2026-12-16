@@ -18,6 +18,7 @@ layout(push_constant) uniform PC {
     uint  layer_idx;
     uint  num_layers;
     float scale;
+    uint  sliding_window;
 } pc;
 
 // BQ=64, BKV=32 tiled FlashAttention-2 for head_dim=64 (~17.5 KB SLM, raw BF16x2 uint storage + FP32 compute)

@@ -1234,8 +1234,6 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         2ull * kv_cache_.batch_size() * cfg_.num_key_value_heads * kv_cache_.max_seq_len() * cfg_.head_dim * kv_elem_bytes;
     fp.activation_workspace_bytes = 64ull * 1024ull * 1024ull;
 
-    if (rope_local_.has_value()) return false; // Gemma 3 dual-RoPE runs per-op hetero across layers
-
     fp.layer_weight_bytes.reserve(layers_.size());
     for (const auto& lay : layers_) {
         if (lay.attn_type != LayerAttnType::FullAttention || lay.is_moe) {
@@ -1302,6 +1300,8 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         desc.rope_interleaved  = rope_.interleaved();
         desc.cos_table         = rope_.cos_ptr();
         desc.sin_table         = rope_.sin_ptr();
+        desc.cos_table_local   = rope_local_ ? rope_local_->cos_ptr() : nullptr;
+        desc.sin_table_local   = rope_local_ ? rope_local_->sin_ptr() : nullptr;
 
         desc.layers.reserve(n_layers);
         for (std::size_t i = 0; i < n_layers; ++i) {
@@ -1605,13 +1605,26 @@ Result<std::size_t> Qwen2Model::prefill(
         }
     }
 
+    std::size_t last_chunk_len = seq;
     if (!ran_layers) {
         sync_gpu_kv_to_cpu(0);
-        run_layers(seq, planner, pool);
+        constexpr std::size_t kCpuPrefillChunk = 512;
+        if (seq > kCpuPrefillChunk) {
+            for (std::size_t off = 0; off < seq; off += kCpuPrefillChunk) {
+                const std::size_t cur = std::min(kCpuPrefillChunk, seq - off);
+                mdspan2d<bf16> chunk_h(hidden_.data(), cur, H);
+                embedding_.lookup(tokens.subspan(off, cur), chunk_h);
+                maybe_scale_embeddings(cur);
+                run_layers(cur, planner, pool);
+                last_chunk_len = cur;
+            }
+        } else {
+            run_layers(seq, planner, pool);
+        }
         cpu_kv_len_ = kv_cache_.seq_len();
     }
 
-    mdspan2d<const bf16> last_in_2d(hidden_.data() + (seq - 1) * H, 1, H);
+    mdspan2d<const bf16> last_in_2d(hidden_.data() + (last_chunk_len - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
     final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
 
@@ -2118,13 +2131,26 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
             }
         }
     }
+    std::size_t last_chunk_len = seq;
     if (!ran_layers) {
         sync_gpu_kv_to_cpu(0);
-        run_layers(seq, planner, pool);
+        constexpr std::size_t kCpuPrefillChunk = 512;
+        if (seq > kCpuPrefillChunk) {
+            for (std::size_t off = 0; off < seq; off += kCpuPrefillChunk) {
+                const std::size_t cur = std::min(kCpuPrefillChunk, seq - off);
+                mdspan2d<bf16> chunk_h(hidden_.data(), cur, H);
+                embedding_.lookup(tokens.subspan(off, cur), chunk_h);
+                maybe_scale_embeddings(cur);
+                run_layers(cur, planner, pool);
+                last_chunk_len = cur;
+            }
+        } else {
+            run_layers(seq, planner, pool);
+        }
         cpu_kv_len_ = kv_cache_.seq_len();
     }
 
-    mdspan2d<const bf16> last_in_2d(hidden_.data() + (seq - 1) * H, 1, H);
+    mdspan2d<const bf16> last_in_2d(hidden_.data() + (last_chunk_len - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
     final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
 

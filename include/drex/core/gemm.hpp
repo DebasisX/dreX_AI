@@ -314,6 +314,93 @@ DREX_NOINLINE inline void apply_swiglu_f32_to_bf16(
 #endif
 }
 
+DREX_NOINLINE inline void apply_geglu_f32_to_bf16(
+    const float* __restrict g, const float* __restrict u,
+    bf16* __restrict dst, std::size_t len) noexcept
+{
+    constexpr float kSqrt2OverPi = 0.7978845608f;
+    constexpr float kCoeff       = 0.044715f;
+    std::size_t i = 0;
+#if defined(__AVX512F__)
+    const __m512 one   = _mm512_set1_ps(1.0f);
+    const __m512 c0    = _mm512_set1_ps(-2.0f * kSqrt2OverPi);
+    const __m512 c1    = _mm512_set1_ps(kCoeff);
+    const __m512 c_min = _mm512_set1_ps(-40.0f);
+    const __m512 c_max = _mm512_set1_ps(40.0f);
+    auto step = [&](__m512 gx, __m512 ux) {
+        __m512 x2  = _mm512_mul_ps(gx, gx);
+        __m512 m2z = _mm512_mul_ps(c0, _mm512_mul_ps(gx, _mm512_fmadd_ps(c1, x2, one)));
+        m2z        = _mm512_min_ps(c_max, _mm512_max_ps(c_min, m2z));
+        __m512 num = _mm512_mul_ps(gx, ux);
+        __m512 den = _mm512_add_ps(one, simd::fast_exp_avx512(m2z));
+        return simd::f32_to_bf16_16(_mm512_div_ps(num, den));
+    };
+    for (; i + 16 <= len; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), step(_mm512_loadu_ps(g + i), _mm512_loadu_ps(u + i)));
+    }
+    if (i < len) {
+        const __mmask16 mk = static_cast<__mmask16>((1u << (len - i)) - 1u);
+        alignas(32) bf16 ot[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(ot), step(_mm512_maskz_loadu_ps(mk, g + i), _mm512_maskz_loadu_ps(mk, u + i)));
+        for (std::size_t j = 0; j < len - i; ++j) dst[i + j] = ot[j];
+    }
+#elif defined(__AVX2__)
+    const __m256 one   = _mm256_set1_ps(1.0f);
+    const __m256 c0    = _mm256_set1_ps(-2.0f * kSqrt2OverPi);
+    const __m256 c1    = _mm256_set1_ps(kCoeff);
+    const __m256 c_min = _mm256_set1_ps(-40.0f);
+    const __m256 c_max = _mm256_set1_ps(40.0f);
+    auto step = [&](__m256 gx, __m256 ux) {
+        __m256 x2  = _mm256_mul_ps(gx, gx);
+        __m256 m2z = _mm256_mul_ps(c0, _mm256_mul_ps(gx, _mm256_add_ps(one, _mm256_mul_ps(c1, x2))));
+        m2z        = _mm256_min_ps(c_max, _mm256_max_ps(c_min, m2z));
+        __m256 num = _mm256_mul_ps(gx, ux);
+        __m256 den = _mm256_add_ps(one, simd::fast_exp_avx2(m2z));
+        return simd::f32_to_bf16_8(_mm256_div_ps(num, den));
+    };
+    for (; i + 8 <= len; i += 8) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), step(_mm256_loadu_ps(g + i), _mm256_loadu_ps(u + i)));
+    }
+    if (i < len) {
+        alignas(32) float gt[8] = {}, ut[8] = {};
+        alignas(16) bf16 ot[8];
+        for (std::size_t j = 0; j < len - i; ++j) { gt[j] = g[i + j]; ut[j] = u[i + j]; }
+        _mm_store_si128(reinterpret_cast<__m128i*>(ot), step(_mm256_load_ps(gt), _mm256_load_ps(ut)));
+        for (std::size_t j = 0; j < len - i; ++j) dst[i + j] = ot[j];
+    }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    const float32x4_t one   = vdupq_n_f32(1.0f);
+    const float32x4_t c0    = vdupq_n_f32(-2.0f * kSqrt2OverPi);
+    const float32x4_t c1    = vdupq_n_f32(kCoeff);
+    const float32x4_t c_min = vdupq_n_f32(-40.0f);
+    const float32x4_t c_max = vdupq_n_f32(40.0f);
+    auto step = [&](float32x4_t gx, float32x4_t ux) {
+        float32x4_t x2  = vmulq_f32(gx, gx);
+        float32x4_t m2z = vmulq_f32(c0, vmulq_f32(gx, vfmaq_f32(one, c1, x2)));
+        m2z             = vminq_f32(c_max, vmaxq_f32(c_min, m2z));
+        float32x4_t num = vmulq_f32(gx, ux);
+        float32x4_t den = vaddq_f32(one, simd::fast_exp_neon(m2z));
+        return simd::f32_to_bf16_4(vdivq_f32(num, den));
+    };
+    for (; i + 4 <= len; i += 4) {
+        vst1_u16(reinterpret_cast<std::uint16_t*>(dst + i), step(vld1q_f32(g + i), vld1q_f32(u + i)));
+    }
+    if (i < len) {
+        float gt[4] = {}, ut[4] = {};
+        std::uint16_t ot[4];
+        for (std::size_t j = 0; j < len - i; ++j) { gt[j] = g[i + j]; ut[j] = u[i + j]; }
+        vst1_u16(ot, step(vld1q_f32(gt), vld1q_f32(ut)));
+        for (std::size_t j = 0; j < len - i; ++j) std::memcpy(&dst[i + j], &ot[j], sizeof(std::uint16_t));
+    }
+#else
+    for (; i < len; ++i) {
+        float x   = g[i];
+        float m2z = std::min(40.0f, std::max(-40.0f, -2.0f * kSqrt2OverPi * x * (1.0f + kCoeff * x * x)));
+        dst[i]    = bf16::from_float((x * u[i]) / (1.0f + simd::fast_exp_scalar(m2z)));
+    }
+#endif
+}
+
 // ============================================================================
 // Fused Gate + Up + SwiGLU: out[M, N] = silu(A * W_gate^T) * (A * W_up^T)
 // Computes both projections in-tile and immediately fuses SwiGLU while hot in L1!
@@ -325,7 +412,8 @@ inline void fused_gate_up_swiglu_bf16(
     mdspan2d<const bf16> W_gate,
     mdspan2d<const bf16> W_up,
     const RuntimePlanner& planner,
-    ThreadPool& pool)
+    ThreadPool& pool,
+    bool use_geglu = false)
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
@@ -338,10 +426,7 @@ inline void fused_gate_up_swiglu_bf16(
     const OpPlan plan = planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
-    auto apply_swiglu_row = [](const float* __restrict g, const float* __restrict u,
-                               bf16* __restrict dst, std::size_t len) noexcept {
-        apply_swiglu_f32_to_bf16(g, u, dst, len);
-    };
+    auto apply_swiglu_row = use_geglu ? apply_geglu_f32_to_bf16 : apply_swiglu_f32_to_bf16;
 
     if (M == 1) {
         auto& a_f32 = detail::tls_a_scratch(K);

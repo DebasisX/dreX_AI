@@ -770,8 +770,8 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         {"q6_k",       WeightFormat::GGUF_Q6_K,  0.8203, true,  false},
     };
 
-    const std::size_t DM = opts.mobile_dims ? 48 : 64;
-    const std::size_t DN_PRE = opts.mobile_dims ? 1024 : 2048;
+    const std::size_t DM = opts.mobile_dims ? 48 : 128;
+    const std::size_t DN_PRE = opts.mobile_dims ? 1024 : 4096;
     const std::size_t DK_PRE = opts.mobile_dims ? 1024 : 2048;
     constexpr std::size_t DK = 1024;
     const std::size_t min_cold = opts.mobile_dims ? (16ull * 1024 * 1024) : (32ull * 1024 * 1024);
@@ -888,7 +888,11 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
                             if (s > 0.0 && s < best_sec) best_sec = s;
                         }
                         if (ok && best_sec < 1e29 && best_sec > 0.0) {
-                            entry.gpu_prefill_gflops = (2.0 * GM_PRE * GN_PRE * GK_PRE / best_sec) / 1e9;
+                            const double ovh_sec = std::min(
+                                best_sec * 0.35,
+                                (best_gpu_prof.launch_latency_us + best_gpu_prof.sync_latency_us) * 1e-6);
+                            const double eff_sec = std::max(1e-9, best_sec - ovh_sec);
+                            entry.gpu_prefill_gflops = (2.0 * GM_PRE * GN_PRE * GK_PRE / eff_sec) / 1e9;
                         }
                     }
                     best_gpu->free_buffer(*shard);

@@ -9,7 +9,7 @@ layout(std430, binding = 3) writeonly buffer B3  { uint buf3[]; };
 layout(push_constant) uniform PC {
     uint n_items;
     uint param1;
-    uint mode; // 0=res_add, 1=swiglu, 2=gather_last, 3=f32_to_bf16, 4=bf16_to_f32
+    uint mode; // 0=res_add, 1=swiglu, 2=gather_last, 3=f32_to_bf16, 4=bf16_to_f32, 5=geglu
 } pc;
 
 vec2 unpack_bf16x2(uint w) {
@@ -29,6 +29,12 @@ uint pack_bf16x2(vec2 v) {
 float silu_f32(float x) {
     if (x < -80.0) return 0.0;
     return x / (1.0 + exp(-x));
+}
+
+float geglu_f32(float x) {
+    float z = 0.7978845608 * x * (1.0 + 0.044715 * x * x);
+    float m2z = clamp(-2.0 * z, -40.0, 40.0);
+    return x / (1.0 + exp(m2z));
 }
 
 void main() {
@@ -60,5 +66,9 @@ void main() {
         uint w = buf1[gid >> 1u];
         uint bits = ((gid & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
         buf3[gid] = bits << 16u;
+    } else if (pc.mode == 5u) {
+        vec2 g = unpack_bf16x2(buf0[gid]);
+        vec2 u = unpack_bf16x2(buf1[gid]);
+        buf0[gid] = pack_bf16x2(vec2(geglu_f32(g.x) * u.x, geglu_f32(g.y) * u.y));
     }
 }

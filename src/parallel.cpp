@@ -1,12 +1,51 @@
 #include "drex/core/parallel.hpp"
 
 #include <algorithm>
+#include <mutex>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+
+namespace drex {
+namespace {
+
+struct DrexPowerThrottlingState {
+    DWORD Version;
+    DWORD ControlMask;
+    DWORD StateMask;
+};
+
+using FnSetProcessInformation = BOOL (WINAPI*)(HANDLE, int, LPVOID, DWORD);
+using FnSetThreadInformation  = BOOL (WINAPI*)(HANDLE, int, LPVOID, DWORD);
+
+inline void disable_win_power_throttling_process() noexcept {
+    static std::once_flag once;
+    std::call_once(once, []() noexcept {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (!k32) return;
+        auto fn = reinterpret_cast<FnSetProcessInformation>(
+            GetProcAddress(k32, "SetProcessInformation"));
+        if (!fn) return;
+        DrexPowerThrottlingState st{1u, 1u | 4u, 0u}; // EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION = 0 (disable EcoQoS)
+        fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &st, sizeof(st));
+    });
+}
+
+inline void disable_win_power_throttling_thread() noexcept {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) return;
+    auto fn = reinterpret_cast<FnSetThreadInformation>(
+        GetProcAddress(k32, "SetThreadInformation"));
+    if (!fn) return;
+    DrexPowerThrottlingState st{1u, 1u, 0u}; // THREAD_POWER_THROTTLING_EXECUTION_SPEED = 0 (high QoS)
+    fn(GetCurrentThread(), 3 /* ThreadPowerThrottling */, &st, sizeof(st));
+}
+
+} // namespace
+} // namespace drex
 #elif defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -25,6 +64,7 @@ namespace drex {
 
 void ThreadPool::pin_current_thread(std::uint32_t os_cpu_id, std::uint16_t processor_group) noexcept {
 #if defined(_WIN32)
+    disable_win_power_throttling_thread();
     GROUP_AFFINITY ga{};
     ga.Group = processor_group;
     ga.Mask  = (KAFFINITY{1} << (os_cpu_id % 64u));
@@ -65,6 +105,9 @@ ThreadPool::ThreadPool(const HardwareProfile& hw)
     : no_sleep_(hw.no_sleep),
       numa_aware_(hw.numa_aware),
       numa_nodes_(std::max<std::size_t>(1, hw.numa_nodes)) {
+#if defined(_WIN32)
+    disable_win_power_throttling_process();
+#endif
     static std::atomic<std::uint64_t> next_pool_id{1};
     pool_id_ = next_pool_id.fetch_add(1, std::memory_order_relaxed);
 #if defined(__ANDROID__)

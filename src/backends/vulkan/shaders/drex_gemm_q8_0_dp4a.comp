@@ -1,0 +1,170 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; }; // Pre-quantized Q8_1: 9 uint32s per 32-elem block
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; }; // Raw GGUF Q8_0: 34 bytes per 32-elem block
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { uint y_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+    int  out_bf16;
+} pc;
+
+// BM=64, BN=64, BK=32 packed 4x8 signed-int8 tiles (~4.6 KB SLM for high EU occupancy)
+shared int   As[8][65];
+shared int   Bs[8][65];
+shared float As_sc[64];
+shared float Bs_sc[64];
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+uint pack_bf16x2(vec2 v) {
+    return f32_to_bf16_u16(v.x) | (f32_to_bf16_u16(v.y) << 16u);
+}
+
+void write_strided_tile(uint m0, uint n_lo, uint n_hi, vec4 r0, vec4 r1, vec4 r2, vec4 r3) {
+    if (pc.out_bf16 != 0 && ((pc.N_slice & 1u) == 0u)) {
+        if (m0 + 0u < pc.M && n_lo + 1u < pc.N_slice) y_u32[((m0 + 0u) * pc.N_slice + n_lo) >> 1u] = pack_bf16x2(r0.xy);
+        if (m0 + 0u < pc.M && n_hi + 1u < pc.N_slice) y_u32[((m0 + 0u) * pc.N_slice + n_hi) >> 1u] = pack_bf16x2(r0.zw);
+        if (m0 + 1u < pc.M && n_lo + 1u < pc.N_slice) y_u32[((m0 + 1u) * pc.N_slice + n_lo) >> 1u] = pack_bf16x2(r1.xy);
+        if (m0 + 1u < pc.M && n_hi + 1u < pc.N_slice) y_u32[((m0 + 1u) * pc.N_slice + n_hi) >> 1u] = pack_bf16x2(r1.zw);
+        if (m0 + 2u < pc.M && n_lo + 1u < pc.N_slice) y_u32[((m0 + 2u) * pc.N_slice + n_lo) >> 1u] = pack_bf16x2(r2.xy);
+        if (m0 + 2u < pc.M && n_hi + 1u < pc.N_slice) y_u32[((m0 + 2u) * pc.N_slice + n_hi) >> 1u] = pack_bf16x2(r2.zw);
+        if (m0 + 3u < pc.M && n_lo + 1u < pc.N_slice) y_u32[((m0 + 3u) * pc.N_slice + n_lo) >> 1u] = pack_bf16x2(r3.xy);
+        if (m0 + 3u < pc.M && n_hi + 1u < pc.N_slice) y_u32[((m0 + 3u) * pc.N_slice + n_hi) >> 1u] = pack_bf16x2(r3.zw);
+    } else {
+        if (m0 + 0u < pc.M) {
+            if (n_lo + 0u < pc.N_slice) y_u32[(m0 + 0u) * pc.N_slice + n_lo + 0u] = floatBitsToUint(r0.x);
+            if (n_lo + 1u < pc.N_slice) y_u32[(m0 + 0u) * pc.N_slice + n_lo + 1u] = floatBitsToUint(r0.y);
+            if (n_hi + 0u < pc.N_slice) y_u32[(m0 + 0u) * pc.N_slice + n_hi + 0u] = floatBitsToUint(r0.z);
+            if (n_hi + 1u < pc.N_slice) y_u32[(m0 + 0u) * pc.N_slice + n_hi + 1u] = floatBitsToUint(r0.w);
+        }
+        if (m0 + 1u < pc.M) {
+            if (n_lo + 0u < pc.N_slice) y_u32[(m0 + 1u) * pc.N_slice + n_lo + 0u] = floatBitsToUint(r1.x);
+            if (n_lo + 1u < pc.N_slice) y_u32[(m0 + 1u) * pc.N_slice + n_lo + 1u] = floatBitsToUint(r1.y);
+            if (n_hi + 0u < pc.N_slice) y_u32[(m0 + 1u) * pc.N_slice + n_hi + 0u] = floatBitsToUint(r1.z);
+            if (n_hi + 1u < pc.N_slice) y_u32[(m0 + 1u) * pc.N_slice + n_hi + 1u] = floatBitsToUint(r1.w);
+        }
+        if (m0 + 2u < pc.M) {
+            if (n_lo + 0u < pc.N_slice) y_u32[(m0 + 2u) * pc.N_slice + n_lo + 0u] = floatBitsToUint(r2.x);
+            if (n_lo + 1u < pc.N_slice) y_u32[(m0 + 2u) * pc.N_slice + n_lo + 1u] = floatBitsToUint(r2.y);
+            if (n_hi + 0u < pc.N_slice) y_u32[(m0 + 2u) * pc.N_slice + n_hi + 0u] = floatBitsToUint(r2.z);
+            if (n_hi + 1u < pc.N_slice) y_u32[(m0 + 2u) * pc.N_slice + n_hi + 1u] = floatBitsToUint(r2.w);
+        }
+        if (m0 + 3u < pc.M) {
+            if (n_lo + 0u < pc.N_slice) y_u32[(m0 + 3u) * pc.N_slice + n_lo + 0u] = floatBitsToUint(r3.x);
+            if (n_lo + 1u < pc.N_slice) y_u32[(m0 + 3u) * pc.N_slice + n_lo + 1u] = floatBitsToUint(r3.y);
+            if (n_hi + 0u < pc.N_slice) y_u32[(m0 + 3u) * pc.N_slice + n_hi + 0u] = floatBitsToUint(r3.z);
+            if (n_hi + 1u < pc.N_slice) y_u32[(m0 + 3u) * pc.N_slice + n_hi + 1u] = floatBitsToUint(r3.w);
+        }
+    }
+}
+
+void main() {
+    uint lx  = gl_LocalInvocationID.x; // 0..15 -> bank-conflict-free N pairs (lx*2, lx*2+32)
+    uint ly  = gl_LocalInvocationID.y; // 0..15 -> 4 M rows
+    uint tid = ly * 16u + lx;          // 0..255
+
+    uint n_base   = gl_WorkGroupID.x * 64u;
+    uint m_base   = gl_WorkGroupID.y * 64u;
+    uint n_lo_loc = lx * 2u;
+    uint n_hi_loc = lx * 2u + 32u;
+    uint n_lo     = n_base + n_lo_loc;
+    uint n_hi     = n_base + n_hi_loc;
+    uint m_loc    = ly * 4u;
+    uint m0       = m_base + m_loc;
+
+    vec4 bv = vec4(0.0);
+    if (pc.has_bias != 0) {
+        if (n_lo + 0u < pc.N_slice) bv.x = bias[pc.row_begin + n_lo + 0u];
+        if (n_lo + 1u < pc.N_slice) bv.y = bias[pc.row_begin + n_lo + 1u];
+        if (n_hi + 0u < pc.N_slice) bv.z = bias[pc.row_begin + n_hi + 0u];
+        if (n_hi + 1u < pc.N_slice) bv.w = bias[pc.row_begin + n_hi + 1u];
+    }
+
+    vec4 acc0 = bv, acc1 = bv, acc2 = bv, acc3 = bv;
+
+    uint nb = (pc.K + 31u) / 32u;
+    uint r  = tid >> 2u; // 0..63
+    uint q  = tid & 3u;  // 0..3 -> 8 elements within each 32-elem block
+    uint k0 = q * 2u;    // 0, 2, 4, 6
+    uint m  = m_base + r;
+    uint n  = n_base + r;
+
+    for (uint b = 0u; b < nb; ++b) {
+        if (m < pc.M) {
+            uint xbase = (m * nb + b) * 9u;
+            As[k0 + 0u][r] = int(x_u32[xbase + k0 + 0u]);
+            As[k0 + 1u][r] = int(x_u32[xbase + k0 + 1u]);
+            if (q == 0u) As_sc[r] = uintBitsToFloat(x_u32[xbase + 8u]);
+        } else {
+            As[k0 + 0u][r] = 0;
+            As[k0 + 1u][r] = 0;
+            if (q == 0u) As_sc[r] = 0.0;
+        }
+
+        if (n < pc.N_slice) {
+            uint blk_b = (n * nb + b) * 34u;
+            uint wi    = blk_b >> 2u;
+            if ((blk_b & 2u) == 0u) {
+                uint wa = w_u32[wi + k0];
+                uint wb = w_u32[wi + k0 + 1u];
+                uint wc = w_u32[wi + k0 + 2u];
+                Bs[k0 + 0u][r] = int((wa >> 16u) | (wb << 16u));
+                Bs[k0 + 1u][r] = int((wb >> 16u) | (wc << 16u));
+                if (q == 0u) Bs_sc[r] = unpackHalf2x16(wa & 0xFFFFu).x;
+            } else {
+                Bs[k0 + 0u][r] = int(w_u32[wi + 1u + k0]);
+                Bs[k0 + 1u][r] = int(w_u32[wi + 1u + k0 + 1u]);
+                if (q == 0u) Bs_sc[r] = unpackHalf2x16(w_u32[wi] >> 16u).x;
+            }
+        } else {
+            Bs[k0 + 0u][r] = 0;
+            Bs[k0 + 1u][r] = 0;
+            if (q == 0u) Bs_sc[r] = 0.0;
+        }
+
+        barrier();
+
+        ivec4 c0 = ivec4(0), c1 = ivec4(0), c2 = ivec4(0), c3 = ivec4(0);
+        for (uint k = 0u; k < 8u; ++k) {
+            int a0 = As[k][m_loc + 0u];
+            int a1 = As[k][m_loc + 1u];
+            int a2 = As[k][m_loc + 2u];
+            int a3 = As[k][m_loc + 3u];
+            int b0 = Bs[k][n_lo_loc + 0u];
+            int b1 = Bs[k][n_lo_loc + 1u];
+            int b2 = Bs[k][n_hi_loc + 0u];
+            int b3 = Bs[k][n_hi_loc + 1u];
+
+            c0.x += dotPacked4x8EXT(a0, b0); c0.y += dotPacked4x8EXT(a0, b1);
+            c0.z += dotPacked4x8EXT(a0, b2); c0.w += dotPacked4x8EXT(a0, b3);
+            c1.x += dotPacked4x8EXT(a1, b0); c1.y += dotPacked4x8EXT(a1, b1);
+            c1.z += dotPacked4x8EXT(a1, b2); c1.w += dotPacked4x8EXT(a1, b3);
+            c2.x += dotPacked4x8EXT(a2, b0); c2.y += dotPacked4x8EXT(a2, b1);
+            c2.z += dotPacked4x8EXT(a2, b2); c2.w += dotPacked4x8EXT(a2, b3);
+            c3.x += dotPacked4x8EXT(a3, b0); c3.y += dotPacked4x8EXT(a3, b1);
+            c3.z += dotPacked4x8EXT(a3, b2); c3.w += dotPacked4x8EXT(a3, b3);
+        }
+        vec4 bsc = vec4(Bs_sc[n_lo_loc + 0u], Bs_sc[n_lo_loc + 1u], Bs_sc[n_hi_loc + 0u], Bs_sc[n_hi_loc + 1u]);
+        acc0 = fma(vec4(c0), As_sc[m_loc + 0u] * bsc, acc0);
+        acc1 = fma(vec4(c1), As_sc[m_loc + 1u] * bsc, acc1);
+        acc2 = fma(vec4(c2), As_sc[m_loc + 2u] * bsc, acc2);
+        acc3 = fma(vec4(c3), As_sc[m_loc + 3u] * bsc, acc3);
+
+        barrier();
+    }
+
+    write_strided_tile(m0, n_lo, n_hi, acc0, acc1, acc2, acc3);
+}

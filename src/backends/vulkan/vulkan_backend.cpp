@@ -116,6 +116,7 @@ struct VkResFlashPC {
     std::uint32_t layer_idx;
     std::uint32_t num_layers;
     float         scale;
+    std::uint32_t sliding_window;
 };
 
 struct VkResArgmaxPC {
@@ -915,10 +916,22 @@ private:
             return pipe != 0;
         }
         if (w.format == WeightFormat::GGUF_Q8_0) {
-            if (M <= 4 && pipe_gemv_q8_) {
-                pipe = pipe_gemv_q8_;
-                disp = LinDispatch::Gemv8Row;
+            if (M <= 4) {
+                if (has_dp4a_ && pipe_quant_q8_1_ && pipe_gemv_q8_q8_dp4a_) {
+                    pipe = pipe_gemv_q8_q8_dp4a_;
+                    disp = LinDispatch::Gemv8Row;
+                    supports_out_bf16 = true;
+                    needs_q8_x = true;
+                } else if (pipe_gemv_q8_) {
+                    pipe = pipe_gemv_q8_;
+                    disp = LinDispatch::Gemv8Row;
+                    supports_out_bf16 = true;
+                }
+            } else if (has_dp4a_ && pipe_quant_q8_1_ && pipe_q8_dp4a_) {
+                pipe = pipe_q8_dp4a_;
+                disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
+                needs_q8_x = true;
             } else {
                 pipe = pipe_q8_;
                 disp = LinDispatch::Tile64x64;
@@ -1172,9 +1185,14 @@ private:
         if (has_dp4a_) {
             pipe_q4_dp4a_         = make_pipe(vkspirv::k_drex_gemm_q4_0_dp4a, vkspirv::k_drex_gemm_q4_0_dp4a_bytes, pl_4_);
             pipe_gemv_q4_q8_dp4a_ = make_pipe(vkspirv::k_drex_gemv_q4_0_q8_dp4a, vkspirv::k_drex_gemv_q4_0_q8_dp4a_bytes, pl_4_);
-            if (!pipe_quant_q8_1_ || !pipe_q4_dp4a_ || !pipe_gemv_q4_q8_dp4a_) {
+            pipe_q8_dp4a_         = make_pipe(vkspirv::k_drex_gemm_q8_0_dp4a, vkspirv::k_drex_gemm_q8_0_dp4a_bytes, pl_4_);
+            pipe_gemv_q8_q8_dp4a_ = make_pipe(vkspirv::k_drex_gemv_q8_0_q8_dp4a, vkspirv::k_drex_gemv_q8_0_q8_dp4a_bytes, pl_4_);
+            if (!pipe_quant_q8_1_ || !pipe_q4_dp4a_ || !pipe_gemv_q4_q8_dp4a_ ||
+                !pipe_q8_dp4a_ || !pipe_gemv_q8_q8_dp4a_) {
                 if (pipe_q4_dp4a_)         { vk_.vkDestroyPipeline(dev_, pipe_q4_dp4a_, nullptr);         pipe_q4_dp4a_ = 0; }
                 if (pipe_gemv_q4_q8_dp4a_) { vk_.vkDestroyPipeline(dev_, pipe_gemv_q4_q8_dp4a_, nullptr); pipe_gemv_q4_q8_dp4a_ = 0; }
+                if (pipe_q8_dp4a_)         { vk_.vkDestroyPipeline(dev_, pipe_q8_dp4a_, nullptr);         pipe_q8_dp4a_ = 0; }
+                if (pipe_gemv_q8_q8_dp4a_) { vk_.vkDestroyPipeline(dev_, pipe_gemv_q8_q8_dp4a_, nullptr); pipe_gemv_q8_q8_dp4a_ = 0; }
                 has_dp4a_ = false;
             }
         }
@@ -1288,7 +1306,8 @@ private:
             op_in_flight_ = false;
             auto dp = [&](VkPipeline& p) { if (p) { vk_.vkDestroyPipeline(dev_, p, nullptr); p = 0; } };
             dp(pipe_nop_); dp(pipe_bw_); dp(pipe_bf16_); dp(pipe_bf16_f16_); dp(pipe_gemv_bf16_);
-            dp(pipe_q8_); dp(pipe_gemv_q8_); dp(pipe_q4_); dp(pipe_q4_f16_); dp(pipe_q4_dp4a_);
+            dp(pipe_q8_); dp(pipe_q8_dp4a_); dp(pipe_gemv_q8_); dp(pipe_gemv_q8_q8_dp4a_);
+            dp(pipe_q4_); dp(pipe_q4_f16_); dp(pipe_q4_dp4a_);
             dp(pipe_gemv_q4_); dp(pipe_gemv_q4_q8_dp4a_); dp(pipe_quant_q8_1_);
             dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
             dp(pipe_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
@@ -1329,7 +1348,8 @@ private:
     VkPipelineLayout pl_1_ = 0, pl_2_ = 0, pl_4_ = 0, pl_4_scaled_ = 0, pl_flash_ = 0;
     VkPipelineLayout pl_elem_ = 0, pl_rope_8_ = 0, pl_flash_8_ = 0, pl_argmax_2_ = 0;
     VkPipeline pipe_nop_ = 0, pipe_bw_ = 0, pipe_bf16_ = 0, pipe_bf16_f16_ = 0, pipe_gemv_bf16_ = 0;
-    VkPipeline pipe_q8_ = 0, pipe_gemv_q8_ = 0, pipe_q4_ = 0, pipe_q4_f16_ = 0, pipe_q4_dp4a_ = 0, pipe_gemv_q4_ = 0;
+    VkPipeline pipe_q8_ = 0, pipe_q8_dp4a_ = 0, pipe_gemv_q8_ = 0, pipe_gemv_q8_q8_dp4a_ = 0;
+    VkPipeline pipe_q4_ = 0, pipe_q4_f16_ = 0, pipe_q4_dp4a_ = 0, pipe_gemv_q4_ = 0;
     VkPipeline pipe_gemv_q4_q8_dp4a_ = 0, pipe_quant_q8_1_ = 0;
     VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
     VkPipeline pipe_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
@@ -1347,16 +1367,20 @@ private:
 class VulkanResidentTransformer final : public IResidentTransformer {
 public:
     struct LayerBufs {
-        VkBufAlloc attn_norm, ffn_norm;
+        VkBufAlloc attn_norm, ffn_norm, pre_ffn_norm, post_ffn_norm;
         VkBufAlloc wq, wk, wv, wo;
         QuantLinearWeight q_meta, k_meta, v_meta, o_meta;
         VkBufAlloc bq, bk, bv;
         VkBufAlloc qk_norm;
         int has_qn = 0, has_kn = 0;
+        int has_pre_ffn_norm = 0, has_post_ffn_norm = 0;
         VkBufAlloc w_gate, w_up, w_down;
         QuantLinearWeight gate_meta, up_meta, down_meta;
         float eps = 1e-6f;
         int zero_centered = 0;
+        bool use_geglu = false;
+        std::uint32_t sliding_window = 0;
+        float attn_scale_override = 0.0f;
     };
 
     explicit VulkanResidentTransformer(VulkanBackend& backend) : backend_(backend) {}
@@ -1415,6 +1439,13 @@ public:
         if (desc.sin_table) std::memcpy(rope_host.data() + desc_max_ * half_rd, desc.sin_table, desc_max_ * half_rd * sizeof(float));
         d_rope_tbl_ = up_raw(rope_host.data(), rope_host.size() * sizeof(float));
         if (!d_rope_tbl_.buf) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan RoPE alloc failed"); }
+        if (desc.cos_table_local || desc.sin_table_local) {
+            std::vector<float> lrope_host(2 * desc_max_ * half_rd, 0.0f);
+            if (desc.cos_table_local) std::memcpy(lrope_host.data(), desc.cos_table_local, desc_max_ * half_rd * sizeof(float));
+            if (desc.sin_table_local) std::memcpy(lrope_host.data() + desc_max_ * half_rd, desc.sin_table_local, desc_max_ * half_rd * sizeof(float));
+            d_rope_local_tbl_ = up_raw(lrope_host.data(), lrope_host.size() * sizeof(float));
+            if (!d_rope_local_tbl_.buf) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan local RoPE alloc failed"); }
+        }
 
         layers_.reserve(desc_layers_);
         for (const auto& ld : desc.layers) {
@@ -1422,11 +1453,24 @@ public:
             LayerBufs& lb = layers_.back();
             lb.eps = ld.norm_eps;
             lb.zero_centered = ld.norm_zero_centered ? 1 : 0;
+            lb.use_geglu = ld.use_geglu;
+            lb.sliding_window = static_cast<std::uint32_t>(ld.sliding_window);
+            lb.attn_scale_override = ld.attn_scale_override;
             lb.attn_norm = up_raw(ld.in_norm_w, desc_H_ * sizeof(bf16));
             lb.ffn_norm  = up_raw(ld.post_norm_w, desc_H_ * sizeof(bf16));
             if (!lb.attn_norm.buf || !lb.ffn_norm.buf) {
                 destroy_locked();
                 return fail(ErrorCode::OutOfDeviceMemory, "Vulkan layer norm alloc failed");
+            }
+            if (ld.pre_ffn_norm_w) {
+                lb.has_pre_ffn_norm = 1;
+                lb.pre_ffn_norm = up_raw(ld.pre_ffn_norm_w, desc_H_ * sizeof(bf16));
+                if (!lb.pre_ffn_norm.buf) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan pre_ffn_norm alloc failed"); }
+            }
+            if (ld.post_ffn_norm_w) {
+                lb.has_post_ffn_norm = 1;
+                lb.post_ffn_norm = up_raw(ld.post_ffn_norm_w, desc_H_ * sizeof(bf16));
+                if (!lb.post_ffn_norm.buf) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan post_ffn_norm alloc failed"); }
             }
             if (!up_w(ld.wq, lb.wq, lb.q_meta) || !up_w(ld.wk, lb.wk, lb.k_meta) ||
                 !up_w(ld.wv, lb.wv, lb.v_meta) || !up_w(ld.wo, lb.wo, lb.o_meta) ||
@@ -1467,7 +1511,7 @@ public:
         std::memset(d_k_cache_.mapped, 0, d_k_cache_.sz);
         std::memset(d_v_cache_.mapped, 0, d_v_cache_.sz);
 
-        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * 40 + 48));
+        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * 44 + 48));
         VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets * 8u};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, max_sets, 1, &dps};
         if (backend_.vk_.vkCreateDescriptorPool(backend_.dev_, &dpci, nullptr, &res_desc_pool_) != VK_SUCCESS) {
@@ -1706,12 +1750,12 @@ private:
         VkDescriptorSet rope_kv = 0;
         VkDescriptorSet flash_gqa = 0;
         VkDescriptorSet wo_f32 = 0, wo_bf16 = 0, wo_q8_f32 = 0, wo_q8_bf16 = 0;
-        VkDescriptorSet rmsnorm_ffn = 0;
+        VkDescriptorSet rmsnorm_ffn = 0, rmsnorm_post_attn = 0, rmsnorm_pre_ffn = 0;
         VkDescriptorSet w_gate_f32 = 0, w_gate_bf16 = 0, w_gate_q8_f32 = 0, w_gate_q8_bf16 = 0;
         VkDescriptorSet w_up_f32 = 0, w_up_bf16 = 0, w_up_q8_f32 = 0, w_up_q8_bf16 = 0;
         VkDescriptorSet swiglu = 0;
         VkDescriptorSet w_down_f32 = 0, w_down_bf16 = 0, w_down_q8_f32 = 0, w_down_q8_bf16 = 0;
-        VkDescriptorSet res_add = 0;
+        VkDescriptorSet res_add = 0, rmsnorm_post_ffn = 0, res_add_post_ffn = 0;
     };
 
     bool rebuild_desc_sets_locked() {
@@ -1761,7 +1805,8 @@ private:
             ds.wv_q8_f32   = mk4(d_xq8_,    l.wv, l.bv, d_tmp_f32_);
             ds.wv_q8_bf16  = mk4(d_xq8_,    l.wv, l.bv, d_v_);
             {
-                VkBufAlloc b[8] = {d_q_, d_k_, d_v_, d_k_cache_, d_v_cache_, l.qk_norm, d_rope_tbl_, d_meta_u32_};
+                const VkBufAlloc& layer_rope = (l.sliding_window > 0u && d_rope_local_tbl_.buf) ? d_rope_local_tbl_ : d_rope_tbl_;
+                VkBufAlloc b[8] = {d_q_, d_k_, d_v_, d_k_cache_, d_v_cache_, l.qk_norm, layer_rope, d_meta_u32_};
                 ds.rope_kv = alloc_update(backend_.dsl_8_, b, 8);
             }
             {
@@ -1773,6 +1818,10 @@ private:
             ds.wo_q8_f32      = mk4(d_xq8_,    l.wo,     d_dummy_,    d_tmp_f32_);
             ds.wo_q8_bf16     = mk4(d_xq8_,    l.wo,     d_dummy_,    d_delta_);
             ds.rmsnorm_ffn    = mk4(d_hidden_, d_delta_, l.ffn_norm,  d_normed_);
+            if (l.has_pre_ffn_norm) {
+                ds.rmsnorm_post_attn = mk4(d_dummy_,  d_delta_,   l.ffn_norm,     d_tmp_f32_);
+                ds.rmsnorm_pre_ffn   = mk4(d_hidden_, d_tmp_f32_, l.pre_ffn_norm, d_normed_);
+            }
             ds.w_gate_f32     = mk4(d_normed_, l.w_gate, d_dummy_,    d_tmp_f32_);
             ds.w_gate_bf16    = mk4(d_normed_, l.w_gate, d_dummy_,    d_gate_);
             ds.w_gate_q8_f32  = mk4(d_xq8_,    l.w_gate, d_dummy_,    d_tmp_f32_);
@@ -1787,17 +1836,23 @@ private:
             ds.w_down_q8_f32  = mk4(d_xq8_,    l.w_down, d_dummy_,    d_tmp_f32_);
             ds.w_down_q8_bf16 = mk4(d_xq8_,    l.w_down, d_dummy_,    d_delta_);
             ds.res_add        = mk4(d_hidden_, d_delta_, d_dummy_,    d_dummy_);
+            if (l.has_post_ffn_norm) {
+                ds.rmsnorm_post_ffn = mk4(d_dummy_,  d_delta_,   l.post_ffn_norm, d_tmp_f32_);
+                ds.res_add_post_ffn = mk4(d_hidden_, d_tmp_f32_, d_dummy_,        d_dummy_);
+            }
             if (!ds.rmsnorm_in || !ds.wq_f32 || !ds.wq_bf16 || !ds.wq_q8_f32 || !ds.wq_q8_bf16 ||
                 !ds.wk_f32 || !ds.wk_bf16 || !ds.wk_q8_f32 || !ds.wk_q8_bf16 ||
                 !ds.wv_f32 || !ds.wv_bf16 || !ds.wv_q8_f32 || !ds.wv_q8_bf16 ||
                 !ds.rope_kv || !ds.flash_gqa ||
                 !ds.wo_f32 || !ds.wo_bf16 || !ds.wo_q8_f32 || !ds.wo_q8_bf16 ||
                 !ds.rmsnorm_ffn ||
+                (l.has_pre_ffn_norm && (!ds.rmsnorm_post_attn || !ds.rmsnorm_pre_ffn)) ||
                 !ds.w_gate_f32 || !ds.w_gate_bf16 || !ds.w_gate_q8_f32 || !ds.w_gate_q8_bf16 ||
                 !ds.w_up_f32 || !ds.w_up_bf16 || !ds.w_up_q8_f32 || !ds.w_up_q8_bf16 ||
                 !ds.swiglu ||
                 !ds.w_down_f32 || !ds.w_down_bf16 || !ds.w_down_q8_f32 || !ds.w_down_q8_bf16 ||
-                !ds.res_add) {
+                !ds.res_add ||
+                (l.has_post_ffn_norm && (!ds.rmsnorm_post_ffn || !ds.res_add_post_ffn))) {
                 return false;
             }
         }
@@ -1913,6 +1968,7 @@ private:
         free_scratch_locked();
         for (auto& l : layers_) {
             backend_.free_buf(l.attn_norm); backend_.free_buf(l.ffn_norm);
+            backend_.free_buf(l.pre_ffn_norm); backend_.free_buf(l.post_ffn_norm);
             backend_.free_buf(l.wq); backend_.free_buf(l.wk); backend_.free_buf(l.wv); backend_.free_buf(l.wo);
             backend_.free_buf(l.bq); backend_.free_buf(l.bk); backend_.free_buf(l.bv);
             backend_.free_buf(l.qk_norm);
@@ -1925,6 +1981,7 @@ private:
         backend_.free_buf(d_v_cache_);
         backend_.free_buf(d_kv_stage_);
         backend_.free_buf(d_rope_tbl_);
+        backend_.free_buf(d_rope_local_tbl_);
         backend_.free_buf(d_dummy_);
     }
 
@@ -1951,6 +2008,42 @@ private:
         for (std::size_t s : seq_lens) {
             if (s == 0) return fail(ErrorCode::InvalidArgument, "Empty seq_len in batch");
             total_tok += s;
+        }
+
+        // FLOP-aware chunked prefill for B=1 prevents Windows 2s WDDM TDR on long prompts (2048..8192)
+        // and keeps peak transient activation buffers bounded.
+        if (B == 1 && !verify_all) {
+            const double lin_flops_per_tok = 2.0 * static_cast<double>(desc_layers_) * (
+                static_cast<double>(desc_H_) * static_cast<double>(desc_nh_ + 2 * desc_nkv_) * static_cast<double>(desc_hd_) +
+                static_cast<double>(desc_H_) * static_cast<double>(desc_H_) +
+                3.0 * static_cast<double>(desc_H_) * static_cast<double>(desc_I_));
+            std::size_t chunk_tok = static_cast<std::size_t>(750e9 / std::max(1.0, lin_flops_per_tok));
+            chunk_tok = std::clamp<std::size_t>((chunk_tok / 64) * 64, 256, 1024);
+            if (total_tok > chunk_tok) {
+                std::size_t off_tok = 0;
+                std::uint64_t sum_ops = 0, sum_rows = 0;
+                while (off_tok < total_tok) {
+                    const std::size_t cur = std::min(chunk_tok, total_tok - off_tok);
+                    const bool is_last = (off_tok + cur == total_tok);
+                    std::size_t s1 = cur, p1 = past_lens[0] + off_tok;
+                    std::uint64_t cops = 0, crows = 0;
+                    auto st = run_impl(
+                        hidden_in + off_tok * desc_H_,
+                        hidden_out ? (hidden_out + off_tok * desc_H_) : nullptr,
+                        std::span<const std::size_t>(&s1, 1),
+                        std::span<const std::size_t>(&p1, 1),
+                        is_last ? logits_out : nullptr,
+                        is_last ? tokens_out : nullptr,
+                        false, cops, crows);
+                    if (!st) return st;
+                    sum_ops += cops;
+                    sum_rows += crows;
+                    off_tok += cur;
+                }
+                out_linear_ops += sum_ops;
+                out_linear_rows += sum_rows;
+                return {};
+            }
         }
 
         std::lock_guard<std::mutex> lk(backend_.mu_);
@@ -2102,8 +2195,9 @@ private:
             }
 
             {
-                const bool use_f16_tiled   = (B == 1u && total_tok >= 32u && desc_hd_ == 64u && backend_.pipe_res_flash_gqa_prefill_f16_ != 0);
-                const bool use_tiled_prefill = (!use_f16_tiled && B == 1u && total_tok >= 16u && desc_hd_ <= 128u && backend_.pipe_res_flash_gqa_prefill_ != 0);
+                const float layer_scale = (l.attn_scale_override > 0.0f) ? l.attn_scale_override : attn_scale;
+                const bool use_f16_tiled   = (B == 1u && total_tok >= 32u && desc_hd_ == 64u && l.sliding_window == 0u && backend_.pipe_res_flash_gqa_prefill_f16_ != 0);
+                const bool use_tiled_prefill = (!use_f16_tiled && B == 1u && total_tok >= 16u && desc_hd_ <= 256u && backend_.pipe_res_flash_gqa_prefill_ != 0);
                 VkPipeline flash_pipe = use_f16_tiled
                     ? backend_.pipe_res_flash_gqa_prefill_f16_
                     : (use_tiled_prefill ? backend_.pipe_res_flash_gqa_prefill_ : backend_.pipe_res_flash_gqa_);
@@ -2116,7 +2210,8 @@ private:
                     static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(total_tok),
                     static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
                     static_cast<std::uint32_t>(desc_hd_), static_cast<std::uint32_t>(desc_max_),
-                    static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(desc_layers_), attn_scale
+                    static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(desc_layers_),
+                    layer_scale, l.sliding_window
                 };
                 backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_flash_8_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(desc_nh_), gy, 1);
@@ -2127,7 +2222,12 @@ private:
                 rec_quant_q8(ds_quant_attn_, total_tok, l.o_meta.cols);
             }
             rec_linear(l.o_meta, d_dummy_, dsl.wo_bf16, dsl.wo_f32, dsl.wo_q8_bf16, dsl.wo_q8_f32, ds_cvt_delta_, true, total_tok, true);
-            rec_rmsnorm(dsl.rmsnorm_ffn, total_tok, l.eps, l.zero_centered, 1u);
+            if (l.has_pre_ffn_norm) {
+                rec_rmsnorm(dsl.rmsnorm_post_attn, total_tok, l.eps, l.zero_centered, 0u);
+                rec_rmsnorm(dsl.rmsnorm_pre_ffn,   total_tok, l.eps, l.zero_centered, 1u);
+            } else {
+                rec_rmsnorm(dsl.rmsnorm_ffn, total_tok, l.eps, l.zero_centered, 1u);
+            }
             if (op_needs_q8(l.gate_meta, total_tok) || op_needs_q8(l.up_meta, total_tok)) {
                 rec_quant_q8(ds_quant_normed_, total_tok, l.gate_meta.cols);
             }
@@ -2136,20 +2236,25 @@ private:
             rec_linear(l.up_meta,   d_dummy_, dsl.w_up_bf16,   dsl.w_up_f32,   dsl.w_up_q8_bf16,   dsl.w_up_q8_f32,   ds_cvt_up_,   true, total_tok, true);
             {
                 const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_I_) / 2);
-                rec_elem(dsl.swiglu, np, 0u, 1u, (np + 63u) / 64u);
+                rec_elem(dsl.swiglu, np, 0u, l.use_geglu ? 5u : 1u, (np + 63u) / 64u);
             }
             if (op_needs_q8(l.down_meta, total_tok)) {
                 rec_quant_q8(ds_quant_gate_, total_tok, l.down_meta.cols);
             }
             rec_linear(l.down_meta, d_dummy_, dsl.w_down_bf16, dsl.w_down_f32, dsl.w_down_q8_bf16, dsl.w_down_q8_f32, ds_cvt_delta_, true, total_tok, true);
-            {
+            if (l.has_post_ffn_norm) {
+                rec_rmsnorm(dsl.rmsnorm_post_ffn, total_tok, l.eps, l.zero_centered, 0u);
+                const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_H_) / 2);
+                rec_elem(dsl.res_add_post_ffn, np, 0u, 0u, (np + 63u) / 64u);
+            } else {
                 const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_H_) / 2);
                 rec_elem(dsl.res_add, np, 0u, 0u, (np + 63u) / 64u);
             }
         }
 
         const std::size_t n_out = verify_all ? total_tok : B;
-        if (has_lm_head_ && rec_ok) {
+        const bool run_lm_head = has_lm_head_ && (logits_out != nullptr || tokens_out != nullptr);
+        if (run_lm_head && rec_ok) {
             if (!verify_all) {
                 const std::uint32_t hp = static_cast<std::uint32_t>(desc_H_ / 2);
                 rec_elem(ds_gather_last_, static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(desc_H_),
@@ -2213,7 +2318,7 @@ private:
 
     std::vector<LayerBufs> layers_;
     VkBufAlloc d_final_norm_, d_lm_head_;
-    VkBufAlloc d_k_cache_, d_v_cache_, d_kv_stage_, d_rope_tbl_, d_dummy_;
+    VkBufAlloc d_k_cache_, d_v_cache_, d_kv_stage_, d_rope_tbl_, d_rope_local_tbl_, d_dummy_;
 
     VkBufAlloc d_hidden_, d_normed_, d_xq8_, d_delta_, d_q_, d_k_, d_v_, d_attn_;
     VkBufAlloc d_gate_, d_up_, d_gather_, d_tmp_f32_, d_meta_u32_, d_last_idx_;
@@ -2242,10 +2347,8 @@ inline Result<std::unique_ptr<IResidentTransformer>> VulkanBackend::create_resid
         return fail(ErrorCode::UnsupportedDtype, "Backend resident engine supports standard dense SwiGLU/GQA layers");
     }
     for (const auto& l : desc.layers) {
-        if (l.has_output_gate || l.use_geglu || l.sliding_window > 0 ||
-            l.attn_logit_softcap > 0.0f || l.attn_scale_override > 0.0f ||
-            l.pre_ffn_norm_w != nullptr || l.post_ffn_norm_w != nullptr) {
-            return fail(ErrorCode::UnsupportedDtype, "Backend resident engine supports standard dense SwiGLU/GQA layers");
+        if (l.has_output_gate || l.attn_logit_softcap > 0.0f) {
+            return fail(ErrorCode::UnsupportedDtype, "Backend resident engine does not support gated attention or attn logit softcap");
         }
     }
     auto eng = std::make_unique<VulkanResidentTransformer>(*this);

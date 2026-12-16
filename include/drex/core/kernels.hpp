@@ -755,6 +755,21 @@ inline void flash_gqa_bf16(
     }
 
 #if defined(__AVX512F__)
+    // Fast 4-way vectorized reduction of four __m512 dot accumulators into 4 scaled FP32 scores
+    auto reduce4_avx512 = [](__m512 d0, __m512 d1, __m512 d2, __m512 d3, float sc, float out4[4]) noexcept {
+        __m256 s0 = _mm256_add_ps(_mm512_castps512_ps256(d0), _mm512_extractf32x8_ps(d0, 1));
+        __m256 s1 = _mm256_add_ps(_mm512_castps512_ps256(d1), _mm512_extractf32x8_ps(d1, 1));
+        __m256 s2 = _mm256_add_ps(_mm512_castps512_ps256(d2), _mm512_extractf32x8_ps(d2, 1));
+        __m256 s3 = _mm256_add_ps(_mm512_castps512_ps256(d3), _mm512_extractf32x8_ps(d3, 1));
+        __m128 t0 = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
+        __m128 t1 = _mm_add_ps(_mm256_castps256_ps128(s1), _mm256_extractf128_ps(s1, 1));
+        __m128 t2 = _mm_add_ps(_mm256_castps256_ps128(s2), _mm256_extractf128_ps(s2, 1));
+        __m128 t3 = _mm_add_ps(_mm256_castps256_ps128(s3), _mm256_extractf128_ps(s3, 1));
+        _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
+        __m128 sum = _mm_mul_ps(_mm_add_ps(_mm_add_ps(t0, t1), _mm_add_ps(t2, t3)), _mm_set1_ps(sc));
+        _mm_storeu_ps(out4, sum);
+    };
+
     // 4-query x GQA-group register-blocked AVX-512 Flash-GQA prefill fast path (head_dim == 64):
     // unpacks each K[t] and V[t] BF16 tile ONCE into L1d for ALL (4 queries x kv_group heads)
     // and uses a vectorized 4-way transpose-sum for QK^T (4x fewer horizontal reductions!).
@@ -776,21 +791,6 @@ inline void flash_gqa_bf16(
                 _mm512_store_ps(d + 32, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u + 32))), 16)));
                 _mm512_store_ps(d + 48, _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(u + 48))), 16)));
             }
-        };
-
-        // Fast 4-way vectorized reduction of four __m512 dot accumulators into 4 scaled FP32 scores
-        auto reduce4_avx512 = [](__m512 d0, __m512 d1, __m512 d2, __m512 d3, float sc, float out4[4]) noexcept {
-            __m256 s0 = _mm256_add_ps(_mm512_castps512_ps256(d0), _mm512_extractf32x8_ps(d0, 1));
-            __m256 s1 = _mm256_add_ps(_mm512_castps512_ps256(d1), _mm512_extractf32x8_ps(d1, 1));
-            __m256 s2 = _mm256_add_ps(_mm512_castps512_ps256(d2), _mm512_extractf32x8_ps(d2, 1));
-            __m256 s3 = _mm256_add_ps(_mm512_castps512_ps256(d3), _mm512_extractf32x8_ps(d3, 1));
-            __m128 t0 = _mm_add_ps(_mm256_castps256_ps128(s0), _mm256_extractf128_ps(s0, 1));
-            __m128 t1 = _mm_add_ps(_mm256_castps256_ps128(s1), _mm256_extractf128_ps(s1, 1));
-            __m128 t2 = _mm_add_ps(_mm256_castps256_ps128(s2), _mm256_extractf128_ps(s2, 1));
-            __m128 t3 = _mm_add_ps(_mm256_castps256_ps128(s3), _mm256_extractf128_ps(s3, 1));
-            _MM_TRANSPOSE4_PS(t0, t1, t2, t3);
-            __m128 sum = _mm_mul_ps(_mm_add_ps(_mm_add_ps(t0, t1), _mm_add_ps(t2, t3)), _mm_set1_ps(sc));
-            _mm_storeu_ps(out4, sum);
         };
 
         pool.parallel_for(total_blocks, 1, plan.num_threads,
@@ -965,6 +965,217 @@ inline void flash_gqa_bf16(
                                 scale_f32(out_tmp, inv_l, 64);
                                 simd::f32_to_bf16_row(out_tmp, o_base + qi * q_stride + h * 64, 64);
                             }
+                        }
+                    }
+                }
+            });
+        return;
+    }
+
+    // Generalized 4-query x GQA-group AVX-512 Flash-GQA prefill (head_dim == 128 or 256, optional sliding window):
+    // unpacks K/V BF16 tiles once into L1d (32*256*4B = 32KB) and computes 4 queries simultaneously.
+    if (seq_q >= 4 && (head_dim == 128 || head_dim == 256) && logit_softcap <= 0.0f && past_len + seq_q <= max_seq) {
+        constexpr std::size_t kAvxTileBc = 32;
+        constexpr std::size_t kMaxGqaGrp = 8;
+        const std::size_t q_blocks = (seq_q + 3) / 4;
+        const std::size_t h_chunks = (kv_group + kMaxGqaGrp - 1) / kMaxGqaGrp;
+        const std::size_t total_blocks = num_kv_heads * h_chunks * q_blocks;
+        const OpPlan plan = planner.plan_attention(num_heads * seq_q, past_len + seq_q);
+        const std::size_t q_stride = num_heads * head_dim;
+
+        pool.parallel_for(total_blocks, 1, plan.num_threads,
+            [=](std::size_t b0, std::size_t b1, std::size_t) {
+                static thread_local aligned_vector<float> kv_tile_vec, q_buf_vec, acc_buf_vec;
+                if (kv_tile_vec.size() < kAvxTileBc * head_dim) kv_tile_vec.resize(kAvxTileBc * head_dim);
+                if (q_buf_vec.size()   < kMaxGqaGrp * 4 * head_dim) q_buf_vec.resize(kMaxGqaGrp * 4 * head_dim);
+                if (acc_buf_vec.size() < kMaxGqaGrp * 4 * head_dim) acc_buf_vec.resize(kMaxGqaGrp * 4 * head_dim);
+                float* kv_tile = kv_tile_vec.data();
+                float* q_buf   = q_buf_vec.data();
+                float* acc_buf = acc_buf_vec.data();
+                alignas(64) float scores[4][kAvxTileBc];
+                alignas(64) float probs[kMaxGqaGrp][4][kAvxTileBc];
+                float m_max[kMaxGqaGrp][4];
+                float l_sum[kMaxGqaGrp][4];
+                float rescale[kMaxGqaGrp][4];
+                std::size_t j_lo_arr[4]{}, j_hi_arr[4]{};
+
+                for (std::size_t bi = b0; bi < b1; ++bi) {
+                    const std::size_t qb  = bi % q_blocks;
+                    const std::size_t hc  = (bi / q_blocks) % h_chunks;
+                    const std::size_t kvh = bi / (q_blocks * h_chunks);
+                    const std::size_t qi0 = qb * 4;
+                    const std::size_t nq  = std::min<std::size_t>(4, seq_q - qi0);
+                    const std::size_t g0  = hc * kMaxGqaGrp;
+                    const std::size_t ng  = std::min<std::size_t>(kMaxGqaGrp, kv_group - g0);
+                    const std::size_t h0  = kvh * kv_group + g0;
+                    const bf16* kh_base   = k_base + kvh * max_seq * head_dim;
+                    const bf16* vh_base   = v_base + kvh * max_seq * head_dim;
+
+                    std::size_t kv_len_r[4]{}, kv_beg_r[4]{};
+                    for (std::size_t r = 0; r < nq; ++r) {
+                        kv_len_r[r] = past_len + qi0 + r + 1;
+                        kv_beg_r[r] = (sliding_window > 0 && kv_len_r[r] > sliding_window)
+                            ? (kv_len_r[r] - sliding_window) : 0;
+                    }
+                    const std::size_t t_min = kv_beg_r[0];
+                    const std::size_t t_max = kv_len_r[nq - 1];
+
+                    for (std::size_t g = 0; g < ng; ++g) {
+                        const std::size_t h = h0 + g;
+                        for (std::size_t r = 0; r < nq; ++r) {
+                            simd::bf16_to_f32_row(
+                                q_base + (qi0 + r) * q_stride + h * head_dim,
+                                q_buf + (g * 4 + r) * head_dim, head_dim);
+                            m_max[g][r] = -std::numeric_limits<float>::max();
+                            l_sum[g][r] = 0.0f;
+                        }
+                        std::memset(acc_buf + g * 4 * head_dim, 0, nq * head_dim * sizeof(float));
+                    }
+
+                    for (std::size_t t0 = t_min; t0 < t_max; t0 += kAvxTileBc) {
+                        const std::size_t tile_len = std::min(kAvxTileBc, t_max - t0);
+                        bool all_full = (nq == 4);
+                        for (std::size_t r = 0; r < nq; ++r) {
+                            j_lo_arr[r] = (kv_beg_r[r] > t0) ? std::min(tile_len, kv_beg_r[r] - t0) : 0;
+                            j_hi_arr[r] = (kv_len_r[r] > t0) ? std::min(tile_len, kv_len_r[r] - t0) : 0;
+                            if (j_lo_arr[r] != 0 || j_hi_arr[r] != tile_len) all_full = false;
+                        }
+
+                        // 1. Unpack K tile ONCE into L1d for all ng heads x nq queries
+                        for (std::size_t j = 0; j < tile_len; ++j) {
+                            simd::bf16_to_f32_row(kh_base + (t0 + j) * head_dim, kv_tile + j * head_dim, head_dim);
+                        }
+
+                        for (std::size_t g = 0; g < ng; ++g) {
+                            const float* qr0 = q_buf + (g * 4 + 0) * head_dim;
+                            const float* qr1 = q_buf + (g * 4 + 1) * head_dim;
+                            const float* qr2 = q_buf + (g * 4 + 2) * head_dim;
+                            const float* qr3 = q_buf + (g * 4 + 3) * head_dim;
+
+                            if (nq == 4) {
+                                for (std::size_t j = 0; j < tile_len; ++j) {
+                                    const float* kr = kv_tile + j * head_dim;
+                                    __m512 d0 = _mm512_setzero_ps(), d1 = _mm512_setzero_ps();
+                                    __m512 d2 = _mm512_setzero_ps(), d3 = _mm512_setzero_ps();
+                                    for (std::size_t d = 0; d < head_dim; d += 64) {
+                                        __m512 k0 = _mm512_load_ps(kr + d +  0), k1 = _mm512_load_ps(kr + d + 16);
+                                        __m512 k2 = _mm512_load_ps(kr + d + 32), k3 = _mm512_load_ps(kr + d + 48);
+                                        d0 = _mm512_fmadd_ps(_mm512_load_ps(qr0 + d +  0), k0, d0);
+                                        d0 = _mm512_fmadd_ps(_mm512_load_ps(qr0 + d + 16), k1, d0);
+                                        d0 = _mm512_fmadd_ps(_mm512_load_ps(qr0 + d + 32), k2, d0);
+                                        d0 = _mm512_fmadd_ps(_mm512_load_ps(qr0 + d + 48), k3, d0);
+                                        d1 = _mm512_fmadd_ps(_mm512_load_ps(qr1 + d +  0), k0, d1);
+                                        d1 = _mm512_fmadd_ps(_mm512_load_ps(qr1 + d + 16), k1, d1);
+                                        d1 = _mm512_fmadd_ps(_mm512_load_ps(qr1 + d + 32), k2, d1);
+                                        d1 = _mm512_fmadd_ps(_mm512_load_ps(qr1 + d + 48), k3, d1);
+                                        d2 = _mm512_fmadd_ps(_mm512_load_ps(qr2 + d +  0), k0, d2);
+                                        d2 = _mm512_fmadd_ps(_mm512_load_ps(qr2 + d + 16), k1, d2);
+                                        d2 = _mm512_fmadd_ps(_mm512_load_ps(qr2 + d + 32), k2, d2);
+                                        d2 = _mm512_fmadd_ps(_mm512_load_ps(qr2 + d + 48), k3, d2);
+                                        d3 = _mm512_fmadd_ps(_mm512_load_ps(qr3 + d +  0), k0, d3);
+                                        d3 = _mm512_fmadd_ps(_mm512_load_ps(qr3 + d + 16), k1, d3);
+                                        d3 = _mm512_fmadd_ps(_mm512_load_ps(qr3 + d + 32), k2, d3);
+                                        d3 = _mm512_fmadd_ps(_mm512_load_ps(qr3 + d + 48), k3, d3);
+                                    }
+                                    alignas(16) float s4[4];
+                                    reduce4_avx512(d0, d1, d2, d3, scale, s4);
+                                    scores[0][j] = s4[0]; scores[1][j] = s4[1];
+                                    scores[2][j] = s4[2]; scores[3][j] = s4[3];
+                                }
+                            } else {
+                                for (std::size_t r = 0; r < nq; ++r) {
+                                    const float* qr = q_buf + (g * 4 + r) * head_dim;
+                                    for (std::size_t j = j_lo_arr[r]; j < j_hi_arr[r]; ++j) {
+                                        const float* kr = kv_tile + j * head_dim;
+                                        __m512 dacc = _mm512_setzero_ps();
+                                        for (std::size_t d = 0; d < head_dim; d += 16) {
+                                            dacc = _mm512_fmadd_ps(_mm512_load_ps(qr + d), _mm512_load_ps(kr + d), dacc);
+                                        }
+                                        scores[r][j] = simd::hsum_avx512(dacc) * scale;
+                                    }
+                                }
+                            }
+
+                            for (std::size_t r = 0; r < nq; ++r) {
+                                const std::size_t jlo = j_lo_arr[r];
+                                const std::size_t jhi = j_hi_arr[r];
+                                rescale[g][r] = 1.0f;
+                                if (jlo >= jhi) continue;
+                                float mt = -std::numeric_limits<float>::max();
+                                for (std::size_t j = jlo; j < jhi; ++j) {
+                                    if (scores[r][j] > mt) mt = scores[r][j];
+                                }
+                                const float mn = std::max(m_max[g][r], mt);
+                                if (l_sum[g][r] > 0.0f) {
+                                    rescale[g][r] = simd::fast_exp_scalar(m_max[g][r] - mn);
+                                    l_sum[g][r] *= rescale[g][r];
+                                }
+                                m_max[g][r] = mn;
+                                l_sum[g][r] += kv_detail::exp_tile_probs(scores[r] + jlo, probs[g][r] + jlo, jhi - jlo, mn);
+                            }
+                        }
+
+                        // 2. Unpack V tile ONCE into L1d for all ng heads x nq queries
+                        for (std::size_t j = 0; j < tile_len; ++j) {
+                            simd::bf16_to_f32_row(vh_base + (t0 + j) * head_dim, kv_tile + j * head_dim, head_dim);
+                        }
+
+                        for (std::size_t g = 0; g < ng; ++g) {
+                            float* ag = acc_buf + g * 4 * head_dim;
+                            if (all_full) {
+                                float* ac0 = ag + 0 * head_dim; float* ac1 = ag + 1 * head_dim;
+                                float* ac2 = ag + 2 * head_dim; float* ac3 = ag + 3 * head_dim;
+                                __m512 rs0 = _mm512_set1_ps(rescale[g][0]), rs1 = _mm512_set1_ps(rescale[g][1]);
+                                __m512 rs2 = _mm512_set1_ps(rescale[g][2]), rs3 = _mm512_set1_ps(rescale[g][3]);
+                                for (std::size_t d = 0; d < head_dim; d += 64) {
+                                    __m512 a00 = _mm512_mul_ps(_mm512_load_ps(ac0 + d +  0), rs0), a01 = _mm512_mul_ps(_mm512_load_ps(ac0 + d + 16), rs0), a02 = _mm512_mul_ps(_mm512_load_ps(ac0 + d + 32), rs0), a03 = _mm512_mul_ps(_mm512_load_ps(ac0 + d + 48), rs0);
+                                    __m512 a10 = _mm512_mul_ps(_mm512_load_ps(ac1 + d +  0), rs1), a11 = _mm512_mul_ps(_mm512_load_ps(ac1 + d + 16), rs1), a12 = _mm512_mul_ps(_mm512_load_ps(ac1 + d + 32), rs1), a13 = _mm512_mul_ps(_mm512_load_ps(ac1 + d + 48), rs1);
+                                    __m512 a20 = _mm512_mul_ps(_mm512_load_ps(ac2 + d +  0), rs2), a21 = _mm512_mul_ps(_mm512_load_ps(ac2 + d + 16), rs2), a22 = _mm512_mul_ps(_mm512_load_ps(ac2 + d + 32), rs2), a23 = _mm512_mul_ps(_mm512_load_ps(ac2 + d + 48), rs2);
+                                    __m512 a30 = _mm512_mul_ps(_mm512_load_ps(ac3 + d +  0), rs3), a31 = _mm512_mul_ps(_mm512_load_ps(ac3 + d + 16), rs3), a32 = _mm512_mul_ps(_mm512_load_ps(ac3 + d + 32), rs3), a33 = _mm512_mul_ps(_mm512_load_ps(ac3 + d + 48), rs3);
+                                    for (std::size_t jj = 0; jj < tile_len; ++jj) {
+                                        const float* vr = kv_tile + jj * head_dim + d;
+                                        __m512 v0 = _mm512_load_ps(vr +  0), v1 = _mm512_load_ps(vr + 16);
+                                        __m512 v2 = _mm512_load_ps(vr + 32), v3 = _mm512_load_ps(vr + 48);
+                                        __m512 p0 = _mm512_set1_ps(probs[g][0][jj]);
+                                        __m512 p1 = _mm512_set1_ps(probs[g][1][jj]);
+                                        __m512 p2 = _mm512_set1_ps(probs[g][2][jj]);
+                                        __m512 p3 = _mm512_set1_ps(probs[g][3][jj]);
+                                        a00 = _mm512_fmadd_ps(p0, v0, a00); a01 = _mm512_fmadd_ps(p0, v1, a01); a02 = _mm512_fmadd_ps(p0, v2, a02); a03 = _mm512_fmadd_ps(p0, v3, a03);
+                                        a10 = _mm512_fmadd_ps(p1, v0, a10); a11 = _mm512_fmadd_ps(p1, v1, a11); a12 = _mm512_fmadd_ps(p1, v2, a12); a13 = _mm512_fmadd_ps(p1, v3, a13);
+                                        a20 = _mm512_fmadd_ps(p2, v0, a20); a21 = _mm512_fmadd_ps(p2, v1, a21); a22 = _mm512_fmadd_ps(p2, v2, a22); a23 = _mm512_fmadd_ps(p2, v3, a23);
+                                        a30 = _mm512_fmadd_ps(p3, v0, a30); a31 = _mm512_fmadd_ps(p3, v1, a31); a32 = _mm512_fmadd_ps(p3, v2, a32); a33 = _mm512_fmadd_ps(p3, v3, a33);
+                                    }
+                                    _mm512_store_ps(ac0 + d +  0, a00); _mm512_store_ps(ac0 + d + 16, a01); _mm512_store_ps(ac0 + d + 32, a02); _mm512_store_ps(ac0 + d + 48, a03);
+                                    _mm512_store_ps(ac1 + d +  0, a10); _mm512_store_ps(ac1 + d + 16, a11); _mm512_store_ps(ac1 + d + 32, a12); _mm512_store_ps(ac1 + d + 48, a13);
+                                    _mm512_store_ps(ac2 + d +  0, a20); _mm512_store_ps(ac2 + d + 16, a21); _mm512_store_ps(ac2 + d + 32, a22); _mm512_store_ps(ac2 + d + 48, a23);
+                                    _mm512_store_ps(ac3 + d +  0, a30); _mm512_store_ps(ac3 + d + 16, a31); _mm512_store_ps(ac3 + d + 32, a32); _mm512_store_ps(ac3 + d + 48, a33);
+                                }
+                            } else {
+                                for (std::size_t r = 0; r < nq; ++r) {
+                                    const std::size_t jlo = j_lo_arr[r];
+                                    const std::size_t jhi = j_hi_arr[r];
+                                    if (jlo >= jhi) continue;
+                                    float* acr = ag + r * head_dim;
+                                    if (rescale[g][r] != 1.0f) scale_f32(acr, rescale[g][r], head_dim);
+                                    for (std::size_t jj = jlo; jj < jhi; ++jj) {
+                                        const __m512 pv = _mm512_set1_ps(probs[g][r][jj]);
+                                        const float* vr = kv_tile + jj * head_dim;
+                                        for (std::size_t d = 0; d < head_dim; d += 16) {
+                                            _mm512_store_ps(acr + d, _mm512_fmadd_ps(pv, _mm512_load_ps(vr + d), _mm512_load_ps(acr + d)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (std::size_t g = 0; g < ng; ++g) {
+                        const std::size_t h = h0 + g;
+                        for (std::size_t r = 0; r < nq; ++r) {
+                            const float inv_l = (l_sum[g][r] > 0.0f) ? (1.0f / l_sum[g][r]) : 0.0f;
+                            float* acr = acc_buf + (g * 4 + r) * head_dim;
+                            scale_f32(acr, inv_l, head_dim);
+                            simd::f32_to_bf16_row(acr, o_base + (qi0 + r) * q_stride + h * head_dim, head_dim);
                         }
                     }
                 }

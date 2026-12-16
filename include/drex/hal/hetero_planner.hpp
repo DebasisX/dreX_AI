@@ -339,7 +339,22 @@ public:
         }
 
         const bool gpu_wins_decode  = use_gpu_hw && (!use_cpu_hw || (gpu_dec_eff_bw > cpu_decode_bw * 1.08));
-        const bool gpu_wins_prefill = use_gpu_hw && (!use_cpu_hw || (gpu_gf > cpu_prefill_gf * 1.05));
+        const double gpu_attn_gf  = use_gpu_hw
+            ? std::max({1.0, gpu_prof_.peak_fp16_gflops, gpu_prof_.peak_bf16_gflops, gpu_prof_.peak_fp32_gflops}) * gpu_derate
+            : 0.0;
+        const double cpu_attn_gf  = std::max(1.0, hw_.peak_gflops);
+        const double bpe_model    = std::max(0.25, weight_bytes_per_elem(fp.primary_weight_fmt));
+        const double lin_flops_per_tok = 2.0 * (static_cast<double>(total_layer_bytes) / bpe_model);
+        const double attn_flops_per_tok2 = 2.0 * static_cast<double>(L) * static_cast<double>(fp.hidden_size);
+        const double m_ref = static_cast<double>(
+            std::min<std::size_t>(std::max<std::size_t>(fp.max_seq_len, 512), 2048));
+        const double t_cpu_ref = (lin_flops_per_tok * m_ref) / cpu_prefill_gf
+                               + (attn_flops_per_tok2 * m_ref * m_ref) / cpu_attn_gf;
+        const double t_gpu_ref = (gpu_gf > 0.0 && gpu_attn_gf > 0.0)
+            ? ((lin_flops_per_tok * m_ref) / gpu_gf + (attn_flops_per_tok2 * m_ref * m_ref) / gpu_attn_gf)
+            : 1e30;
+        const bool gpu_wins_prefill = use_gpu_hw &&
+            (!use_cpu_hw || (gpu_gf > cpu_prefill_gf * 1.05) || (t_gpu_ref < t_cpu_ref * 0.98));
         const bool gpu_faster_than_cpu = use_gpu_hw && (!use_cpu_hw || gpu_wins_decode || gpu_wins_prefill);
 
         const double npu_bw = use_npu_hw ? std::max(1.0, npu_prof_.mem_bw_gbps) : 0.0;
@@ -383,15 +398,25 @@ public:
                     ++fit;
                 }
                 if (fit == L) {
-                    const double bpe = std::max(0.25, weight_bytes_per_elem(fp.primary_weight_fmt));
-                    const double flops_per_tok = 2.0 * (static_cast<double>(total_layer_bytes) / bpe);
                     const double c_gpu_us = gpu_prof_.launch_latency_us + gpu_prof_.sync_latency_us + 2500.0;
-                    const double s_cpu_us_per_tok = (flops_per_tok / (cpu_prefill_gf * 1e9)) * 1e6;
-                    const double s_gpu_us_per_tok = (flops_per_tok / (gpu_gf * 1e9)) * 1e6;
+                    const double s_cpu_us_per_tok = (lin_flops_per_tok / (cpu_prefill_gf * 1e9)) * 1e6;
+                    const double s_gpu_us_per_tok = (lin_flops_per_tok / (gpu_gf * 1e9)) * 1e6;
                     std::size_t min_seq = 128;
                     if (s_cpu_us_per_tok > s_gpu_us_per_tok * 1.05) {
                         const double raw_m = c_gpu_us / (s_cpu_us_per_tok - s_gpu_us_per_tok);
                         min_seq = static_cast<std::size_t>(std::clamp(std::llround(raw_m), 96LL, 384LL));
+                    } else {
+                        const double a_cpu = (attn_flops_per_tok2 / (cpu_attn_gf * 1e9)) * 1e6;
+                        const double a_gpu = (attn_flops_per_tok2 / (gpu_attn_gf * 1e9)) * 1e6;
+                        if (a_cpu > a_gpu * 1.05) {
+                            const double da = a_cpu - a_gpu;
+                            const double ds = std::max(0.0, s_gpu_us_per_tok - s_cpu_us_per_tok);
+                            const double disc = ds * ds + 4.0 * da * c_gpu_us;
+                            const double raw_m = (ds + std::sqrt(disc)) / (2.0 * da);
+                            min_seq = static_cast<std::size_t>(std::clamp(std::llround(raw_m), 256LL, 512LL));
+                        } else {
+                            min_seq = 384;
+                        }
                     }
                     plan.mode                = PlacementMode::GpuPrefillCpuDecode;
                     plan.gpu_layers          = L;
@@ -400,7 +425,7 @@ public:
                     plan.gpu_used_bytes      = used;
                     plan.prefill_gpu_min_seq = min_seq;
                     plan.predicted_decode_ms = (static_cast<double>(total_model_bytes) / (cpu_decode_bw * 1e9)) * 1e3;
-                    plan.predicted_prefill_ms = (flops_per_tok * 45.0 / (gpu_gf * 1e9)) * 1e3;
+                    plan.predicted_prefill_ms = (lin_flops_per_tok * 45.0 / (gpu_gf * 1e9)) * 1e3;
                     return plan;
                 }
             }
@@ -1029,6 +1054,14 @@ private:
             double bw_gbps = std::max(1.0, hw_.mem_bw_gbps);
             if (dr && dr->cpu_decode_gbps > 0.0) {
                 bw_gbps = std::max(bw_gbps * 0.5, dr->cpu_decode_gbps);
+            }
+            if (hw_.pack_vnni && fmt == WeightFormat::GGUF_Q8_0) {
+                for (const auto& dr_v : hw_.dtype_rooflines) {
+                    if (dr_v.dtype == "q8_vnni4" && dr_v.cpu_decode_gbps > 0.0) {
+                        bw_gbps = std::max(bw_gbps, dr_v.cpu_decode_gbps);
+                        break;
+                    }
+                }
             }
 
             if (ce) {

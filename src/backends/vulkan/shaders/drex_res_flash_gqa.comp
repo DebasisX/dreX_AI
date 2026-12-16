@@ -19,6 +19,7 @@ layout(push_constant) uniform PC {
     uint  layer_idx;
     uint  num_layers;
     float scale;
+    uint  sliding_window;
 } pc;
 
 shared float sm_dot[8][16];
@@ -80,9 +81,11 @@ void main() {
             if (gt >= off && gt < off + sl) { b = bi; past = meta_u32[bi]; qi = gt - off; break; }
         }
     }
-    uint kvh    = h / (pc.num_heads / pc.num_kv_heads);
-    uint kv_len = min(pc.max_seq, past + qi + 1u);
-    uint t_end  = (kv_len + 7u) & ~7u;
+    uint kvh      = h / (pc.num_heads / pc.num_kv_heads);
+    uint kv_len   = min(pc.max_seq, past + qi + 1u);
+    uint kv_start = (pc.sliding_window > 0u && kv_len > pc.sliding_window) ? (kv_len - pc.sliding_window) : 0u;
+    uint span_len = (kv_len > kv_start) ? (kv_len - kv_start) : 0u;
+    uint t_end    = kv_start + ((span_len + 7u) & ~7u);
 
     uint hd_p    = pc.head_dim >> 1u;
     uint q_off_p = (gt * pc.num_heads + h) * hd_p;
@@ -99,9 +102,9 @@ void main() {
         vec2 a0 = vec2(0.0);
         vec2 a1 = vec2(0.0);
 
-        for (uint t_base = 0u; t_base < t_end; t_base += 8u) {
+        for (uint t_base = kv_start; t_base < t_end; t_base += 8u) {
             uint t = t_base + ly;
-            bool valid_t = (t < kv_len);
+            bool valid_t = (t >= kv_start && t < kv_len);
             uint row_p = kv_p + t * hd_p;
             float psum = 0.0;
             if (valid_t) {
@@ -167,9 +170,9 @@ void main() {
         acc_reg[r] = vec2(0.0);
     }
 
-    for (uint t_base = 0u; t_base < t_end; t_base += 8u) {
+    for (uint t_base = kv_start; t_base < t_end; t_base += 8u) {
         uint t = t_base + ly;
-        bool valid_t = (t < kv_len);
+        bool valid_t = (t >= kv_start && t < kv_len);
         uint row_p = kv_p + t * hd_p;
         float psum = 0.0;
         if (valid_t) {

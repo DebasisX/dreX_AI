@@ -61,7 +61,7 @@ public:
         mdspan2d<bf16> mid(scratch.mid.data(), M, inter);
 
         // Phase 1: Gate + Up + (SwiGLU or GeGLU) (routed through MultiDeviceDispatcher only when GPU/NPU participates)
-        const bool use_fused_cpu = !w_.use_geglu && planner.prefers_fused_cpu(
+        const bool use_fused_cpu = planner.prefers_fused_cpu(
             M, inter, x.extent(1), static_cast<std::uint8_t>(w_.w_gate.format));
         if (!use_fused_cpu) {
             static thread_local aligned_vector<bf16> up_buf;
@@ -86,7 +86,7 @@ public:
                 }
             });
         } else {
-            ops::fused_gate_up_swiglu_quant_bf16(mid, x, w_.w_gate, w_.w_up, planner, pool);
+            ops::fused_gate_up_swiglu_quant_bf16(mid, x, w_.w_gate, w_.w_up, planner, pool, w_.use_geglu);
         }
 
         // Phase 2: Down projection

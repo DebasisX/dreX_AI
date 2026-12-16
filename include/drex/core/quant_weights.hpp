@@ -943,6 +943,11 @@ inline void apply_swiglu_f32_to_bf16(const float* __restrict g, const float* __r
     drex::ops::apply_swiglu_f32_to_bf16(g, u, dst, len);
 }
 
+inline void apply_geglu_f32_to_bf16(const float* __restrict g, const float* __restrict u,
+                                    bf16* __restrict dst, std::size_t len) noexcept {
+    drex::ops::apply_geglu_f32_to_bf16(g, u, dst, len);
+}
+
 } // namespace detail
 
 // ============================================================================
@@ -4503,7 +4508,8 @@ inline void fused_gate_up_swiglu_quant_bf16(
     const QuantLinearWeight& W_gate,
     const QuantLinearWeight& W_up,
     const RuntimePlanner& planner,
-    ThreadPool& pool)
+    ThreadPool& pool,
+    bool use_geglu = false)
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
@@ -4515,9 +4521,11 @@ inline void fused_gate_up_swiglu_quant_bf16(
             out, A,
             mdspan2d<const bf16>(reinterpret_cast<const bf16*>(Wg_eff.ptr), Wg_eff.rows, Wg_eff.cols),
             mdspan2d<const bf16>(reinterpret_cast<const bf16*>(Wu_eff.ptr), Wu_eff.rows, Wu_eff.cols),
-            planner, pool);
+            planner, pool, use_geglu);
         return;
     }
+
+    auto apply_act = use_geglu ? detail::apply_geglu_f32_to_bf16 : detail::apply_swiglu_f32_to_bf16;
 
     const std::size_t N = Wg_eff.rows;
     // Account for streaming BOTH gate and up rows per output element!
@@ -4565,7 +4573,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
                         detail::eval_packed_rows(gp, step, nullptr, aq_tile, mb, K, Wg_eff, nullptr, n, n + step, nullptr, 0);
                         detail::eval_packed_rows(up, step, nullptr, aq_tile, mb, K, Wu_eff, nullptr, n, n + step, nullptr, 0);
                         for (std::size_t i = 0; i < mb; ++i) {
-                            detail::apply_swiglu_f32_to_bf16(gp + i * step, up + i * step, o_base + (m0 + i) * N + n, step);
+                            apply_act(gp + i * step, up + i * step, o_base + (m0 + i) * N + n, step);
                         }
                     }
                     n += step;
@@ -4581,7 +4589,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
             detail::eval_packed_rows(gp, nb, a_ptr, a_q8, M, K, Wg_eff, nullptr, n0, n1, a_bf16, K);
             detail::eval_packed_rows(up, nb, a_ptr, a_q8, M, K, Wu_eff, nullptr, n0, n1, a_bf16, K);
             for (std::size_t m = 0; m < M; ++m) {
-                detail::apply_swiglu_f32_to_bf16(gp + m * nb, up + m * nb, o_base + m * N + n0, nb);
+                apply_act(gp + m * nb, up + m * nb, o_base + m * N + n0, nb);
             }
         });
         return;
@@ -4602,7 +4610,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
                     const auto* aq = a_q8 + m * nb;
                     detail::eval_dot4_act_q8(Wg_eff.format, aq, nb, Wg_eff.ptr + n * g_str, g_str, nullptr, g4);
                     detail::eval_dot4_act_q8(Wu_eff.format, aq, nb, Wu_eff.ptr + n * u_str, u_str, nullptr, u4);
-                    detail::apply_swiglu_f32_to_bf16(g4, u4, o_base + m * N + n, 4);
+                    apply_act(g4, u4, o_base + m * N + n, 4);
                 }
             }
             for (; n < n1; ++n) {
@@ -4610,7 +4618,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
                     const auto* aq = a_q8 + m * nb;
                     float g = detail::eval_dot1_act_q8(Wg_eff.format, aq, nb, Wg_eff.ptr + n * g_str);
                     float u = detail::eval_dot1_act_q8(Wu_eff.format, aq, nb, Wu_eff.ptr + n * u_str);
-                    detail::apply_swiglu_f32_to_bf16(&g, &u, o_base + m * N + n, 1);
+                    apply_act(&g, &u, o_base + m * N + n, 1);
                 }
             }
             return;
@@ -4624,7 +4632,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
             detail::compute_quant_m_by_4_f32(g_ptr, a_ptr, M, K, Wg_eff, n, nullptr);
             detail::compute_quant_m_by_4_f32(u_ptr, a_ptr, M, K, Wu_eff, n, nullptr);
             for (std::size_t m = 0; m < M; ++m) {
-                detail::apply_swiglu_f32_to_bf16(g_ptr + m * 4, u_ptr + m * 4, o_base + m * N + n, 4);
+                apply_act(g_ptr + m * 4, u_ptr + m * 4, o_base + m * N + n, 4);
             }
         }
         for (; n < n1; ++n) {
@@ -4632,7 +4640,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
                 const float* am = a_ptr + m * K;
                 float g = dot_f32_quant_row(am, Wg_eff, n);
                 float u = dot_f32_quant_row(am, Wu_eff, n);
-                detail::apply_swiglu_f32_to_bf16(&g, &u, o_base + m * N + n, 1);
+                apply_act(&g, &u, o_base + m * N + n, 1);
             }
         }
     };

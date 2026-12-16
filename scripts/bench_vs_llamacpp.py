@@ -203,7 +203,7 @@ def _gguf_write_str(out, s: str) -> None:
 def ensure_llamacpp_compatible_gguf(model_path: Path, cache_dir: Path) -> Path:
     """Return a GGUF path that has tokenizer.ggml.* keys required by llama.cpp.
 
-    If `model_path` already contains `tokenizer.ggml.model` and `tokenizer.ggml.merges`,
+    If `model_path` already contains `tokenizer.ggml.model` and `tokenizer.ggml.tokens`,
     it is returned directly. Otherwise a cached copy with tokenizer metadata appended
     (and bit-identical tensor bytes) is created in `cache_dir`.
     """
@@ -222,7 +222,7 @@ def ensure_llamacpp_compatible_gguf(model_path: Path, cache_dir: Path) -> Path:
             _gguf_skip_val(f, vt)
         kv_end = f.tell()
 
-        if "tokenizer.ggml.model" in keys_seen and "tokenizer.ggml.merges" in keys_seen:
+        if "tokenizer.ggml.model" in keys_seen and "tokenizer.ggml.tokens" in keys_seen:
             return model_path
 
         cache_dir.mkdir(parents=True, exist_ok=True)
