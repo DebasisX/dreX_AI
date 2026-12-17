@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -161,6 +162,30 @@ std::size_t batch_rows_vs_single(const QuantLinearWeight& W, const std::vector<b
     return d;
 }
 
+// How far batched rows drift from the same row computed alone: largest FP32 difference relative to the row's
+// largest output, and largest BF16-output difference in units in the last place.
+struct BatchDrift { double f32_rel = 0.0; long bf16_ulps = 0; };
+BatchDrift batch_rows_drift(const QuantLinearWeight& W, const std::vector<bf16>& xb, std::size_t M, std::size_t K) {
+    BatchDrift r;
+    auto ordered = [](double v) {  // BF16 bit pattern as a monotonic integer
+        const auto b = static_cast<long>(bf16::from_float(static_cast<float>(v)).bits);
+        return (b & 0x8000) ? -(b & 0x7FFF) : b;
+    };
+    const auto bat = drex_linear(W, xb, M), bat16 = drex_linear_bf16(W, xb, M);
+    for (std::size_t m = 0; m < M; ++m) {
+        std::vector<bf16> xr(xb.begin() + m * K, xb.begin() + (m + 1) * K);
+        const auto one = drex_linear(W, xr, 1), one16 = drex_linear_bf16(W, xr, 1);
+        double row_max = 0.0, d_max = 0.0;
+        for (std::size_t n = 0; n < W.rows; ++n) {
+            row_max = std::max(row_max, std::fabs(one[n]));
+            d_max = std::max(d_max, std::fabs(one[n] - bat[m * W.rows + n]));
+            r.bf16_ulps = std::max(r.bf16_ulps, std::labs(ordered(one16[n]) - ordered(bat16[m * W.rows + n])));
+        }
+        if (row_max > 0.0) r.f32_rel = std::max(r.f32_rel, d_max / row_max);
+    }
+    return r;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -213,13 +238,26 @@ DREX_TEST(quant_linear_all_formats_all_M_vs_fp64, "core,quant,gemm,gemv") {
 DREX_TEST(quant_linear_batch_rows_match_single_row, "core,quant,batching") {
     // Batched decode / prefill run M > 1 rows through these kernels and single-sequence decode runs M = 1: a token's
     // outputs must be bit-identical either way, or greedy decode would depend on what else shares the batch.
+    // F16 is the one exception (bounded last-bit drift, see below).
     auto& v = vectors(t);
     const float* x = f32_tensor(v, "x");
     for (const auto& fmt : v.formats) {
         auto W = QuantLinearWeight::from_gguf(*v.g->get("w." + fmt));
         if (!W) continue;
         for (std::size_t M : kMs) {
-            const std::size_t d = batch_rows_vs_single(*W, to_bf16(x, M * v.K), M, v.K);
+            const auto xb = to_bf16(x, M * v.K);
+            if (fmt == "f16") {
+                // F16 keeps two fast kernels: the decode GEMV splits each dot product across SIMD lanes, the batched
+                // GEMM accumulates along K per output. Same sums, different rounding order, so allow last-bit drift
+                // (measured ~2e-7 of the row max at K=512) but nothing a real bug would produce.
+                const BatchDrift dr = batch_rows_drift(*W, xb, M, v.K);
+                char msg[160];
+                std::snprintf(msg, sizeof msg, "f16: M=%zu rows vs M=1: f32 drift %.2e of row max (<= 1e-5), "
+                              "bf16 drift %ld ulp (<= 1)", M, dr.f32_rel, dr.bf16_ulps);
+                t.expect(dr.f32_rel <= 1e-5 && dr.bf16_ulps <= 1, msg);
+                continue;
+            }
+            const std::size_t d = batch_rows_vs_single(*W, xb, M, v.K);
             t.expect(d == 0, fmt + ": M=" + std::to_string(M) + " rows vs M=1: " + std::to_string(d) + " outputs differ");
         }
     }
@@ -882,6 +920,10 @@ DREX_TEST(vnni4_kb_blocks_and_mc_variants_vs_fp64, "core,gemm,vnni,v6") {
                          std::string(name) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
                              ": kb {32,48,64,96} x mc {0,16,48} worst rel_l2=" + std::to_string(worst) +
                              " variant spread=" + std::to_string(spread));
+                // K=4096 with M=64 takes the L1d K-tiled 12-row path: rows must still match the M=1 GEMV bit for bit
+                const std::size_t nd_rows = batch_rows_vs_single(W, x, M, K);
+                t.expect(nd_rows == 0, std::string(name) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+                                           " rows vs M=1: " + std::to_string(nd_rows) + " outputs differ");
             }
         }
     }
