@@ -414,6 +414,74 @@ DREX_TEST(rope_inv_freq_matches_transformers_all_scaling_types, "core,rope") {
     std::filesystem::remove(tmp);
 }
 
+// transformers 5.x writes `rope_parameters` (theta inside, nested per layer type for Gemma 3) where 4.x wrote
+// top-level `rope_theta` + `rope_scaling`. Both layouts of the same model must give identical RoPE tables.
+DREX_TEST(rope_parameters_v5_layout_matches_v4_rope_scaling, "core,rope") {
+    const auto tmp = std::filesystem::temp_directory_path() / "drex_rope_layout_config.json";
+    auto parse = [&](const std::string& body) {
+        { std::ofstream f(tmp); f << "{\"model_type\":\"llama\",\"hidden_size\":512,\"num_attention_heads\":4,"
+                                     "\"num_key_value_heads\":2,\"intermediate_size\":64,\"num_hidden_layers\":1,"
+                                     "\"vocab_size\":64," << body << "}"; }
+        return ModelConfig::from_json_file(tmp);
+    };
+    std::string longf = "[";
+    for (int i = 0; i < 48; ++i) longf += (i ? "," : "") + std::to_string(1.0 + 0.7 * i);
+    longf += "]";
+    std::string shortf = "[";
+    for (int i = 0; i < 48; ++i) shortf += (i ? "," : "") + std::to_string(1.0 + 0.03 * i);
+    shortf += "]";
+    struct Pair { const char* name; std::string v4, v5; float local_theta; };
+    const Pair pairs[] = {
+        {"default", R"("rope_theta":10000.0)",
+                    R"("rope_parameters":{"rope_type":"default","rope_theta":10000.0})", 0.0f},
+        {"gemma3", R"("head_dim":256,"rope_theta":1000000.0,"rope_local_base_freq":10000.0,)"
+                   R"("rope_scaling":{"rope_type":"linear","factor":8.0})",
+                   R"("head_dim":256,"rope_parameters":{"full_attention":{"rope_type":"linear","factor":8.0,)"
+                   R"("rope_theta":1000000.0},"sliding_attention":{"rope_type":"default","rope_theta":10000.0}})",
+                   10000.0f},
+        {"llama3", R"("max_position_embeddings":131072,"rope_theta":500000.0,"rope_scaling":{"rope_type":"llama3",)"
+                   R"("factor":32.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192})",
+                   R"("max_position_embeddings":131072,"rope_parameters":{"rope_type":"llama3","rope_theta":500000.0,)"
+                   R"("factor":32.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192})",
+                   0.0f},
+        {"yarn_mscale", R"("max_position_embeddings":163840,"rope_theta":10000.0,"rope_scaling":{"rope_type":"yarn",)"
+                        R"("factor":40.0,"beta_fast":32,"beta_slow":1,"mscale":0.707,"mscale_all_dim":1.0,)"
+                        R"("original_max_position_embeddings":4096})",
+                        R"("max_position_embeddings":163840,"rope_parameters":{"rope_type":"yarn","rope_theta":10000.0,)"
+                        R"("factor":40.0,"beta_fast":32,"beta_slow":1,"mscale":0.707,"mscale_all_dim":1.0,)"
+                        R"("original_max_position_embeddings":4096})", 0.0f},
+        {"longrope", R"("max_position_embeddings":131072,"original_max_position_embeddings":4096,)"
+                     R"("partial_rotary_factor":0.75,"rope_theta":10000.0,"rope_scaling":{"type":"longrope",)"
+                     R"("short_factor":)" + shortf + R"(,"long_factor":)" + longf + "}",
+                     R"("max_position_embeddings":131072,"original_max_position_embeddings":4096,)"
+                     R"("partial_rotary_factor":0.75,"rope_parameters":{"type":"longrope","rope_type":"longrope",)"
+                     R"("rope_theta":10000.0,"original_max_position_embeddings":4096,"partial_rotary_factor":0.75,)"
+                     R"("short_factor":)" + shortf + R"(,"long_factor":)" + longf + "}", 0.0f},
+    };
+    for (const auto& p : pairs) {
+        const std::string n = p.name;
+        auto a = parse(p.v4);
+        auto b = parse(p.v5);
+        if (!t.expect(a.has_value() && b.has_value(), n + ": config parse")) continue;
+        t.near(b->rope_theta, a->rope_theta, 0.0, n + ": rope_theta");
+        t.near(b->rope_local_base_freq, p.local_theta, 0.0, n + ": sliding-window theta (v5)");
+        t.near(a->rope_local_base_freq, p.local_theta, 0.0, n + ": sliding-window theta (v4)");
+        t.expect(a->rotary_dim() == b->rotary_dim(), n + ": rotary_dim");
+        const RopeScalingConfig sa = a->make_rope_scaling(2048), sb = b->make_rope_scaling(2048);
+        t.expect(sa.type == sb.type, n + ": type '" + sa.type + "' vs '" + sb.type + "'");
+        t.near(sb.factor, sa.factor, 0.0, n + ": factor");
+        t.expect(sa.orig_max_pos == sb.orig_max_pos, n + ": original_max_position_embeddings");
+        t.expect(sa.freq_factors == sb.freq_factors, n + ": short/long factors");
+        double attn_a = 0.0, attn_b = 0.0;
+        const auto ia = compute_rope_inv_freq(a->rope_theta, a->rotary_dim(), sa, attn_a);
+        const auto ib = compute_rope_inv_freq(b->rope_theta, b->rotary_dim(), sb, attn_b);
+        t.expect(ia == ib, n + ": inv_freq identical");
+        t.near(attn_b, attn_a, 0.0, n + ": attention scaling");
+        t.near(b->attn_softmax_mscale(), a->attn_softmax_mscale(), 0.0, n + ": softmax mscale");
+    }
+    std::filesystem::remove(tmp);
+}
+
 DREX_TEST(rope_apply_half_split_and_interleaved_vs_fp64, "core,rope") {
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
