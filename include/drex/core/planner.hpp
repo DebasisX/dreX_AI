@@ -92,10 +92,17 @@ public:
         p.direct_bf16_act   = pol.direct_bf16_act;
         p.l1d_aliased       = hw_.is_l1d_way_aliased(row_bytes);
         if (M <= 1) {
-            p.nr             = std::max<std::size_t>(1, p.l1d_aliased ? pol.gemv_nr_aliased : pol.gemv_nr);
-            p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
-            p.prefetch_bytes = pol.gemv_prefetch_hint == PrefetchHint::None ? 0 : pol.gemv_prefetch_bytes;
-            p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : pol.gemv_prefetch_hint;
+            // Untuned generic formats keep plan_gemv_bytes' NR / prefetch (compiled AOT or hw) exactly;
+            // tuned policies and F16 (dedicated variant kernels) use the per-dtype policy.
+            if (pol.tuned || fmt == WeightFormat::F16) {
+                p.nr             = std::max<std::size_t>(1, p.l1d_aliased ? pol.gemv_nr_aliased : pol.gemv_nr);
+                p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
+                p.prefetch_bytes = pol.gemv_prefetch_hint == PrefetchHint::None ? 0 : pol.gemv_prefetch_bytes;
+                p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : pol.gemv_prefetch_hint;
+            } else {
+                p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
+                p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : PrefetchHint::T0;
+            }
             if (pol.gemv_threads > 0) p.num_threads = std::min(p.num_threads, pol.gemv_threads);
             p.min_grain = gemv_grain(p.nr, N);
         } else {

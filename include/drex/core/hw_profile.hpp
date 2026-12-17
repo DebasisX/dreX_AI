@@ -118,17 +118,6 @@ struct CpuDtypeKernelPolicy {
     bool         direct_bf16_act     = false; // consume BF16 activations directly (skip FP32 widening)
 };
 
-// Per-dtype accelerator kernel policy (drex_probe Stage 4)
-struct GpuDtypeKernelPolicy {
-    bool        tuned            = false;
-    std::string best_backend     = "";       // backend_kind_name() of fastest API for this dtype ("" = global primary)
-    std::string prefill_variant  = "";       // e.g. "dp4a", "fp16", "fp32", "tile64x64", "tile32x64", "tile64x128", "wmma"
-    std::string decode_variant   = "";       // e.g. "gemv1row", "gemv4row", "gemv8row", "splitk"
-    std::size_t gemv_max_m       = 4;        // largest M still served by the GEMV path {1, 2, 4, 8}
-    std::size_t gemv_split_k     = 1;        // split-K factor for decode GEMV {1, 2, 4, 8}
-    bool        use_image2d      = false;
-    bool        use_subgroup_red = false;
-};
 
 // Attention & KV-cache autotuning results (drex_probe Stage 3 / Stage 4)
 struct AttentionProfile {

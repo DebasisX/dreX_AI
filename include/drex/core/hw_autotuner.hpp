@@ -2,6 +2,7 @@
 
 #include "drex/core/gemm.hpp"
 #include "drex/core/hw_profile.hpp"
+#include "drex/core/hw_autotuner_v6.hpp"
 #include "drex/core/microkernels.hpp"
 #include "drex/core/pack_b.hpp"
 #include "drex/core/parallel.hpp"
@@ -30,8 +31,11 @@ namespace drex {
 
 struct AutotuneOptions {
     bool quick          = false;
+    bool exhaustive     = false; // Wider sweeps, 5 s thermal window, 512 MB cold buffers
     bool mobile_dims    = false; // Smaller tensor dims & fewer iters for mobile thermal/RAM limits
     bool verbose_stdout = false; // Print stage logs & roofline tables to std::cout
+    bool thermal        = true;  // Sustained accelerator thermal-derate window (--no-thermal disables)
+    std::vector<std::string> dtypes; // Restrict per-dtype policy sweeps (empty = all)
     std::function<void(int pct, const std::string& status)> on_progress;
 };
 
@@ -210,75 +214,8 @@ inline QuantLinearWeight make_bench_weight(
     WeightFormat fmt, std::size_t rows, std::size_t cols,
     std::vector<aligned_vector<std::uint8_t>>& arena, ThreadPool* tp)
 {
-    if (fmt == WeightFormat::F32) {
-        aligned_vector<std::uint8_t> raw(rows * cols * sizeof(float));
-        float* fp = reinterpret_cast<float*>(raw.data());
-        std::fill(fp, fp + rows * cols, 0.02f);
-        const std::uint8_t* ptr = raw.data();
-        arena.push_back(std::move(raw));
-        return QuantLinearWeight(WeightFormat::F32, ptr, rows, cols);
-    }
-    if (fmt == WeightFormat::BF16 || fmt == WeightFormat::BF16_VNNI2) {
-        aligned_vector<std::uint8_t> raw(rows * cols * sizeof(bf16));
-        bf16* bp = reinterpret_cast<bf16*>(raw.data());
-        std::fill(bp, bp + rows * cols, bf16::from_float(0.02f));
-        const std::uint8_t* ptr = raw.data();
-        arena.push_back(std::move(raw));
-        QuantLinearWeight base(WeightFormat::BF16, ptr, rows, cols);
-        if (fmt == WeightFormat::BF16) return base;
-        return convert_and_pack_weight(base, WeightFormat::BF16_VNNI2, true, arena, tp);
-    }
-    if (fmt == WeightFormat::GGUF_Q8_0 || fmt == WeightFormat::Q8_VNNI4) {
-        const std::size_t nb = cols / 32;
-        aligned_vector<std::uint8_t> raw(rows * nb * 34, 0);
-        for (std::size_t r = 0; r < rows; ++r) {
-            for (std::size_t bi = 0; bi < nb; ++bi) {
-                std::uint8_t* bp = raw.data() + (r * nb + bi) * 34;
-                bp[0] = 0x66u; bp[1] = 0x2Eu;
-            }
-        }
-        const std::uint8_t* ptr = raw.data();
-        arena.push_back(std::move(raw));
-        QuantLinearWeight base(WeightFormat::GGUF_Q8_0, ptr, rows, cols);
-        if (fmt == WeightFormat::GGUF_Q8_0) return base;
-        return convert_and_pack_weight(base, WeightFormat::Q8_VNNI4, true, arena, tp);
-    }
-    if (fmt == WeightFormat::GGUF_Q4_0 || fmt == WeightFormat::Q4_VNNI4) {
-        const std::size_t nb = cols / 32;
-        aligned_vector<std::uint8_t> raw(rows * nb * 18, 0);
-        for (std::size_t r = 0; r < rows; ++r) {
-            for (std::size_t bi = 0; bi < nb; ++bi) {
-                std::uint8_t* bp = raw.data() + (r * nb + bi) * 18;
-                bp[0] = 0x66u; bp[1] = 0x2Eu;
-            }
-        }
-        const std::uint8_t* ptr = raw.data();
-        arena.push_back(std::move(raw));
-        QuantLinearWeight base(WeightFormat::GGUF_Q4_0, ptr, rows, cols);
-        if (fmt == WeightFormat::GGUF_Q4_0) return base;
-        return convert_and_pack_weight(base, WeightFormat::Q4_VNNI4, true, arena, tp);
-    }
-    std::size_t blk_elems = 32, blk_bytes = 18;
-    if (fmt == WeightFormat::GGUF_Q5_0)      { blk_elems = 32;  blk_bytes = 22; }
-    else if (fmt == WeightFormat::GGUF_Q4_K) { blk_elems = 256; blk_bytes = 144; }
-    else if (fmt == WeightFormat::GGUF_Q5_K) { blk_elems = 256; blk_bytes = 176; }
-    else if (fmt == WeightFormat::GGUF_Q6_K) { blk_elems = 256; blk_bytes = 210; }
-    const std::size_t nb = cols / blk_elems;
-    aligned_vector<std::uint8_t> raw(rows * nb * blk_bytes, 0);
-    for (std::size_t r = 0; r < rows; ++r) {
-        for (std::size_t bi = 0; bi < nb; ++bi) {
-            std::uint8_t* bp = raw.data() + (r * nb + bi) * blk_bytes;
-            if (fmt == WeightFormat::GGUF_Q6_K) {
-                bp[208] = 0x66u; bp[209] = 0x2Eu;
-            } else {
-                bp[0] = 0x66u; bp[1] = 0x2Eu;
-                if (fmt == WeightFormat::GGUF_Q4_K || fmt == WeightFormat::GGUF_Q5_K) bp[4] = 0x11u;
-            }
-        }
-    }
-    const std::uint8_t* ptr = raw.data();
-    arena.push_back(std::move(raw));
-    return QuantLinearWeight(fmt, ptr, rows, cols);
+    // One synthetic-weight factory for every format (incl. F16) shared with the v6 stages
+    return autotune_v6::make_weight(fmt, rows, cols, arena, tp);
 }
 
 inline void print_roofline_tables(const HardwareProfile& hw) {
@@ -557,6 +494,25 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
     hw.vnni_peak_gflops = std::max({hw.peak_gflops, gf_q8rm, gf_v4, gf_q4v4});
     hw.compute_roofline_metrics();
 
+    // ---- Schema v6 Stages 1-3: thread pool, per-dtype CPU microkernel policies, attention ----
+    autotune_v6::V6Options v6o;
+    v6o.quick      = opts.quick;
+    v6o.exhaustive = opts.exhaustive && !opts.quick;
+    v6o.mobile     = opts.mobile_dims;
+    v6o.thermal    = opts.thermal;
+    v6o.verbose    = opts.verbose_stdout;
+    v6o.dtypes     = opts.dtypes;
+    hw.optimal_gemm_threads = hw.physical_cores;
+    emit(60, "Stage 1: barrier latency, streaming bandwidth & work-stealing granularity...");
+    if (opts.verbose_stdout) std::cout << "\n[v6 Stage 1] Memory hierarchy & thread-pool probe...\n";
+    autotune_v6::stage1_threadpool(hw, *pool_ptr, v6o);
+    emit(66, "Stage 2: per-dtype CPU microkernel policies (dual-stride GEMV, GEMM tiles, VNNI crossover)...");
+    if (opts.verbose_stdout) std::cout << "[v6 Stage 2] Per-dtype CPU microkernel autotuner...\n";
+    const autotune_v6::CpuPolicyTable cpu_tab = autotune_v6::stage2_cpu_policies(hw, *pool_ptr, v6o);
+    emit(76, "Stage 3: FlashGQA tiles, split-KV thresholds & prefill chunk...");
+    if (opts.verbose_stdout) std::cout << "[v6 Stage 3] Attention & KV-cache autotuner...\n";
+    autotune_v6::stage3_attention(hw, *pool_ptr, v6o);
+
     // 7. Heterogeneous GPU & NPU Discovery + Quant Profiling + Contention Matrix
     pool_ptr.reset(); // Release CPU spin threads before isolated GPU/NPU probing
     emit(86, "Probing GPU & NPU accelerators...");
@@ -572,6 +528,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
 
     hal::IComputeBackend* best_gpu = nullptr;
     hal::AcceleratorProfile best_gpu_prof{};
+    std::vector<std::pair<hal::IComputeBackend*, std::vector<autotune_v6::AccelDtypeResult>>> accel_dtype_results;
     hal::IComputeBackend* best_npu = nullptr;
     hal::AcceleratorProfile best_npu_prof{};
     int best_gpu_tier = -1;
@@ -586,6 +543,11 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         }
         auto ap = b->profile_device();
         if (ap) {
+            // v6 Stage 4: deep per-accelerator autotuning (real transfers, thermal, variants, FA2, chunking)
+            if (opts.verbose_stdout) std::cout << "\n";
+            auto deep = autotune_v6::stage4_deep_accel(b, *ap, v6o, std::max(hw.peak_gflops, hw.vnni_peak_gflops));
+            *ap = deep.prof;
+            accel_dtype_results.emplace_back(b, std::move(deep.dtype_policies));
             if (b->device_class() == hal::DeviceClass::GPU) {
                 const std::size_t qm = opts.mobile_dims ? 64 : 256;
                 double q8_gops = autotune_detail::bench_accel_quant_gops(b, WeightFormat::GGUF_Q8_0, qm, 1024, 1024, q_reps);
@@ -739,6 +701,20 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         }
     }
 
+    // v6 Stage 5: quantized (DP4A + VNNI) contention entries & multi-GPU peer bandwidth
+    if (best_gpu || best_npu) {
+        emit(91, "Stage 5: quantized multi-device contention...");
+        autotune_v6::stage5_quant_contention(hw, best_gpu, best_npu, v6o);
+    }
+    autotune_v6::stage5_multi_gpu_p2p(hw);
+    if (best_gpu) {
+        hw.attention.gpu_attn_gflops_hd64  = best_gpu_prof.flash_attn_gflops_hd64;
+        hw.attention.gpu_attn_gflops_hd128 = best_gpu_prof.flash_attn_gflops_hd128;
+        hw.attention.gpu_attn_gflops_hd256 = best_gpu_prof.flash_attn_gflops_hd256;
+        hw.attention.gpu_kv_sync_fixed_us  = best_gpu_prof.kv_export_fixed_us;
+        hw.attention.gpu_kv_sync_bw_gbps   = best_gpu_prof.kv_export_bw_gbps;
+    }
+
     if (opts.verbose_stdout && hw.accelerators.empty()) {
         std::cout << "  No active GPU/NPU accelerators found; using CPU Peak Mode.\n";
     }
@@ -758,6 +734,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
     };
     const DtypeProbeSpec specs[] = {
         {"f32",        WeightFormat::F32,        4.0000, false, false},
+        {"f16",        WeightFormat::F16,        2.0000, false, false},
         {"bf16",       WeightFormat::BF16,       2.0000, false, false},
         {"bf16_vnni2", WeightFormat::BF16_VNNI2, 2.0000, false, false},
         {"q8_0",       WeightFormat::GGUF_Q8_0,  1.0625, true,  false},
@@ -790,6 +767,9 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
 
     auto cpu_pool = std::make_unique<ThreadPool>(hw);
     RuntimePlanner cpu_planner(hw);
+    for (const auto& sp : specs) {
+        if (const auto* p = cpu_tab.get(sp.fmt)) cpu_planner.set_policy(sp.fmt, *p);   // measure tuned kernels
+    }
     const int d_reps = (opts.quick || opts.mobile_dims) ? 3 : 6;
 
     for (const auto& sp : specs) {
@@ -849,6 +829,10 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
             ? std::min(125.0, 100.0 * entry.cpu_prefill_gflops / entry.cpu_roofline_gflops) : 0.0;
         entry.cpu_decode_eff_pct = hw.mem_bw_gbps > 0.0
             ? std::min(125.0, 100.0 * entry.cpu_decode_gbps / hw.mem_bw_gbps) : 0.0;
+
+        // Schema v6: measured per-dtype CPU kernel policy (or the analytical default when filtered out)
+        entry.cpu = cpu_tab.get(sp.fmt) ? *cpu_tab.get(sp.fmt) : hw.default_cpu_policy(sp.name);
+        entry.cpu_decode_gbps_aliased = cpu_tab.dec_gbps_aliased[static_cast<std::size_t>(sp.fmt)];
 
         hw.dtype_rooflines.push_back(entry);
     }
@@ -951,6 +935,28 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         }
     }
 
+    // Schema v6: per-dtype GPU backend selection with a resident-engine bonus (a model stays on the
+    // primary GPU API unless another API is >= 15 % faster for that dtype on both decode and prefill)
+    for (std::size_t di = 0; di < hw.dtype_rooflines.size() && di < sizeof(specs) / sizeof(specs[0]); ++di) {
+        auto& entry = hw.dtype_rooflines[di];
+        const WeightFormat f = specs[di].fmt;
+        const autotune_v6::AccelDtypeResult* primary = nullptr;
+        const autotune_v6::AccelDtypeResult* best = nullptr;
+        for (const auto& [b, results] : accel_dtype_results) {
+            if (b->device_class() != hal::DeviceClass::GPU) continue;
+            for (const auto& r : results) {
+                if (r.fmt != f) continue;
+                if (b == best_gpu) primary = &r;
+                if (!best || r.decode_s + r.prefill_s < best->decode_s + best->prefill_s) best = &r;
+            }
+        }
+        const autotune_v6::AccelDtypeResult* pick = primary;
+        if (best && (!primary || (best->decode_s * 1.15 < primary->decode_s && best->prefill_s * 1.15 < primary->prefill_s))) {
+            pick = best;
+        }
+        if (pick) entry.gpu = pick->pol;
+    }
+
     // Hardware subset ceiling summary (`--hw-*` flags)
     {
         const double cpu_gf = std::max(hw.peak_gflops, hw.vnni_peak_gflops);
@@ -997,8 +1003,17 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         }
     }
 
+    // Schema v6 fingerprint (CPU + OS kernel + primary GPU driver) for stale-profile detection
+    hw.profile_schema_version = kProfileSchemaVersion;
+    hw.fingerprint = ProfileFingerprint::capture_host(hw.cpu_model, isa_name(hw.best_isa));
+    if (best_gpu) {
+        hw.fingerprint.primary_gpu_name   = best_gpu->caps().name;
+        hw.fingerprint.primary_gpu_driver = best_gpu->caps().driver_ver;
+    }
+
     if (opts.verbose_stdout) {
         autotune_detail::print_roofline_tables(hw);
+        autotune_v6::print_policy_report(hw);
     }
 
     // Apply user env overrides LAST so compiled header & JSON honor user configuration!

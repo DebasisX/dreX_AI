@@ -4,8 +4,28 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#include "drex/core/weight_format.hpp"
+
+namespace drex {
+
+// Per-dtype accelerator kernel policy (drex_probe Stage 4)
+struct GpuDtypeKernelPolicy {
+    bool        tuned            = false;
+    std::string best_backend     = "";       // backend_kind_name() of fastest API for this dtype ("" = global primary)
+    std::string prefill_variant  = "";       // e.g. "dp4a", "fp16", "fp32", "tile64x64", "tile32x64", "tile64x128", "wmma"
+    std::string decode_variant   = "";       // e.g. "gemv1row", "gemv4row", "gemv8row", "splitk"
+    std::size_t gemv_max_m       = 4;        // largest M still served by the GEMV path {1, 2, 4, 8}
+    std::size_t gemv_split_k     = 1;        // split-K factor for decode GEMV {1, 2, 4, 8}
+    bool        use_image2d      = false;
+    bool        use_subgroup_red = false;
+};
+
+} // namespace drex
 
 namespace drex::hal {
 
@@ -243,6 +263,34 @@ struct ContentionEntry {
     double npu_eff_bw_gbps        = 0.0;
     double aggregate_gflops       = 0.0;
     double aggregate_bw_gbps      = 0.0;
+    bool   quantized              = false; // true: Q4_0/Q8_0 (DP4A + VNNI) workload; false: dense BF16/FP16
+};
+
+// ============================================================================
+// Schema v6: tuned per-backend configuration pushed into a backend at runtime by
+// IComputeBackend::apply_tuned_profile() so probed shader / kernel choices persist
+// across processes (instead of resetting to compiled-in defaults).
+// ============================================================================
+struct TunedAccelConfig {
+    AcceleratorProfile profile;                                       // measured tiles / wg / image2d / chunk_m ...
+    std::array<GpuDtypeKernelPolicy, kNumWeightFormats> dtype{};     // indexed by WeightFormat
+    bool has_profile = false;
+
+    const GpuDtypeKernelPolicy& policy(WeightFormat f) const noexcept {
+        return dtype[static_cast<std::size_t>(f) < kNumWeightFormats ? static_cast<std::size_t>(f) : 0];
+    }
+    GpuDtypeKernelPolicy& policy(WeightFormat f) noexcept {
+        return dtype[static_cast<std::size_t>(f) < kNumWeightFormats ? static_cast<std::size_t>(f) : 0];
+    }
+};
+
+// Options for the deep accelerator autotuner (drex_probe Stage 4)
+struct DeepProfileOptions {
+    bool   quick            = false;
+    bool   exhaustive       = false;
+    bool   thermal          = true;
+    double thermal_seconds  = 2.0;          // sustained window (5 s with --exhaustive)
+    std::vector<WeightFormat> dtypes;       // empty = backend's natively supported dtypes
 };
 
 } // namespace drex::hal

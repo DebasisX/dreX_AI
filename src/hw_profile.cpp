@@ -1150,6 +1150,7 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
             if (auto* x = elem.get("npu_eff_bw_gbps"))   ce.npu_eff_bw_gbps   = x->as_double(0.0);
             if (auto* x = elem.get("aggregate_gflops"))  ce.aggregate_gflops  = x->as_double(0.0);
             if (auto* x = elem.get("aggregate_bw_gbps")) ce.aggregate_bw_gbps = x->as_double(0.0);
+            if (auto* x = elem.get("quantized"))         ce.quantized         = x->as_bool(false);
             p.contention_matrix.push_back(ce);
         }
     }
@@ -1432,7 +1433,8 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"gpu_eff_bw_gbps\": " << ce.gpu_eff_bw_gbps << ", "
           << "\"npu_eff_bw_gbps\": " << ce.npu_eff_bw_gbps << ", "
           << "\"aggregate_gflops\": " << ce.aggregate_gflops << ", "
-          << "\"aggregate_bw_gbps\": " << ce.aggregate_bw_gbps << "}"
+          << "\"aggregate_bw_gbps\": " << ce.aggregate_bw_gbps << ", "
+          << "\"quantized\": " << (ce.quantized ? "true" : "false") << "}"
           << (i + 1 < contention_matrix.size() ? "," : "") << "\n";
     }
     f << "  ],\n";
@@ -1700,6 +1702,7 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
     } else {
         double best_bw = mem_bw_gbps;
         for (const auto& ce : contention_matrix) {
+            if (ce.quantized) continue;   // dense entries drive the BF16 decode mask
             if (ce.aggregate_bw_gbps > best_bw * 1.05) {
                 best_bw  = ce.aggregate_bw_gbps;
                 dec_mask = ce.subset_mask;
