@@ -116,14 +116,16 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 
 ## 3.7 Numerical correctness policy
 * Accumulate in f32 (or int32 for int8) always; round to bf16 only on store.
-* Kernels are validated against scalar/FP64 references; batched vs unbatched results are compared **bit-exact** (`max_diff = 0`).
-* **Batch invariance:** on a given build and CPU, every output element is computed with the same reduction order whether it is produced by GEMV (`M = 1`), a batched GEMM, a fused op, or a different thread split. Decode tokens are therefore bit-identical at any batch size for every weight format (BF16, Pack-B, VNNI-2/4, all GGUF quants). Rules that keep this true:
+* Kernels are validated against scalar/FP64 references; batched vs unbatched results are compared **bit-exact** (`max_diff = 0`) for every format except native F16 (see below).
+* **Batch invariance:** on a given build and CPU, every output element is computed with the same reduction order whether it is produced by GEMV (`M = 1`), a batched GEMM, a fused op, or a different thread split. Decode tokens are therefore bit-identical at any batch size for every weight format (BF16, Pack-B, VNNI-2/4, all GGUF quants) except native F16. Rules that keep this true:
   * never split K for BF16 GEMMs; GEMV = GEMM microkernel with `MR = 1`;
   * single accumulator per output lane in Pack-B GEMVs;
   * elementwise activations (SwiGLU/GeGLU) use the same vector code for tails (padded) and partition work in fixed (row, 256-column) blocks;
   * thread grains are multiples of `pack_nr`;
   * shared scalar fallbacks are `DREX_NOINLINE` (`noinline, noipa` on GCC) so the compiler can't clone them per call site with different rounding.
-  `tests/core/test_kernels.cpp` checks this bitwise for M ∈ {1,2,3,4,5,8,17}.
+  * all VNNI-4 tile heights (`MR = 12 / 8 / 4 / 1`) use the same per-block epilogue: Q8 `fmsub(i, d, d·sum128)`, symmetric Q4_0 the exact INT32 `i − sum8` cancellation;
+  `tests/core/test_kernels.cpp` checks this bitwise for M ∈ {1,2,3,4,5,8,17}, and at K = 4096 for VNNI-4 so the K-tiled path is covered.
+* **F16 exception:** the F16 decode GEMV (`gemv_f16_dispatch`) keeps several partial sums per output and adds them at the end, while the batched kernel (`gemm_f16_mr_nr4`) reuses each weight load across many rows. Making them bit-identical would slow decode or prefill, so F16 is held to a bound instead: batched rows stay within 1e-5 of the row's largest output and 1 BF16 ulp of the single-row result (measured drift ≈ 2e-7).
 * `-ffast-math` is on for speed. Results are reproducible bit-for-bit on the same ISA build, but **not across ISAs** (AVX2 vs AVX-512 vs AMX vs NEON sum in different orders).
 
 ## 3.8 Performance pitfalls checklist

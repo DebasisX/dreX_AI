@@ -2,18 +2,21 @@
 
 > **Source Files Covered:**
 > - `include/drex/core/hw_profile.hpp`, `src/hw_profile.cpp`
-> - `tools/drex_probe.cpp`
+> - `tools/drex_probe.cpp`, `include/drex/core/hw_autotuner.hpp`, `include/drex/core/hw_autotuner_v6.hpp`
+> - `include/drex/hal/online_calibrator.hpp`
 > - `include/drex/hal/device.hpp`, `include/drex/hal/hetero_planner.hpp`
 > - `CMakeLists.txt`, `build.sh`, `build.bat`
 
 A core philosophy of **dreX_AI** is **Measure Once, Specialize Statically, Adapt Dynamically**:
 1. **Measure Once (`drex_probe`):** Probe every CPU core cluster, cache hierarchy, ISA feature, NUMA node, GPU, and NPU empirically on the real machine.
 2. **Specialize Statically (`CMakeLists.txt` + `drex_compiled_config.hpp` + `drex_compiled_accel_config.hpp`):** Feed the measured profile back into the compiler so the fastest ISA flags (`avx512_bf16`, `neon_i8mm`, `neon_dotprod`, `sve2`, etc.) and microkernel tile parameters (`MR`, `NR`, `UNROLL`, `PREFETCH_BYTES`) become compile-time `constexpr` constants (`if constexpr` removes runtime dispatch branches completely!).
-3. **Adapt Dynamically (`HeterogeneousPlanner`):** At runtime, combine the measured profile with live op dimensions $(M, N, K, \text{fmt})$ and thermal headroom (`PowerManager.getThermalHeadroom` on Android) to split work across CPU, GPU, and NPU in $O(1)$ time.
+3. **Adapt Dynamically (`HeterogeneousPlanner` + `OnlineCalibrator`):** At runtime, combine the measured profile with live op dimensions $(M, N, K, \text{fmt})$ and thermal headroom (`PowerManager.getThermalHeadroom` on Android) to split work across CPU, GPU, and NPU in $O(1)$ time, then correct the profile's predictions from measured per-device timings (see §2).
 
 ---
 
-## 1. The 4-Stage Heterogeneous Hardware Profiler (`src/hw_profile.cpp` & `tools/drex_probe.cpp`)
+## 1. The Heterogeneous Hardware Profiler (`src/hw_profile.cpp` & `tools/drex_probe.cpp`)
+
+`drex_probe` runs the original eight-step sweep (`[1/8]`–`[8/8]` in its output) described in this section, with the five **schema v6 stages** (§1.6) interleaved. The stage names below group that work by purpose.
 
 ### Stage 1 — Silicon Discovery & Core Topology (`HardwareProfile::probe_live()`)
 - **x86_64 (`__cpuid` / `__cpuidex`):** Detects AVX2, FMA, F16C, AVX-VNNI, AVX-512F/BW/VL/VNNI/BF16, Intel AMX-BF16/INT8, hybrid Intel P-core / E-core topology (`CPUID 0x1A`), L1d/L2/L3 cache sizes, and NUMA nodes (`libnuma` on Linux).
@@ -35,7 +38,7 @@ For the CPU and **every discovered GPU / NPU backend**, DREX runs live empirical
 | **Isolated Peak Compute (`peak_fp32_gflops`, `peak_bf16_gflops`, `peak_int8_gops`, `peak_int4_gops`)** | Runs compute-bound GEMM (`M=64, N=896, K=896`) across multiple iterations and reports sustained `2·M·N·K / t`. | Establishes the horizontal Roofline compute ceiling $P_d$. |
 | **Isolated Cold-DRAM / VRAM Bandwidth (`mem_bw_gbps`)** | Streams a buffer larger than L3 cache (`>= 16 MB`) via `drex_bw_stream` (`float4`/`uvec4` copy) and measures `2·bytes / t`. | Establishes the sloped Roofline memory ceiling $B_d$. |
 | **Interconnect Bandwidth (`h2d_bw_gbps`, `d2h_bw_gbps`, `cache_flush_us`)** | `0` H2D/D2H + `~3 µs` `cache_flush_us` on UMA (Android / Apple Metal / iGPU); measured PCIe DMA bandwidth on discrete GPUs & Hailo PCIe NPUs (`~0.85 GB/s` on Pi 5 Gen3 x1, `~12–24 GB/s` on PCIe Gen3/4 x16). | Captures real transfer tax $T_{\text{H2D}} + T_{\text{D2H}}$ for discrete accelerators. |
-| **CPU Microkernel Sweep** | Sweeps `(MR, NR, UNROLL, MC, NC, KC, gemv_nr, optimal_gemv_threads)` and benchmarks `Pack-B` + `BF16_VNNI2` / `Q8_VNNI4` vs unpacked baselines. | Picks the exact fastest register tile and only enables `Pack-B`/`VNNI` when it empirically wins. |
+| **CPU Microkernel Sweep** | Sweeps `(MR, NR, UNROLL, MC, NC, KC, gemv_nr, optimal_gemv_threads)` and benchmarks `Pack-B` + `BF16_VNNI2` / `Q8_VNNI4` vs unpacked baselines; v6 Stage 2 then tunes a separate policy per weight format (§1.6). | Picks the exact fastest register tile and only enables `Pack-B`/`VNNI` when it empirically wins. |
 | **GPU Kernel & Workgroup Autotune** | Benchmarks OpenCL `image2d_t` vs `16×16` `__local` tiled vs global buffer across `8×8`, `16×16`, `32×8` workgroups, AND compares **OpenCL vs Vulkan vs DirectML** to set `BackendRegistry::set_preferred_backend(DeviceClass::GPU, fastest)`. | Automatically uses the empirically fastest backend & kernel on every GPU (e.g., OpenCL `image2d_t` at 184 GF/s on Iris Xe / Adreno, or Vulkan if OpenCL is missing/slower). |
 
 ### Stage 3 — Derived Roofline Ridge Points
@@ -51,12 +54,57 @@ Both desktop (`tools/drex_probe.cpp`) and Android (`android/app/src/main/cpp/hw_
 
 ### Stage 5 / Step 8 — Exhaustive Per-Dtype Roofline & Subset Ceilings (`dtype_rooflines`, `subset_rooflines`)
 Both `tools/drex_probe.cpp` (`[8/8]`) and Android `hw_profiler_bridge.hpp` sweep every weight format empirically across CPU, fastest GPU, and NPU:
-- **`dtype_rooflines[]`:** Measures isolated prefill (`GFLOP/s`), cold-DRAM decode bandwidth (`GB/s`), theoretical Roofline ceiling, and achieved Roofline `%` efficiency across `f32`, `bf16`, `bf16_vnni2`, `q8_0`, `q8_vnni4`, `q5_0`, `q4_0`, `q4_k`, `q5_k`, and `q6_k` (plus GPU empirical `Q8_0`/`Q4_0` compute probing).
+- **`dtype_rooflines[]`:** Measures isolated prefill (`GFLOP/s`), cold-DRAM decode bandwidth (`GB/s`), theoretical Roofline ceiling, and achieved Roofline `%` efficiency across `f32`, `f16`, `bf16`, `bf16_vnni2`, `q8_0`, `q8_vnni4`, `q5_0`, `q4_0`, `q4_vnni4`, `q4_k`, `q5_k`, and `q6_k` (plus GPU empirical `Q8_0`/`Q4_0` compute probing). In schema v6 each entry also carries that format's CPU and GPU kernel policy (§1.6).
 - **`subset_rooflines[]`:** Summarizes effective compute (`GF/s`), bandwidth (`GB/s`), and optimal execution strategy (`CPU Peak`, `Full GPU Offload`, `Full NPU Offload`, `Tiered GPU -> NPU -> CPU Auto`, `Tiered Multi-Device Auto`) for each available subset mask (`1..7`), ensuring every platform follows whichever path is genuinely fastest for a given model and op size.
+
+### 1.6 Schema v6 Stages — Per-Dtype Kernel Policies (`hw_autotuner_v6.hpp`)
+
+Before v6, the hot paths still contained fixed shapes: F16 decode always used one row at a time, the VNNI-4 K-tiles were 48/64 blocks, the VNNI repack crossover was "always for `Q8_0`, `M >= 4` for `Q4_0`/`Q4_K`", FlashGQA used `B_c = 32`, the Vulkan GEMV→GEMM cutoff was `M <= 4`, and the placement solver used a fixed 2500 µs GPU-switch bias. v6 measures all of these. Every decision keeps the analytical default unless a candidate wins by a margin (≥ 3 % unless noted), so a noisy probe never makes a machine slower than an unprobed one.
+
+| Stage | Measures | Stored in |
+|---|---|---|
+| **1 — Memory hierarchy & thread pool** | Barrier latency of an empty parallel dispatch, single-core bandwidth, work-stealing sub-chunks `{1,2,4,8}`, GEMV grain rows, NUMA remote/local and E/P-core bandwidth ratios | `ThreadPoolProfile`, `numa_remote_bw_ratio`, `e_to_p_bw_ratio` |
+| **2 — Per-dtype CPU microkernels** | For every format: GEMV rows `{1,2,4,8}` × K-unroll × prefetch distance/hint `{none, T0, NTA}` on **both** an L1d-way-aliased stride (row bytes a multiple of `l1d_way_bytes`, e.g. `K = 2048/8192`) and an unaliased one; direct-BF16 activations; SwiGLU stream order; GEMV threads; GEMM `MR`/`MC`; VNNI-4 K-tile (`kb_blocks`); and the `M` where repacking to VNNI-4 starts to win | `CpuDtypeKernelPolicy` per `dtype_rooflines[]` entry |
+| **3 — Attention & KV cache** | FlashGQA KV tile `B_c ∈ {16,32,64}` (decode and AVX-512 prefill), split-KV trigger length and max splits, attention GFLOP/s at `head_dim ∈ {64,128,256}`, CPU prefill chunk `{128,256,512,1024}` | `AttentionProfile` |
+| **4 — Deep per-accelerator** | Real H2D/D2H and KV-export cost, burst vs sustained thermal derate (2 s window, 5 s with `--exhaustive`), per-dtype kernel variant and GEMV→GEMM cutoff sweeps (applied through `apply_tuned_profile`), FlashAttention-2 GFLOP/s at `hd ∈ {64,128,256}`, GPU prefill chunk, NPU `chunk_m` and graph-compile cost | `AcceleratorProfile` (`kv_export_bw_gbps`, `sustained_thermal_derate`, `gpu_prefill_chunk_tok`, `npu_min_m`, …), `GpuDtypeKernelPolicy`, `AttentionProfile::gpu_*` |
+| **5 — Quantized contention & P2P** | Concurrent CPU/GPU/NPU contention for quantized (DP4A + VNNI) work as well as dense, and peer bandwidth between GPUs | `contention_matrix[]` (dense and quantized entries), `p2p_bw_gbps` |
+
+**`CpuDtypeKernelPolicy`** (per format): `gemv_nr`, `gemv_nr_aliased`, `gemv_k_unroll`, `gemv_prefetch_bytes`, `gemv_prefetch_hint`, `gemv_threads`, `gemm_mr`, `gemm_nr`, `gemm_mc`, `gemm_kb_blocks`, `vnni_pack_min_m` (`0` = never, `1` = always, `N` = when `M >= N`), `swiglu_contiguous`, `direct_bf16_act`. `RuntimePlanner` indexes these by `WeightFormat` at construction, so the hot path does an array lookup, never a string lookup, and picks `gemv_nr_aliased` when a row's byte length aliases L1d sets.
+
+**`GpuDtypeKernelPolicy`** (per format and accelerator): `best_backend`, `prefill_variant` (e.g. `dp4a`, `fp16`, `tile64x64`), `decode_variant` (e.g. `gemv4row`, `splitk`), `gemv_max_m`, `gemv_split_k`, `use_image2d`, `use_subgroup_red`. Every backend implements `apply_tuned_profile(...)`, so probed choices (including OpenCL `wg_x`/`image2d`, which a fresh process used to reset) survive into every run.
+
+### 1.7 Probe Tiers & CLI
+
+```bash
+drex_probe --output drex_hw_profile.json --emit-header build/generated/drex_compiled_config.hpp
+```
+
+| Flag | Effect |
+|---|---|
+| `--quick` | ~10–15 s: coarse sweeps, no thermal window |
+| *(default)* | Full sweeps with a 2 s thermal window (about 12 s on a 4-core CPU-only machine; longer with GPUs/NPUs to profile) |
+| `--exhaustive` | ~90–120 s: wider sweeps, 512 MB cold buffers, 5 s thermal window |
+| `--dtypes f16,q4_0,q8_0` | Only tune these formats' kernel policies |
+| `--no-thermal` | Skip the sustained accelerator thermal-derate window |
+| `--verify-only` | Load the existing profile, check its fingerprint and re-validate the tuned decode policies against the analytical defaults without rewriting it. Exit code `0` ok, `2` stale, `3` a tuned policy now loses |
+
+`profile.bat` / `profile.sh` forward any of these flags to `drex_probe`.
+
+### 1.8 Fingerprint & Stale Profiles
+
+Every v6 profile stores a `ProfileFingerprint`: CPU model, ISA, primary GPU name and driver, OS kernel/ABI version, and the probe timestamp. When `DrexRuntime` starts (and again once it has discovered its GPU), it compares that with the live machine. On a mismatch it prints a single `[drex] WARNING: hardware profile '...' is stale: <reason>` line, keeps running on the old profile, and exposes the reason through `profile_stale_reason()` (shown by `/peak` in `drex_cli`). It never re-probes on its own: run `profile.bat` / `profile.sh` again after a CPU, GPU-driver or kernel change.
+
+Schema v5 files still load: missing v6 fields fall back to the analytical defaults derived from cache sizes, and a machine with no profile at all runs entirely on those defaults.
 
 ---
 
-## 2. Zero-Flag Automatic ISA Selection (`CMakeLists.txt` + `build.sh` / `build.bat`)
+## 2. Online Calibration (`include/drex/hal/online_calibrator.hpp`)
+
+The profile is measured once, on an idle machine. At runtime, `MultiDeviceDispatcher` reports the wall time of every slice it ran, and `OnlineCalibrator` keeps two multiplicative corrections per device class (CPU, GPU, NPU): `compute_scale` for compute-bound slices and `bw_scale` for memory-bound ones, plus a separate whole-phase channel for resident GPU prefill vs CPU chunked prefill. Each update is an EMA with weight 0.4 (a step change is 87 % absorbed after 4 samples, 92 % after 5), so the row splits `alpha_cpu` / `alpha_gpu` / `alpha_npu` and the GPU-prefill crossover `prefill_gpu_min_seq` follow thermal throttling or a background process within 3–5 steps. Updates are lock-free and allocation-free (one relaxed CAS loop, < 50 ns). `DrexRuntime::calibration_summary()` and `/peak` in `drex_cli` print the current scales.
+
+---
+
+## 3. Zero-Flag Automatic ISA Selection (`CMakeLists.txt` + `build.sh` / `build.bat`)
 
 Previously, users on Raspberry Pi 4 vs Pi 5 vs S25 Ultra vs Intel Xeon had to remember manual `-DDREX_ISA=...` flags. DREX v4.0 automates this completely:
 
@@ -92,8 +140,8 @@ What `best_isa` automatically selects on every machine with **zero manual flags*
 
 ---
 
-## 3. Generated Compile-Time Artifacts
+## 4. Generated Compile-Time Artifacts
 
-1. **`drex_hw_profile.json` (v5 Schema):** Human-readable & machine-loadable JSON containing CPU topology, ISA flags, `best_isa`, tuned tile constants, `accelerators[]` array (every GPU/NPU `AcceleratorProfile`, including `supports_tensor_cores` and `supports_graph_exec`), `contention_matrix[]`, `dtype_rooflines[]`, and `subset_rooflines[]`.
-2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`) plus fallback heterogeneous defaults exposed via `compiled_config_json()`.
-3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Ranks live GPUs by **tier first (`CUDA > discrete !is_uma > UMA`)** before selecting the primary accelerator, and emits static heterogeneous v4.1 `constexpr` constants (`DREX_COMPILED_ACCEL_V41_PRESENT`, `kHasGpuBackend`, `kHasNpuBackend`, `kIsUmaZeroCopy`, `kPreferredGpuBackendName`, `kGpuVramMb`, `kGpuResidentPreferred`, `kGpuHasTensorCores`, `kGpuHasGraphExec`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`).
+1. **`drex_hw_profile.json` (v6 Schema, `profile_schema_version: 6`):** Human-readable & machine-loadable JSON containing CPU topology (including `l1d_ways`, `l1d_way_bytes`, `l2_ways`, `numa_remote_bw_ratio`), ISA flags, `best_isa`, tuned tile constants, `fingerprint`, `attention` (`AttentionProfile`), `threadpool` (`ThreadPoolProfile`), `accelerators[]` (every GPU/NPU `AcceleratorProfile`, including `supports_tensor_cores`, `supports_graph_exec` and the v6 transfer/thermal/NPU fields), `contention_matrix[]` (dense and quantized), `dtype_rooflines[]` (each with its `cpu_policy` and `gpu_policy`), and `subset_rooflines[]`.
+2. **`drex_compiled_config.hpp`:** Static CPU `constexpr` constants (`kMr`, `kNr`, `kGemvNr`, `kUnroll`, `kMc`, `kNc`, `kKc`, `kPackB`, `kPackVnni`, `kPrefetchBytes`, `kOptimalGemvThreads`) plus fallback heterogeneous defaults exposed via `compiled_config_json()`. With schema v6 it also bakes `kHasCompiledV6`, the per-format `kCompiledCpuPolicyTable`, `kL1dWayBytes`, `kStealSubchunks`, `kGemvGrainRows`, `kCpuTileBc`, `kCpuPrefillTileBc`, `kSplitKvMinLen`, `kSplitKvMaxSplits` and `kCpuPrefillChunk`, used as the defaults when no JSON is loaded at runtime.
+3. **`drex_compiled_accel_config.hpp` (`emit_compiled_accel_header()`):** Ranks live GPUs by **tier first (`CUDA > discrete !is_uma > UMA`)** before selecting the primary accelerator, and emits static heterogeneous v4.1 `constexpr` constants (`DREX_COMPILED_ACCEL_V41_PRESENT`, `kHasGpuBackend`, `kHasNpuBackend`, `kIsUmaZeroCopy`, `kPreferredGpuBackendName`, `kGpuVramMb`, `kGpuResidentPreferred`, `kGpuHasTensorCores`, `kGpuHasGraphExec`, `kGpuUseImage2d`, `kGpuWgX`, `kGpuWgY`, `kDecodeOptimalMask`, `kPrefillOptimalMask`, `kNpuChunkM`), plus the v6 accelerator measurements `kGpuGemvMaxM`, `kGpuKvSyncFixedUsX10` and `kGpuKvSyncBwGbpsX10`.

@@ -21,10 +21,13 @@ tests/
   common/drex_test.hpp            tiny self-registering C++ test framework (--filter, --list, --json)
   core/
     test_kernels.cpp              quant formats (22 GGUF types) x M in {1..17}, fused ops, LM-head argmax,
-                                  on-load conversion/packing, RoPE vs HF, RMSNorm, FlashGQA, GEMM, sampling
+                                  on-load conversion/packing, RoPE vs HF (incl. transformers 5 rope_parameters),
+                                  RMSNorm, FlashGQA, GEMM, sampling, every probe-selectable kernel variant
+                                  (F16 GEMV NR/unroll/prefetch, VNNI-4 kb_blocks, FlashGQA B_c) vs FP64
     test_tokenizer.cpp            llama.cpp reference vocabs, pre-tokenizer fuzz vs Python regex, chat templates,
                                   stop tokens, streaming UTF-8
-    gen_kernel_vectors.py         -> fixtures/kernel_vectors.gguf
+    gen_kernel_vectors.py         -> fixtures/kernel_vectors.gguf (needs gguf, numpy, torch, transformers 4.x or 5.x;
+                                  without it the fixture-based kernel tests are skipped)
     gen_pretokenizer_vectors.py   -> fixtures/pretokenizer_cases.json
     fetch_vocabs.sh               -> fixtures/vocab/ (llama.cpp test vocabularies, MIT)
   models/
@@ -38,6 +41,8 @@ tests/
     test_backends.cpp             CUDA / ROCm / OpenCL / Vulkan / Metal / DirectML / OpenVINO / QNN / Hailo:
                                   linear parity per format, FlashAttention parity, GPU-resident model vs CPU vs
                                   oracle; heterogeneous planner invariants on synthetic phone/Pi/laptop/server
+    test_v6_profile.cpp           profile schema v6 round trip, v5 compatibility, stale fingerprints,
+                                  OnlineCalibrator, measured placement on six simulated machines
   devices/
     profiles.json                 device-class profiles (ISA, threads, batch, dtypes, formats, suites)
     test_serve.py                 drex_serve: OpenAI HTTP + SSE, continuous batching == sequential, KV dtypes
@@ -55,7 +60,9 @@ KV caches (int8 / fp8 / q4_0) and on-load dtypes (bf16, f32, bf16_vnni2, q8_0, q
 
 **Batch invariance is strict.** B=2 decode must equal B=1 decode token-for-token for 12 tokens for every
 weight format, BF16 included, and `drex_test_kernels` checks bitwise that every linear / fused / packed
-kernel gives identical rows for M in {1,2,3,4,5,8,17}. This holds per ISA build; results are not expected to
+kernel gives identical rows for M in {1,2,3,4,5,8,17} (VNNI-4 also at K = 4096). The one exception is native F16
+weights: the F16 GEMV and GEMM add in different orders for speed, so batched rows are held to a bound instead
+(within 1e-5 of the row's largest output and 1 BF16 ulp; measured drift about 2e-7). This holds per ISA build; results are not expected to
 be bit-identical across ISAs (AVX2 vs AVX-512 vs AMX vs NEON).
 
 ## Running
@@ -71,6 +78,7 @@ python3 tests/run_all.py --profiles laptop-avx2,server-x86-amx --no-fixtures
 ```
 
 ```bash
+ctest --test-dir build --output-on-failure      # all 7 programs: drex_test_{kernels,tokenizer,models,hardware,v6_profile}, test_drex_core, test_drex_hetero
 ctest --test-dir build -L core --output-on-failure
 ```
 

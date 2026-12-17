@@ -126,11 +126,13 @@ cmake --build build --config Release --target drex_probe drex_cli test_drex_core
 ### 2.3 Profile, Test & Run
 ```powershell
 # 1. Profile CPU + OpenCL + Vulkan + DirectML NPU/GPU + CUDA (strictly idle)
+#    --quick (~10-15 s) | default | --exhaustive (~90-120 s); --dtypes f16,q4_0 limits the per-dtype sweep;
+#    --verify-only checks an existing profile (exit 0 ok, 2 stale, 3 a tuned policy no longer wins)
 .\build\drex_probe.exe --output drex_hw_profile.json --emit-header build\generated\drex_compiled_config.hpp
 
-# 2. Verify all heterogeneous GPU/NPU + 25 core CPU/model/tokenizer tests + Python shared-lib checks
+# 2. Run all 7 CTest programs (drex_test_kernels/tokenizer/models/hardware/v6_profile + test_drex_core + test_drex_hetero) + Python shared-lib checks
 ctest --test-dir build --output-on-failure -V
-ctest --test-dir build -L core --output-on-failure            # new layered suites by label: core / models / hardware (tests\README.md)
+ctest --test-dir build -L core --output-on-failure            # layered suites by label: core / models / hardware (tests\README.md)
 
 # 3. Run GPU-resident / heterogeneous inference or benchmark (--no-hetero forces CPU-only)
 .\build\drex_cli.exe --mode bench --model path\to\model.gguf --profile drex_hw_profile.json --max-tokens 32

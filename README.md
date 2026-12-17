@@ -8,9 +8,10 @@ Most inference engines ship static runtime heuristics and hardcode a single comp
 
 ## Why DREX?
 
-- **Profile-Guided, Static After Compilation:** Runs an 8-stage live autotuner ([`drex_probe`](tools/drex_probe.cpp) + [`hw_autotuner.hpp`](include/drex/core/hw_autotuner.hpp)) across your CPU, GPUs, and NPUs — measuring real GFLOP/s, cold-DRAM/VRAM bandwidth, launch latency, and multi-device bus contention — then specializes microkernels and tile loops at compile time.
+- **Profile-Guided, Static After Compilation:** [`drex_probe`](tools/drex_probe.cpp) ([`hw_autotuner.hpp`](include/drex/core/hw_autotuner.hpp) + [`hw_autotuner_v6.hpp`](include/drex/core/hw_autotuner_v6.hpp)) benchmarks your CPU, GPUs, and NPUs — real GFLOP/s, cold-DRAM/VRAM bandwidth, launch latency, multi-device bus contention — and writes **profile schema v6**: a kernel policy per weight format (GEMV rows / unroll / prefetch, GEMM tiles, VNNI-4 K-tile and repack crossover), attention tiles and split-KV thresholds, thread-pool granularity, and per-accelerator kernel variants. The same numbers are baked into `drex_compiled_config.hpp` at build time, so the hot paths carry no static tile constants.
+- **Self-Correcting at Runtime:** A hardware/driver fingerprint warns when `drex_hw_profile.json` no longer matches the machine, and a lock-free [`OnlineCalibrator`](include/drex/hal/online_calibrator.hpp) compares predicted vs measured time per device so CPU/GPU/NPU splits re-balance within 3–5 steps under thermal throttling or background load.
 - **100% Compute Utilization (`GPU -> NPU -> CPU`):** Capacity-tiered placement keeps entire models inside VRAM/VTCM (`GpuResidentFull` / `NpuResidentFull`) with zero host round-trips, or cascades overflow layers `GPU -> NPU -> CPU` (`TieredGpuNpuCpu`) and shards large prefills across all accelerators concurrently.
-- **Zero-Host-Sync Resident Engines Across Every GPU & NPU:** Native [`IResidentTransformer`](include/drex/hal/resident_engine.hpp) implementations keep hidden states, KV caches, RMSNorm, RoPE, SwiGLU/GeGLU, Split-KV FlashDecoding, and argmax completely on-device across **CUDA** (with fused decode kernels & bucketed **CUDA Graphs**), **Multi-GPU Tensor Parallelism** (`cuMemcpyPeerAsync` NVLink/P2P), **ROCm/HIP**, **OpenCL**, **Vulkan** (28 AOT SPIR-V shaders), **Apple Metal** (`MTLResourceStorageModeShared`), and **Qualcomm Hexagon HTP NPU**.
+- **Zero-Host-Sync Resident Engines Across Every GPU & NPU:** Native [`IResidentTransformer`](include/drex/hal/resident_engine.hpp) implementations keep hidden states, KV caches, RMSNorm, RoPE, SwiGLU/GeGLU, Split-KV FlashDecoding, and argmax completely on-device across **CUDA** (with fused decode kernels & bucketed **CUDA Graphs**), **Multi-GPU Tensor Parallelism** (`cuMemcpyPeerAsync` NVLink/P2P), **ROCm/HIP**, **OpenCL**, **Vulkan** (33 AOT SPIR-V shaders), **Apple Metal** (`MTLResourceStorageModeShared`), and **Qualcomm Hexagon HTP NPU**.
 - **Server-Grade Serving & Long-Context Squeeze:** True **PagedAttention** with 16-token Copy-on-Write prefix-sharing blocks, **Continuous Batching** scheduler, **4-bit / 8-bit KV-Cache quantization** (`BF16`, `INT8`, `FP8_E4M3`, `Q4_0`), **Split-KV FlashDecoding**, lossless **Speculative Decoding**, and an **OpenAI-compatible SSE HTTP server** (`drex_serve`) with live Prometheus `/metrics`.
 - **Android Peak Mode App + Zero-Dep C ABI & Python SDK:** Ships a Jetpack Compose + Kotlin Android app with HuggingFace GGUF search/download, Thermal Headroom control, on-device profiler, and Hexagon HTP NPU execution — alongside a flat C ABI (`drex_lib.dll` / `libdrex_lib.so`) and standard-library Python bindings ([`python/drex.py`](python/drex.py)).
 
@@ -50,16 +51,16 @@ Every registered model architecture runs across DREX's CPU SIMD/AMX/NEON/SVE ker
 
 ```text
 drex_AI/
-├── CMakeLists.txt                   # Builds drex_static, lib/drex_lib, drex_probe, drex_cli, drex_serve, test_drex_core, test_drex_hetero
+├── CMakeLists.txt                   # Builds drex_static, lib/drex_lib, drex_probe, drex_cli, drex_serve + 7 CTest programs
 ├── machine_setup.bat / .sh          # One-shot installer, persistent PATH/SDKs, DLL staging, probe & build
-├── profile.bat / .sh                # 8-stage hardware probe -> drex_hw_profile.json & compile headers
+├── profile.bat / .sh                # drex_probe (schema v6) -> drex_hw_profile.json & compile headers
 ├── build_lib.bat / .sh              # Optimized lib/drex_lib (.dll/.so) + drex_cli build
 ├── bench.bat / .sh                  # Shared-library benchmarks (--dtype, --batch, --hw-*)
 ├── bench_vs_llamacpp.bat            # End-to-end apples-to-apples dreX_AI vs llama.cpp benchmark & PDF report generator
 ├── chat_win.bat / chat_linux.sh     # Interactive chat, /bench, /peak, /tune, /hw launcher
 ├── include/drex/
-│   ├── core/                        # SIMD/AMX/NEON/SVE kernels, Pack-B, quant_weights, hw_autotuner, planner, ThreadPool
-│   ├── hal/                         # IComputeBackend, IResidentTransformer, HeterogeneousPlanner, WeightShardCache, NpuBinaryCache
+│   ├── core/                        # SIMD/AMX/NEON/SVE kernels, Pack-B, quant_weights, hw_profile (schema v6), hw_autotuner(_v6), planner, ThreadPool
+│   ├── hal/                         # IComputeBackend, IResidentTransformer, HeterogeneousPlanner, OnlineCalibrator, WeightShardCache, NpuBinaryCache
 │   ├── loader/                      # mmap_file, gguf, safetensors, json_lite, image_io, bpe_tokenizer (BPE + SentencePiece)
 │   ├── components/                  # GqaAttention, MlaAttention, GatedDeltaNet, MoeFfn, SwigluFfn, VisionEncoder, VAE, KVCache
 │   ├── models/                      # IModel, Qwen2Model (universal decoder registry), QwenImagePipeline
@@ -68,7 +69,7 @@ drex_AI/
 │   ├── backends/                    # cuda/, rocm/, opencl/, vulkan/, metal/, npu/ (directml, qnn_htp, openvino, hailo)
 │   └── models/                      # qwen2.cpp, qwen_image.cpp (+ runtime.cpp, hw_profile.cpp, parallel.cpp)
 ├── tools/                           # drex_probe.cpp, drex_cli.cpp, drex_serve.cpp
-├── tests/                           # core/ models/ hardware/ devices/ suites + run_all.py (see tests/README.md), legacy test_drex_core/test_drex_hetero/test_python_shared
+├── tests/                           # core/ models/ hardware/ devices/ suites (incl. drex_test_v6_profile) + run_all.py (see tests/README.md), legacy test_drex_core/test_drex_hetero/test_python_shared
 ├── scripts/                         # win_env.bat, persist_win_env.ps1, install_qnn_libs.bat, bench_vs_llamacpp.py, synth_models.py, bench_models.py, hailo_export_linear_hef.py
 ├── python/                          # Zero-dependency ctypes SDK (drex.py)
 ├── android/                         # Jetpack Compose + Kotlin app, JNI bridge, & Qualcomm QAIRT/Vulkan integration
@@ -84,7 +85,7 @@ DREX compiles cleanly and runs natively across **9 hardware backends** with dyna
 
 | Platform | CPU Microkernels | GPU Backend(s) | NPU / Edge Accelerator | Execution Strategy |
 | :--- | :--- | :--- | :--- | :--- |
-| **Android Flagships & Mobiles** | ARMv8.2/v8.6/v9 (`NEON`, `DotProd`, `I8MM`, `BF16`, P/E-weighted `ThreadPool`) | **OpenCL** (`image2d_t`, K-quants, Resident) & **Vulkan** (28 SPIR-V shaders, Resident) | **Qualcomm Hexagon HTP** (`v79` 8 Elite / `v75` 8 Gen 3 / `v73` 8s Gen 4; QAIRT 2.44 W4A16/W8A16 fused graphs + `.qnnbin` cache) | Auto-picks fastest Adreno OpenCL vs Vulkan + Hexagon HTP; thermal headroom throttling via `PowerManager` |
+| **Android Flagships & Mobiles** | ARMv8.2/v8.6/v9 (`NEON`, `DotProd`, `I8MM`, `BF16`, P/E-weighted `ThreadPool`) | **OpenCL** (`image2d_t`, K-quants, Resident) & **Vulkan** (33 SPIR-V shaders, Resident) | **Qualcomm Hexagon HTP** (`v79` 8 Elite / `v75` 8 Gen 3 / `v73` 8s Gen 4; QAIRT 2.44 W4A16/W8A16 fused graphs + `.qnnbin` cache) | Auto-picks fastest Adreno OpenCL vs Vulkan + Hexagon HTP; thermal headroom throttling via `PowerManager` |
 | **Windows Laptops & Desktops** | x86-64 `AVX2` / `AVX-VNNI` / `AVX-512` / `AVX512-VNNI` (`Pack-B`, P/E core aware) | **NVIDIA CUDA** (`mma.sync` Tensor Cores, `dp4a`, CUDA Graphs), **OpenCL**, **Vulkan** | **Windows DirectML MCDM NPU/GPU** (`DML_OPERATOR_GEMM` FP16 + FP32 accumulation) | Discrete RTX GPUs run `GpuResidentFull`; Copilot+ laptops spill GPU → DirectML NPU → CPU |
 | **macOS Apple Silicon** | ARM64 `neon_i8mm` (`smmla`/`bfmmla`) | **Apple Metal** (`MTLResourceStorageModeShared` UMA zero-copy `MetalResidentTransformer`) | Unified Apple Silicon GPU/CPU | Single `MTLCommandBuffer` zero-copy resident pass across unified memory |
 | **Linux & Multi-GPU Servers** | **Intel AMX** (`BF16`/`INT8`), `AVX-512-BF16/VNNI`, AMD Zen 4/5 `AVX-512`, **ARMv9 Grace SVE2**, `libnuma` | **Multi-GPU CUDA** (`cuMemcpyPeerAsync` P2P/NVLink TP), **AMD ROCm/HIP** (MI250X/MI300X/RDNA), **OpenCL**, **Vulkan** | **Intel OpenVINO** (`CACHE_DIR` NPU & Data Center GPU Max) | Multi-GPU TP + True PagedAttention + Continuous Batching (`drex_serve` SSE + Prometheus `/metrics`) |
@@ -95,6 +96,12 @@ DREX compiles cleanly and runs natively across **9 hardware backends** with dyna
 ## Quick Start
 
 ### Desktop / Server (5-Step Workflow)
+
+Probe once per machine (`profile.bat` / `profile.sh` wrap this and pass flags through, e.g. `./profile.sh --quick`). `--quick` takes ~10–15 s, `--exhaustive` ~90–120 s, and the default sits in between; `--verify-only` re-checks an existing profile without rewriting it:
+```bash
+./build/drex_probe --output drex_hw_profile.json --emit-header build/generated/drex_compiled_config.hpp
+```
+Re-probe after a CPU, GPU-driver or OS-kernel change: the runtime prints a one-time `profile is stale` warning (it does not re-probe by itself).
 
 **Windows (PowerShell / CMD):**
 ```powershell
@@ -138,7 +145,7 @@ with DrexRuntime(max_seq_len=2048, max_batch_size=4, dtype="auto", hw_mask=HW_AL
 ```
 
 ### Android APK (`dreX_AI.apk`)
-- Pre-built APK with **Qualcomm QAIRT 2.44.0** Hexagon HTP (`v73`/`v75`/`v79`) libraries is packaged at [`dreX_AI.apk`](dreX_AI.apk).
+- `build-android.sh` / `build-android.bat` write the APK, with **Qualcomm QAIRT 2.44.0** Hexagon HTP (`v73`/`v75`/`v79`) libraries, to `dreX_AI.apk` in the repository root (the APK itself is not committed).
 - To build from source with QNN HTP enabled (uses bundled Gradle `8.10.2` wrapper):
   ```powershell
   scripts\install_qnn_libs.bat C:\path\to\qairt\2.44.0.260225
@@ -156,16 +163,17 @@ A layered suite checks DREX against **independent references** (HuggingFace `tra
 python3 tests/run_all.py                                   # fixtures + every device profile this host can run
 python3 tests/run_all.py --profiles laptop-avx2 --no-fixtures
 ```
-- **`drex_test_kernels`:** all 22 GGUF formats, fused ops, on-load packing, RoPE, norms, attention, sampling. Includes **bitwise batch-invariance** checks: every weight format must give identical rows for M ∈ {1,2,3,4,5,8,17}.
+- **`drex_test_kernels`:** all 22 GGUF formats, fused ops, on-load packing, RoPE (vs `transformers` 4.x **and** 5.x, including `rope_parameters` configs), norms, attention, sampling, and every probe-selectable kernel variant (F16 GEMV/GEMM, VNNI-4 K-tiles, FlashGQA tiles). Includes **batch-invariance** checks for M ∈ {1,2,3,4,5,8,17}: every format must give bit-identical rows, except F16 (bounded last-bit drift, see below).
 - **`drex_test_tokenizer`:** llama.cpp reference vocabularies, pre-tokenizer fuzzing, chat templates, streaming UTF-8.
 - **`drex_test_models`:** 14 model families vs HuggingFace logits/greedy tokens for BF16, Pack-B and every quant; batched decode must match single-sequence decode token-for-token.
 - **`drex_test_hardware`:** GPU/NPU backend start-up and parity (Vulkan/OpenCL run on software drivers in CI).
+- **`drex_test_v6_profile`:** schema v6 round-trip, v5 backward-compatible loading, stale-fingerprint detection, the online calibrator, and simulated placement on six machine types (UMA laptop, RTX desktop, dual-socket Xeon, Apple/Snapdragon UMA, Raspberry Pi 5 + Hailo, a thermally throttled laptop).
 - Results go to `tests/results/REPORT.md`; the full write-up of what passes and what is untested is in [`tests/TEST_REPORT.md`](tests/TEST_REPORT.md).
 
-**Reproducibility:** on a given build and CPU, decode is bit-identical at any batch size for every weight format (BF16 included). Results are not bit-identical across ISAs (AVX2 vs AVX-512 vs AMX vs NEON).
+**Reproducibility:** on a given build and CPU, decode is bit-identical at any batch size for every weight format (BF16 and packed VNNI-4 included) except F16, whose decode GEMV and batched GEMM sum in different orders for speed; the tests bound that drift to ≤ 1e-5 of the row maximum and ≤ 1 BF16 ulp. Results are not bit-identical across ISAs (AVX2 vs AVX-512 vs AMX vs NEON).
 
 ### Automated Verification (`ctest`)
-`ctest` runs the suites above plus the legacy suites:
+`ctest` runs the seven programs above plus the legacy suites (the kernel fixture comes from `python3 tests/core/gen_kernel_vectors.py`, which needs `gguf`, `numpy`, `torch` and `transformers` 4.x or 5.x):
 ```powershell
 ctest --test-dir build --output-on-failure -V
 ```
@@ -193,6 +201,20 @@ Measured on **11th Gen Intel Core i7-1165G7** (4P/8T, `avx512_vnni`, 16 GB RAM, 
 | **`pg2048,128`** (tok/s) | **439.34 ± 3.91** | 297.16 ± 4.92 | 346.65 ± 8.93 | 332.86 ± 0.94 | 390.16 ± 6.91 | **1.13× vs Vulkan** / **1.32× vs CPU** |
 | **`pg4096,128`** (tok/s) | **468.09 ± 4.65** | 259.21 ± 2.27 | 375.04 ± 3.33 | 334.20 ± 2.42 | 424.29 ± 2.91 | **1.10× vs Vulkan** / **1.40× vs CPU** |
 | **`pg8192,128`** (tok/s) | **396.88 ± 1.64** | 185.77 ± 3.63 | 333.50 ± 4.16 | 242.51 ± 2.66 | 343.11 ± 3.28 | **1.16× vs Vulkan** / **1.64× vs CPU** |
+
+**More models, same laptop and `llama.cpp` build (`b13333`), 15/15 metrics won** — best `dreX_AI` mode vs the better of `llama.cpp` CPU and Vulkan:
+
+| Metric (tok/s) | Llama-3.2-1B **F16** `dreX_AI` | `llama.cpp` best | | Gemma-3-1B **Q8_0** `dreX_AI` | `llama.cpp` best | |
+|---|---:|---:|---|---:|---:|---|
+| `pp128` | 399.51 | 195.07 | **2.05×** | 782.50 | 479.36 | **1.63×** |
+| `pp512` | 403.30 | 260.92 | **1.55×** | 867.65 | 556.12 | **1.56×** |
+| `pp2048` | 362.66 | 244.68 | **1.48×** | 651.65 | 449.43 | **1.45×** |
+| `pp8192` | 262.70 | 153.42 | **1.71×** | 599.35 | 356.52 | **1.68×** |
+| `tg128` | 14.27 | 13.67 | **1.04×** | 29.94 | 25.80 | **1.16×** |
+| `pg512,128` | 60.83 | 55.83 | **1.09×** | 123.91 | 91.76 | **1.35×** |
+| `pg8192,128` | 179.61 | 124.64 | **1.44×** | 444.89 | 288.92 | **1.54×** |
+
+Full sweeps: [`benchmark_report_llama32_1b_f16.pdf`](benchmark_report_llama32_1b_f16.pdf) and [`benchmark_report_gemma3_1b_q8.pdf`](benchmark_report_gemma3_1b_q8.pdf) (raw data in the matching `.json`). These runs predate the schema-v6 autotuner; re-run after `drex_probe` to measure the profile-driven kernels.
 
 See [`benchmark_report.pdf`](benchmark_report.pdf) for the full 3-page report with charts, and [**Book 14 (`BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md`)**](docs/BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md) for the complete roofline engineering breakdown (`MR=12` AVX-512 VNNI-4 + Vulkan `Q8_1` DP4A GEMM + Tiled FlashAttention-2 + Phase-Aware Hybrid routing). Additional multi-platform benchmark tables (Android Snapdragon 8 Elite / HTP, Apple Silicon Metal, CUDA Graphs) will follow.
 

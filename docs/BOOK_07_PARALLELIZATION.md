@@ -18,6 +18,7 @@ This book documents `include/drex/core/parallel.hpp` and `src/parallel.cpp`.
 - `parallel_for` and `parallel_for_static` partition `[0, total_items)` into `total_blocks = (total_items + grain - 1) / grain`.
 - Each worker receives a `WorkSlot { alignas(64) std::atomic<std::size_t> next; std::size_t end; }` sized proportionally to `workers_[wid].speed_weight` (`e_to_p_ratio` for E-cores).
 - When a worker finishes its own `WorkSlot`, it scans peer slots and steals half of the remaining blocks from the busiest worker.
+- `parallel_for_static` serves each owner's range in `steal_subchunks` pieces (`ThreadPool::set_steal_subchunks`, 1–16). The value is probed by `drex_probe` (stage 1, together with `barrier_latency_us` and `gemv_grain_rows`) and defaults to `cfg::kStealSubchunks` from the compiled header.
 
 ---
 

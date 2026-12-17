@@ -72,19 +72,21 @@ python3 tests/run_all.py                                   # build + run every d
 python3 tests/run_all.py --profiles server-x86-amx --no-fixtures
 ./build/tests/drex_test_kernels --filter batch                    # one suite, filtered (--list shows names)
 ```
+`drex_test_kernels` compares against reference vectors from `tests/core/gen_kernel_vectors.py` (needs `gguf`, `numpy`, `torch` and `transformers` 4.x or 5.x); without the generated fixture those tests are skipped.
 | Binary | What it checks |
 |---|---|
-| `drex_test_kernels` | 22 GGUF formats, fused ops, packing, RoPE, norms, FlashGQA, sampling; bitwise batch invariance for M ∈ {1,2,3,4,5,8,17} |
+| `drex_test_kernels` | 22 GGUF formats, fused ops, packing, RoPE (vs transformers 4.x/5.x, incl. the v5 `rope_parameters` layout), norms, FlashGQA, sampling; every probe-selectable kernel variant (F16 GEMV NR/unroll/prefetch, VNNI-4 `kb_blocks`, Flash-GQA `B_c`) vs FP64; bitwise batch invariance for M ∈ {1,2,3,4,5,8,17} (F16: bounded drift ≤ 1e-5 / 1 BF16 ulp) |
 | `drex_test_tokenizer` | llama.cpp reference vocabs, pre-tokenizer fuzz vs Python `regex`, chat templates |
 | `drex_test_models` | 14 families vs HuggingFace for BF16/Pack-B/quants; batched == single decode for 12 tokens |
 | `drex_test_hardware` | GPU/NPU backend init/teardown and parity |
+| `drex_test_v6_profile` | Profile schema v6 round trip, v5 compatibility, stale fingerprints, `OnlineCalibrator`, and zero-static placement on six simulated machines |
 
 Device profiles (`tests/devices/profiles.json`): `laptop-avx2`, `laptop-avx2-vnni`, `laptop-avx512`, `server-x86-amx`, `android-arm64-i8mm`, Raspberry Pi 4/5 and an SVE2 ARM server (AArch64 profiles cross-compile and run under QEMU, or on a phone with `--adb`).
 
-Legacy suites (still run by `ctest`):
+Legacy suites (also run by `ctest`, 7 programs in total with the 5 `drex_test_*` suites above):
 
 ```powershell
-ctest --test-dir build --output-on-failure -V          # Runs test_drex_core, test_drex_hetero, and test_python_shared
+ctest --test-dir build --output-on-failure -V          # Runs the drex_test_* suites, test_drex_core, test_drex_hetero (+ test_python_shared when Python is found)
 .\build\test_drex_core.exe                             # 25 core CPU/ISA/model/tokenizer tests
 .\build\test_drex_hetero.exe                           # Heterogeneous planner, CPU VNNI K-quant, & live GPU/NPU parity tests
 python .\tests\test_python_shared.py                   # 11 shared-library checks (via lib\drex_lib.dll)

@@ -77,9 +77,10 @@ Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters o
 ## 6.5 In-app profiler (`hw_profiler_bridge.hpp` -> `include/drex/core/hw_autotuner.hpp`)
 `run_device_profiler(out_json, on_progress)` mirrors `tools/drex_probe.cpp` for mobile:
 - **CPU Sweep (5%–84%):** GEMM tiles, K-unroll, cache blocks (`MC x KC`), P/E speed ratio, cold-DRAM GEMV (`threads`/`NR`/`prefetch`), Pack-B, and VNNI-2/4 microkernels.
-- **Accelerator Discovery & Empirical Quant Benchmarks (86%):** Profiles `OpenCL`, `Vulkan`, and Qualcomm `QnnHtp` (`QnnGraph` live latency, compute `GF/s`, and decode `GB/s`), plus empirical GPU `Q8_0`/`Q4_0` compute, locking in the fastest GPU & NPU via `BackendRegistry::set_preferred_backend()`.
-- **4-Way Concurrent UMA Contention (90%):** Measures simultaneous `CPU+GPU`, `CPU+NPU`, `GPU+NPU`, and `CPU+GPU+NPU` compute & bandwidth.
-- **Per-Dtype & HW-Subset Rooflines (93%):** Sweeps `f32`, `bf16`, `bf16_vnni2`, `q8_0`, `q8_vnni4`, `q5_0`, `q4_0`, `q4_k`, `q5_k`, `q6_k` into `dtype_rooflines` and populates `subset_rooflines` across all available hardware masks (`1..7`), saving `drex_hw_profile.json` in `filesDir`.
+- **Schema v6 CPU stages (85–86%):** thread-pool barrier latency and steal sub-chunks, a kernel policy per weight format (GEMV rows/unroll/prefetch on aliased and unaliased strides, GEMM tiles, VNNI crossover), and the attention profile (Flash-GQA `B_c`, Split-KV thresholds, prefill chunk).
+- **Accelerator Discovery & Empirical Quant Benchmarks (87%):** Profiles `OpenCL`, `Vulkan`, and Qualcomm `QnnHtp` (`QnnGraph` live latency, compute `GF/s`, and decode `GB/s`), plus empirical GPU `Q8_0`/`Q4_0` compute, locking in the fastest GPU & NPU via `BackendRegistry::set_preferred_backend()`.
+- **4-Way Concurrent UMA Contention (90–91%):** Measures simultaneous `CPU+GPU`, `CPU+NPU`, `GPU+NPU`, and `CPU+GPU+NPU` compute & bandwidth, for dense and for quantized (DP4A + int8 dot) workloads.
+- **Per-Dtype & HW-Subset Rooflines (93%):** Sweeps `f32`, `f16`, `bf16`, `bf16_vnni2`, `q8_0`, `q8_vnni4`, `q5_0`, `q4_0`, `q4_vnni4`, `q4_k`, `q5_k`, `q6_k` into `dtype_rooflines` and populates `subset_rooflines` across all available hardware masks (`1..7`), saving `drex_hw_profile.json` in `filesDir`.
 
 ## 6.6 Kotlin app architecture (MVVM)
 

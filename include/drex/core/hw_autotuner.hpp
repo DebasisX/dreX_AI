@@ -503,19 +503,19 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
     v6o.verbose    = opts.verbose_stdout;
     v6o.dtypes     = opts.dtypes;
     hw.optimal_gemm_threads = hw.physical_cores;
-    emit(60, "Stage 1: barrier latency, streaming bandwidth & work-stealing granularity...");
+    emit(85, "Stage 1: barrier latency, streaming bandwidth & work-stealing granularity...");
     if (opts.verbose_stdout) std::cout << "\n[v6 Stage 1] Memory hierarchy & thread-pool probe...\n";
     autotune_v6::stage1_threadpool(hw, *pool_ptr, v6o);
-    emit(66, "Stage 2: per-dtype CPU microkernel policies (dual-stride GEMV, GEMM tiles, VNNI crossover)...");
+    emit(85, "Stage 2: per-dtype CPU microkernel policies (dual-stride GEMV, GEMM tiles, VNNI crossover)...");
     if (opts.verbose_stdout) std::cout << "[v6 Stage 2] Per-dtype CPU microkernel autotuner...\n";
     const autotune_v6::CpuPolicyTable cpu_tab = autotune_v6::stage2_cpu_policies(hw, *pool_ptr, v6o);
-    emit(76, "Stage 3: FlashGQA tiles, split-KV thresholds & prefill chunk...");
+    emit(86, "Stage 3: FlashGQA tiles, split-KV thresholds & prefill chunk...");
     if (opts.verbose_stdout) std::cout << "[v6 Stage 3] Attention & KV-cache autotuner...\n";
     autotune_v6::stage3_attention(hw, *pool_ptr, v6o);
 
     // 7. Heterogeneous GPU & NPU Discovery + Quant Profiling + Contention Matrix
     pool_ptr.reset(); // Release CPU spin threads before isolated GPU/NPU probing
-    emit(86, "Probing GPU & NPU accelerators...");
+    emit(87, "Probing GPU & NPU accelerators...");
     if (opts.verbose_stdout) {
         std::cout << "\n[7/7] Probing Heterogeneous GPU / NPU Accelerators & Contention Matrix...\n";
     }

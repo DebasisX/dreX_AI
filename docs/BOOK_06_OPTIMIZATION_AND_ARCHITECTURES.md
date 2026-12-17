@@ -20,6 +20,8 @@ flowchart TD
     PlanModel -->|Exceeds VRAM| Cascade["PlacementMode::TieredGpuNpuCpu\nFill GPU VRAM -> Overflow NPU -> Remainder CPU"]
     Cascade --> Start["linear_quant_bf16_out(Y, X, W, bias, M, N, K, fmt)"]
     PlanModel -->|CPU Only| Start
+    PlanModel -->|UMA iGPU, prompt >= prefill_gpu_min_seq| Hybrid["PlacementMode::GpuPrefillCpuDecode\nGPU-resident prefill -> KV export;\nCPU decode (crossover from measured costs)"]
+    Hybrid --> Start
     Start --> CheckHook{"Heterogeneous hook active & GPU or NPU available?"}
     CheckHook -- No --> CpuOnly["CPU-Only Fast Path"]
     CheckHook -- Yes --> Roofline["HeterogeneousPlanner::plan_linear(M, N, K, fmt)\n(Evaluates all 7 subsets S in O(1))"]

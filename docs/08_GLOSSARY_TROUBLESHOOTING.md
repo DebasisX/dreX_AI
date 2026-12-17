@@ -78,9 +78,10 @@
 3. Test with an **unquantized** (bf16) model to separate kernel bugs from quantization error.
 4. Disable packing (`DREX_PACK_B=0`) and force scalar ISA (`DREX_ISA=scalar`) to isolate a fast-path bug.
 5. Check `max_seq_len` and context trimming (answers degrade when the system prompt is trimmed off).
-6. **Batched output differs from single-sequence output** on the same CPU: this is a bug (decode is batch-invariant by design). Run `./build/tests/drex_test_kernels --filter batch` to find the format/kernel; usual causes are a K-split, a GEMV with a different accumulator count than the GEMM, a thread grain that is not a multiple of `pack_nr`, or a scalar tail that GCC cloned per call site (mark it `DREX_NOINLINE`).
+6. **Batched output differs from single-sequence output** on the same CPU: this is a bug (decode is batch-invariant by design) — except for native F16 weights, where a drift of up to 1 BF16 ulp is expected because the F16 GEMV and GEMM add in different orders. Run `./build/tests/drex_test_kernels --filter batch` to find the format/kernel; usual causes are a K-split, a GEMV with a different accumulator count than the GEMM, a thread grain that is not a multiple of `pack_nr`, or a scalar tail that GCC cloned per call site (mark it `DREX_NOINLINE`).
 
 ### Performance problems
+0. A `[drex] WARNING: hardware profile ... is stale` line means the profile was probed on a different CPU, GPU driver or kernel. Re-run `drex_probe` (or `./profile.sh` / `.\profile.bat`); `drex_probe --verify-only` checks a profile without rewriting it.
 1. `drex_get_compiled_config` / `nativeReadProfile` — is a profile applied? Is `pack_b` chosen?
 2. Compare decode tok/s to `bandwidth / model_bytes`; if far below, check threads (`optimal_gemv_threads`), E-core weights, prefetch.
 3. On phones: check thermals; run twice; test with fewer threads (`DREX_THREADS`).

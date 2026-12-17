@@ -12,7 +12,7 @@ drex_AI/
 ├── chat_win.bat / chat_linux.sh  One-click interactive chat, /bench, /peak, /tune, /hw launchers
 ├── build.bat / build.sh       Convenience wrapper (probe | shared | all incl. tests)
 ├── build-android.bat/.sh      NDK cross-build for arm64-v8a native tools
-├── drex_hw_profile.json       Autotuned CPU + GPU/NPU + per-dtype roofline profile (schema v5)
+├── drex_hw_profile.json       Autotuned CPU + GPU/NPU + per-dtype roofline & kernel-policy profile (schema v6)
 ├── lib/                       Canonical shared-library output (drex_lib.dll + NVRTC DLLs / libdrex_lib.so)
 ├── include/drex/
 │   ├── core/        Math engine: types, SIMD, microkernels, GEMM, pack-B, quant_weights, hw_autotuner, planner, ThreadPool, NUMA, hw_profile

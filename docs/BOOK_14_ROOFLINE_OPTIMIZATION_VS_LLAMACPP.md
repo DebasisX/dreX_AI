@@ -68,7 +68,7 @@ Every change below is **100% profile-guided and dynamic** (zero model-specific h
 - **[`include/drex/core/quant_weights.hpp`](../include/drex/core/quant_weights.hpp)**:
   - Added `vnni::quantize_bf16_row_act_q8` (AVX-512 `_mm512_cvtsepi32_epi8` + AVX2 fallback) and `vnni::quantize_bf16_act_q8_parallel` across `ThreadPool`.
   - Skipped allocating/writing `a_wide` completely whenever all weights satisfy `format_only_needs_act_q8` (`Q4_VNNI4`, `Q8_VNNI4`, and unpacked `GGUF_Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K` on AVX2/AVX-512/NEON) — speeding up both prefill and `M = 1` decode (`tg128`).
-  - Added profile-guided `pick_vnni_mc_tile(M, K, hw.l2_bytes)` (multiples of 12 on AVX-512, keeping `a_q8` strictly L2-resident) with **outer-`N` / inner-`M`** loop order and 64-byte full-cache-line column steps (`panel_step = 32` BF16s), so every cold weight panel is streamed from DRAM **exactly once** while `c_tile` / `gu_buf` stays `8–16 KB` inside L1d.
+  - Added profile-guided `pick_vnni_mc_tile(M, K, hw.l2_bytes)` (since profile schema v6 the probed per-dtype `gemm_mc` / `gemm_kb_blocks` override this heuristic, and the L1d K-tile is `kb_blocks` instead of the fixed `KB = 48 / 64`) (multiples of 12 on AVX-512, keeping `a_q8` strictly L2-resident) with **outer-`N` / inner-`M`** loop order and 64-byte full-cache-line column steps (`panel_step = 32` BF16s), so every cold weight panel is streamed from DRAM **exactly once** while `c_tile` / `gu_buf` stays `8–16 KB` inside L1d.
 
 ### D. Restored Fused QKV, Fused SwiGLU, Full `NR = 16` Packing, & Zero-Bounce `LmHead`
 - **[`include/drex/hal/dispatcher.hpp`](../include/drex/hal/dispatcher.hpp)**: Fixed `get_or_pack_cpu_shard()` to always pass `req_nr = 0` for `Q4_VNNI4` / `Q8_VNNI4` so AVX-512 always packs at native `NR = 16`.
@@ -149,6 +149,30 @@ Measured across **`128, 256, 512, 1024, 2048, 4096, 8192` input tokens × `128` 
 
 - **Result:** `dreX_AI` sweeps **15–0** across every single prompt prefill (`pp128`–`pp8192`), pure decode (`tg128`), and combined end-to-end prompt+decode (`pg128,128`–`pg8192,128`) benchmark against **both** `llama.cpp CPU` and `llama.cpp Vulkan`.
 
+
+### More Models: Llama-3.2-1B F16 & Gemma-3-1B Q8_0 (15/15 each)
+
+Same laptop and `llama.cpp` build (`b13333`); best `dreX_AI` mode vs the better of `llama.cpp` CPU and Vulkan. The F16 result relies on the native F16 kernels (AVX-512 `gemv_f16_dispatch` decode + `gemm_f16_mr_nr4` prefill on CPU, FP16 tiled GEMM + resident FA2 on Vulkan) instead of converting F16 weights to BF16.
+
+| Metric (tok/s) | Llama-3.2-1B **F16** `dreX_AI` | `llama.cpp` best | | Gemma-3-1B **Q8_0** `dreX_AI` | `llama.cpp` best | |
+|---|---:|---:|---|---:|---:|---|
+| `pp128` | 399.51 | 195.07 | **2.05×** | 782.50 | 479.36 | **1.63×** |
+| `pp512` | 403.30 | 260.92 | **1.55×** | 867.65 | 556.12 | **1.56×** |
+| `pp2048` | 362.66 | 244.68 | **1.48×** | 651.65 | 449.43 | **1.45×** |
+| `pp8192` | 262.70 | 153.42 | **1.71×** | 599.35 | 356.52 | **1.68×** |
+| `tg128` | 14.27 | 13.67 | **1.04×** | 29.94 | 25.80 | **1.16×** |
+| `pg512,128` | 60.83 | 55.83 | **1.09×** | 123.91 | 91.76 | **1.35×** |
+| `pg8192,128` | 179.61 | 124.64 | **1.44×** | 444.89 | 288.92 | **1.54×** |
+
+Full sweeps: [`benchmark_report_llama32_1b_f16.pdf`](../benchmark_report_llama32_1b_f16.pdf) and [`benchmark_report_gemma3_1b_q8.pdf`](../benchmark_report_gemma3_1b_q8.pdf) (raw data in the matching `.json`).
+
+### After the Benchmarks: Profile-Driven Kernels (Schema v6)
+
+The tables above were measured before the schema-v6 autotuner. Since then:
+- Tile sizes that were tuned by hand on this laptop (`mc = 48` / `MR = 6` for F16 prefill, `KB = 48 / 64` VNNI-4 K-tiles, `B_c` for Flash-GQA, the GPU GEMV→GEMM cutoff) are read from the probed profile. Without a profile the old hand-tuned values remain the defaults.
+- VNNI-4 batched rows are bit-identical to single rows: the Q8 `MR = 12` tile now uses the same `fmsub(i, d, d·sum128)` epilogue as the other tiles, and the symmetric Q4_0 GEMV / `MR = 8 / 4` tiles use the exact INT32 `i − sum8` cancellation. Measured on a 4-core AVX-512 Xeon: Q8_VNNI4 prefill 4–9 % faster, Q4_VNNI4 `M = 1..8` about 5–8 % faster, nothing slower beyond noise.
+
+Re-run `profile` + `bench_vs_llamacpp` after updating to measure the profile-driven build on your machine.
 ---
 
 ## 5. Reproducing the Benchmark & PDF Report on Any Machine

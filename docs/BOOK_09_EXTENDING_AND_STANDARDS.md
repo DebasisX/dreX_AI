@@ -18,6 +18,7 @@ This book documents the engineering standards and exact steps to extend `dreX_AI
 1. Implement the microkernel in `include/drex/core/microkernels.hpp` (or elementwise op in `include/drex/core/simd_ops.hpp`).
 2. Wire it into `RuntimePlanner` (`include/drex/core/planner.hpp`) or `quant_weights.hpp`.
 3. Add a numerical accuracy test in `tests/core/test_kernels.cpp` (`drex_test_kernels`) comparing against a scalar/FP64 reference, and add the new path to the bitwise batch-invariance checks there (rows for M ∈ {1,2,3,4,5,8,17} must be identical).
+4. If the kernel has tunable parameters (rows per pass, unroll, prefetch, tile sizes), give it a field in `CpuDtypeKernelPolicy` (`include/drex/core/hw_profile.hpp`), read it through `RuntimePlanner::plan_linear_for_format` into `OpPlan`, add a sweep in `include/drex/core/hw_autotuner_v6.hpp`, and keep today's value as the default so unprobed machines behave the same. Test every selectable variant against the reference.
 
 ---
 
