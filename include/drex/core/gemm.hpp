@@ -71,7 +71,10 @@ inline void linear_f32_out(
         }
         return;
     }
-    const OpPlan plan = planner.plan_gemm(M, N, K);
+    // Per-dtype BF16 policy (profiled NR / prefetch / threads, alias-aware) for decode; GEMM blocking otherwise
+    const OpPlan plan = (M == 1)
+        ? planner.plan_linear_for_format(1, N, K, WeightFormat::BF16, K * sizeof(bf16))
+        : planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
     if (M == 1) {
@@ -166,7 +169,10 @@ inline void linear_bf16_out(
         }
         return;
     }
-    const OpPlan plan = planner.plan_gemm(M, N, K);
+    // Per-dtype BF16 policy (profiled NR / prefetch / threads, alias-aware) for decode; GEMM blocking otherwise
+    const OpPlan plan = (M == 1)
+        ? planner.plan_linear_for_format(1, N, K, WeightFormat::BF16, K * sizeof(bf16))
+        : planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
     if (M == 1) {
@@ -423,7 +429,9 @@ inline void fused_gate_up_swiglu_bf16(
         std::fill_n(out.data_handle(), M * N, bf16{0});
         return;
     }
-    const OpPlan plan = planner.plan_gemm(M, N, K);
+    const OpPlan plan = (M == 1)
+        ? planner.plan_linear_for_format(1, N, K, WeightFormat::BF16, K * sizeof(bf16), 2 * K * sizeof(bf16))
+        : planner.plan_gemm(M, N, K);
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
     auto apply_swiglu_row = use_geglu ? apply_geglu_f32_to_bf16 : apply_swiglu_f32_to_bf16;
@@ -508,7 +516,7 @@ inline std::size_t linear_argmax_bf16(
     const std::size_t V = W_vocab.extent(0);
     const std::size_t K = W_vocab.extent(1);
     if (V == 0) return 0;
-    const OpPlan plan = planner.plan_gemv(V, K);
+    const OpPlan plan = planner.plan_linear_for_format(1, V, K, WeightFormat::BF16, K * sizeof(bf16));
     const std::size_t prefetch_elems = plan.prefetch_bytes / sizeof(bf16);
 
     auto& a_f32 = detail::tls_a_scratch(K);

@@ -7,12 +7,14 @@
 #include "drex/hal/device.hpp"
 #include "drex/hal/resident_engine.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace drex::hal {
@@ -124,6 +126,112 @@ public:
         (void)desc;
         return fail(ErrorCode::UnsupportedDtype, "Backend does not support resident transformer execution");
     }
+
+    // ------------------------------------------------------------------------
+    // Schema v6: profile-guided persistence & deep autotuning
+    // ------------------------------------------------------------------------
+
+    // Push probed tiles / workgroups / shader variants / GEMV cutoffs / NPU chunk into the
+    // backend so a fresh runtime process reuses drex_probe's winners. Overrides must call
+    // the base (or store the config) and then re-derive their internal launch parameters.
+    virtual Status apply_tuned_profile(const TunedAccelConfig& cfg) {
+        tuned_cfg_ = cfg;
+        has_tuned_cfg_ = true;
+        return {};
+    }
+    bool                    has_tuned_profile() const noexcept { return has_tuned_cfg_; }
+    const TunedAccelConfig& tuned_profile() const noexcept { return tuned_cfg_; }
+
+    // Named kernel variants the backend can run for `fmt` (decode = M <= gemv_max_m GEMV path,
+    // otherwise GEMM / prefill). drex_probe sweeps each one through apply_tuned_profile().
+    // Empty = the backend has a single implementation for this dtype.
+    virtual std::vector<std::string> kernel_variants(WeightFormat fmt, bool decode) const {
+        (void)fmt; (void)decode;
+        return {};
+    }
+
+    // Backend-specific deep measurements (real H2D / D2H via native staging, VTCM sizing, ...).
+    // Called by drex_probe after profile_device(); generic sweeps (variants, GEMV cutoff,
+    // thermal, attention, KV export) are run by the autotuner on top of it.
+    virtual Status profile_device_deep(const DeepProfileOptions& opts, AcceleratorProfile& prof) {
+        (void)opts; (void)prof;
+        return {};
+    }
+
+    // Real FlashAttention-2 throughput (GFLOP/s) for causal prefill at `head_dim`.
+    // Default drives execute_flash_gqa() with host buffers (includes transfer cost, as at runtime).
+    virtual Result<double> bench_flash_gqa_gflops(std::size_t head_dim, std::size_t seq, int iters) {
+        constexpr std::size_t kHeads = 8, kKvHeads = 2;
+        if (head_dim == 0 || seq == 0) return fail(ErrorCode::InvalidArgument, "bad flash bench shape");
+        std::vector<bf16> q(seq * kHeads * head_dim, bf16::from_float(0.01f));
+        std::vector<bf16> k(kKvHeads * seq * head_dim, bf16::from_float(0.02f));
+        std::vector<bf16> v(kKvHeads * seq * head_dim, bf16::from_float(0.03f));
+        std::vector<bf16> o(seq * kHeads * head_dim);
+        FlashGqaDesc d;
+        d.Q = q.data(); d.K_cache = k.data(); d.V_cache = v.data(); d.Out = o.data();
+        d.seq_q = seq; d.past_len = 0; d.max_seq = seq;
+        d.num_heads = kHeads; d.num_kv_heads = kKvHeads; d.head_dim = head_dim;
+        if (auto st = execute_flash_gqa(d); !st) return std::unexpected(st.error());
+        double best = 1e30;
+        for (int i = 0; i < (iters > 0 ? iters : 1); ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (auto st = execute_flash_gqa(d); !st) return std::unexpected(st.error());
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (s > 0.0 && s < best) best = s;
+        }
+        // causal: QK^T + PV = 4 * hd FLOP per (query, key) pair, seq*(seq+1)/2 pairs per head
+        const double flops = 4.0 * static_cast<double>(head_dim) * static_cast<double>(kHeads)
+                           * static_cast<double>(seq) * static_cast<double>(seq + 1) * 0.5;
+        return best < 1e29 ? flops / best / 1e9 : 0.0;
+    }
+
+    // Device -> host export cost model {fixed_us, bandwidth_gbps}: two readbacks of different
+    // sizes through the real launch/wait path; slope = bandwidth, intercept = fixed latency.
+    virtual Result<std::pair<double, double>> bench_kv_sync_overhead(int iters) {
+        constexpr std::size_t kK = 32;
+        auto time_readback = [&](std::size_t n_out) -> Result<double> {
+            std::vector<std::uint8_t> raw(n_out * 34 * (kK / 32), 0);   // GGUF Q8_0: 34 B per 32 weights
+            for (std::size_t b = 0; b + 1 < raw.size(); b += 34) { raw[b] = 0x66u; raw[b + 1] = 0x2Eu; }
+            QuantLinearWeight w(WeightFormat::GGUF_Q8_0, raw.data(), n_out, kK);
+            auto shard = upload_weight_shard(w, 0, n_out);
+            if (!shard) return std::unexpected(shard.error());
+            std::vector<bf16> x(kK, bf16::from_float(0.01f)), y(n_out);
+            LinearOpDesc d;
+            d.input_x = x.data(); d.output_y = y.data(); d.weight = &w;
+            d.M = 1; d.N_total = n_out; d.K = kK; d.row_begin = 0; d.row_count = n_out;
+            double best = 1e30;
+            for (int i = 0; i < (iters > 0 ? iters : 1) + 1; ++i) {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto t = launch_linear_async(d, &(*shard));
+                if (!t || !wait(*t)) { free_buffer(*shard); return fail(ErrorCode::InternalError, "kv sync bench launch failed"); }
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (i > 0 && s > 0.0 && s < best) best = s;
+            }
+            free_buffer(*shard);
+            return best;
+        };
+        constexpr std::size_t kSmall = 1024, kLarge = 1u << 21;   // 2 KB vs 4 MB of bf16 output
+        auto ts = time_readback(kSmall);
+        if (!ts) return std::unexpected(ts.error());
+        auto tl = time_readback(kLarge);
+        if (!tl) return std::unexpected(tl.error());
+        const double dbytes = static_cast<double>((kLarge - kSmall) * sizeof(bf16));
+        const double dt = std::max(1e-9, *tl - *ts);
+        const double bw = dbytes / dt / 1e9;
+        const double fixed_us = std::max(0.0, *ts * 1e6 - static_cast<double>(kSmall * sizeof(bf16)) / (bw * 1e3));
+        return std::make_pair(fixed_us, bw);
+    }
+
+protected:
+    // Tuned per-dtype policy pushed by apply_tuned_profile(), or nullptr (use the backend's defaults)
+    const GpuDtypeKernelPolicy* tuned_policy(WeightFormat f) const noexcept {
+        if (!has_tuned_cfg_) return nullptr;
+        const GpuDtypeKernelPolicy& p = tuned_cfg_.policy(f);
+        return p.tuned ? &p : nullptr;
+    }
+
+    TunedAccelConfig tuned_cfg_{};
+    bool             has_tuned_cfg_ = false;
 };
 
 // ============================================================================

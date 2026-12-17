@@ -12,6 +12,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <ctime>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -21,6 +22,7 @@
 #include <windows.h>
 #elif defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#include <sys/utsname.h>
 #elif defined(__aarch64__) || defined(__ARM_NEON)
 #  if defined(__linux__)
 #    include <sys/auxv.h>
@@ -28,6 +30,11 @@
 #  if defined(__ARM_FEATURE_SVE)
 #    include <arm_sve.h>
 #  endif
+#  include <sys/utsname.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <sys/types.h>
 #endif
 
 namespace drex {
@@ -223,7 +230,156 @@ std::size_t round_down_mult(std::size_t v, std::size_t m) noexcept {
     return std::max(m, (v / m) * m);
 }
 
+
+// Analytical L1d associativity when the OS does not expose it
+std::size_t default_l1d_ways(const HardwareProfile& p) noexcept {
+    if (p.l1d_bytes >= 48 * 1024 && p.l1d_bytes < 64 * 1024) return 12; // Ice/Tiger/Sapphire/Golden Cove
+    if (p.l1d_bytes >= 128 * 1024) return 8;                             // Apple P-cores
+    if (p.l1d_bytes >= 64 * 1024) return 4;                              // Cortex-X / Neoverse-V (64KB 4-way)
+    return 8;                                                            // 32KB 8-way (Skylake, Zen, A7x)
+}
+
+void finalize_cache_geometry(HardwareProfile& p) noexcept {
+    const std::size_t ways = p.l1d_ways > 0 ? p.l1d_ways : default_l1d_ways(p);
+    p.l1d_way_bytes = std::max<std::size_t>(1024, p.l1d_bytes / std::max<std::size_t>(1, ways));
+}
+
+std::string iso8601_utc_now() {
+    std::time_t t = std::time(nullptr);
+    std::tm tmv{};
+#if defined(_WIN32)
+    gmtime_s(&tmv, &t);
+#else
+    gmtime_r(&t, &tmv);
+#endif
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    return buf;
+}
+
+std::string host_kernel_abi() {
+#if defined(_WIN32)
+    using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+    if (HMODULE nt = GetModuleHandleW(L"ntdll.dll")) {
+        auto fn = reinterpret_cast<RtlGetVersionFn>(reinterpret_cast<void*>(GetProcAddress(nt, "RtlGetVersion")));
+        if (fn) {
+            RTL_OSVERSIONINFOW vi{};
+            vi.dwOSVersionInfoSize = sizeof(vi);
+            if (fn(&vi) == 0) {
+                return "Windows " + std::to_string(vi.dwMajorVersion) + "." + std::to_string(vi.dwMinorVersion) +
+                       "." + std::to_string(vi.dwBuildNumber);
+            }
+        }
+    }
+    return "Windows";
+#elif defined(__unix__) || defined(__APPLE__)
+    struct utsname u{};
+    if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
+    return "unix";
+#else
+    return "unknown";
+#endif
+}
+
 } // namespace
+
+// ============================================================================
+// Schema v6: fingerprint, analytical per-dtype policies & prefill chunking
+// ============================================================================
+ProfileFingerprint ProfileFingerprint::capture_host(const std::string& cpu_model, const std::string& isa) {
+    ProfileFingerprint fp;
+    fp.cpu_model          = cpu_model;
+    fp.isa_name           = isa;
+    fp.kernel_abi_version = host_kernel_abi();
+    fp.probed_timestamp   = iso8601_utc_now();
+    return fp;
+}
+
+std::string ProfileFingerprint::stale_reason(const ProfileFingerprint& live) const {
+    auto differs = [](const std::string& a, const std::string& b) {
+        return !a.empty() && !b.empty() && a != b;
+    };
+    if (differs(cpu_model, live.cpu_model))
+        return "CPU changed ('" + cpu_model + "' -> '" + live.cpu_model + "')";
+    if (differs(isa_name, live.isa_name))
+        return "ISA changed (" + isa_name + " -> " + live.isa_name + ")";
+    if (differs(kernel_abi_version, live.kernel_abi_version))
+        return "OS kernel/ABI changed (" + kernel_abi_version + " -> " + live.kernel_abi_version + ")";
+    if (differs(primary_gpu_name, live.primary_gpu_name))
+        return "Primary GPU changed ('" + primary_gpu_name + "' -> '" + live.primary_gpu_name + "')";
+    if (differs(primary_gpu_driver, live.primary_gpu_driver))
+        return "GPU driver changed (" + primary_gpu_driver + " -> " + live.primary_gpu_driver + ")";
+    return {};
+}
+
+CpuDtypeKernelPolicy HardwareProfile::default_cpu_policy(const std::string& dtype) const noexcept {
+    // 1. AOT-specialized policy baked by drex_probe into drex_compiled_config.hpp
+    if (const auto* c = cfg::compiled_cpu_policy(dtype.c_str())) {
+        CpuDtypeKernelPolicy p;
+        p.tuned               = true;
+        p.gemv_nr             = c->gemv_nr;
+        p.gemv_nr_aliased     = c->gemv_nr_aliased;
+        p.gemv_k_unroll       = c->gemv_k_unroll;
+        p.gemv_prefetch_bytes = c->gemv_prefetch_bytes;
+        p.gemv_prefetch_hint  = static_cast<PrefetchHint>(std::clamp(c->gemv_prefetch_hint, 0, 2));
+        p.gemm_mr             = c->gemm_mr;
+        p.gemm_nr             = c->gemm_nr;
+        p.gemm_mc             = c->gemm_mc;
+        p.gemm_kb_blocks      = c->gemm_kb_blocks;
+        p.vnni_pack_min_m     = c->vnni_pack_min_m;
+        p.swiglu_contiguous   = c->swiglu_contiguous;
+        p.direct_bf16_act     = c->direct_bf16_act;
+        return p;
+    }
+
+    // 2. Analytical default reproducing the pre-v6 kernel behaviour for this dtype
+    CpuDtypeKernelPolicy p;
+    p.tuned               = false;
+    p.gemv_nr             = std::max<std::size_t>(1, gemv_nr);
+    p.gemv_nr_aliased     = p.gemv_nr;
+    p.gemv_k_unroll       = std::clamp<std::size_t>(k_unroll * 2, 2, 8);
+    p.gemv_prefetch_bytes = prefetch_distance_bytes;
+    p.gemv_prefetch_hint  = prefetch_distance_bytes > 0 ? PrefetchHint::T0 : PrefetchHint::None;
+    p.gemv_threads        = 0;
+    p.gemm_mr             = std::max<std::size_t>(1, gemm_mr);
+    p.gemm_nr             = std::max<std::size_t>(1, gemm_nr);
+    p.gemm_mc             = std::max<std::size_t>(1, tile_mc);
+    p.gemm_kb_blocks      = 0;
+    p.vnni_pack_min_m     = 0;
+    p.swiglu_contiguous   = true;
+    p.direct_bf16_act     = false;
+
+    if (dtype == "f16") {
+        // Native F16C / AVX-512 FP16 GEMV: single-row streaming, 8x16 K-unroll, HW prefetchers only
+        p.gemv_nr = p.gemv_nr_aliased = 1;
+        p.gemv_k_unroll       = 8;
+        p.gemv_prefetch_bytes = 0;
+        p.gemv_prefetch_hint  = PrefetchHint::None;
+        p.gemm_mr             = (best_isa >= IsaLevel::AVX512F) ? 6 : 4;
+        p.gemm_nr             = 4;
+        p.gemm_mc             = 48;
+    } else if (dtype == "q8_vnni4") {
+        p.gemm_kb_blocks = 48;  // ~27.6 KB b_panel slice (48 KB L1d)
+        p.gemm_mc        = 0;   // 0 = analytical L2-resident M tile
+    } else if (dtype == "q4_vnni4") {
+        p.gemm_kb_blocks = 64;  // ~24 KB b_panel slice
+        p.gemm_mc        = 0;
+    } else if (dtype == "q8_0") {
+        p.vnni_pack_min_m = pack_vnni ? 1 : 0;
+    } else if (dtype == "q4_0" || dtype == "q4_k") {
+        p.vnni_pack_min_m = pack_vnni ? 4 : 0;
+    }
+    return p;
+}
+
+std::size_t HardwareProfile::analytic_prefill_chunk(std::size_t bytes_per_tok) const noexcept {
+    // Analytical fallback (no probed AttentionProfile::cpu_prefill_chunk): keep the per-chunk
+    // FFN activation working set within ~45% of L3. Bounds match the pre-v6 runtime exactly so
+    // an un-probed host is never slower; drex_probe Stage 3 replaces this with a measured value.
+    const std::size_t l3_budget = std::max<std::size_t>(4ull * 1024 * 1024, (l3_bytes * 45) / 100);
+    const std::size_t chunk = (l3_budget / std::max<std::size_t>(1, bytes_per_tok) / 64) * 64;
+    return std::clamp<std::size_t>(chunk, 256, 512);
+}
 
 void HardwareProfile::derive_cache_tiles_from_hierarchy() noexcept {
     // Choose default microkernel register tile by ISA + AMD Zen generation
@@ -396,6 +552,26 @@ void HardwareProfile::apply_env_overrides() noexcept {
         for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (s != "auto") best_isa = parse_isa_name(s);
     }
+    // Schema v6 overrides
+    if (auto v = get_u("DREX_TILE_BC"))         attention.cpu_tile_bc = std::clamp<std::size_t>(v, 8, 64);
+    if (auto v = get_u("DREX_PREFILL_TILE_BC")) attention.cpu_prefill_tile_bc = std::clamp<std::size_t>(v, 8, 64);
+    if (auto v = get_u("DREX_GEMV_GRAIN"))      threadpool.gemv_grain_rows = std::clamp<std::size_t>(v, 1, 1024);
+    if (auto v = get_u("DREX_SPLIT_KV_MIN"))    attention.split_kv_min_len = std::max<std::size_t>(64, v);
+    if (auto v = get_u("DREX_PREFILL_CHUNK"))   attention.cpu_prefill_chunk = std::max<std::size_t>(16, v);
+    if (auto v = get_u("DREX_STEAL_SUBCHUNKS")) threadpool.steal_subchunks = std::clamp<std::size_t>(v, 1, 16);
+    if (has_ns) threadpool.no_sleep = no_sleep;
+    {
+        // Global GEMV knobs also pin every per-dtype policy so the user override always wins
+        const std::size_t env_gnr = get_u("DREX_GEMV_NR");
+        const char* env_pf = std::getenv("DREX_PREFETCH_DIST");
+        const char* env_hint = std::getenv("DREX_PREFETCH_HINT");
+        for (auto& de : dtype_rooflines) {
+            if (env_gnr) { de.cpu.gemv_nr = de.cpu.gemv_nr_aliased = std::clamp<std::size_t>(env_gnr, 1, 8); }
+            if (env_pf && env_pf[0]) de.cpu.gemv_prefetch_bytes = static_cast<std::size_t>(std::max(0, std::atoi(env_pf)));
+            if (env_hint && env_hint[0]) de.cpu.gemv_prefetch_hint = parse_prefetch_hint(env_hint);
+        }
+    }
+
     if (const char* v = std::getenv("DREX_PE_RATIO"); v && v[0]) {
         double r = std::atof(v);
         if (r > 0.05 && r <= 2.0) {
@@ -405,6 +581,16 @@ void HardwareProfile::apply_env_overrides() noexcept {
             }
         }
     }
+}
+
+ProfileFingerprint HardwareProfile::live_fingerprint() {
+    HardwareProfile p;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    probe_x86_isa(p);
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    probe_arm_isa(p);
+#endif
+    return ProfileFingerprint::capture_host(p.cpu_model, isa_name(p.best_isa));
 }
 
 HardwareProfile HardwareProfile::probe_live() {
@@ -527,17 +713,20 @@ HardwareProfile HardwareProfile::probe_live() {
     if (fs::exists(cache_root)) {
         for (const auto& entry : fs::directory_iterator(cache_root)) {
             int level = 0;
+            std::size_t ways = 0;
             std::string type_s, size_s;
             { std::ifstream f(entry.path() / "level"); f >> level; }
             { std::ifstream f(entry.path() / "type"); f >> type_s; }
             { std::ifstream f(entry.path() / "size"); f >> size_s; }
+            { std::ifstream f(entry.path() / "ways_of_associativity"); f >> ways; }
             if (size_s.empty()) continue;
             std::size_t mult = 1;
             if (size_s.back() == 'K' || size_s.back() == 'k') { mult = 1024; size_s.pop_back(); }
             else if (size_s.back() == 'M' || size_s.back() == 'm') { mult = 1024 * 1024; size_s.pop_back(); }
-            std::size_t bytes = std::stoull(size_s) * mult;
-            if (level == 1 && (type_s == "Data" || type_s == "Unified")) p.l1d_bytes = bytes;
-            else if (level == 2) p.l2_bytes = bytes;
+            std::size_t bytes = 0;
+            try { bytes = std::stoull(size_s) * mult; } catch (...) { continue; }
+            if (level == 1 && (type_s == "Data" || type_s == "Unified")) { p.l1d_bytes = bytes; p.l1d_ways = ways; }
+            else if (level == 2) { p.l2_bytes = bytes; p.l2_ways = ways; }
             else if (level == 3) p.l3_bytes = bytes;
         }
     }
@@ -586,9 +775,11 @@ HardwareProfile HardwareProfile::probe_live() {
                 }
             } else if (info->Relationship == RelationCache) {
                 const auto& c = info->Cache;
-                if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified)) max_l1 = std::max<std::size_t>(max_l1, c.CacheSize);
-                else if (c.Level == 2) max_l2 = std::max<std::size_t>(max_l2, c.CacheSize);
-                else if (c.Level == 3) max_l3 = std::max<std::size_t>(max_l3, c.CacheSize);
+                if (c.Level == 1 && (c.Type == CacheData || c.Type == CacheUnified)) {
+                    if (c.CacheSize >= max_l1) { max_l1 = c.CacheSize; p.l1d_ways = (c.Associativity == CACHE_FULLY_ASSOCIATIVE) ? 0 : c.Associativity; }
+                } else if (c.Level == 2) {
+                    if (c.CacheSize >= max_l2) { max_l2 = c.CacheSize; p.l2_ways = (c.Associativity == CACHE_FULLY_ASSOCIATIVE) ? 0 : c.Associativity; }
+                } else if (c.Level == 3) max_l3 = std::max<std::size_t>(max_l3, c.CacheSize);
             } else if (info->Relationship == RelationNumaNode) {
                 numa_nodes_set.insert(info->NumaNode.NodeNumber);
                 numa_masks.push_back({info->NumaNode.GroupMask.Group,
@@ -628,7 +819,43 @@ HardwareProfile HardwareProfile::probe_live() {
     if (GlobalMemoryStatusEx(&ms)) {
         p.ram_mb = static_cast<std::size_t>(ms.ullTotalPhys / (1024 * 1024));
     }
+#elif defined(__APPLE__)
+    {
+        auto sysctl_u64 = [](const char* name) -> std::uint64_t {
+            std::uint64_t v = 0;
+            std::size_t sz = sizeof(v);
+            if (sysctlbyname(name, &v, &sz, nullptr, 0) != 0) return 0;
+            return v;
+        };
+        // Apple Silicon reports the P-cluster (perflevel0) caches; fall back to legacy keys on x86 Macs.
+        std::uint64_t l1 = sysctl_u64("hw.perflevel0.l1dcachesize");
+        std::uint64_t l2 = sysctl_u64("hw.perflevel0.l2cachesize");
+        if (l1 == 0) l1 = sysctl_u64("hw.l1dcachesize");
+        if (l2 == 0) l2 = sysctl_u64("hw.l2cachesize");
+        const std::uint64_t l3 = sysctl_u64("hw.l3cachesize");
+        const std::uint64_t mem = sysctl_u64("hw.memsize");
+        const std::uint64_t pcpu = sysctl_u64("hw.perflevel0.physicalcpu");
+        const std::uint64_t ecpu = sysctl_u64("hw.perflevel1.physicalcpu");
+        if (l1) p.l1d_bytes = static_cast<std::size_t>(l1);
+        if (l2) p.l2_bytes  = static_cast<std::size_t>(l2);
+        // Apple SoCs have no L3 but a large System Level Cache shared by CPU/GPU/NPU.
+        p.l3_bytes = l3 ? static_cast<std::size_t>(l3) : std::max<std::size_t>(p.l3_bytes, 8ull * 1024 * 1024);
+        if (mem) p.ram_mb = static_cast<std::size_t>(mem / (1024 * 1024));
+        if (pcpu > 0) {
+            p.cores.clear();
+            p.p_core_count = static_cast<std::size_t>(pcpu);
+            p.e_core_count = static_cast<std::size_t>(ecpu);
+            for (std::size_t i = 0; i < p.p_core_count + p.e_core_count; ++i) {
+                const bool is_e = i >= p.p_core_count;
+                p.cores.push_back(CoreInfo{static_cast<std::uint32_t>(i), 0,
+                                           is_e ? CoreKind::Efficiency : CoreKind::Performance,
+                                           is_e ? p.e_to_p_ratio : 1.0});
+            }
+            p.physical_cores = p.cores.size();
+        }
+    }
 #endif
+    finalize_cache_geometry(p);
 
     if (p.cores.empty()) {
         p.physical_cores = p.logical_cores;
@@ -669,9 +896,23 @@ HardwareProfile HardwareProfile::probe_live() {
         p.derive_cache_tiles_from_hierarchy();
         p.numa_aware = (p.numa_nodes > 1);
     }
+    // Schema v6 AOT attention / thread-pool constants (or analytical defaults)
+    p.attention.cpu_tile_bc         = cfg::kCpuTileBc;
+    p.attention.cpu_prefill_tile_bc = cfg::kCpuPrefillTileBc;
+    p.threadpool.gemv_grain_rows    = cfg::kGemvGrainRows;
+    p.attention.split_kv_min_len    = cfg::kSplitKvMinLen;
+    p.attention.split_kv_max_splits = cfg::kSplitKvMaxSplits;
+    p.attention.cpu_prefill_chunk   = cfg::kCpuPrefillChunk;
+    p.attention.tuned               = cfg::kHasCompiledV6;
+    p.threadpool.steal_subchunks    = cfg::kStealSubchunks;
+    p.threadpool.no_sleep           = p.no_sleep;
+    p.threadpool.tuned              = cfg::kHasCompiledV6;
+    p.fingerprint = ProfileFingerprint::capture_host(p.cpu_model, isa_name(p.best_isa));
+
     p.compute_roofline_metrics();
 #if defined(__ANDROID__)
     p.no_sleep = false;
+    p.threadpool.no_sleep = false;
 #endif
     p.apply_env_overrides();
     return p;
@@ -725,6 +966,12 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
     if (auto* v = root.get("l2_bytes"))         p.l2_bytes         = std::max<std::size_t>(4096, v->as_size(p.l2_bytes));
     if (auto* v = root.get("l3_bytes"))         p.l3_bytes         = v->as_size(p.l3_bytes);
     if (auto* v = root.get("cache_line_bytes")) p.cache_line_bytes = std::max<std::size_t>(32, v->as_size(p.cache_line_bytes));
+    if (auto* v = root.get("l1d_ways"))         p.l1d_ways         = v->as_size(p.l1d_ways);
+    if (auto* v = root.get("l2_ways"))          p.l2_ways          = v->as_size(p.l2_ways);
+    if (auto* v = root.get("l1d_way_bytes"))    p.l1d_way_bytes    = std::max<std::size_t>(1024, v->as_size(p.l1d_way_bytes));
+    else                                        finalize_cache_geometry(p); // v5: derive from (possibly different) l1d_bytes
+    if (auto* v = root.get("numa_remote_bw_ratio")) p.numa_remote_bw_ratio = v->as_double(p.numa_remote_bw_ratio);
+    if (auto* v = root.get("e_to_p_bw_ratio"))      p.e_to_p_bw_ratio      = v->as_double(p.e_to_p_bw_ratio);
 
     if (auto* v = root.get("gemm_mr"))  p.gemm_mr  = std::max<std::size_t>(1, v->as_size(p.gemm_mr));
     if (auto* v = root.get("gemm_nr"))  p.gemm_nr  = std::max<std::size_t>(1, v->as_size(p.gemm_nr));
@@ -777,6 +1024,53 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
 
     if (auto* v = root.get("profile_schema_version")) {
         p.profile_schema_version = static_cast<std::uint32_t>(v->as_size(4));
+    } else {
+        p.profile_schema_version = 4;
+    }
+
+    // Schema v6: fingerprint, attention & thread-pool profiles (absent in v4/v5 -> live/AOT defaults)
+    if (auto* fp_v = root.get("fingerprint"); fp_v && fp_v->is_object()) {
+        ProfileFingerprint fp;
+        if (auto* x = fp_v->get("cpu_model"))          fp.cpu_model          = x->as_string_or("");
+        if (auto* x = fp_v->get("isa_name"))           fp.isa_name           = x->as_string_or("");
+        if (auto* x = fp_v->get("primary_gpu_name"))   fp.primary_gpu_name   = x->as_string_or("");
+        if (auto* x = fp_v->get("primary_gpu_driver")) fp.primary_gpu_driver = x->as_string_or("");
+        if (auto* x = fp_v->get("kernel_abi_version")) fp.kernel_abi_version = x->as_string_or("");
+        if (auto* x = fp_v->get("probed_timestamp"))   fp.probed_timestamp   = x->as_string_or("");
+        p.fingerprint = std::move(fp);
+    } else {
+        // Legacy profile: no recorded fingerprint -> treat as "unknown" (never reported stale)
+        p.fingerprint = ProfileFingerprint{};
+        p.fingerprint.cpu_model = p.cpu_model;
+        p.fingerprint.isa_name  = isa_name(p.best_isa);
+    }
+    if (auto* at_v = root.get("attention"); at_v && at_v->is_object()) {
+        auto& a = p.attention;
+        if (auto* x = at_v->get("tuned"))                 a.tuned                 = x->as_bool(a.tuned);
+        if (auto* x = at_v->get("cpu_tile_bc"))           a.cpu_tile_bc           = std::clamp<std::size_t>(x->as_size(a.cpu_tile_bc), 8, 64);
+        if (auto* x = at_v->get("cpu_prefill_tile_bc"))   a.cpu_prefill_tile_bc   = std::min<std::size_t>(64, x->as_size(0));
+        if (auto* x = at_v->get("split_kv_min_len"))      a.split_kv_min_len      = std::max<std::size_t>(64, x->as_size(a.split_kv_min_len));
+        if (auto* x = at_v->get("split_kv_max_splits"))   a.split_kv_max_splits   = std::clamp<std::size_t>(x->as_size(a.split_kv_max_splits), 2, 64);
+        if (auto* x = at_v->get("cpu_prefill_chunk"))     a.cpu_prefill_chunk     = x->as_size(a.cpu_prefill_chunk);
+        if (auto* x = at_v->get("cpu_attn_gflops_hd64"))  a.cpu_attn_gflops_hd64  = x->as_double(0.0);
+        if (auto* x = at_v->get("cpu_attn_gflops_hd128")) a.cpu_attn_gflops_hd128 = x->as_double(0.0);
+        if (auto* x = at_v->get("cpu_attn_gflops_hd256")) a.cpu_attn_gflops_hd256 = x->as_double(0.0);
+        if (auto* x = at_v->get("gpu_attn_gflops_hd64"))  a.gpu_attn_gflops_hd64  = x->as_double(0.0);
+        if (auto* x = at_v->get("gpu_attn_gflops_hd128")) a.gpu_attn_gflops_hd128 = x->as_double(0.0);
+        if (auto* x = at_v->get("gpu_attn_gflops_hd256")) a.gpu_attn_gflops_hd256 = x->as_double(0.0);
+        if (auto* x = at_v->get("gpu_kv_sync_fixed_us"))  a.gpu_kv_sync_fixed_us  = x->as_double(0.0);
+        if (auto* x = at_v->get("gpu_kv_sync_bw_gbps"))   a.gpu_kv_sync_bw_gbps   = x->as_double(0.0);
+    }
+    if (auto* tp_v = root.get("threadpool"); tp_v && tp_v->is_object()) {
+        auto& t = p.threadpool;
+        if (auto* x = tp_v->get("tuned"))              t.tuned              = x->as_bool(t.tuned);
+        if (auto* x = tp_v->get("no_sleep"))           t.no_sleep           = x->as_bool(t.no_sleep);
+        if (auto* x = tp_v->get("steal_subchunks"))    t.steal_subchunks    = std::clamp<std::size_t>(x->as_size(t.steal_subchunks), 1, 16);
+        if (auto* x = tp_v->get("gemv_grain_rows"))    t.gemv_grain_rows    = x->as_size(t.gemv_grain_rows);
+        if (auto* x = tp_v->get("barrier_latency_us")) t.barrier_latency_us = x->as_double(0.0);
+        if (auto* x = tp_v->get("single_core_gbps"))   t.single_core_gbps   = x->as_double(0.0);
+    } else {
+        p.threadpool.no_sleep = p.no_sleep;
     }
 
     if (auto* acc_v = root.get("accelerators"); acc_v && acc_v->is_array()) {
@@ -831,6 +1125,23 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
             if (auto* x = elem.get("ridge_ai_fp16"))    ap.ridge_ai_fp16         = x->as_double(16.0);
             if (auto* x = elem.get("ridge_ai_q8"))      ap.ridge_ai_q8           = x->as_double(32.0);
             if (auto* x = elem.get("ridge_ai_q4"))      ap.ridge_ai_q4           = x->as_double(64.0);
+            if (auto* x = elem.get("device_index"))     ap.caps.device_index     = static_cast<std::uint32_t>(x->as_size(0));
+            if (auto* x = elem.get("gemv_rows_wg"))     ap.gemv_rows_wg          = x->as_size(4);
+            if (auto* x = elem.get("gpu_prefill_chunk_tok"))    ap.gpu_prefill_chunk_tok    = x->as_size(0);
+            if (auto* x = elem.get("kv_export_bw_gbps"))        ap.kv_export_bw_gbps        = x->as_double(0.0);
+            if (auto* x = elem.get("kv_export_fixed_us"))       ap.kv_export_fixed_us       = x->as_double(0.0);
+            if (auto* x = elem.get("sustained_thermal_derate")) ap.sustained_thermal_derate = x->as_double(0.0);
+            if (auto* x = elem.get("p2p_bw_gbps"))              ap.p2p_bw_gbps              = x->as_double(0.0);
+            if (auto* x = elem.get("npu_compile_latency_ms"))   ap.npu_compile_latency_ms   = x->as_double(0.0);
+            if (auto* x = elem.get("npu_min_m"))                ap.npu_min_m                = x->as_size(0);
+            if (auto* x = elem.get("gemv_max_m"))               ap.gemv_max_m               = std::clamp<std::size_t>(x->as_size(4), 1, 64);
+            if (auto* x = elem.get("use_subgroup_red"))         ap.use_subgroup_red         = x->as_bool(false);
+            if (auto* x = elem.get("flash_attn_gflops_hd64"))   ap.flash_attn_gflops_hd64   = x->as_double(0.0);
+            if (auto* x = elem.get("flash_attn_gflops_hd128"))  ap.flash_attn_gflops_hd128  = x->as_double(0.0);
+            if (auto* x = elem.get("flash_attn_gflops_hd256"))  ap.flash_attn_gflops_hd256  = x->as_double(0.0);
+            if (auto* x = elem.get("deep_profiled"))            ap.deep_profiled            = x->as_bool(false);
+            if (auto* x = elem.get("supports_subgroups"))       ap.caps.supports_subgroups  = x->as_bool(false);
+            if (auto* x = elem.get("supports_p2p"))             ap.caps.supports_p2p        = x->as_bool(false);
             p.accelerators.push_back(std::move(ap));
         }
     }
@@ -849,6 +1160,7 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
             if (auto* x = elem.get("npu_eff_bw_gbps"))   ce.npu_eff_bw_gbps   = x->as_double(0.0);
             if (auto* x = elem.get("aggregate_gflops"))  ce.aggregate_gflops  = x->as_double(0.0);
             if (auto* x = elem.get("aggregate_bw_gbps")) ce.aggregate_bw_gbps = x->as_double(0.0);
+            if (auto* x = elem.get("quantized"))         ce.quantized         = x->as_bool(false);
             p.contention_matrix.push_back(ce);
         }
     }
@@ -871,6 +1183,37 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
             if (auto* x = elem.get("gpu_decode_gbps"))     de.gpu_decode_gbps     = x->as_double(0.0);
             if (auto* x = elem.get("gpu_decode_eff_pct"))  de.gpu_decode_eff_pct  = x->as_double(0.0);
             if (auto* x = elem.get("npu_prefill_gflops"))  de.npu_prefill_gflops  = x->as_double(0.0);
+            if (auto* x = elem.get("cpu_decode_gbps_aliased")) de.cpu_decode_gbps_aliased = x->as_double(0.0);
+            // Schema v6 per-dtype CPU policy (v5 entries inherit the analytical default)
+            de.cpu = p.default_cpu_policy(de.dtype);
+            if (auto* cp = elem.get("cpu_policy"); cp && cp->is_object()) {
+                auto& c = de.cpu;
+                if (auto* x = cp->get("tuned"))               c.tuned               = x->as_bool(false);
+                if (auto* x = cp->get("gemv_nr"))             c.gemv_nr             = std::clamp<std::size_t>(x->as_size(c.gemv_nr), 1, 16);
+                if (auto* x = cp->get("gemv_nr_aliased"))     c.gemv_nr_aliased     = std::clamp<std::size_t>(x->as_size(c.gemv_nr_aliased), 1, 16);
+                if (auto* x = cp->get("gemv_k_unroll"))       c.gemv_k_unroll       = std::clamp<std::size_t>(x->as_size(c.gemv_k_unroll), 1, 16);
+                if (auto* x = cp->get("gemv_prefetch_bytes")) c.gemv_prefetch_bytes = x->as_size(c.gemv_prefetch_bytes);
+                if (auto* x = cp->get("gemv_prefetch_hint"))  c.gemv_prefetch_hint  = parse_prefetch_hint(x->as_string_or("none"));
+                if (auto* x = cp->get("gemv_threads"))        c.gemv_threads        = x->as_size(0);
+                if (auto* x = cp->get("gemm_mr"))             c.gemm_mr             = std::clamp<std::size_t>(x->as_size(c.gemm_mr), 1, 16);
+                if (auto* x = cp->get("gemm_nr"))             c.gemm_nr             = std::clamp<std::size_t>(x->as_size(c.gemm_nr), 1, 16);
+                if (auto* x = cp->get("gemm_mc"))             c.gemm_mc             = x->as_size(c.gemm_mc);
+                if (auto* x = cp->get("gemm_kb_blocks"))      c.gemm_kb_blocks      = x->as_size(c.gemm_kb_blocks);
+                if (auto* x = cp->get("vnni_pack_min_m"))     c.vnni_pack_min_m     = x->as_size(c.vnni_pack_min_m);
+                if (auto* x = cp->get("swiglu_contiguous"))   c.swiglu_contiguous   = x->as_bool(c.swiglu_contiguous);
+                if (auto* x = cp->get("direct_bf16_act"))     c.direct_bf16_act     = x->as_bool(c.direct_bf16_act);
+            }
+            if (auto* gp = elem.get("gpu_policy"); gp && gp->is_object()) {
+                auto& g = de.gpu;
+                if (auto* x = gp->get("tuned"))            g.tuned            = x->as_bool(false);
+                if (auto* x = gp->get("best_backend"))     g.best_backend     = x->as_string_or("");
+                if (auto* x = gp->get("prefill_variant"))  g.prefill_variant  = x->as_string_or("");
+                if (auto* x = gp->get("decode_variant"))   g.decode_variant   = x->as_string_or("");
+                if (auto* x = gp->get("gemv_max_m"))       g.gemv_max_m       = std::clamp<std::size_t>(x->as_size(4), 1, 64);
+                if (auto* x = gp->get("gemv_split_k"))     g.gemv_split_k     = std::clamp<std::size_t>(x->as_size(1), 1, 16);
+                if (auto* x = gp->get("use_image2d"))      g.use_image2d      = x->as_bool(false);
+                if (auto* x = gp->get("use_subgroup_red")) g.use_subgroup_red = x->as_bool(false);
+            }
             if (!de.dtype.empty()) p.dtype_rooflines.push_back(std::move(de));
         }
     }
@@ -948,6 +1291,11 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
     f << "  \"l2_bytes\": " << l2_bytes << ",\n";
     f << "  \"l3_bytes\": " << l3_bytes << ",\n";
     f << "  \"cache_line_bytes\": " << cache_line_bytes << ",\n";
+    f << "  \"l1d_ways\": " << l1d_ways << ",\n";
+    f << "  \"l1d_way_bytes\": " << l1d_way_bytes << ",\n";
+    f << "  \"l2_ways\": " << l2_ways << ",\n";
+    f << "  \"numa_remote_bw_ratio\": " << numa_remote_bw_ratio << ",\n";
+    f << "  \"e_to_p_bw_ratio\": " << e_to_p_bw_ratio << ",\n";
     f << "  \"gemm_mr\": " << gemm_mr << ",\n";
     f << "  \"gemm_nr\": " << gemm_nr << ",\n";
     f << "  \"gemv_nr\": " << gemv_nr << ",\n";
@@ -987,7 +1335,36 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << (i + 1 < cores.size() ? "," : "") << "\n";
     }
     f << "  ],\n";
-    f << "  \"profile_schema_version\": " << profile_schema_version << ",\n";
+    f << "  \"profile_schema_version\": " << kProfileSchemaVersion << ",\n";
+    f << "  \"fingerprint\": {"
+      << "\"cpu_model\": \"" << esc(fingerprint.cpu_model) << "\", "
+      << "\"isa_name\": \"" << esc(fingerprint.isa_name) << "\", "
+      << "\"primary_gpu_name\": \"" << esc(fingerprint.primary_gpu_name) << "\", "
+      << "\"primary_gpu_driver\": \"" << esc(fingerprint.primary_gpu_driver) << "\", "
+      << "\"kernel_abi_version\": \"" << esc(fingerprint.kernel_abi_version) << "\", "
+      << "\"probed_timestamp\": \"" << esc(fingerprint.probed_timestamp) << "\"},\n";
+    f << "  \"attention\": {"
+      << "\"tuned\": " << (attention.tuned ? "true" : "false") << ", "
+      << "\"cpu_tile_bc\": " << attention.cpu_tile_bc << ", "
+      << "\"cpu_prefill_tile_bc\": " << attention.cpu_prefill_tile_bc << ", "
+      << "\"split_kv_min_len\": " << attention.split_kv_min_len << ", "
+      << "\"split_kv_max_splits\": " << attention.split_kv_max_splits << ", "
+      << "\"cpu_prefill_chunk\": " << attention.cpu_prefill_chunk << ", "
+      << "\"cpu_attn_gflops_hd64\": " << attention.cpu_attn_gflops_hd64 << ", "
+      << "\"cpu_attn_gflops_hd128\": " << attention.cpu_attn_gflops_hd128 << ", "
+      << "\"cpu_attn_gflops_hd256\": " << attention.cpu_attn_gflops_hd256 << ", "
+      << "\"gpu_attn_gflops_hd64\": " << attention.gpu_attn_gflops_hd64 << ", "
+      << "\"gpu_attn_gflops_hd128\": " << attention.gpu_attn_gflops_hd128 << ", "
+      << "\"gpu_attn_gflops_hd256\": " << attention.gpu_attn_gflops_hd256 << ", "
+      << "\"gpu_kv_sync_fixed_us\": " << attention.gpu_kv_sync_fixed_us << ", "
+      << "\"gpu_kv_sync_bw_gbps\": " << attention.gpu_kv_sync_bw_gbps << "},\n";
+    f << "  \"threadpool\": {"
+      << "\"tuned\": " << (threadpool.tuned ? "true" : "false") << ", "
+      << "\"no_sleep\": " << (threadpool.no_sleep ? "true" : "false") << ", "
+      << "\"steal_subchunks\": " << threadpool.steal_subchunks << ", "
+      << "\"gemv_grain_rows\": " << threadpool.gemv_grain_rows << ", "
+      << "\"barrier_latency_us\": " << threadpool.barrier_latency_us << ", "
+      << "\"single_core_gbps\": " << threadpool.single_core_gbps << "},\n";
     f << "  \"accelerators\": [\n";
     for (std::size_t i = 0; i < accelerators.size(); ++i) {
         const auto& a = accelerators[i];
@@ -1033,7 +1410,24 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"use_image2d\": " << (a.use_image2d ? "true" : "false") << ", "
           << "\"ridge_ai_fp16\": " << a.ridge_ai_fp16 << ", "
           << "\"ridge_ai_q8\": " << a.ridge_ai_q8 << ", "
-          << "\"ridge_ai_q4\": " << a.ridge_ai_q4 << "}"
+          << "\"ridge_ai_q4\": " << a.ridge_ai_q4 << ", "
+          << "\"device_index\": " << a.caps.device_index << ", "
+          << "\"supports_subgroups\": " << (a.caps.supports_subgroups ? "true" : "false") << ", "
+          << "\"supports_p2p\": " << (a.caps.supports_p2p ? "true" : "false") << ", "
+          << "\"gemv_rows_wg\": " << a.gemv_rows_wg << ", "
+          << "\"gpu_prefill_chunk_tok\": " << a.gpu_prefill_chunk_tok << ", "
+          << "\"kv_export_bw_gbps\": " << a.kv_export_bw_gbps << ", "
+          << "\"kv_export_fixed_us\": " << a.kv_export_fixed_us << ", "
+          << "\"sustained_thermal_derate\": " << a.sustained_thermal_derate << ", "
+          << "\"p2p_bw_gbps\": " << a.p2p_bw_gbps << ", "
+          << "\"npu_compile_latency_ms\": " << a.npu_compile_latency_ms << ", "
+          << "\"npu_min_m\": " << a.npu_min_m << ", "
+          << "\"gemv_max_m\": " << a.gemv_max_m << ", "
+          << "\"use_subgroup_red\": " << (a.use_subgroup_red ? "true" : "false") << ", "
+          << "\"flash_attn_gflops_hd64\": " << a.flash_attn_gflops_hd64 << ", "
+          << "\"flash_attn_gflops_hd128\": " << a.flash_attn_gflops_hd128 << ", "
+          << "\"flash_attn_gflops_hd256\": " << a.flash_attn_gflops_hd256 << ", "
+          << "\"deep_profiled\": " << (a.deep_profiled ? "true" : "false") << "}"
           << (i + 1 < accelerators.size() ? "," : "") << "\n";
     }
     f << "  ],\n";
@@ -1049,7 +1443,8 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"gpu_eff_bw_gbps\": " << ce.gpu_eff_bw_gbps << ", "
           << "\"npu_eff_bw_gbps\": " << ce.npu_eff_bw_gbps << ", "
           << "\"aggregate_gflops\": " << ce.aggregate_gflops << ", "
-          << "\"aggregate_bw_gbps\": " << ce.aggregate_bw_gbps << "}"
+          << "\"aggregate_bw_gbps\": " << ce.aggregate_bw_gbps << ", "
+          << "\"quantized\": " << (ce.quantized ? "true" : "false") << "}"
           << (i + 1 < contention_matrix.size() ? "," : "") << "\n";
     }
     f << "  ],\n";
@@ -1069,7 +1464,32 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"gpu_prefill_eff_pct\": " << de.gpu_prefill_eff_pct << ", "
           << "\"gpu_decode_gbps\": " << de.gpu_decode_gbps << ", "
           << "\"gpu_decode_eff_pct\": " << de.gpu_decode_eff_pct << ", "
-          << "\"npu_prefill_gflops\": " << de.npu_prefill_gflops << "}"
+          << "\"npu_prefill_gflops\": " << de.npu_prefill_gflops << ", "
+          << "\"cpu_decode_gbps_aliased\": " << de.cpu_decode_gbps_aliased << ", "
+          << "\"cpu_policy\": {"
+          << "\"tuned\": " << (de.cpu.tuned ? "true" : "false") << ", "
+          << "\"gemv_nr\": " << de.cpu.gemv_nr << ", "
+          << "\"gemv_nr_aliased\": " << de.cpu.gemv_nr_aliased << ", "
+          << "\"gemv_k_unroll\": " << de.cpu.gemv_k_unroll << ", "
+          << "\"gemv_prefetch_bytes\": " << de.cpu.gemv_prefetch_bytes << ", "
+          << "\"gemv_prefetch_hint\": \"" << prefetch_hint_name(de.cpu.gemv_prefetch_hint) << "\", "
+          << "\"gemv_threads\": " << de.cpu.gemv_threads << ", "
+          << "\"gemm_mr\": " << de.cpu.gemm_mr << ", "
+          << "\"gemm_nr\": " << de.cpu.gemm_nr << ", "
+          << "\"gemm_mc\": " << de.cpu.gemm_mc << ", "
+          << "\"gemm_kb_blocks\": " << de.cpu.gemm_kb_blocks << ", "
+          << "\"vnni_pack_min_m\": " << de.cpu.vnni_pack_min_m << ", "
+          << "\"swiglu_contiguous\": " << (de.cpu.swiglu_contiguous ? "true" : "false") << ", "
+          << "\"direct_bf16_act\": " << (de.cpu.direct_bf16_act ? "true" : "false") << "}, "
+          << "\"gpu_policy\": {"
+          << "\"tuned\": " << (de.gpu.tuned ? "true" : "false") << ", "
+          << "\"best_backend\": \"" << esc(de.gpu.best_backend) << "\", "
+          << "\"prefill_variant\": \"" << esc(de.gpu.prefill_variant) << "\", "
+          << "\"decode_variant\": \"" << esc(de.gpu.decode_variant) << "\", "
+          << "\"gemv_max_m\": " << de.gpu.gemv_max_m << ", "
+          << "\"gemv_split_k\": " << de.gpu.gemv_split_k << ", "
+          << "\"use_image2d\": " << (de.gpu.use_image2d ? "true" : "false") << ", "
+          << "\"use_subgroup_red\": " << (de.gpu.use_subgroup_red ? "true" : "false") << "}}"
           << (i + 1 < dtype_rooflines.size() ? "," : "") << "\n";
     }
     f << "  ],\n";
@@ -1179,7 +1599,45 @@ Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header
     f << "inline constexpr bool        kHasSve2            = " << (has_sve2 ? "true" : "false") << ";\n";
     f << "inline constexpr std::size_t kSveVlBits          = " << sve_vl_bits << ";\n";
     f << "\n} // namespace drex::cfg\n\n";
-    f << "#endif // DREX_COMPILED_PROFILE_PRESENT\n";
+    f << "#endif // DREX_COMPILED_PROFILE_PRESENT\n\n";
+
+    // ---- Schema v6: per-dtype AOT kernel policies + attention / thread-pool constants ----
+    std::vector<std::pair<std::string, CpuDtypeKernelPolicy>> pols;
+    for (const auto& de : dtype_rooflines) {
+        if (de.dtype.empty() || !de.cpu.tuned) continue;
+        pols.emplace_back(de.dtype, de.cpu);
+    }
+    f << "#ifndef DREX_COMPILED_V6_PRESENT\n";
+    f << "#define DREX_COMPILED_V6_PRESENT 1\n";
+    f << "namespace drex::cfg {\n\n";
+    f << "inline constexpr bool kHasCompiledV6 = true;\n";
+    if (!pols.empty()) {
+        f << "inline constexpr CompiledCpuDtypePolicy kCompiledCpuPolicyTable[] = {\n";
+        f << "    // dtype, gemv_nr, gemv_nr_aliased, k_unroll, pf_bytes, pf_hint, mr, nr, mc, kb_blocks, vnni_min_m, swiglu_contig, direct_bf16\n";
+        for (const auto& [name, c] : pols) {
+            f << "    {\"" << name << "\", " << c.gemv_nr << ", " << c.gemv_nr_aliased << ", " << c.gemv_k_unroll << ", "
+              << c.gemv_prefetch_bytes << ", " << static_cast<int>(c.gemv_prefetch_hint) << ", "
+              << c.gemm_mr << ", " << c.gemm_nr << ", " << c.gemm_mc << ", " << c.gemm_kb_blocks << ", "
+              << c.vnni_pack_min_m << ", " << (c.swiglu_contiguous ? "true" : "false") << ", "
+              << (c.direct_bf16_act ? "true" : "false") << "},\n";
+        }
+        f << "};\n";
+        f << "inline constexpr std::size_t                   kCompiledCpuPolicyCount = " << pols.size() << ";\n";
+        f << "inline constexpr const CompiledCpuDtypePolicy* kCompiledCpuPolicies    = kCompiledCpuPolicyTable;\n";
+    } else {
+        f << "inline constexpr std::size_t                   kCompiledCpuPolicyCount = 0;\n";
+        f << "inline constexpr const CompiledCpuDtypePolicy* kCompiledCpuPolicies    = nullptr;\n";
+    }
+    f << "inline constexpr std::size_t kCpuTileBc        = " << std::clamp<std::size_t>(attention.cpu_tile_bc, 8, 64) << ";\n";
+    f << "inline constexpr std::size_t kCpuPrefillTileBc = " << std::min<std::size_t>(64, attention.cpu_prefill_tile_bc) << ";\n";
+    f << "inline constexpr std::size_t kSplitKvMinLen    = " << attention.split_kv_min_len << ";\n";
+    f << "inline constexpr std::size_t kSplitKvMaxSplits = " << attention.split_kv_max_splits << ";\n";
+    f << "inline constexpr std::size_t kCpuPrefillChunk  = " << attention.cpu_prefill_chunk << ";\n";
+    f << "inline constexpr std::size_t kStealSubchunks   = " << std::clamp<std::size_t>(threadpool.steal_subchunks, 1, 16) << ";\n";
+    f << "inline constexpr std::size_t kGemvGrainRows    = " << threadpool.gemv_grain_rows << ";\n";
+    f << "inline constexpr std::size_t kL1dWayBytes      = " << l1d_way_bytes << ";\n";
+    f << "\n} // namespace drex::cfg\n";
+    f << "#endif // DREX_COMPILED_V6_PRESENT\n";
     return {};
 }
 
@@ -1208,7 +1666,8 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
         if (!a.caps.available) continue;
         if (a.caps.device_class == hal::DeviceClass::GPU) {
             int tier = hal::gpu_backend_tier(a.caps);
-            double score = a.peak_fp16_gflops + a.mem_bw_gbps * 5.0;
+            double score = std::max({a.peak_fp16_gflops, a.peak_fp32_gflops, a.peak_int4_gops}) * a.effective_derate()
+                         + a.mem_bw_gbps * 5.0;
             if (!best_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
                 best_gpu       = &a;
                 best_gpu_tier  = tier;
@@ -1253,6 +1712,7 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
     } else {
         double best_bw = mem_bw_gbps;
         for (const auto& ce : contention_matrix) {
+            if (ce.quantized) continue;   // dense entries drive the BF16 decode mask
             if (ce.aggregate_bw_gbps > best_bw * 1.05) {
                 best_bw  = ce.aggregate_bw_gbps;
                 dec_mask = ce.subset_mask;
@@ -1289,7 +1749,16 @@ Status HardwareProfile::emit_compiled_accel_header(const std::filesystem::path& 
     f << "inline constexpr std::uint8_t kDecodeOptimalMask       = " << static_cast<int>(dec_mask) << ";\n";
     f << "inline constexpr std::uint8_t kPrefillOptimalMask      = " << static_cast<int>(pre_mask) << ";\n";
     f << "\n} // namespace drex::cfg\n\n";
-    f << "#endif // DREX_COMPILED_ACCEL_PRESENT\n";
+    f << "#endif // DREX_COMPILED_ACCEL_PRESENT\n\n";
+    f << "#ifndef DREX_COMPILED_ACCEL_V6_PRESENT\n";
+    f << "#define DREX_COMPILED_ACCEL_V6_PRESENT 1\n";
+    f << "namespace drex::cfg {\n\n";
+    f << "inline constexpr std::size_t kGpuGemvMaxM          = " << (best_gpu ? best_gpu->gemv_max_m : 4) << ";\n";
+    f << "inline constexpr bool        kGpuUseSubgroupRed    = " << ((best_gpu && best_gpu->use_subgroup_red) ? "true" : "false") << ";\n";
+    f << "inline constexpr std::size_t kGpuKvSyncFixedUsX10  = " << static_cast<std::size_t>(std::max(0.0, attention.gpu_kv_sync_fixed_us) * 10.0 + 0.5) << ";\n";
+    f << "inline constexpr std::size_t kGpuKvSyncBwGbpsX10   = " << static_cast<std::size_t>(std::max(0.0, attention.gpu_kv_sync_bw_gbps) * 10.0 + 0.5) << ";\n";
+    f << "\n} // namespace drex::cfg\n";
+    f << "#endif // DREX_COMPILED_ACCEL_V6_PRESENT\n";
     return {};
 }
 

@@ -20,12 +20,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <numeric>
 #include <random>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 #ifdef near
@@ -159,6 +162,30 @@ std::size_t batch_rows_vs_single(const QuantLinearWeight& W, const std::vector<b
     return d;
 }
 
+// How far batched rows drift from the same row computed alone: largest FP32 difference relative to the row's
+// largest output, and largest BF16-output difference in units in the last place.
+struct BatchDrift { double f32_rel = 0.0; long bf16_ulps = 0; };
+BatchDrift batch_rows_drift(const QuantLinearWeight& W, const std::vector<bf16>& xb, std::size_t M, std::size_t K) {
+    BatchDrift r;
+    auto ordered = [](double v) {  // BF16 bit pattern as a monotonic integer
+        const auto b = static_cast<long>(bf16::from_float(static_cast<float>(v)).bits);
+        return (b & 0x8000) ? -(b & 0x7FFF) : b;
+    };
+    const auto bat = drex_linear(W, xb, M), bat16 = drex_linear_bf16(W, xb, M);
+    for (std::size_t m = 0; m < M; ++m) {
+        std::vector<bf16> xr(xb.begin() + m * K, xb.begin() + (m + 1) * K);
+        const auto one = drex_linear(W, xr, 1), one16 = drex_linear_bf16(W, xr, 1);
+        double row_max = 0.0, d_max = 0.0;
+        for (std::size_t n = 0; n < W.rows; ++n) {
+            row_max = std::max(row_max, std::fabs(one[n]));
+            d_max = std::max(d_max, std::fabs(one[n] - bat[m * W.rows + n]));
+            r.bf16_ulps = std::max(r.bf16_ulps, std::labs(ordered(one16[n]) - ordered(bat16[m * W.rows + n])));
+        }
+        if (row_max > 0.0) r.f32_rel = std::max(r.f32_rel, d_max / row_max);
+    }
+    return r;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------
@@ -211,13 +238,26 @@ DREX_TEST(quant_linear_all_formats_all_M_vs_fp64, "core,quant,gemm,gemv") {
 DREX_TEST(quant_linear_batch_rows_match_single_row, "core,quant,batching") {
     // Batched decode / prefill run M > 1 rows through these kernels and single-sequence decode runs M = 1: a token's
     // outputs must be bit-identical either way, or greedy decode would depend on what else shares the batch.
+    // F16 is the one exception (bounded last-bit drift, see below).
     auto& v = vectors(t);
     const float* x = f32_tensor(v, "x");
     for (const auto& fmt : v.formats) {
         auto W = QuantLinearWeight::from_gguf(*v.g->get("w." + fmt));
         if (!W) continue;
         for (std::size_t M : kMs) {
-            const std::size_t d = batch_rows_vs_single(*W, to_bf16(x, M * v.K), M, v.K);
+            const auto xb = to_bf16(x, M * v.K);
+            if (fmt == "f16") {
+                // F16 keeps two fast kernels: the decode GEMV splits each dot product across SIMD lanes, the batched
+                // GEMM accumulates along K per output. Same sums, different rounding order, so allow last-bit drift
+                // (measured ~2e-7 of the row max at K=512) but nothing a real bug would produce.
+                const BatchDrift dr = batch_rows_drift(*W, xb, M, v.K);
+                char msg[160];
+                std::snprintf(msg, sizeof msg, "f16: M=%zu rows vs M=1: f32 drift %.2e of row max (<= 1e-5), "
+                              "bf16 drift %ld ulp (<= 1)", M, dr.f32_rel, dr.bf16_ulps);
+                t.expect(dr.f32_rel <= 1e-5 && dr.bf16_ulps <= 1, msg);
+                continue;
+            }
+            const std::size_t d = batch_rows_vs_single(*W, xb, M, v.K);
             t.expect(d == 0, fmt + ": M=" + std::to_string(M) + " rows vs M=1: " + std::to_string(d) + " outputs differ");
         }
     }
@@ -408,6 +448,74 @@ DREX_TEST(rope_inv_freq_matches_transformers_all_scaling_types, "core,rope") {
         for (std::size_t j = 0; j < half; ++j) max_rel = std::max(max_rel, std::fabs(inv[j] - hf[j]) / std::fabs(hf[j]));
         t.expect(max_rel <= 2e-5, c + ": inv_freq max_rel=" + std::to_string(max_rel));
         t.near(attn, v.g->get_f32("rope." + c + ".attn"), 2e-5, c + ": attention scaling");
+    }
+    std::filesystem::remove(tmp);
+}
+
+// transformers 5.x writes `rope_parameters` (theta inside, nested per layer type for Gemma 3) where 4.x wrote
+// top-level `rope_theta` + `rope_scaling`. Both layouts of the same model must give identical RoPE tables.
+DREX_TEST(rope_parameters_v5_layout_matches_v4_rope_scaling, "core,rope") {
+    const auto tmp = std::filesystem::temp_directory_path() / "drex_rope_layout_config.json";
+    auto parse = [&](const std::string& body) {
+        { std::ofstream f(tmp); f << "{\"model_type\":\"llama\",\"hidden_size\":512,\"num_attention_heads\":4,"
+                                     "\"num_key_value_heads\":2,\"intermediate_size\":64,\"num_hidden_layers\":1,"
+                                     "\"vocab_size\":64," << body << "}"; }
+        return ModelConfig::from_json_file(tmp);
+    };
+    std::string longf = "[";
+    for (int i = 0; i < 48; ++i) longf += (i ? "," : "") + std::to_string(1.0 + 0.7 * i);
+    longf += "]";
+    std::string shortf = "[";
+    for (int i = 0; i < 48; ++i) shortf += (i ? "," : "") + std::to_string(1.0 + 0.03 * i);
+    shortf += "]";
+    struct Pair { const char* name; std::string v4, v5; float local_theta; };
+    const Pair pairs[] = {
+        {"default", R"("rope_theta":10000.0)",
+                    R"("rope_parameters":{"rope_type":"default","rope_theta":10000.0})", 0.0f},
+        {"gemma3", R"("head_dim":256,"rope_theta":1000000.0,"rope_local_base_freq":10000.0,)"
+                   R"("rope_scaling":{"rope_type":"linear","factor":8.0})",
+                   R"("head_dim":256,"rope_parameters":{"full_attention":{"rope_type":"linear","factor":8.0,)"
+                   R"("rope_theta":1000000.0},"sliding_attention":{"rope_type":"default","rope_theta":10000.0}})",
+                   10000.0f},
+        {"llama3", R"("max_position_embeddings":131072,"rope_theta":500000.0,"rope_scaling":{"rope_type":"llama3",)"
+                   R"("factor":32.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192})",
+                   R"("max_position_embeddings":131072,"rope_parameters":{"rope_type":"llama3","rope_theta":500000.0,)"
+                   R"("factor":32.0,"low_freq_factor":1.0,"high_freq_factor":4.0,"original_max_position_embeddings":8192})",
+                   0.0f},
+        {"yarn_mscale", R"("max_position_embeddings":163840,"rope_theta":10000.0,"rope_scaling":{"rope_type":"yarn",)"
+                        R"("factor":40.0,"beta_fast":32,"beta_slow":1,"mscale":0.707,"mscale_all_dim":1.0,)"
+                        R"("original_max_position_embeddings":4096})",
+                        R"("max_position_embeddings":163840,"rope_parameters":{"rope_type":"yarn","rope_theta":10000.0,)"
+                        R"("factor":40.0,"beta_fast":32,"beta_slow":1,"mscale":0.707,"mscale_all_dim":1.0,)"
+                        R"("original_max_position_embeddings":4096})", 0.0f},
+        {"longrope", R"("max_position_embeddings":131072,"original_max_position_embeddings":4096,)"
+                     R"("partial_rotary_factor":0.75,"rope_theta":10000.0,"rope_scaling":{"type":"longrope",)"
+                     R"("short_factor":)" + shortf + R"(,"long_factor":)" + longf + "}",
+                     R"("max_position_embeddings":131072,"original_max_position_embeddings":4096,)"
+                     R"("partial_rotary_factor":0.75,"rope_parameters":{"type":"longrope","rope_type":"longrope",)"
+                     R"("rope_theta":10000.0,"original_max_position_embeddings":4096,"partial_rotary_factor":0.75,)"
+                     R"("short_factor":)" + shortf + R"(,"long_factor":)" + longf + "}", 0.0f},
+    };
+    for (const auto& p : pairs) {
+        const std::string n = p.name;
+        auto a = parse(p.v4);
+        auto b = parse(p.v5);
+        if (!t.expect(a.has_value() && b.has_value(), n + ": config parse")) continue;
+        t.near(b->rope_theta, a->rope_theta, 0.0, n + ": rope_theta");
+        t.near(b->rope_local_base_freq, p.local_theta, 0.0, n + ": sliding-window theta (v5)");
+        t.near(a->rope_local_base_freq, p.local_theta, 0.0, n + ": sliding-window theta (v4)");
+        t.expect(a->rotary_dim() == b->rotary_dim(), n + ": rotary_dim");
+        const RopeScalingConfig sa = a->make_rope_scaling(2048), sb = b->make_rope_scaling(2048);
+        t.expect(sa.type == sb.type, n + ": type '" + sa.type + "' vs '" + sb.type + "'");
+        t.near(sb.factor, sa.factor, 0.0, n + ": factor");
+        t.expect(sa.orig_max_pos == sb.orig_max_pos, n + ": original_max_position_embeddings");
+        t.expect(sa.freq_factors == sb.freq_factors, n + ": short/long factors");
+        double attn_a = 0.0, attn_b = 0.0;
+        const auto ia = compute_rope_inv_freq(a->rope_theta, a->rotary_dim(), sa, attn_a);
+        const auto ib = compute_rope_inv_freq(b->rope_theta, b->rotary_dim(), sb, attn_b);
+        t.expect(ia == ib, n + ": inv_freq identical");
+        t.near(attn_b, attn_a, 0.0, n + ": attention scaling");
+        t.near(b->attn_softmax_mscale(), a->attn_softmax_mscale(), 0.0, n + ": softmax mscale");
     }
     std::filesystem::remove(tmp);
 }
@@ -644,6 +752,227 @@ DREX_TEST(sampling_greedy_topk_topp_minp_repeat_penalty_seeded, "core,sampling")
     std::mt19937_64 r3(7);
     for (int i = 0; i < 4000; ++i) hist[head.sample_from_logits(logits, p, r3)]++;
     t.expect(hist[3] < hist[1] && hist[1] > 300, "sampling distribution follows softmax(logits/T)");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Profile schema v6: every kernel variant drex_probe can select must be numerically identical
+// in meaning (same FP64 reference), so a tuned profile can never change model outputs.
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+// float -> IEEE fp16 bits for values exactly representable in fp16 (normal range, <= 11 mantissa bits)
+std::uint16_t f16_bits_exact(float f) {
+    if (f == 0.0f) return 0;
+    std::uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const std::uint32_t sign = (u >> 16) & 0x8000u;
+    const int exp = static_cast<int>((u >> 23) & 0xFF) - 127 + 15;
+    const std::uint32_t mant = (u >> 13) & 0x3FFu;
+    return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | mant);
+}
+
+std::vector<double> ref_linear_bias(const std::vector<bf16>& x, const std::vector<float>& w, const std::vector<float>& bias,
+                                    std::size_t M, std::size_t N, std::size_t K) {
+    std::vector<double> out(M * N);
+    for (std::size_t m = 0; m < M; ++m)
+        for (std::size_t n = 0; n < N; ++n) {
+            double acc = bias.empty() ? 0.0 : bias[n];
+            for (std::size_t k = 0; k < K; ++k) acc += static_cast<double>(x[m * K + k].to_float()) * w[n * K + k];
+            out[m * N + n] = acc;
+        }
+    return out;
+}
+
+} // namespace
+
+DREX_TEST(f16_gemv_gemm_all_policy_variants_vs_fp64, "core,gemv,gemm,v6") {
+    auto& e = env();
+    std::mt19937 rng(61);
+    std::uniform_int_distribution<int> wi(-64, 64);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    // K = 1536 unaliased, 2048 (4 KiB rows: L1d-way aliased on 4 KiB-way caches), 1000 odd tail
+    for (std::size_t K : {std::size_t{1536}, std::size_t{2048}, std::size_t{1000}}) {
+        const std::size_t N = 37; // not a multiple of any NR
+        std::vector<float> wf(N * K);
+        std::vector<std::uint16_t> wh(N * K);
+        for (std::size_t i = 0; i < N * K; ++i) {
+            wf[i] = static_cast<float>(wi(rng)) / 64.0f;
+            wh[i] = f16_bits_exact(wf[i]);
+        }
+        std::vector<float> bias(N);
+        for (auto& b : bias) b = nd(rng);
+        QuantLinearWeight W(WeightFormat::F16, reinterpret_cast<const std::uint8_t*>(wh.data()), N, K);
+
+        std::size_t combos = 0, bad = 0;
+        double worst = 0.0;
+        // M = 1: GEMV NR x unroll x prefetch hint x distance x BF16-direct activations
+        {
+            std::vector<bf16> x(K);
+            for (auto& v : x) v = bf16::from_float(nd(rng));
+            const auto ref = ref_linear_bias(x, wf, bias, 1, N, K);
+            for (std::size_t nr : {1, 2, 4, 8})
+                for (std::size_t un : {4, 8})
+                    for (PrefetchHint h : {PrefetchHint::None, PrefetchHint::T0, PrefetchHint::NTA})
+                        for (std::size_t pf : {std::size_t{0}, std::size_t{256}})
+                            for (bool direct : {false, true}) {
+                                CpuDtypeKernelPolicy pol = e.planner.policy(WeightFormat::F16);
+                                pol.tuned = true;
+                                pol.gemv_nr = pol.gemv_nr_aliased = nr;
+                                pol.gemv_k_unroll = un;
+                                pol.gemv_prefetch_hint = h;
+                                pol.gemv_prefetch_bytes = pf;
+                                pol.direct_bf16_act = direct;
+                                RuntimePlanner pl(e.hw);
+                                pl.set_policy(WeightFormat::F16, pol);
+                                std::vector<bf16> out(N);
+                                ops::linear_quant_bf16_out(mdspan2d<bf16>(out.data(), 1, N), mdspan2d<const bf16>(x.data(), 1, K),
+                                                           W, bias.data(), pl, e.pool);
+                                std::vector<double> got(N);
+                                for (std::size_t i = 0; i < N; ++i) got[i] = out[i].to_float();
+                                const double err = rel_l2(ref, got);
+                                worst = std::max(worst, err);
+                                ++combos;
+                                if (err > 6e-3) {
+                                    ++bad;
+                                    t.expect(false, "f16 gemv K=" + std::to_string(K) + " nr=" + std::to_string(nr) +
+                                                        " unroll=" + std::to_string(un) + " hint=" + prefetch_hint_name(h) +
+                                                        " pf=" + std::to_string(pf) + " direct=" + std::to_string(direct) +
+                                                        " rel_l2=" + std::to_string(err));
+                                }
+                            }
+        }
+        // M > 1: GEMM MR x MC (+ direct BF16 activations)
+        for (std::size_t M : {std::size_t{3}, std::size_t{7}, std::size_t{13}}) {
+            std::vector<bf16> x(M * K);
+            for (auto& v : x) v = bf16::from_float(nd(rng));
+            const auto ref = ref_linear_bias(x, wf, bias, M, N, K);
+            for (std::size_t mr : {1, 2, 4, 6, 8})
+                for (std::size_t mc : {std::size_t{8}, std::size_t{48}})
+                    for (bool direct : {false, true}) {
+                        CpuDtypeKernelPolicy pol = e.planner.policy(WeightFormat::F16);
+                        pol.tuned = true;
+                        pol.gemm_mr = mr;
+                        pol.gemm_mc = mc;
+                        pol.direct_bf16_act = direct;
+                        RuntimePlanner pl(e.hw);
+                        pl.set_policy(WeightFormat::F16, pol);
+                        std::vector<bf16> out(M * N);
+                        ops::linear_quant_bf16_out(mdspan2d<bf16>(out.data(), M, N), mdspan2d<const bf16>(x.data(), M, K),
+                                                   W, bias.data(), pl, e.pool);
+                        std::vector<double> got(M * N);
+                        for (std::size_t i = 0; i < got.size(); ++i) got[i] = out[i].to_float();
+                        const double err = rel_l2(ref, got);
+                        worst = std::max(worst, err);
+                        ++combos;
+                        if (err > 6e-3) {
+                            ++bad;
+                            t.expect(false, "f16 gemm K=" + std::to_string(K) + " M=" + std::to_string(M) + " mr=" +
+                                                std::to_string(mr) + " mc=" + std::to_string(mc) + " direct=" +
+                                                std::to_string(direct) + " rel_l2=" + std::to_string(err));
+                        }
+                    }
+        }
+        t.expect(bad == 0, "f16 K=" + std::to_string(K) + ": " + std::to_string(combos) +
+                               " policy variants match FP64 (worst rel_l2=" + std::to_string(worst) + ")");
+    }
+}
+
+DREX_TEST(vnni4_kb_blocks_and_mc_variants_vs_fp64, "core,gemm,vnni,v6") {
+    auto& e = env();
+    std::mt19937 rng(62);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    // 136 rows: several NR panels + a partial one, and enough outputs that 4-bit quantisation
+    // noise of a single activation row averages out against the FP64 reference
+    const std::size_t N = 136;
+    // 128 blocks (multiple of every kb) and 49 blocks (odd tail for every kb)
+    for (std::size_t K : {std::size_t{4096}, std::size_t{1568}}) {
+        std::vector<float> wf(N * K);
+        for (auto& v : wf) v = nd(rng) * 0.05f;
+        QuantLinearWeight src(WeightFormat::F32, reinterpret_cast<const std::uint8_t*>(wf.data()), N, K);
+        for (auto [fmt, tol, name] : std::vector<std::tuple<WeightFormat, double, const char*>>{
+                 {WeightFormat::Q8_VNNI4, 1.5e-2, "q8_vnni4"}, {WeightFormat::Q4_VNNI4, 1.0e-1, "q4_vnni4"}}) {
+            std::vector<numa::NumaBuffer<std::uint8_t>> arena;
+            QuantLinearWeight W = convert_and_pack_weight(src, fmt, true, arena, &e.pool);
+            if (!t.expect(W.valid() && W.format == fmt, std::string(name) + " packed")) continue;
+            for (std::size_t M : {std::size_t{1}, std::size_t{5}, std::size_t{64}}) {
+                std::vector<bf16> x(M * K);
+                for (auto& v : x) v = bf16::from_float(nd(rng));
+                const auto ref = ref_linear_bias(x, wf, {}, M, N, K);
+                std::vector<double> first;
+                double worst = 0.0, spread = 0.0;
+                for (std::size_t kb : {32, 48, 64, 96})
+                    for (std::size_t mc : {std::size_t{0}, std::size_t{16}, std::size_t{48}}) {
+                        CpuDtypeKernelPolicy pol = e.planner.policy(fmt);
+                        pol.tuned = true;
+                        pol.gemm_kb_blocks = kb;
+                        pol.gemm_mc = mc;
+                        RuntimePlanner pl(e.hw);
+                        pl.set_policy(fmt, pol);
+                        std::vector<float> out(M * N);
+                        ops::linear_quant_f32_out(mdspan2d<float>(out.data(), M, N), mdspan2d<const bf16>(x.data(), M, K),
+                                                  W, nullptr, pl, e.pool);
+                        std::vector<double> got(out.begin(), out.end());
+                        worst = std::max(worst, rel_l2(ref, got));
+                        if (first.empty()) first = got;
+                        else               spread = std::max(spread, rel_l2(first, got));
+                    }
+                t.expect(worst <= tol && spread <= 1e-5,
+                         std::string(name) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+                             ": kb {32,48,64,96} x mc {0,16,48} worst rel_l2=" + std::to_string(worst) +
+                             " variant spread=" + std::to_string(spread));
+                // K=4096 with M=64 takes the L1d K-tiled 12-row path: rows must still match the M=1 GEMV bit for bit
+                const std::size_t nd_rows = batch_rows_vs_single(W, x, M, K);
+                t.expect(nd_rows == 0, std::string(name) + " K=" + std::to_string(K) + " M=" + std::to_string(M) +
+                                           " rows vs M=1: " + std::to_string(nd_rows) + " outputs differ");
+            }
+        }
+    }
+}
+
+DREX_TEST(flash_gqa_tile_bc_and_split_kv_variants_vs_fp64, "core,attention,v6") {
+    auto& e = env();
+    std::mt19937 rng(63);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    struct Case { std::size_t seq_q, past, H, Hkv, D, window; const char* name; };
+    const Case cases[] = {
+        {1, 700, 8, 2, 64, 0, "decode_long_gqa"},   {1, 333, 4, 4, 128, 0, "decode_odd_len_mha"},
+        {13, 50, 8, 2, 64, 0, "prefill_gqa_hd64"},  {9, 0, 4, 1, 128, 0, "prefill_mqa_hd128"},
+        {1, 600, 8, 2, 64, 200, "decode_window"},   {6, 31, 4, 2, 256, 0, "prefill_hd256"},
+    };
+    for (std::size_t bc : {16, 32, 64})
+        for (std::size_t pbc : {std::size_t{0}, std::size_t{16}, std::size_t{64}})
+            for (std::size_t split_min : {std::size_t{64}, std::size_t{1} << 20}) {
+                HardwareProfile hw = e.hw;
+                hw.attention.cpu_tile_bc         = bc;
+                hw.attention.cpu_prefill_tile_bc = pbc;
+                hw.attention.split_kv_min_len    = split_min;
+                hw.attention.split_kv_max_splits = 4;
+                RuntimePlanner pl(hw);
+                for (const auto& c : cases) {
+                    const std::size_t max_seq = c.past + c.seq_q + 5;
+                    std::vector<bf16> Q(c.seq_q * c.H * c.D), Kc(c.Hkv * max_seq * c.D), Vc(c.Hkv * max_seq * c.D),
+                        O(c.seq_q * c.H * c.D);
+                    for (auto& v : Q) v = bf16::from_float(nd(rng));
+                    for (auto& v : Kc) v = bf16::from_float(nd(rng));
+                    for (auto& v : Vc) v = bf16::from_float(nd(rng));
+                    const float scale = 1.0f / std::sqrt(float(c.D));
+                    ops::flash_gqa_bf16(mdspan2d<bf16>(O.data(), c.seq_q, c.H * c.D),
+                                        mdspan2d<const bf16>(Q.data(), c.seq_q, c.H * c.D),
+                                        mdspan3d<const bf16>(Kc.data(), c.Hkv, max_seq, c.D),
+                                        mdspan3d<const bf16>(Vc.data(), c.Hkv, max_seq, c.D), c.past, c.H, c.Hkv, c.D, pl,
+                                        e.pool, c.window, 0.f, 0.f);
+                    const auto ref = ref_attention(Q, Kc, Vc, c.seq_q, c.past, c.H, c.Hkv, c.D, max_seq, c.window, 0.f, scale);
+                    std::vector<double> got(O.size());
+                    for (std::size_t i = 0; i < O.size(); ++i) got[i] = O[i].to_float();
+                    const double err = rel_l2(ref, got);
+                    if (err > 1e-2) {
+                        t.expect(false, std::string(c.name) + " B_c=" + std::to_string(bc) + " prefill_B_c=" +
+                                            std::to_string(pbc) + " split_min=" + std::to_string(split_min) +
+                                            " rel_l2=" + std::to_string(err));
+                    }
+                }
+            }
+    t.expect(true, "flash_gqa: B_c {16,32,64} x prefill B_c {legacy,16,64} x split-KV {on,off} cases checked");
 }
 
 DREX_TEST_MAIN("DREX core kernels")

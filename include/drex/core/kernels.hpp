@@ -631,7 +631,8 @@ inline void flash_gqa_bf16(
     float logit_softcap = 0.0f,
     float scale_override = 0.0f)
 {
-    constexpr std::size_t kTileBc = 32;
+    constexpr std::size_t kMaxTileBc = 64;                     // stack arrays sized for the largest probed tile
+    const std::size_t kTileBc = planner.attention_tile_bc();    // profiled B_c in {16, 32, 64} (default 32)
     const std::size_t seq_q = Q.extent(0);
     const std::size_t max_seq = K_cache.extent(1);
     if (seq_q == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_seq == 0) return;
@@ -659,10 +660,11 @@ inline void flash_gqa_bf16(
     const std::size_t win_start_dec = (sliding_window > 0 && kv_len_dec > sliding_window) ? (kv_len_dec - sliding_window) : 0;
     const std::size_t win_len_dec = kv_len_dec - win_start_dec;
     const std::size_t nthr = std::max<std::size_t>(1, pool.num_workers());
-    if (seq_q == 1 && win_len_dec >= 256 && nthr > 1 && num_heads <= nthr) {
+    const OpPlan split_plan = planner.plan_attention(num_heads, win_len_dec, head_dim);
+    if (seq_q == 1 && win_len_dec >= split_plan.split_kv_min_len && nthr > 1 && num_heads <= nthr) {
         const std::size_t n_splits = std::min<std::size_t>(
             std::max<std::size_t>(2, (nthr + num_heads - 1) / std::max<std::size_t>(1, num_heads) * 2),
-            std::min<std::size_t>(16, win_len_dec / 64));
+            std::min<std::size_t>(split_plan.split_kv_max_splits, win_len_dec / 64));
         if (n_splits >= 2) {
             static thread_local std::vector<float> split_o, split_m, split_l;
             if (split_o.size() < num_heads * n_splits * head_dim) split_o.resize(num_heads * n_splits * head_dim);
@@ -679,8 +681,8 @@ inline void flash_gqa_bf16(
                 [=](std::size_t w0, std::size_t w1, std::size_t) {
                     static thread_local aligned_vector<float> q_f32;
                     if (q_f32.size() < head_dim) q_f32.resize(head_dim);
-                    alignas(64) float scores[kTileBc];
-                    alignas(64) float probs[kTileBc];
+                    alignas(64) float scores[kMaxTileBc];
+                    alignas(64) float probs[kMaxTileBc];
                     for (std::size_t wi = w0; wi < w1; ++wi) {
                         const std::size_t h   = wi / n_splits;
                         const std::size_t si  = wi % n_splits;
@@ -774,7 +776,8 @@ inline void flash_gqa_bf16(
     // unpacks each K[t] and V[t] BF16 tile ONCE into L1d for ALL (4 queries x kv_group heads)
     // and uses a vectorized 4-way transpose-sum for QK^T (4x fewer horizontal reductions!).
     if (seq_q >= 8 && head_dim == 64 && sliding_window == 0 && logit_softcap <= 0.0f && past_len + seq_q <= max_seq) {
-        constexpr std::size_t kAvxTileBc = 64;
+        constexpr std::size_t kMaxAvxTileBc = 64;
+        const std::size_t kAvxTileBc = planner.attention_prefill_tile_bc(64);   // profiled (legacy 64)
         constexpr std::size_t kMaxGqaGrp = 8;
         const std::size_t q_blocks = (seq_q + 3) / 4;
         const std::size_t h_chunks = (kv_group + kMaxGqaGrp - 1) / kMaxGqaGrp;
@@ -795,11 +798,11 @@ inline void flash_gqa_bf16(
 
         pool.parallel_for(total_blocks, 1, plan.num_threads,
             [=](std::size_t b0, std::size_t b1, std::size_t) {
-                alignas(64) float kv_tile[kAvxTileBc * 64];
+                alignas(64) float kv_tile[kMaxAvxTileBc * 64];
                 alignas(64) float q_buf[kMaxGqaGrp][4][64];
                 alignas(64) float acc_buf[kMaxGqaGrp][4][64];
-                alignas(64) float scores[4][kAvxTileBc];
-                alignas(64) float probs[kMaxGqaGrp][4][kAvxTileBc];
+                alignas(64) float scores[4][kMaxAvxTileBc];
+                alignas(64) float probs[kMaxGqaGrp][4][kMaxAvxTileBc];
                 float m_max[kMaxGqaGrp][4];
                 float l_sum[kMaxGqaGrp][4];
                 float rescale[kMaxGqaGrp][4];
@@ -975,7 +978,8 @@ inline void flash_gqa_bf16(
     // Generalized 4-query x GQA-group AVX-512 Flash-GQA prefill (head_dim == 128 or 256, optional sliding window):
     // unpacks K/V BF16 tiles once into L1d (32*256*4B = 32KB) and computes 4 queries simultaneously.
     if (seq_q >= 4 && (head_dim == 128 || head_dim == 256) && logit_softcap <= 0.0f && past_len + seq_q <= max_seq) {
-        constexpr std::size_t kAvxTileBc = 32;
+        constexpr std::size_t kMaxAvxTileBc = 64;
+        const std::size_t kAvxTileBc = planner.attention_prefill_tile_bc(head_dim);   // profiled (legacy 32)
         constexpr std::size_t kMaxGqaGrp = 8;
         const std::size_t q_blocks = (seq_q + 3) / 4;
         const std::size_t h_chunks = (kv_group + kMaxGqaGrp - 1) / kMaxGqaGrp;
@@ -992,8 +996,8 @@ inline void flash_gqa_bf16(
                 float* kv_tile = kv_tile_vec.data();
                 float* q_buf   = q_buf_vec.data();
                 float* acc_buf = acc_buf_vec.data();
-                alignas(64) float scores[4][kAvxTileBc];
-                alignas(64) float probs[kMaxGqaGrp][4][kAvxTileBc];
+                alignas(64) float scores[4][kMaxAvxTileBc];
+                alignas(64) float probs[kMaxGqaGrp][4][kMaxAvxTileBc];
                 float m_max[kMaxGqaGrp][4];
                 float l_sum[kMaxGqaGrp][4];
                 float rescale[kMaxGqaGrp][4];
@@ -1194,8 +1198,8 @@ inline void flash_gqa_bf16(
             if (q_f32.size() < head_dim) q_f32.resize(head_dim);
             if (acc.size()   < head_dim) acc.resize(head_dim);
 
-            alignas(64) float scores[kTileBc];
-            alignas(64) float probs[kTileBc];
+            alignas(64) float scores[kMaxTileBc];
+            alignas(64) float probs[kMaxTileBc];
 
             for (std::size_t wi = w0; wi < w1; ++wi) {
                 const std::size_t h   = wi / seq_q;
@@ -1273,7 +1277,8 @@ inline void flash_gqa_quant_kv(
     float logit_softcap = 0.0f,
     float scale_override = 0.0f)
 {
-    constexpr std::size_t kTileBc = 32;
+    constexpr std::size_t kMaxTileBc = 64;                     // stack arrays sized for the largest probed tile
+    const std::size_t kTileBc = planner.attention_tile_bc();    // profiled B_c in {16, 32, 64} (default 32)
     const std::size_t seq_q = Q.extent(0);
     if (seq_q == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_seq == 0) return;
     const std::size_t kv_group = num_heads / num_kv_heads;
@@ -1290,8 +1295,8 @@ inline void flash_gqa_quant_kv(
             static thread_local aligned_vector<float> acc;
             if (q_f32.size() < head_dim) q_f32.resize(head_dim);
             if (acc.size()   < head_dim) acc.resize(head_dim);
-            alignas(64) float scores[kTileBc];
-            alignas(64) float probs[kTileBc];
+            alignas(64) float scores[kMaxTileBc];
+            alignas(64) float probs[kMaxTileBc];
 
             for (std::size_t wi = w0; wi < w1; ++wi) {
                 const std::size_t h   = wi / seq_q;
@@ -1364,7 +1369,8 @@ inline void flash_gqa_paged_bf16(
     float logit_softcap = 0.0f,
     float scale_override = 0.0f)
 {
-    constexpr std::size_t kTileBc = 32;
+    constexpr std::size_t kMaxTileBc = 64;                     // stack arrays sized for the largest probed tile
+    const std::size_t kTileBc = planner.attention_tile_bc();    // profiled B_c in {16, 32, 64} (default 32)
     const std::size_t B = seq_lens.size();
     const std::size_t total_tok = Q.extent(0);
     if (B == 0 || total_tok == 0 || block_size == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_blocks_per_seq == 0) return;
@@ -1399,8 +1405,8 @@ inline void flash_gqa_paged_bf16(
             static thread_local aligned_vector<float> acc;
             if (q_f32.size() < head_dim) q_f32.resize(head_dim);
             if (acc.size()   < head_dim) acc.resize(head_dim);
-            alignas(64) float scores[kTileBc];
-            alignas(64) float probs[kTileBc];
+            alignas(64) float scores[kMaxTileBc];
+            alignas(64) float probs[kMaxTileBc];
 
             for (std::size_t wi = w0; wi < w1; ++wi) {
                 const std::size_t h   = wi / total_tok;

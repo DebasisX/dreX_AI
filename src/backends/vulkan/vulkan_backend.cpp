@@ -626,6 +626,75 @@ public:
         return prof;
     }
 
+    // ---- Schema v6: tuned-profile persistence & deep probing ----
+    Status apply_tuned_profile(const TunedAccelConfig& cfg) override {
+        // Pipeline choice reads tuned_policy() per dtype at launch; shader workgroups are
+        // compile-time SPIR-V specialisations, so only the dtype policies need storing.
+        return IComputeBackend::apply_tuned_profile(cfg);
+    }
+
+    std::vector<std::string> kernel_variants(WeightFormat fmt, bool decode) const override {
+        std::vector<std::string> v;
+        switch (fmt) {
+            case WeightFormat::GGUF_Q4_0:
+            case WeightFormat::GGUF_Q8_0: {
+                const bool q4 = fmt == WeightFormat::GGUF_Q4_0;
+                if (decode) {
+                    if (has_dp4a_ && pipe_quant_q8_1_ && (q4 ? pipe_gemv_q4_q8_dp4a_ : pipe_gemv_q8_q8_dp4a_)) v.push_back("gemv_dp4a");
+                    if (q4 ? pipe_gemv_q4_ : pipe_gemv_q8_) v.push_back("gemv_fp");
+                    v.push_back("tile");
+                } else {
+                    if (has_dp4a_ && pipe_quant_q8_1_ && (q4 ? pipe_q4_dp4a_ : pipe_q8_dp4a_)) v.push_back("dp4a");
+                    if (q4 && has_fp16_compute_ && pipe_q4_f16_) v.push_back("fp16");
+                    v.push_back("fp32");
+                }
+                break;
+            }
+            case WeightFormat::BF16:
+            case WeightFormat::F16: {
+                const bool bf = fmt == WeightFormat::BF16;
+                if (decode) {
+                    if (bf ? pipe_gemv_bf16_ : pipe_gemv_f16_) v.push_back("gemv");
+                    v.push_back("tile");
+                } else {
+                    if (has_fp16_compute_ && (bf ? pipe_bf16_f16_ : pipe_f16_f16_)) v.push_back("fp16");
+                    v.push_back("fp32");
+                }
+                break;
+            }
+            default: break;
+        }
+        return v;
+    }
+
+    // Real host->device upload bandwidth (discrete GPUs) and UMA cache-maintenance cost,
+    // replacing the static 12 GB/s / 3 us defaults of profile_device().
+    Status profile_device_deep(const DeepProfileOptions& opts, AcceleratorProfile& prof) override {
+        if (!available_) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
+        const std::size_t rows = opts.quick ? 4096 : 8192, cols = 2048;   // 16 / 32 MB of BF16
+        std::vector<bf16> host(rows * cols, bf16::from_float(0.01f));
+        QuantLinearWeight w(mdspan2d<const bf16>(host.data(), rows, cols));
+        double best = 1e30;
+        for (int i = 0; i < 3; ++i) {
+            const auto t0 = std::chrono::steady_clock::now();
+            auto sh = upload_weight_shard(w, 0, rows);
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (!sh) break;
+            free_buffer(*sh);
+            best = std::min(best, s);
+        }
+        if (best < 1e29) {
+            const double gbps = static_cast<double>(rows * cols * sizeof(bf16)) / best / 1e9;
+            if (!caps_.is_uma) prof.h2d_bw_gbps = gbps;
+        }
+        if (auto kv = bench_kv_sync_overhead(opts.quick ? 2 : 4)) {
+            if (!caps_.is_uma) prof.d2h_bw_gbps = kv->second;
+            // UMA: the fixed readback cost beyond a bare dispatch is the cache clean / invalidate
+            else prof.cache_flush_us = std::max(0.0, kv->first - prof.launch_latency_us - prof.sync_latency_us);
+        }
+        return {};
+    }
+
     Result<DeviceBuffer> upload_weight_shard(
         const QuantLinearWeight& full_weight,
         std::size_t row_begin,
@@ -978,6 +1047,22 @@ public:
 
 private:
     friend class VulkanResidentTransformer;
+    // GEMV shaders' row capacity per dtype: Q4_0 / Q8_0 GEMV handle up to 4 activation rows,
+    // BF16 / F16 GEMV exactly one. The probed `gemv_max_m` is clamped to it.
+    static std::size_t gemv_row_cap(WeightFormat f) noexcept {
+        return (f == WeightFormat::GGUF_Q4_0 || f == WeightFormat::GGUF_Q8_0) ? 4 : 1;
+    }
+    // Largest M served by a GEMV shader: drex_probe's measured GEMV->GEMM crossover, else the
+    // shader capacity (the pre-v6 static cutoff: M <= 4 for Q4/Q8, M == 1 for BF16/F16).
+    std::size_t gemv_max_m_for(WeightFormat f) const noexcept {
+        const std::size_t cap = gemv_row_cap(f);
+        if (const auto* pol = tuned_policy(f)) return std::clamp<std::size_t>(pol->gemv_max_m, 1, cap);
+        return cap;
+    }
+
+    // Profile-driven pipeline selection: decode = GEMV shader up to the measured `gemv_max_m`
+    // (or the tiled GEMM when "tile" won the decode sweep); prefill = the measured fastest of
+    // DP4A / FP16 / FP32 tiles. Without a tuned profile: DP4A > FP16 > FP32 as before.
     bool select_linear_pipe(const QuantLinearWeight& w, std::size_t M, std::size_t K,
                             VkPipeline& pipe, LinDispatch& disp, bool& is_scaled,
                             bool& supports_out_bf16, bool& needs_q8_x) const noexcept {
@@ -985,12 +1070,19 @@ private:
         is_scaled = false;
         supports_out_bf16 = false;
         needs_q8_x = false;
+        const GpuDtypeKernelPolicy* pol = tuned_policy(w.format);
+        const std::string dec_v = pol ? pol->decode_variant : std::string();
+        const std::string pre_v = pol ? pol->prefill_variant : std::string();
+        const bool use_gemv = (M <= gemv_max_m_for(w.format)) && dec_v != "tile";
+        // Prefill preference order: profiled variant first, then DP4A > FP16 > FP32
+        auto want = [&](const char* v) { return pre_v.empty() || pre_v == v; };
+
         if (w.format == WeightFormat::BF16) {
-            if (M == 1 && pipe_gemv_bf16_) {
+            if (use_gemv && M == 1 && pipe_gemv_bf16_) {
                 pipe = pipe_gemv_bf16_;
                 disp = LinDispatch::Gemv1Row;
                 supports_out_bf16 = false;
-            } else if (has_fp16_compute_ && pipe_bf16_f16_) {
+            } else if (has_fp16_compute_ && pipe_bf16_f16_ && want("fp16")) {
                 pipe = pipe_bf16_f16_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
@@ -1002,23 +1094,22 @@ private:
             return pipe != 0;
         }
         if (w.format == WeightFormat::GGUF_Q4_0) {
-            if (M <= 4) {
-                if (has_dp4a_ && pipe_quant_q8_1_ && pipe_gemv_q4_q8_dp4a_) {
+            const bool dp4a_dec = has_dp4a_ && pipe_quant_q8_1_ && pipe_gemv_q4_q8_dp4a_ && dec_v != "gemv_fp";
+            if (use_gemv && (dp4a_dec || pipe_gemv_q4_)) {
+                if (dp4a_dec) {
                     pipe = pipe_gemv_q4_q8_dp4a_;
-                    disp = LinDispatch::Gemv8Row;
-                    supports_out_bf16 = true;
                     needs_q8_x = true;
-                } else if (pipe_gemv_q4_) {
+                } else {
                     pipe = pipe_gemv_q4_;
-                    disp = LinDispatch::Gemv8Row;
-                    supports_out_bf16 = true;
                 }
-            } else if (has_dp4a_ && pipe_quant_q8_1_ && pipe_q4_dp4a_) {
+                disp = LinDispatch::Gemv8Row;
+                supports_out_bf16 = true;
+            } else if (has_dp4a_ && pipe_quant_q8_1_ && pipe_q4_dp4a_ && want("dp4a")) {
                 pipe = pipe_q4_dp4a_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
                 needs_q8_x = true;
-            } else if (has_fp16_compute_ && pipe_q4_f16_) {
+            } else if (has_fp16_compute_ && pipe_q4_f16_ && (want("fp16") || pre_v == "dp4a")) {
                 pipe = pipe_q4_f16_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
@@ -1030,18 +1121,17 @@ private:
             return pipe != 0;
         }
         if (w.format == WeightFormat::GGUF_Q8_0) {
-            if (M <= 4) {
-                if (has_dp4a_ && pipe_quant_q8_1_ && pipe_gemv_q8_q8_dp4a_) {
+            const bool dp4a_dec = has_dp4a_ && pipe_quant_q8_1_ && pipe_gemv_q8_q8_dp4a_ && dec_v != "gemv_fp";
+            if (use_gemv && (dp4a_dec || pipe_gemv_q8_)) {
+                if (dp4a_dec) {
                     pipe = pipe_gemv_q8_q8_dp4a_;
-                    disp = LinDispatch::Gemv8Row;
-                    supports_out_bf16 = true;
                     needs_q8_x = true;
-                } else if (pipe_gemv_q8_) {
+                } else {
                     pipe = pipe_gemv_q8_;
-                    disp = LinDispatch::Gemv8Row;
-                    supports_out_bf16 = true;
                 }
-            } else if (has_dp4a_ && pipe_quant_q8_1_ && pipe_q8_dp4a_) {
+                disp = LinDispatch::Gemv8Row;
+                supports_out_bf16 = true;
+            } else if (has_dp4a_ && pipe_quant_q8_1_ && pipe_q8_dp4a_ && want("dp4a")) {
                 pipe = pipe_q8_dp4a_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
@@ -1058,11 +1148,11 @@ private:
         if (w.format == WeightFormat::GGUF_Q5_K && (K % 256) == 0) { pipe = pipe_q5k_; return pipe != 0; }
         if (w.format == WeightFormat::GGUF_Q6_K && (K % 256) == 0) { pipe = pipe_q6k_; return pipe != 0; }
         if (w.format == WeightFormat::F16) {
-            if (M == 1 && pipe_gemv_f16_) {
+            if (use_gemv && M == 1 && pipe_gemv_f16_) {
                 pipe = pipe_gemv_f16_;
                 disp = LinDispatch::Gemv4Row;
                 supports_out_bf16 = true;
-            } else if (has_fp16_compute_ && pipe_f16_f16_) {
+            } else if (has_fp16_compute_ && pipe_f16_f16_ && want("fp16")) {
                 pipe = pipe_f16_f16_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;

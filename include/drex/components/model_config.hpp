@@ -102,6 +102,11 @@ struct ModelConfig {
     float              rope_mscale_all_dim    = 0.0f;   // YaRN mscale_all_dim (DeepSeek softmax scale)
     bool               rope_orig_from_top     = false;  // original_max_position_embeddings given at config top level (Phi-3/4)
     bool               rope_orig_in_scaling   = false;  // original_max_position_embeddings given inside rope_scaling (YaRN)
+    // transformers >= 5 `rope_parameters` layout: an explicit `factor` is used as-is for YaRN / LongRoPE
+    // (4.x recomputed it as max_position_embeddings / original_max_position_embeddings), and the
+    // original context comes from rope_parameters (standardised from the top level / max_position_embeddings).
+    bool               rope_params_v5         = false;
+    bool               rope_factor_given      = false;
 
     // Gemma 2/3 & Mistral (Sliding Window Attention, Soft-Capping, GeGLU)
     std::size_t sliding_window         = 0;
@@ -178,7 +183,16 @@ struct ModelConfig {
     // for LongRoPE (top-level original) and YaRN (rope_scaling.original_max_position_embeddings).
     float rope_effective_factor() const noexcept {
         const bool longrope = (rope_scaling_type == "longrope" || rope_scaling_type == "su");
-        if (((longrope && rope_orig_from_top) || (rope_scaling_type == "yarn" && rope_orig_in_scaling)) &&
+        if (rope_params_v5 && (longrope || rope_scaling_type == "yarn")) {
+            if (rope_factor_given) return rope_scaling_factor;
+            return rope_orig_max_pos > 0
+                ? static_cast<float>(max_position_embeddings) / static_cast<float>(rope_orig_max_pos)
+                : rope_scaling_factor;
+        }
+        // LongRoPE (transformers 4.x) derives the factor from the top-level original context; YaRN keeps an
+        // explicit `factor` (4.57+/5.x) and only falls back to max/orig when the factor is absent.
+        if (((longrope && rope_orig_from_top) ||
+             (rope_scaling_type == "yarn" && rope_orig_in_scaling && !rope_factor_given)) &&
             rope_orig_max_pos > 0) {
             return static_cast<float>(max_position_embeddings) / static_cast<float>(rope_orig_max_pos);
         }
@@ -188,6 +202,9 @@ struct ModelConfig {
     // "original" context used by LongRoPE / YaRN (HF falls back to max_position_embeddings).
     std::size_t rope_effective_orig() const noexcept {
         const bool longrope = (rope_scaling_type == "longrope" || rope_scaling_type == "su");
+        if (rope_params_v5 && (longrope || rope_scaling_type == "yarn")) {
+            return rope_orig_max_pos > 0 ? rope_orig_max_pos : max_position_embeddings;
+        }
         if ((longrope && !rope_orig_from_top) || (rope_scaling_type == "yarn" && !rope_orig_in_scaling)) {
             return max_position_embeddings;
         }
@@ -387,28 +404,35 @@ struct ModelConfig {
         check_act(get_val("hidden_act"));
         check_act(get_val("hidden_activation"));
 
-        // Rope scaling / M-RoPE / Llama-3 / YaRN / Linear
-        if (auto* rs = get_val("rope_scaling"); rs && rs->is_object()) {
-            if (auto* rt = rs->get("rope_type"); rt && rt->is_string()) cfg.rope_scaling_type = rt->as_string();
-            else if (auto* tp = rs->get("type"); tp && tp->is_string())  cfg.rope_scaling_type = tp->as_string();
-            if (auto* rf = rs->get("factor"))           cfg.rope_scaling_factor = static_cast<float>(rf->as_double(1.0));
-            if (auto* lf = rs->get("low_freq_factor"))  cfg.rope_low_freq_factor = static_cast<float>(lf->as_double(1.0));
-            if (auto* hf = rs->get("high_freq_factor")) cfg.rope_high_freq_factor = static_cast<float>(hf->as_double(4.0));
-            if (auto* om = rs->get("original_max_position_embeddings")) {
+        // Rope scaling / M-RoPE / Llama-3 / YaRN / Linear / LongRoPE.
+        // transformers 4.x writes `rope_theta` + `rope_scaling`; transformers >= 5 writes `rope_parameters`
+        // (rope_theta, rope_type and every scaling field in one object, or one object per layer type such as
+        // Gemma 3's {"full_attention": {...}, "sliding_attention": {...}}). Both layouts share one field parser.
+        auto parse_rope_fields = [&](const json::Value& rs) {
+            if (auto* rt = rs.get("rope_type"); rt && rt->is_string()) cfg.rope_scaling_type = rt->as_string();
+            else if (auto* tp = rs.get("type"); tp && tp->is_string())  cfg.rope_scaling_type = tp->as_string();
+            if (auto* th = rs.get("rope_theta"); th && th->is_number()) cfg.rope_theta = static_cast<float>(th->as_double(cfg.rope_theta));
+            if (auto* rf = rs.get("factor"); rf && rf->is_number()) {
+                cfg.rope_scaling_factor = static_cast<float>(rf->as_double(1.0));
+                cfg.rope_factor_given   = true;
+            }
+            if (auto* lf = rs.get("low_freq_factor"))  cfg.rope_low_freq_factor = static_cast<float>(lf->as_double(1.0));
+            if (auto* hf = rs.get("high_freq_factor")) cfg.rope_high_freq_factor = static_cast<float>(hf->as_double(4.0));
+            if (auto* om = rs.get("original_max_position_embeddings"); om && om->is_number()) {
                 cfg.rope_orig_max_pos    = om->as_size(8192);
                 cfg.rope_orig_in_scaling = true;
             }
-            if (auto* af = rs->get("attention_factor"); af && af->is_number()) cfg.rope_attn_factor = static_cast<float>(af->as_double(0.0));
-            if (auto* bf = rs->get("beta_fast"); bf && bf->is_number()) cfg.rope_beta_fast = static_cast<float>(bf->as_double(32.0));
-            if (auto* bs = rs->get("beta_slow"); bs && bs->is_number()) cfg.rope_beta_slow = static_cast<float>(bs->as_double(1.0));
-            if (auto* tr = rs->get("truncate"))  cfg.rope_yarn_truncate = tr->as_bool(true);
-            if (auto* ms = rs->get("mscale"); ms && ms->is_number()) cfg.rope_mscale = static_cast<float>(ms->as_double(0.0));
-            if (auto* md = rs->get("mscale_all_dim"); md && md->is_number()) cfg.rope_mscale_all_dim = static_cast<float>(md->as_double(0.0));
-            if (auto* ms = rs->get("mrope_section"); ms && ms->is_array() && ms->as_array().size() == 3) {
+            if (auto* af = rs.get("attention_factor"); af && af->is_number()) cfg.rope_attn_factor = static_cast<float>(af->as_double(0.0));
+            if (auto* bf = rs.get("beta_fast"); bf && bf->is_number()) cfg.rope_beta_fast = static_cast<float>(bf->as_double(32.0));
+            if (auto* bs = rs.get("beta_slow"); bs && bs->is_number()) cfg.rope_beta_slow = static_cast<float>(bs->as_double(1.0));
+            if (auto* tr = rs.get("truncate"))  cfg.rope_yarn_truncate = tr->as_bool(true);
+            if (auto* ms = rs.get("mscale"); ms && ms->is_number()) cfg.rope_mscale = static_cast<float>(ms->as_double(0.0));
+            if (auto* md = rs.get("mscale_all_dim"); md && md->is_number()) cfg.rope_mscale_all_dim = static_cast<float>(md->as_double(0.0));
+            if (auto* ms = rs.get("mrope_section"); ms && ms->is_array() && ms->as_array().size() == 3) {
                 cfg.has_mrope = true;
                 for (std::size_t i = 0; i < 3; ++i) cfg.mrope_section[i] = ms->as_array()[i].as_size();
             }
-            if (auto* pr = rs->get("partial_rotary_factor")) {
+            if (auto* pr = rs.get("partial_rotary_factor"); pr && pr->is_number()) {
                 cfg.partial_rotary_factor = static_cast<float>(pr->as_double(cfg.partial_rotary_factor));
             }
             auto read_factor_arr = [](const json::Value* v, std::vector<float>& out) {
@@ -418,19 +442,38 @@ struct ModelConfig {
                     out.push_back(static_cast<float>(item.as_double(1.0)));
                 }
             };
-            read_factor_arr(rs->get("short_factor"), cfg.rope_short_factors);
-            read_factor_arr(rs->get("long_factor"), cfg.rope_long_factors);
+            read_factor_arr(rs.get("short_factor"), cfg.rope_short_factors);
+            read_factor_arr(rs.get("long_factor"), cfg.rope_long_factors);
+        };
+
+        if (auto* rs = get_val("rope_scaling"); rs && rs->is_object()) {
+            parse_rope_fields(*rs);
         }
         if (auto* rp = get_val("rope_parameters"); rp && rp->is_object()) {
-            if (auto* rt = rp->get("rope_theta")) cfg.rope_theta = static_cast<float>(rt->as_double(cfg.rope_theta));
-            if (auto* rty = rp->get("rope_type"); rty && rty->is_string()) cfg.rope_scaling_type = rty->as_string();
-            if (auto* rf = rp->get("factor"))           cfg.rope_scaling_factor = static_cast<float>(rf->as_double(cfg.rope_scaling_factor));
-            if (auto* lf = rp->get("low_freq_factor"))  cfg.rope_low_freq_factor = static_cast<float>(lf->as_double(cfg.rope_low_freq_factor));
-            if (auto* hf = rp->get("high_freq_factor")) cfg.rope_high_freq_factor = static_cast<float>(hf->as_double(cfg.rope_high_freq_factor));
-            if (auto* pr = rp->get("partial_rotary_factor")) cfg.partial_rotary_factor = static_cast<float>(pr->as_double(cfg.partial_rotary_factor));
-            if (auto* ms = rp->get("mrope_section"); ms && ms->is_array() && ms->as_array().size() == 3) {
-                cfg.has_mrope = true;
-                for (std::size_t i = 0; i < 3; ++i) cfg.mrope_section[i] = ms->as_array()[i].as_size();
+            // Per-layer-type layout: the global (full-attention) RoPE drives the model; a default-type
+            // sliding-window RoPE contributes only its base (Gemma 3 `rope_local_base_freq`).
+            const json::Value* main_rp = rp;
+            const json::Value* full    = rp->get("full_attention");
+            const json::Value* sliding = rp->get("sliding_attention");
+            if ((full && full->is_object()) || (sliding && sliding->is_object())) {
+                main_rp = (full && full->is_object()) ? full : nullptr;
+                if (sliding && sliding->is_object()) {
+                    if (auto* th = sliding->get("rope_theta"); th && th->is_number()) {
+                        cfg.rope_local_base_freq = static_cast<float>(th->as_double(cfg.rope_local_base_freq));
+                    }
+                }
+            }
+            if (main_rp) {
+                cfg.rope_params_v5 = true;
+                parse_rope_fields(*main_rp);
+                // transformers standardises original_max_position_embeddings into rope_parameters from the
+                // top level, else from max_position_embeddings (llama3 / yarn / longrope)
+                const bool needs_orig = cfg.rope_scaling_type == "llama3" || cfg.rope_scaling_type == "yarn" ||
+                                        cfg.rope_scaling_type == "longrope" || cfg.rope_scaling_type == "su";
+                if (needs_orig && !main_rp->get("original_max_position_embeddings") && !cfg.rope_orig_from_top) {
+                    cfg.rope_orig_max_pos = cfg.max_position_embeddings;
+                }
+                if (cfg.rope_scaling_type == "default") cfg.rope_scaling_type.clear();
             }
         }
 

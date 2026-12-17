@@ -151,20 +151,23 @@ private:
 //        c) Executes CPU slice [cpu_begin .. cpu_end) inline on ThreadPool.
 //        d) Synchronizes GPU & NPU tickets.
 //        e) On ANY accelerator error -> transparently falls back to CPU for that slice!
-//        f) Feeds measured wall times back into HeterogeneousPlanner::record_timing()
-//           for closed-loop thermal/jitter rebalancing.
+//        f) Feeds each device's measured wall time vs its own predicted finish time
+//           (compute- or bandwidth-bound) into the OnlineCalibrator for closed-loop
+//           thermal / background-load rebalancing of the alpha splits.
 // ============================================================================
 class MultiDeviceDispatcher {
 public:
+    // Raw GGUF -> CPU VNNI-4 repack decision. The M crossover is the profiled
+    // `CpuDtypeKernelPolicy::vnni_pack_min_m` (0 = never, 1 = always, N = M >= N); unprobed hosts
+    // keep the legacy analytic default (Q8_0 always, Q4_0 / Q4_K at M >= 4).
     static bool should_use_cpu_vnni_shard(const QuantLinearWeight& W, std::size_t M,
-                                          const HardwareProfile& hw) noexcept {
+                                          const RuntimePlanner& planner) noexcept {
+        const HardwareProfile& hw = planner.hw();
         if (!hw.pack_vnni || !W.ptr || (W.cols % 32) != 0) return false;
-        if (W.format == WeightFormat::GGUF_Q8_0) return true;
-        if (W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q4_K) {
-            if (W.format == WeightFormat::GGUF_Q4_K && (W.cols % 256) != 0) return false;
-            return M >= 4; // Q4_VNNI4 (24B/32w) wins compute-bound prefill; raw Q4_0 (18B/32w) wins M=1 decode
-        }
-        return false;
+        if (W.format != WeightFormat::GGUF_Q8_0 && W.format != WeightFormat::GGUF_Q4_0 &&
+            W.format != WeightFormat::GGUF_Q4_K) return false;
+        if (W.format == WeightFormat::GGUF_Q4_K && (W.cols % 256) != 0) return false;
+        return planner.should_pack_vnni(W.format, M);
     }
 
     static void execute_linear_bf16_out(
@@ -207,7 +210,7 @@ public:
 
         // Fast path: small ops or CPU-winning ops pay ZERO accelerator dispatch overhead!
         if (!plan.uses_gpu() && !plan.uses_npu()) {
-            if (shard_cache && should_use_cpu_vnni_shard(W, M, cpu_planner.hw())) {
+            if (shard_cache && should_use_cpu_vnni_shard(W, M, cpu_planner)) {
                 if (const QuantLinearWeight* packed_cpu = shard_cache->get_or_pack_cpu_shard(
                         W, 0, N, cpu_planner.hw().pack_b, true, cpu_planner.hw().gemv_nr, &pool)) {
                     drex::ops::linear_quant_bf16_out(out_y, in_x, *packed_cpu, bias_f32, cpu_planner, pool);
@@ -337,7 +340,7 @@ public:
             execute_cpu_row_slice(out_y, in_x, W, bias_f32, plan.cpu_begin, plan.cpu_rows, cpu_planner, pool, shard_cache);
             auto t_cpu1 = clock::now();
             double cpu_us = std::chrono::duration<double, std::micro>(t_cpu1 - t_cpu0).count();
-            hetero_planner->record_timing(DeviceClass::CPU, cpu_us, plan.predicted_us);
+            hetero_planner->record_timing(DeviceClass::CPU, cpu_us, plan.dev_pred_us[0], plan.dev_compute_bound[0]);
         }
 
         // 4. Synchronize all GPU slices (with transparent per-slice CPU fallback on error)
@@ -354,7 +357,7 @@ public:
                             if (item.was_cached) {
                                 auto t_gpu1 = clock::now();
                                 double gpu_us = std::chrono::duration<double, std::micro>(t_gpu1 - item.t0).count();
-                                hetero_planner->record_timing(DeviceClass::GPU, gpu_us, plan.predicted_us);
+                                hetero_planner->record_timing(DeviceClass::GPU, gpu_us, plan.dev_pred_us[1], plan.dev_compute_bound[1]);
                             }
                         }
                     }
@@ -375,7 +378,7 @@ public:
                     if (npu_was_cached) {
                         auto t_npu1 = clock::now();
                         double npu_us = std::chrono::duration<double, std::micro>(t_npu1 - t_npu0).count();
-                        hetero_planner->record_timing(DeviceClass::NPU, npu_us, plan.predicted_us);
+                        hetero_planner->record_timing(DeviceClass::NPU, npu_us, plan.dev_pred_us[2], plan.dev_compute_bound[2]);
                     }
                 }
             }
@@ -403,7 +406,7 @@ public:
         const std::size_t K = in_x.extent(1);
         const std::size_t N = W.rows;
 
-        const bool want_vnni = should_use_cpu_vnni_shard(W, M, cpu_planner.hw());
+        const bool want_vnni = should_use_cpu_vnni_shard(W, M, cpu_planner);
         if (row_begin == 0 && row_count == N) {
             if (shard_cache && want_vnni) {
                 if (const QuantLinearWeight* packed_cpu = shard_cache->get_or_pack_cpu_shard(

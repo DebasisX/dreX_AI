@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -55,7 +57,7 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
     HardwareProfile hw;
     if (!opts.hw_profile_path.empty() && std::filesystem::exists(opts.hw_profile_path)) {
         auto loaded = HardwareProfile::load_json(opts.hw_profile_path);
-        if (loaded) hw = std::move(*loaded);
+        if (loaded) { hw = std::move(*loaded); profile_from_json_ = true; }
         else        hw = HardwareProfile::probe_live();
     } else {
         hw = HardwareProfile::probe_live();
@@ -81,7 +83,38 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
 
+    // CPU-side fingerprint check right away (GPU driver is checked once backends are discovered)
+    check_profile_staleness(nullptr);
     configure_hetero_hooks();
+}
+
+// A drex_hw_profile.json probed on other hardware, another OS kernel or another GPU driver is
+// still loaded (its numbers are better than none), but every decision it drives may be off:
+// warn once with the exact reason and the command that refreshes it. No automatic re-probe:
+// a 35-50 s benchmark must never start implicitly inside an application.
+void DrexRuntime::check_profile_staleness(const hal::IComputeBackend* primary_gpu) {
+    if (!profile_from_json_) return;
+    const auto& hw = planner_->hw();
+    ProfileFingerprint live = HardwareProfile::live_fingerprint();
+    if (primary_gpu) {
+        live.primary_gpu_name   = primary_gpu->caps().name;
+        live.primary_gpu_driver = primary_gpu->caps().driver_ver;
+    }
+    const std::string why = hw.fingerprint.stale_reason(live);
+    if (why.empty()) return;
+    profile_stale_reason_ = why;
+    if (stale_warned_) return;
+    stale_warned_ = true;
+    if (std::getenv("DREX_QUIET_STALE_PROFILE")) return;
+    std::fprintf(stderr,
+                 "[drex] WARNING: hardware profile '%s' is stale: %s.\n"
+                 "[drex]          Kernel / placement decisions may be suboptimal. Re-run: drex_probe --output %s\n",
+                 opts_.hw_profile_path.string().c_str(), why.c_str(), opts_.hw_profile_path.string().c_str());
+}
+
+std::string DrexRuntime::calibration_summary() const {
+    if (!hetero_planner_) return "CPU-only (no heterogeneous calibration active)";
+    return hetero_planner_->calibration_summary();
 }
 
 void DrexRuntime::configure_hetero_hooks() {
@@ -103,7 +136,7 @@ void DrexRuntime::configure_hetero_hooks() {
                 auto* ctx = static_cast<HeteroHookCtx*>(vctx);
                 auto* W   = static_cast<const QuantLinearWeight*>(vw);
                 auto* p   = static_cast<ThreadPool*>(vpool);
-                if (ctx && ctx->cache && hal::MultiDeviceDispatcher::should_use_cpu_vnni_shard(*W, M, pl.hw())) {
+                if (ctx && ctx->cache && hal::MultiDeviceDispatcher::should_use_cpu_vnni_shard(*W, M, pl)) {
                     if (const QuantLinearWeight* packed_cpu = ctx->cache->get_or_pack_cpu_shard(
                             *W, 0, W->rows, pl.hw().pack_b, true, 0, p)) {
                         return packed_cpu;
@@ -123,28 +156,51 @@ void DrexRuntime::configure_hetero_hooks() {
     auto& reg = hal::BackendRegistry::instance();
     reg.discover_all();
 
-    // Select the empirically fastest GPU backend from the profile (CUDA > discrete > iGPU)
-    int best_gpu_tier = -1;
-    double best_gpu_score = -1.0;
-    hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
-    bool found_gpu = false;
+    // Push the probed per-device tuning (tiles, workgroups, image2d, chunk_m, per-dtype kernel
+    // variants and GEMV->GEMM cutoffs) into every discovered backend so a fresh process runs the
+    // probe's winners instead of compiled-in defaults.
     for (const auto& ap : hw.accelerators) {
-        if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
-        if (!reg.get(ap.caps.backend)) continue;
-        int tier = hal::gpu_backend_tier(ap.caps);
-        double score = ap.peak_fp16_gflops + ap.mem_bw_gbps * 10.0;
-        if (!found_gpu || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
-            best_gpu_tier  = tier;
-            best_gpu_score = score;
-            best_gpu_kind  = ap.caps.backend;
-            found_gpu      = true;
+        if (!ap.caps.available) continue;
+        hal::IComputeBackend* b = reg.get(ap.caps.backend, ap.caps.device_index);
+        if (!b) continue;
+        hal::TunedAccelConfig cfg;
+        cfg.profile     = ap;
+        cfg.has_profile = true;
+        for (std::size_t f = 0; f < kNumWeightFormats; ++f) {
+            const char* key = weight_format_profile_key(static_cast<WeightFormat>(f));
+            if (!key[0]) continue;
+            const auto* dr = hw.find_dtype(key);
+            if (!dr || !dr->gpu.tuned) continue;
+            if (!dr->gpu.best_backend.empty() && !hal::backend_name_matches(dr->gpu.best_backend, ap.caps.backend)) continue;
+            cfg.dtype[f] = dr->gpu;
         }
-    }
-    if (found_gpu) {
-        reg.set_preferred_backend(hal::DeviceClass::GPU, best_gpu_kind);
+        b->apply_tuned_profile(cfg);
     }
 
+    // Workload-specific GPU choice: the probe's per-dtype winner for the runtime dtype, else the
+    // measured end-to-end score (decode BW + prefill GF/s + FlashAttention-2 GF/s).
+    // Models re-select for their real weight format / head_dim at placement time.
+    {
+        WeightFormat ref_fmt = opts_.runtime_quant;
+        if (ref_fmt == WeightFormat::Empty) ref_fmt = WeightFormat::BF16;
+        auto registered = [](const hal::AcceleratorProfile& ap, void* vreg) -> bool {
+            return static_cast<hal::BackendRegistry*>(vreg)->get(ap.caps.backend) != nullptr;
+        };
+        if (const auto* g = hal::HeterogeneousPlanner::select_gpu(hw, ref_fmt, 0, registered, &reg)) {
+            reg.set_preferred_backend(hal::DeviceClass::GPU, g->caps.backend);
+        }
+    }
+    check_profile_staleness(reg.best_for_class(hal::DeviceClass::GPU));
+
     if (!hetero_planner_) hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
+    if (auto* pg = reg.best_for_class(hal::DeviceClass::GPU)) {
+        auto same_kind = [](const hal::AcceleratorProfile& ap, void* vk) -> bool {
+            return ap.caps.backend == *static_cast<hal::BackendKind*>(vk);
+        };
+        hal::BackendKind k = pg->kind();
+        WeightFormat ref_fmt = opts_.runtime_quant == WeightFormat::Empty ? WeightFormat::BF16 : opts_.runtime_quant;
+        hetero_planner_->select_gpu_for_workload(ref_fmt, 0, same_kind, &k);
+    }
     if (!shard_cache_)    shard_cache_    = std::make_unique<hal::WeightShardCache>();
     hetero_planner_->set_allowed_mask(opts_.hw_mask);
 
@@ -207,7 +263,8 @@ void DrexRuntime::configure_hetero_hooks() {
                     }
                     if (!gpu_prof) return false;
 
-                    // Profile-guided Roofline model: compare predicted T_cpu_us vs T_gpu_us
+                    // Measured roofline: CPU FlashGQA GF/s (stage 3) vs GPU FlashAttention-2 GF/s (stage 4)
+                    // at this head_dim, plus the measured per-op staging cost of this execute_flash_gqa path.
                     const double avg_kv   = static_cast<double>(past_len) + 0.5 * static_cast<double>(seq_q);
                     const double flops    = 4.0 * static_cast<double>(seq_q) * static_cast<double>(num_heads)
                                           * avg_kv * static_cast<double>(head_dim);
@@ -215,26 +272,42 @@ void DrexRuntime::configure_hetero_hooks() {
                     const double kv_bytes = 4.0 * static_cast<double>(num_kv_heads) * static_cast<double>(past_len + seq_q) * static_cast<double>(head_dim);
                     const double tot_bytes = q_bytes * 2.0 + kv_bytes;
 
-                    const double cpu_gf = std::max(1.0, hw_ref.peak_gflops);
-                    const double cpu_bw = std::max(1.0, hw_ref.mem_bw_gbps);
+                    const double cpu_attn_meas = hw_ref.attention.cpu_attn_gflops(head_dim);
+                    double gpu_attn_meas = hal::HeterogeneousPlanner::accel_attn_gflops(*gpu_prof, head_dim);
+                    if (gpu_attn_meas <= 0.0) gpu_attn_meas = hw_ref.attention.gpu_attn_gflops(head_dim);
+                    const bool measured = cpu_attn_meas > 0.0 && gpu_attn_meas > 0.0;
+
+                    const double cpu_scale = ctx->planner->compute_scale(hal::DeviceClass::CPU);
+                    const double gpu_scale = ctx->planner->compute_scale(hal::DeviceClass::GPU);
+                    const double derate    = gpu_prof->effective_derate();
+                    const double cpu_gf = std::max(1.0, (cpu_attn_meas > 0.0 ? cpu_attn_meas : hw_ref.peak_gflops) * cpu_scale);
+                    const double cpu_bw = std::max(1.0, hw_ref.mem_bw_gbps * ctx->planner->bw_scale(hal::DeviceClass::CPU));
                     const double t_cpu_us = std::max(flops / (cpu_gf * 1e3), tot_bytes / (cpu_bw * 1e3));
 
-                    const double gpu_gf = std::max(1.0, gpu_prof->peak_fp32_gflops * gpu_prof->thermal_derate);
-                    const double gpu_bw = std::max(1.0, gpu_prof->mem_bw_gbps * gpu_prof->thermal_derate);
-                    // Per-op execute_flash_gqa copies Q + the full max_seq K/V cache into temporary GPU buffers and reads Out back
+                    const double gpu_gf = std::max(1.0, (gpu_attn_meas > 0.0 ? gpu_attn_meas : gpu_prof->peak_fp32_gflops) * derate * gpu_scale);
+                    const double gpu_bw = std::max(1.0, gpu_prof->mem_bw_gbps * derate * ctx->planner->bw_scale(hal::DeviceClass::GPU));
+                    // Per-op execute_flash_gqa copies Q + the full max_seq K/V cache into temporary GPU buffers and reads Out back.
+                    // Fixed cost: the measured device->host round trip (KV-export bench) when probed, else the legacy 150 us.
+                    const double fixed_us = gpu_prof->kv_export_fixed_us > 0.0 ? gpu_prof->kv_export_fixed_us
+                                          : (hw_ref.attention.gpu_kv_sync_fixed_us > 0.0 ? hw_ref.attention.gpu_kv_sync_fixed_us : 150.0);
                     const double full_kv_bytes = 4.0 * static_cast<double>(num_kv_heads) * static_cast<double>(max_seq) * static_cast<double>(head_dim);
-                    const double xfer_bw = std::max(1.0, std::min(cpu_bw, gpu_bw));
-                    double xfer_us = (q_bytes * 3.0 + full_kv_bytes) / (xfer_bw * 1e3) + 150.0;
-                    if (!gpu_prof->caps.supports_zero_copy) {
-                        const double h2d = std::max(1.0, gpu_prof->h2d_bw_gbps);
-                        const double d2h = std::max(1.0, gpu_prof->d2h_bw_gbps);
-                        xfer_us = (q_bytes + full_kv_bytes) / (h2d * 1e3) + (q_bytes * 2.0) / (d2h * 1e3) + 150.0;
+                    double xfer_us = 0.0;
+                    if (gpu_prof->caps.supports_zero_copy) {
+                        const double xfer_bw = std::max(1.0, std::min(cpu_bw, gpu_bw));
+                        xfer_us = (q_bytes * 3.0 + full_kv_bytes) / (xfer_bw * 1e3) + fixed_us;
+                    } else {
+                        const double d2h_meas = gpu_prof->d2h_bw_gbps > 0.0 ? gpu_prof->d2h_bw_gbps : gpu_prof->kv_export_bw_gbps;
+                        const double h2d = std::max(1.0, gpu_prof->h2d_bw_gbps > 0.0 ? gpu_prof->h2d_bw_gbps : (d2h_meas > 0.0 ? d2h_meas : 12.0));
+                        const double d2h = std::max(1.0, d2h_meas > 0.0 ? d2h_meas : h2d);
+                        xfer_us = (q_bytes + full_kv_bytes) / (h2d * 1e3) + (q_bytes * 2.0) / (d2h * 1e3) + fixed_us;
                     }
                     const double t_gpu_us = gpu_prof->launch_latency_us + gpu_prof->sync_latency_us + xfer_us
                                           + std::max(flops / (gpu_gf * 1e3), tot_bytes / (gpu_bw * 1e3));
 
-                    // Only offload when GPU is predicted >= 25% faster (or CPU disabled!)
-                    if (ctx->planner->cpu_allowed() && t_gpu_us >= t_cpu_us * 0.75) return false;
+                    // Measured on both sides: offload whenever the GPU wins by the probe's 3 % noise margin.
+                    // Unprobed: keep the conservative legacy rule (GPU must be >= 25 % faster).
+                    const double margin = measured ? (1.0 / 1.03) : 0.75;
+                    if (ctx->planner->cpu_allowed() && t_gpu_us >= t_cpu_us * margin) return false;
 
                     hal::FlashGqaDesc fd;
                     fd.Out          = static_cast<bf16*>(vout);

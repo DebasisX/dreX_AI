@@ -1319,13 +1319,18 @@ inline void gemv_q8_vnni4_micro(
     gemv_q8_vnni4_scalar<NR>(out, a_q8, b_panel, nb, bias);
 }
 
+// Default L1d K-tile (in 32-element blocks) for VNNI-4 panels when no probed `kb_blocks` is given.
+inline constexpr std::size_t kDefaultQ8Vnni4KbBlocks = 48; // ~27.6 KB of a 16-wide Q8 panel (48 KB L1d)
+inline constexpr std::size_t kDefaultQ4Vnni4KbBlocks = 64; // ~24 KB of a 16-wide Q4 panel
+
 template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
 inline void gemm_q8_vnni4_panel(
     float* __restrict c_panel, std::size_t ldc,
     const VnniActBlockQ8* __restrict a_q8,
     const std::uint8_t* __restrict b_panel,
     std::size_t M, std::size_t valid_n, std::size_t nb,
-    const float* __restrict bias) noexcept
+    const float* __restrict bias,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t blk_bytes = q8_vnni4_block_bytes(NR);
     (void)blk_bytes;
@@ -1337,8 +1342,8 @@ inline void gemm_q8_vnni4_panel(
 
         // L1d-resident K-tiling for wide K (e.g. Gemma 3 FFN K=6912 where b_panel > 48KB L1d):
         // keeps 48 blocks (~27.6KB) of b_panel hot in L1d across all MR=12 / MR=4 M-sweeps.
-        if (nb > 80 && M >= 16 && valid_n == 16) {
-            constexpr std::size_t kKb = 48;
+        const std::size_t kKb = kb_blocks > 0 ? kb_blocks : kDefaultQ8Vnni4KbBlocks;
+        if (nb > 80 && nb > kKb && M >= 16 && valid_n == 16) {
             const std::size_t m_bulk = (M / 4) * 4;
             for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
                 const std::size_t b1 = std::min(nb, b0 + kKb);
@@ -1405,18 +1410,18 @@ inline void gemm_q8_vnni4_panel(
                             i11 = _mm512_dpbusd_epi32(i11, w_u8, _mm512_set1_epi32(q11[q]));
                         }
                         __m512 dw = _mm512_loadu_ps(scales);
-                        acc0  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i0,  _mm512_set1_epi32(a0[b].sum128))),  _mm512_set1_ps(a0[b].d)),  acc0);
-                        acc1  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i1,  _mm512_set1_epi32(a1[b].sum128))),  _mm512_set1_ps(a1[b].d)),  acc1);
-                        acc2  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i2,  _mm512_set1_epi32(a2[b].sum128))),  _mm512_set1_ps(a2[b].d)),  acc2);
-                        acc3  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i3,  _mm512_set1_epi32(a3[b].sum128))),  _mm512_set1_ps(a3[b].d)),  acc3);
-                        acc4  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i4,  _mm512_set1_epi32(a4[b].sum128))),  _mm512_set1_ps(a4[b].d)),  acc4);
-                        acc5  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i5,  _mm512_set1_epi32(a5[b].sum128))),  _mm512_set1_ps(a5[b].d)),  acc5);
-                        acc6  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i6,  _mm512_set1_epi32(a6[b].sum128))),  _mm512_set1_ps(a6[b].d)),  acc6);
-                        acc7  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i7,  _mm512_set1_epi32(a7[b].sum128))),  _mm512_set1_ps(a7[b].d)),  acc7);
-                        acc8  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i8,  _mm512_set1_epi32(a8[b].sum128))),  _mm512_set1_ps(a8[b].d)),  acc8);
-                        acc9  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i9,  _mm512_set1_epi32(a9[b].sum128))),  _mm512_set1_ps(a9[b].d)),  acc9);
-                        acc10 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i10, _mm512_set1_epi32(a10[b].sum128))), _mm512_set1_ps(a10[b].d)), acc10);
-                        acc11 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i11, _mm512_set1_epi32(a11[b].sum128))), _mm512_set1_ps(a11[b].d)), acc11);
+                        acc0  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d), _mm512_set1_ps(a0[b].d_sum128)),  acc0);
+                        acc1  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d), _mm512_set1_ps(a1[b].d_sum128)),  acc1);
+                        acc2  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d), _mm512_set1_ps(a2[b].d_sum128)),  acc2);
+                        acc3  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d), _mm512_set1_ps(a3[b].d_sum128)),  acc3);
+                        acc4  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i4), _mm512_set1_ps(a4[b].d), _mm512_set1_ps(a4[b].d_sum128)),  acc4);
+                        acc5  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i5), _mm512_set1_ps(a5[b].d), _mm512_set1_ps(a5[b].d_sum128)),  acc5);
+                        acc6  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i6), _mm512_set1_ps(a6[b].d), _mm512_set1_ps(a6[b].d_sum128)),  acc6);
+                        acc7  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i7), _mm512_set1_ps(a7[b].d), _mm512_set1_ps(a7[b].d_sum128)),  acc7);
+                        acc8  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i8), _mm512_set1_ps(a8[b].d), _mm512_set1_ps(a8[b].d_sum128)),  acc8);
+                        acc9  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i9), _mm512_set1_ps(a9[b].d), _mm512_set1_ps(a9[b].d_sum128)),  acc9);
+                        acc10 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i10), _mm512_set1_ps(a10[b].d), _mm512_set1_ps(a10[b].d_sum128)), acc10);
+                        acc11 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i11), _mm512_set1_ps(a11[b].d), _mm512_set1_ps(a11[b].d_sum128)), acc11);
                     }
                     if (last_k && bias) {
                         acc0  = _mm512_add_ps(acc0,  vbias); acc1  = _mm512_add_ps(acc1,  vbias); acc2  = _mm512_add_ps(acc2,  vbias);
@@ -1456,10 +1461,10 @@ inline void gemm_q8_vnni4_panel(
                             i3 = _mm512_dpbusd_epi32(i3, w_u8, _mm512_set1_epi32(q3[q]));
                         }
                         __m512 dw = _mm512_loadu_ps(scales);
-                        acc0 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i0, _mm512_set1_epi32(a0[b].sum128))), _mm512_set1_ps(a0[b].d)), acc0);
-                        acc1 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i1, _mm512_set1_epi32(a1[b].sum128))), _mm512_set1_ps(a1[b].d)), acc1);
-                        acc2 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i2, _mm512_set1_epi32(a2[b].sum128))), _mm512_set1_ps(a2[b].d)), acc2);
-                        acc3 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i3, _mm512_set1_epi32(a3[b].sum128))), _mm512_set1_ps(a3[b].d)), acc3);
+                        acc0 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d), _mm512_set1_ps(a0[b].d_sum128)), acc0);
+                        acc1 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d), _mm512_set1_ps(a1[b].d_sum128)), acc1);
+                        acc2 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d), _mm512_set1_ps(a2[b].d_sum128)), acc2);
+                        acc3 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d), _mm512_set1_ps(a3[b].d_sum128)), acc3);
                     }
                     if (last_k && bias) {
                         acc0 = _mm512_add_ps(acc0, vbias); acc1 = _mm512_add_ps(acc1, vbias);
@@ -1524,18 +1529,18 @@ inline void gemm_q8_vnni4_panel(
                     i11 = _mm512_dpbusd_epi32(i11, w_u8, _mm512_set1_epi32(q11[q]));
                 }
                 __m512 dw = _mm512_loadu_ps(scales);
-                acc0  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i0,  _mm512_set1_epi32(a0[b].sum128))),  _mm512_set1_ps(a0[b].d)),  acc0);
-                acc1  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i1,  _mm512_set1_epi32(a1[b].sum128))),  _mm512_set1_ps(a1[b].d)),  acc1);
-                acc2  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i2,  _mm512_set1_epi32(a2[b].sum128))),  _mm512_set1_ps(a2[b].d)),  acc2);
-                acc3  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i3,  _mm512_set1_epi32(a3[b].sum128))),  _mm512_set1_ps(a3[b].d)),  acc3);
-                acc4  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i4,  _mm512_set1_epi32(a4[b].sum128))),  _mm512_set1_ps(a4[b].d)),  acc4);
-                acc5  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i5,  _mm512_set1_epi32(a5[b].sum128))),  _mm512_set1_ps(a5[b].d)),  acc5);
-                acc6  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i6,  _mm512_set1_epi32(a6[b].sum128))),  _mm512_set1_ps(a6[b].d)),  acc6);
-                acc7  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i7,  _mm512_set1_epi32(a7[b].sum128))),  _mm512_set1_ps(a7[b].d)),  acc7);
-                acc8  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i8,  _mm512_set1_epi32(a8[b].sum128))),  _mm512_set1_ps(a8[b].d)),  acc8);
-                acc9  = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i9,  _mm512_set1_epi32(a9[b].sum128))),  _mm512_set1_ps(a9[b].d)),  acc9);
-                acc10 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i10, _mm512_set1_epi32(a10[b].sum128))), _mm512_set1_ps(a10[b].d)), acc10);
-                acc11 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i11, _mm512_set1_epi32(a11[b].sum128))), _mm512_set1_ps(a11[b].d)), acc11);
+                acc0  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d), _mm512_set1_ps(a0[b].d_sum128)),  acc0);
+                acc1  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d), _mm512_set1_ps(a1[b].d_sum128)),  acc1);
+                acc2  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d), _mm512_set1_ps(a2[b].d_sum128)),  acc2);
+                acc3  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d), _mm512_set1_ps(a3[b].d_sum128)),  acc3);
+                acc4  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i4), _mm512_set1_ps(a4[b].d), _mm512_set1_ps(a4[b].d_sum128)),  acc4);
+                acc5  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i5), _mm512_set1_ps(a5[b].d), _mm512_set1_ps(a5[b].d_sum128)),  acc5);
+                acc6  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i6), _mm512_set1_ps(a6[b].d), _mm512_set1_ps(a6[b].d_sum128)),  acc6);
+                acc7  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i7), _mm512_set1_ps(a7[b].d), _mm512_set1_ps(a7[b].d_sum128)),  acc7);
+                acc8  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i8), _mm512_set1_ps(a8[b].d), _mm512_set1_ps(a8[b].d_sum128)),  acc8);
+                acc9  = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i9), _mm512_set1_ps(a9[b].d), _mm512_set1_ps(a9[b].d_sum128)),  acc9);
+                acc10 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i10), _mm512_set1_ps(a10[b].d), _mm512_set1_ps(a10[b].d_sum128)), acc10);
+                acc11 = _mm512_fmadd_ps(dw, _mm512_fmsub_ps(_mm512_cvtepi32_ps(i11), _mm512_set1_ps(a11[b].d), _mm512_set1_ps(a11[b].d_sum128)), acc11);
             }
             if (valid_n == 16) {
                 if (bias) {
@@ -1885,7 +1890,8 @@ inline void eval_q8_vnni4_rows(
     const VnniActBlockQ8* __restrict a_q8, std::size_t M, std::size_t K,
     const std::uint8_t* __restrict packed_b, std::size_t pack_nr,
     const float* __restrict bias_full,
-    std::size_t n0, std::size_t n1) noexcept
+    std::size_t n0, std::size_t n1,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t nr          = (pack_nr == 16 || pack_nr == 8) ? pack_nr : 16;
     const std::size_t nb          = K / 32;
@@ -1906,13 +1912,13 @@ inline void eval_q8_vnni4_rows(
             else          gemv_q8_vnni4_micro<8>(tmp, a_q8, b_panel, nb, bptr);
             std::memcpy(c_slice + col, tmp, nr * sizeof(float));
         } else if (off == 0) {
-            if (nr == 16) gemm_q8_vnni4_panel<16>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
-            else          gemm_q8_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
+            if (nr == 16) gemm_q8_vnni4_panel<16>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
+            else          gemm_q8_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
         } else {
             // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
             auto& full = detail_packed_scratch(M * nr);
-            if (nr == 16) gemm_q8_vnni4_panel<16>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
-            else          gemm_q8_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+            if (nr == 16) gemm_q8_vnni4_panel<16>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
+            else          gemm_q8_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
             for (std::size_t m = 0; m < M; ++m)
                 for (std::size_t r = 0; r < valid_n; ++r)
                     c_slice[m * ldc + col + r] = full[m * nr + off + r] + (bptr ? bptr[r] : 0.0f);
@@ -2112,7 +2118,7 @@ DREX_NOINLINE void gemv_q4_vnni4_scalar(float* __restrict out, const VnniActBloc
     for (std::size_t r = 0; r < NR; ++r) out[r] = acc[r] + (bias ? bias[r] : 0.0f);
 }
 
-template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
+template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes, bool SYM_Q4_0 = false>
 inline void gemv_q4_vnni4_micro(
     float* __restrict out,
     const VnniActBlockQ8* __restrict a_q8,
@@ -2150,10 +2156,17 @@ inline void gemv_q4_vnni4_micro(
 #  endif
             }
             __m512 dw   = _mm512_loadu_ps(scales);
-            __m512 dm   = _mm512_loadu_ps(mins);
-            __m512 term = _mm512_mul_ps(_mm512_cvtepi32_ps(iacc), _mm512_set1_ps(a_q8[b].d));
-            acc = _mm512_fmadd_ps(dw, term, acc);
-            acc = _mm512_fmadd_ps(dm, _mm512_set1_ps(a_q8[b].d_sum8 * 0.125f), acc);
+            if constexpr (SYM_Q4_0) {
+                // Symmetric Q4_0 (mins = -8*d): fold the -8 offset in integers, exactly like the MR=8/4/12 tiles,
+                // so a token's outputs do not depend on how many rows share the batch.
+                acc = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(iacc, _mm512_set1_epi32(a_q8[b].sum8))),
+                                                        _mm512_set1_ps(a_q8[b].d)), acc);
+            } else {
+                __m512 dm   = _mm512_loadu_ps(mins);
+                __m512 term = _mm512_mul_ps(_mm512_cvtepi32_ps(iacc), _mm512_set1_ps(a_q8[b].d));
+                acc = _mm512_fmadd_ps(dw, term, acc);
+                acc = _mm512_fmadd_ps(dm, _mm512_set1_ps(a_q8[b].d_sum8 * 0.125f), acc);
+            }
         }
         if (bias) acc = _mm512_add_ps(acc, _mm512_loadu_ps(bias));
         _mm512_storeu_ps(out, acc);
@@ -2250,7 +2263,8 @@ inline void gemm_q4_vnni4_panel(
     const VnniActBlockQ8* __restrict a_q8,
     const std::uint8_t* __restrict b_panel,
     std::size_t M, std::size_t valid_n, std::size_t nb,
-    const float* __restrict bias) noexcept
+    const float* __restrict bias,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t blk_bytes = q4_vnni4_block_bytes(NR);
     std::size_t m = 0;
@@ -2263,8 +2277,8 @@ inline void gemm_q4_vnni4_panel(
         // L1d-resident K-tiling for wide K (e.g., W_down K=4864 where b_panel > 48KB L1d):
         // keeps 64 blocks (~24KB) of b_panel hot in L1d across all MR=12 sweeps!
         if constexpr (SYM_Q4_0) {
-            if (nb > 80 && M >= 24 && valid_n == 16) {
-                constexpr std::size_t kKb = 64;
+            const std::size_t kKb = kb_blocks > 0 ? kb_blocks : kDefaultQ4Vnni4KbBlocks;
+            if (nb > 80 && nb > kKb && M >= 24 && valid_n == 16) {
                 const std::size_t m_bulk = (M / 4) * 4;
                 for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
                     const std::size_t b1 = std::min(nb, b0 + kKb);
@@ -2645,15 +2659,26 @@ inline void gemm_q4_vnni4_panel(
 #  endif
                 }
                 __m512 dw = _mm512_loadu_ps(scales);
-                __m512 dm = _mm512_loadu_ps(mins);
-                acc0 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a0[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d)), acc0));
-                acc1 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a1[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d)), acc1));
-                acc2 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a2[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d)), acc2));
-                acc3 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a3[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d)), acc3));
-                acc4 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a4[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i4), _mm512_set1_ps(a4[b].d)), acc4));
-                acc5 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a5[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i5), _mm512_set1_ps(a5[b].d)), acc5));
-                acc6 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a6[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i6), _mm512_set1_ps(a6[b].d)), acc6));
-                acc7 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a7[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i7), _mm512_set1_ps(a7[b].d)), acc7));
+                if constexpr (SYM_Q4_0) {
+                    acc0 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i0, _mm512_set1_epi32(a0[b].sum8))), _mm512_set1_ps(a0[b].d)), acc0);
+                    acc1 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i1, _mm512_set1_epi32(a1[b].sum8))), _mm512_set1_ps(a1[b].d)), acc1);
+                    acc2 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i2, _mm512_set1_epi32(a2[b].sum8))), _mm512_set1_ps(a2[b].d)), acc2);
+                    acc3 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i3, _mm512_set1_epi32(a3[b].sum8))), _mm512_set1_ps(a3[b].d)), acc3);
+                    acc4 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i4, _mm512_set1_epi32(a4[b].sum8))), _mm512_set1_ps(a4[b].d)), acc4);
+                    acc5 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i5, _mm512_set1_epi32(a5[b].sum8))), _mm512_set1_ps(a5[b].d)), acc5);
+                    acc6 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i6, _mm512_set1_epi32(a6[b].sum8))), _mm512_set1_ps(a6[b].d)), acc6);
+                    acc7 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i7, _mm512_set1_epi32(a7[b].sum8))), _mm512_set1_ps(a7[b].d)), acc7);
+                } else {
+                    __m512 dm = _mm512_loadu_ps(mins);
+                    acc0 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a0[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d)), acc0));
+                    acc1 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a1[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d)), acc1));
+                    acc2 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a2[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d)), acc2));
+                    acc3 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a3[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d)), acc3));
+                    acc4 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a4[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i4), _mm512_set1_ps(a4[b].d)), acc4));
+                    acc5 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a5[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i5), _mm512_set1_ps(a5[b].d)), acc5));
+                    acc6 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a6[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i6), _mm512_set1_ps(a6[b].d)), acc6));
+                    acc7 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a7[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i7), _mm512_set1_ps(a7[b].d)), acc7));
+                }
             }
             if (valid_n == 16) {
                 if (bias) {
@@ -2725,11 +2750,18 @@ inline void gemm_q4_vnni4_panel(
 #  endif
                 }
                 __m512 dw = _mm512_loadu_ps(scales);
-                __m512 dm = _mm512_loadu_ps(mins);
-                acc0 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a0[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d)), acc0));
-                acc1 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a1[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d)), acc1));
-                acc2 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a2[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d)), acc2));
-                acc3 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a3[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d)), acc3));
+                if constexpr (SYM_Q4_0) {
+                    acc0 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i0, _mm512_set1_epi32(a0[b].sum8))), _mm512_set1_ps(a0[b].d)), acc0);
+                    acc1 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i1, _mm512_set1_epi32(a1[b].sum8))), _mm512_set1_ps(a1[b].d)), acc1);
+                    acc2 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i2, _mm512_set1_epi32(a2[b].sum8))), _mm512_set1_ps(a2[b].d)), acc2);
+                    acc3 = _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(i3, _mm512_set1_epi32(a3[b].sum8))), _mm512_set1_ps(a3[b].d)), acc3);
+                } else {
+                    __m512 dm = _mm512_loadu_ps(mins);
+                    acc0 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a0[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), _mm512_set1_ps(a0[b].d)), acc0));
+                    acc1 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a1[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i1), _mm512_set1_ps(a1[b].d)), acc1));
+                    acc2 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a2[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i2), _mm512_set1_ps(a2[b].d)), acc2));
+                    acc3 = _mm512_fmadd_ps(dm, _mm512_set1_ps(a3[b].d_sum8 * 0.125f), _mm512_fmadd_ps(dw, _mm512_mul_ps(_mm512_cvtepi32_ps(i3), _mm512_set1_ps(a3[b].d)), acc3));
+                }
             }
             if (valid_n == 16) {
                 if (bias) {
@@ -2878,7 +2910,7 @@ inline void gemm_q4_vnni4_panel(
 
     for (; m < M; ++m) {
         alignas(64) float tmp[16]{};
-        gemv_q4_vnni4_micro<NR, PREFETCH_BYTES>(tmp, a_q8 + m * nb, b_panel, nb, nullptr);
+        gemv_q4_vnni4_micro<NR, PREFETCH_BYTES, SYM_Q4_0>(tmp, a_q8 + m * nb, b_panel, nb, nullptr);
         float* crow = c_panel + m * ldc;
         for (std::size_t r = 0; r < valid_n; ++r) crow[r] = tmp[r] + (bias ? bias[r] : 0.0f);
     }
@@ -2890,7 +2922,8 @@ inline void eval_q4_vnni4_rows(
     const std::uint8_t* __restrict packed_b, std::size_t pack_nr,
     const float* __restrict bias_full,
     std::size_t n0, std::size_t n1,
-    bool sym_q4_0 = false) noexcept
+    bool sym_q4_0 = false,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t nr          = (pack_nr == 16 || pack_nr == 8) ? pack_nr : 16;
     const std::size_t nb          = K / 32;
@@ -2907,13 +2940,17 @@ inline void eval_q4_vnni4_rows(
 
         if (off == 0 && valid_n == nr && M == 1) {
             alignas(64) float tmp[16];
-            if (nr == 16) gemv_q4_vnni4_micro<16>(tmp, a_q8, b_panel, nb, bptr);
-            else          gemv_q4_vnni4_micro<8>(tmp, a_q8, b_panel, nb, bptr);
+            if (nr == 16) {
+                if (sym_q4_0) gemv_q4_vnni4_micro<16, cfg::kPrefetchBytes, true>(tmp, a_q8, b_panel, nb, bptr);
+                else          gemv_q4_vnni4_micro<16>(tmp, a_q8, b_panel, nb, bptr);
+            } else {
+                gemv_q4_vnni4_micro<8>(tmp, a_q8, b_panel, nb, bptr);
+            }
             std::memcpy(c_slice + col, tmp, nr * sizeof(float));
         } else if (off == 0) {
             if (nr == 16) {
-                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
-                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
+                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
+                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
             } else {
                 gemm_q4_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
             }
@@ -2921,8 +2958,8 @@ inline void eval_q4_vnni4_rows(
             // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
             auto& full = detail_packed_scratch(M * nr);
             if (nr == 16) {
-                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
-                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
+                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
             } else {
                 gemm_q4_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
             }

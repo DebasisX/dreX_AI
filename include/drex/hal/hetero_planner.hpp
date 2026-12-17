@@ -4,6 +4,7 @@
 #include "drex/core/hw_profile.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/hal/device.hpp"
+#include "drex/hal/online_calibrator.hpp"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +52,8 @@ struct ModelMemoryFootprint {
     std::size_t intermediate_size          = 0;
     std::size_t vocab_size                 = 0;
     std::size_t max_seq_len                = 0;
+    std::size_t head_dim                   = 0;   // 0 = unknown (attention throughput interpolated at hd=128)
+    std::size_t num_heads                  = 0;
     WeightFormat primary_weight_fmt        = WeightFormat::BF16;
     bool        all_layers_gpu_supported   = true;
     bool        lm_head_gpu_supported      = true;
@@ -72,6 +75,16 @@ struct ModelPlacementPlan {
     double        predicted_prefill_ms = 0.0;
     BackendKind   gpu_backend          = BackendKind::CPU;
     BackendKind   npu_backend          = BackendKind::CPU;
+
+    // GpuPrefillCpuDecode cost model terms (us), kept so the online calibrator can re-solve
+    // the GPU-prefill crossover live: T_gpu(M) = c + M*s_gpu + M^2*a_gpu vs T_cpu(M) = M*s_cpu + M^2*a_cpu
+    double        prefill_c_gpu_us     = 0.0;
+    double        prefill_s_cpu_us     = 0.0;
+    double        prefill_s_gpu_us     = 0.0;
+    double        prefill_a_cpu_us     = 0.0;
+    double        prefill_a_gpu_us     = 0.0;
+    double        prefill_kv_fixed_us  = 0.0;  // part of c_gpu: one GPU -> host KV export
+    double        prefill_kv_us_per_tok = 0.0; // part of s_gpu: exported KV bytes per token
 };
 
 // ============================================================================
@@ -105,6 +118,10 @@ struct HeterogeneousOpPlan {
     double       alpha_cpu     = 1.0;
     double       alpha_gpu     = 0.0;
     double       alpha_npu     = 0.0;
+
+    // Per-device predicted finish time (us) and roofline regime, for closed-loop calibration
+    std::array<double, 3> dev_pred_us{0.0, 0.0, 0.0};
+    std::array<bool, 3>   dev_compute_bound{false, false, false};
 
     // Predicted makespan & CPU-only baseline (microseconds) for telemetry & adaptation
     double       predicted_us  = 0.0;
@@ -141,6 +158,99 @@ public:
 
     const HardwareProfile& hw() const noexcept { return hw_; }
 
+    // ------------------------------------------------------------------------
+    // Workload-specific end-to-end accelerator score (higher = better).
+    //
+    // Predicts the wall time of a reference workload for weights of `fmt`:
+    //   decode : stream 1 GiB of weights once                (measured per-dtype GB/s)
+    //   prefill: 512 tokens over the same weights            (measured per-dtype GF/s)
+    //   attn   : 512^2 causal attention at the model head_dim (measured FA-2 GF/s)
+    // Per-dtype numbers measured by drex_probe stage 4 are used when they were taken
+    // on this backend; otherwise the device's measured peaks for the format's math
+    // path (INT4 / INT8 / FP16 / FP32) and its sustained thermal derate.
+    // ------------------------------------------------------------------------
+    static double gpu_workload_score(const AcceleratorProfile& ap, const HardwareProfile& hw,
+                                     WeightFormat fmt, std::size_t head_dim) noexcept {
+        const double derate = ap.effective_derate();
+        double bw = std::max(1.0, ap.mem_bw_gbps) * derate;
+        double gf = std::max({1.0, ap.peak_fp16_gflops, ap.peak_bf16_gflops, ap.peak_fp32_gflops,
+                              is_q4_quant(fmt) ? ap.peak_int4_gops : 0.0,
+                              is_int_quant(fmt) ? ap.peak_int8_gops : 0.0}) * derate;
+        if (const auto* dr = find_dtype_entry(hw, fmt)) {
+            const bool measured_here = dr->gpu.tuned
+                ? backend_name_matches(dr->gpu.best_backend, ap.caps.backend)
+                : false;
+            if (measured_here) {
+                if (dr->gpu_decode_gbps > 0.0)    bw = dr->gpu_decode_gbps;
+                if (dr->gpu_prefill_gflops > 0.0) gf = dr->gpu_prefill_gflops;
+            }
+        }
+        double attn_gf = accel_attn_gflops(ap, head_dim);
+        if (attn_gf <= 0.0) attn_gf = std::max({1.0, ap.peak_fp16_gflops, ap.peak_bf16_gflops, ap.peak_fp32_gflops}) * derate;
+        const double w_bytes = 1024.0 * 1024.0 * 1024.0;
+        const double w_elems = w_bytes / std::max(0.25, weight_bytes_per_elem(fmt));
+        const double hd      = static_cast<double>(head_dim > 0 ? head_dim : 128);
+        // Reference layer count for 1 GiB of weights (~24 layers of a 0.5-1B model)
+        const double t_decode  = w_bytes / (bw * 1e9);
+        const double t_prefill = (2.0 * w_elems * 512.0) / (gf * 1e9);
+        const double t_attn    = (4.0 * 24.0 * 16.0 * hd * 512.0 * 512.0 * 0.5) / (attn_gf * 1e9);
+        const double t_fixed   = (ap.launch_latency_us + ap.sync_latency_us) * 1e-6 * 24.0;
+        return 1.0 / std::max(1e-9, t_decode + t_prefill + t_attn + t_fixed);
+    }
+
+    // Profiled dtype roofline entry used for `fmt` (canonical key + v5 fallbacks), or nullptr
+    static const HardwareProfile::DtypeRooflineEntry* dtype_entry_for(const HardwareProfile& hw,
+                                                                       WeightFormat fmt) noexcept {
+        return find_dtype_entry(hw, fmt);
+    }
+
+    // Measured FlashAttention-2 throughput of an accelerator at head_dim (0 = unmeasured)
+    static double accel_attn_gflops(const AcceleratorProfile& ap, std::size_t head_dim) noexcept {
+        AttentionProfile tmp;
+        tmp.gpu_attn_gflops_hd64  = ap.flash_attn_gflops_hd64;
+        tmp.gpu_attn_gflops_hd128 = ap.flash_attn_gflops_hd128;
+        tmp.gpu_attn_gflops_hd256 = ap.flash_attn_gflops_hd256;
+        return tmp.gpu_attn_gflops(head_dim > 0 ? head_dim : 128);
+    }
+
+    // True when `a` should be preferred over `b` as the primary GPU for this workload.
+    // Both deep-profiled: the measured score decides (the incumbent API keeps a 10 %
+    // resident-engine bonus so a model does not thrash between two APIs on one GPU).
+    // Otherwise the static tier (CUDA > ROCm > discrete > iGPU > DirectML/OpenVINO) decides,
+    // with the score as tie-breaker.
+    static bool gpu_better(const AcceleratorProfile& a, const AcceleratorProfile& b, const HardwareProfile& hw,
+                           WeightFormat fmt, std::size_t head_dim) noexcept {
+        const double sa = gpu_workload_score(a, hw, fmt, head_dim);
+        const double sb = gpu_workload_score(b, hw, fmt, head_dim);
+        if (a.deep_profiled && b.deep_profiled) return sa > sb * 1.10;
+        const int ta = gpu_backend_tier(a.caps), tb = gpu_backend_tier(b.caps);
+        if (ta != tb) return ta > tb;
+        return sa > sb;
+    }
+
+    // Select the best GPU profile for a workload (nullptr when none is available)
+    static const AcceleratorProfile* select_gpu(const HardwareProfile& hw, WeightFormat fmt, std::size_t head_dim,
+                                                bool (*usable)(const AcceleratorProfile&, void*) = nullptr,
+                                                void* ctx = nullptr) noexcept {
+        const AcceleratorProfile* best = nullptr;
+        const char* key = weight_format_profile_key(fmt);
+        const HardwareProfile::DtypeRooflineEntry* dr = key[0] ? hw.find_dtype(key) : nullptr;
+        // Probe-chosen per-dtype winner (already includes the resident-engine bonus)
+        if (dr && dr->gpu.tuned && !dr->gpu.best_backend.empty()) {
+            for (const auto& ap : hw.accelerators) {
+                if (!ap.caps.available || ap.caps.device_class != DeviceClass::GPU) continue;
+                if (usable && !usable(ap, ctx)) continue;
+                if (backend_name_matches(dr->gpu.best_backend, ap.caps.backend)) return &ap;
+            }
+        }
+        for (const auto& ap : hw.accelerators) {
+            if (!ap.caps.available || ap.caps.device_class != DeviceClass::GPU) continue;
+            if (usable && !usable(ap, ctx)) continue;
+            if (!best || gpu_better(ap, *best, hw, fmt, head_dim)) best = &ap;
+        }
+        return best;
+    }
+
     void configure(const HardwareProfile& hw) noexcept {
         hw_ = hw;
         has_gpu_ = false;
@@ -149,47 +259,44 @@ public:
         gpu_profs_.clear();
         npu_prof_ = AcceleratorProfile{};
 
-        int best_gpu_tier = -1;
-        double best_gpu_score = -1.0;
-
+        // Without a model yet, rank GPUs for the profile's target dtype
+        WeightFormat ref_fmt = parse_weight_format(hw_.target_dtype);
+        if (ref_fmt == WeightFormat::Empty) ref_fmt = WeightFormat::BF16;
+        if (const auto* g = select_gpu(hw_, ref_fmt, 0)) {
+            gpu_prof_ = *g;
+            has_gpu_  = true;
+        }
         for (const auto& ap : hw_.accelerators) {
-            if (!ap.caps.available) continue;
-            if (ap.caps.device_class == DeviceClass::GPU) {
-                int tier = gpu_backend_tier(ap.caps);
-                double score = std::max({ap.peak_fp16_gflops, ap.peak_fp32_gflops, ap.peak_int4_gops})
-                             + ap.mem_bw_gbps * 5.0;
-                if (!has_gpu_ || tier > best_gpu_tier || (tier == best_gpu_tier && score > best_gpu_score)) {
-                    gpu_prof_       = ap;
-                    has_gpu_        = true;
-                    best_gpu_tier   = tier;
-                    best_gpu_score  = score;
-                }
-            } else if (ap.caps.device_class == DeviceClass::NPU) {
-                if (!has_npu_ || ap.peak_int8_gops > npu_prof_.peak_int8_gops) {
-                    npu_prof_ = ap;
-                    has_npu_  = true;
-                }
+            if (!ap.caps.available || ap.caps.device_class != DeviceClass::NPU) continue;
+            if (!has_npu_ || npu_score(ap) > npu_score(npu_prof_)) {
+                npu_prof_ = ap;
+                has_npu_  = true;
             }
         }
-        if (has_gpu_) {
-            const BackendKind win_kind = gpu_prof_.caps.backend;
-            for (const auto& ap : hw_.accelerators) {
-                if (ap.caps.available && ap.caps.device_class == DeviceClass::GPU &&
-                    ap.caps.backend == win_kind) {
-                    gpu_profs_.push_back(ap);
-                }
-            }
-            std::sort(gpu_profs_.begin(), gpu_profs_.end(),
-                      [](const AcceleratorProfile& a, const AcceleratorProfile& b) {
-                          return a.caps.device_index < b.caps.device_index;
-                      });
-            // Keep gpu_prof_ as the highest-scoring primary GPU discovered above!
-        }
+        rebuild_gpu_group();
+        calib_.reset();
 
-        // Reset thermal/jitter EMA factors to 1.0
-        for (int i = 0; i < 3; ++i) {
-            runtime_scale_[i].store(1.0, std::memory_order_relaxed);
+        // O(1) VNNI repack crossover per raw format (profiled vnni_pack_min_m, analytic default otherwise)
+        vnni_min_m_.fill(0);
+        for (WeightFormat f : {WeightFormat::GGUF_Q8_0, WeightFormat::GGUF_Q4_0, WeightFormat::GGUF_Q4_K}) {
+            vnni_min_m_[static_cast<std::size_t>(f)] = hw_.cpu_policy(weight_format_profile_key(f)).vnni_pack_min_m;
         }
+        // Dense BF16 / F16 -> BF16_VNNI2 GEMM panels pay off from M >= 4 (blocked GEMM path)
+        vnni_min_m_[static_cast<std::size_t>(WeightFormat::BF16)] = 4;
+        vnni_min_m_[static_cast<std::size_t>(WeightFormat::F16)]  = 4;
+    }
+
+    // Re-select the primary GPU for a concrete model workload (format + head_dim).
+    // Returns the chosen backend (BackendKind::CPU when no GPU is available).
+    BackendKind select_gpu_for_workload(WeightFormat fmt, std::size_t head_dim,
+                                        bool (*usable)(const AcceleratorProfile&, void*) = nullptr,
+                                        void* ctx = nullptr) noexcept {
+        const AcceleratorProfile* g = select_gpu(hw_, fmt, head_dim, usable, ctx);
+        if (!g) return has_gpu_ ? gpu_prof_.caps.backend : BackendKind::CPU;
+        gpu_prof_ = *g;
+        has_gpu_  = true;
+        rebuild_gpu_group();
+        return gpu_prof_.caps.backend;
     }
 
     bool has_gpu() const noexcept { return has_gpu_; }
@@ -208,32 +315,74 @@ public:
     bool gpu_allowed() const noexcept { return has_gpu_ && ((allowed_mask_ & kMaskGPU) != 0); }
     bool npu_allowed() const noexcept { return has_npu_ && ((allowed_mask_ & kMaskNPU) != 0); }
 
-    // Closed-loop runtime feedback: call after execution to adapt smoothly to thermal throttling
+    // ------------------------------------------------------------------------
+    // Closed-loop runtime feedback (OnlineCalibrator). Separate compute and
+    // bandwidth corrections per device; the cost model reads them on every plan.
+    // ------------------------------------------------------------------------
+    void record_timing(DeviceClass dev, double actual_us, double predicted_us, bool compute_bound) noexcept {
+        calib_.record_linear(static_cast<int>(dev), compute_bound, actual_us, predicted_us);
+    }
+    // Legacy single-scale API: regime unknown -> correct both ceilings
     void record_timing(DeviceClass dev, double actual_us, double predicted_us) noexcept {
-        if (actual_us <= 1.0 || predicted_us <= 1.0) return;
-        const int idx = static_cast<int>(dev);
-        if (idx < 0 || idx >= 3) return;
-        const double ratio = std::clamp(predicted_us / actual_us, 0.35, 1.50);
-        const double prev  = runtime_scale_[idx].load(std::memory_order_relaxed);
-        const double next  = 0.85 * prev + 0.15 * ratio;
-        runtime_scale_[idx].store(std::clamp(next, 0.35, 1.50), std::memory_order_relaxed);
+        calib_.record_linear(static_cast<int>(dev), true, actual_us, predicted_us);
+        calib_.record_linear(static_cast<int>(dev), false, actual_us, predicted_us);
+    }
+    // Whole-phase feedback (resident GPU prefill vs CPU chunked prefill)
+    void record_phase(DeviceClass dev, double actual_us, double predicted_us) noexcept {
+        calib_.record(static_cast<int>(dev), OnlineCalibrator::Channel::Phase, actual_us, predicted_us);
     }
 
-    double runtime_scale(DeviceClass dev) const noexcept {
-        const int idx = static_cast<int>(dev);
-        return (idx >= 0 && idx < 3) ? runtime_scale_[idx].load(std::memory_order_relaxed) : 1.0;
-    }
+    double runtime_scale(DeviceClass dev) const noexcept { return calib_.combined_scale(static_cast<int>(dev)); }
+    double compute_scale(DeviceClass dev) const noexcept { return calib_.compute_scale(static_cast<int>(dev)); }
+    double bw_scale(DeviceClass dev)      const noexcept { return calib_.bw_scale(static_cast<int>(dev)); }
+    const OnlineCalibrator& calibrator() const noexcept { return calib_; }
+    OnlineCalibrator& calibrator() noexcept { return calib_; }
+    std::string calibration_summary() const { return calib_.summary(); }
 
-    // Android / OS thermal headroom guard (0.0 = cool, 1.0 = throttling threshold)
-    void set_thermal_headroom(float headroom) noexcept {
-        if (headroom <= 0.0f) return;
-        thermal_headroom_.store(std::clamp(headroom, 0.0f, 1.5f), std::memory_order_relaxed);
-        // If approaching thermal ceiling (> 0.85), gently derate GPU/NPU so CPU+GPU stay below hard throttle
-        if (headroom > 0.85f) {
-            double derate = std::clamp(1.0 - (static_cast<double>(headroom) - 0.85) * 1.2, 0.45, 1.0);
-            runtime_scale_[1].store(std::min(runtime_scale_[1].load(std::memory_order_relaxed), derate), std::memory_order_relaxed);
-            runtime_scale_[2].store(std::min(runtime_scale_[2].load(std::memory_order_relaxed), derate), std::memory_order_relaxed);
+    // Predicted phase time (us) of a GpuPrefillCpuDecode prefill of `seq` new tokens after `past`
+    // cached ones, on GPU or CPU. Causal attention over the new tokens costs a*(M^2 + 2*M*P).
+    // `include_kv_export` = false excludes the deferred GPU -> host KV export (timed separately).
+    double predict_prefill_us(const ModelPlacementPlan& p, DeviceClass dev, std::size_t seq,
+                              std::size_t past = 0, bool include_kv_export = true) const noexcept {
+        const double m  = static_cast<double>(seq);
+        const double pp = static_cast<double>(past);
+        const double sc = calib_.phase_scale(static_cast<int>(dev));
+        const double attn = m * m + 2.0 * m * pp;
+        if (dev == DeviceClass::GPU) {
+            double c = p.prefill_c_gpu_us, sl = p.prefill_s_gpu_us;
+            if (!include_kv_export) {
+                c  = std::max(0.0, c - p.prefill_kv_fixed_us);
+                sl = std::max(0.0, sl - p.prefill_kv_us_per_tok);
+            }
+            return (c + m * sl + attn * p.prefill_a_gpu_us) / sc;
         }
+        return (m * p.prefill_s_cpu_us + attn * p.prefill_a_cpu_us) / sc;
+    }
+
+    // Live GPU-prefill crossover (tokens) under the current phase calibration.
+    // Unchanged from the placement plan until either device has phase samples.
+    std::size_t adapted_prefill_min_seq(const ModelPlacementPlan& p) const noexcept {
+        if (p.mode != PlacementMode::GpuPrefillCpuDecode || p.prefill_s_cpu_us <= 0.0) return p.prefill_gpu_min_seq;
+        if (calib_.samples(0, OnlineCalibrator::Channel::Phase) == 0 &&
+            calib_.samples(1, OnlineCalibrator::Channel::Phase) == 0) return p.prefill_gpu_min_seq;
+        const double sc = calib_.phase_scale(0), sg = calib_.phase_scale(1);
+        return OnlineCalibrator::solve_prefill_crossover(
+            p.prefill_c_gpu_us / sg, p.prefill_s_cpu_us / sc, p.prefill_s_gpu_us / sg,
+            p.prefill_a_cpu_us / sc, p.prefill_a_gpu_us / sg, 1, prefill_seq_cap());
+    }
+
+    // Android / OS thermal headroom guard (0.0 = cool, 1.0 = throttling threshold).
+    // Above 0.85 the accelerators' throughput is capped so CPU+GPU stay below the hard
+    // throttle; dropping back below 0.85 lifts the cap again.
+    void set_thermal_headroom(float headroom) noexcept {
+        if (headroom < 0.0f) return;
+        thermal_headroom_.store(std::clamp(headroom, 0.0f, 1.5f), std::memory_order_relaxed);
+        double derate = 1.0;
+        if (headroom > 0.85f) {
+            derate = std::clamp(1.0 - (static_cast<double>(headroom) - 0.85) * 1.2, 0.45, 1.0);
+        }
+        calib_.set_thermal_cap(1, derate);
+        calib_.set_thermal_cap(2, derate);
     }
 
     float thermal_headroom() const noexcept {
@@ -333,16 +482,29 @@ public:
                         is_int_quant(fp.primary_weight_fmt) ? gpu_prof_.peak_int8_gops : 0.0})
             : 0.0;
         double gpu_dec_eff_bw = gpu_bw;
+        const bool dtype_measured_on_gpu = use_gpu_hw && dr_fmt && dr_fmt->gpu.tuned &&
+            backend_name_matches(dr_fmt->gpu.best_backend, gpu_prof_.caps.backend);
         if (use_gpu_hw && dr_fmt) {
-            if (dr_fmt->gpu_prefill_gflops > 0.0) gpu_gf = std::max(gpu_gf, dr_fmt->gpu_prefill_gflops);
+            // Measured per-dtype ceiling on this backend replaces the theoretical peak outright
+            if (dtype_measured_on_gpu && dr_fmt->gpu_prefill_gflops > 0.0) gpu_gf = dr_fmt->gpu_prefill_gflops * gpu_derate;
+            else if (dr_fmt->gpu_prefill_gflops > 0.0) gpu_gf = std::max(gpu_gf, dr_fmt->gpu_prefill_gflops);
             if (dr_fmt->gpu_decode_gbps > 0.0)    gpu_dec_eff_bw = std::min(gpu_bw, std::max(gpu_bw * 0.5, dr_fmt->gpu_decode_gbps));
         }
 
         const bool gpu_wins_decode  = use_gpu_hw && (!use_cpu_hw || (gpu_dec_eff_bw > cpu_decode_bw * 1.08));
+        // Attention throughput: measured FlashAttention-2 GF/s at the model's head_dim
+        // (drex_probe stage 3 / 4); the GEMM peak is only a proxy for unprobed hosts.
+        const std::size_t hd = fp.head_dim > 0 ? fp.head_dim : 128;
+        double gpu_attn_meas = use_gpu_hw ? accel_attn_gflops(gpu_prof_, hd) : 0.0;
+        if (use_gpu_hw && gpu_attn_meas <= 0.0) gpu_attn_meas = hw_.attention.gpu_attn_gflops(hd);
+        const double cpu_attn_meas = hw_.attention.cpu_attn_gflops(hd);
         const double gpu_attn_gf  = use_gpu_hw
-            ? std::max({1.0, gpu_prof_.peak_fp16_gflops, gpu_prof_.peak_bf16_gflops, gpu_prof_.peak_fp32_gflops}) * gpu_derate
+            ? (gpu_attn_meas > 0.0
+                   ? gpu_attn_meas * gpu_derate
+                   : std::max({1.0, gpu_prof_.peak_fp16_gflops, gpu_prof_.peak_bf16_gflops, gpu_prof_.peak_fp32_gflops}) * gpu_derate)
             : 0.0;
-        const double cpu_attn_gf  = std::max(1.0, hw_.peak_gflops);
+        const double cpu_attn_gf  = cpu_attn_meas > 0.0 ? cpu_attn_meas : std::max(1.0, hw_.peak_gflops);
+        const bool   attn_measured = cpu_attn_meas > 0.0 && gpu_attn_meas > 0.0;
         const double bpe_model    = std::max(0.25, weight_bytes_per_elem(fp.primary_weight_fmt));
         const double lin_flops_per_tok = 2.0 * (static_cast<double>(total_layer_bytes) / bpe_model);
         const double attn_flops_per_tok2 = 2.0 * static_cast<double>(L) * static_cast<double>(fp.hidden_size);
@@ -398,16 +560,45 @@ public:
                     ++fit;
                 }
                 if (fit == L) {
-                    const double c_gpu_us = gpu_prof_.launch_latency_us + gpu_prof_.sync_latency_us + 2500.0;
+                    // GPU prefill fixed cost: per-layer dispatch + one KV export (GPU -> host) before CPU decode.
+                    // Per-token cost: the KV rows exported + hidden-state staging when not zero-copy.
+                    const double kv_fixed_meas = gpu_prof_.kv_export_fixed_us > 0.0 ? gpu_prof_.kv_export_fixed_us
+                                                                                     : hw_.attention.gpu_kv_sync_fixed_us;
+                    const double kv_bw_meas    = gpu_prof_.kv_export_bw_gbps > 0.0 ? gpu_prof_.kv_export_bw_gbps
+                                                                                   : hw_.attention.gpu_kv_sync_bw_gbps;
+                    const bool   kv_measured   = kv_fixed_meas > 0.0 && kv_bw_meas > 0.0;
+                    const double dispatch_us   = (gpu_prof_.launch_latency_us + gpu_prof_.sync_latency_us);
+                    const double kv_tok_bytes  = (fp.max_seq_len > 0)
+                        ? static_cast<double>(fp.kv_bytes_per_layer) * static_cast<double>(L) / static_cast<double>(fp.max_seq_len)
+                        : 0.0;
+                    const double stage_bw      = (gpu_prof_.caps.is_uma && gpu_prof_.caps.supports_zero_copy)
+                        ? 0.0 : std::max(1.0, gpu_prof_.h2d_bw_gbps > 0.0 ? gpu_prof_.h2d_bw_gbps : kv_bw_meas);
+                    const double hid_tok_us    = stage_bw > 0.0
+                        ? (2.0 * static_cast<double>(fp.hidden_size) * 2.0) / (stage_bw * 1e3) : 0.0;
+                    const double c_gpu_us = kv_measured
+                        ? dispatch_us * static_cast<double>(L) + kv_fixed_meas
+                        : dispatch_us + 2500.0; // unprobed: legacy fixed switch bias
                     const double s_cpu_us_per_tok = (lin_flops_per_tok / (cpu_prefill_gf * 1e9)) * 1e6;
-                    const double s_gpu_us_per_tok = (lin_flops_per_tok / (gpu_gf * 1e9)) * 1e6;
+                    const double s_gpu_us_per_tok = (lin_flops_per_tok / (gpu_gf * 1e9)) * 1e6
+                        + (kv_measured ? kv_tok_bytes / (kv_bw_meas * 1e3) + hid_tok_us : 0.0);
+                    const double a_cpu = (attn_flops_per_tok2 / (cpu_attn_gf * 1e9)) * 1e6;
+                    const double a_gpu = (attn_flops_per_tok2 / (gpu_attn_gf * 1e9)) * 1e6;
+                    plan.prefill_c_gpu_us = c_gpu_us;
+                    plan.prefill_s_cpu_us = s_cpu_us_per_tok;
+                    plan.prefill_s_gpu_us = s_gpu_us_per_tok;
+                    plan.prefill_a_cpu_us = a_cpu;
+                    plan.prefill_a_gpu_us = a_gpu;
+                    plan.prefill_kv_fixed_us   = kv_measured ? kv_fixed_meas : 0.0;
+                    plan.prefill_kv_us_per_tok = kv_measured ? kv_tok_bytes / (kv_bw_meas * 1e3) : 0.0;
                     std::size_t min_seq = 128;
-                    if (s_cpu_us_per_tok > s_gpu_us_per_tok * 1.05) {
+                    if (kv_measured && attn_measured) {
+                        // Exact crossover of the measured cost curves (no clamps)
+                        min_seq = OnlineCalibrator::solve_prefill_crossover(
+                            c_gpu_us, s_cpu_us_per_tok, s_gpu_us_per_tok, a_cpu, a_gpu, 1, prefill_seq_cap());
+                    } else if (s_cpu_us_per_tok > s_gpu_us_per_tok * 1.05) {
                         const double raw_m = c_gpu_us / (s_cpu_us_per_tok - s_gpu_us_per_tok);
                         min_seq = static_cast<std::size_t>(std::clamp(std::llround(raw_m), 96LL, 384LL));
                     } else {
-                        const double a_cpu = (attn_flops_per_tok2 / (cpu_attn_gf * 1e9)) * 1e6;
-                        const double a_gpu = (attn_flops_per_tok2 / (gpu_attn_gf * 1e9)) * 1e6;
                         if (a_cpu > a_gpu * 1.05) {
                             const double da = a_cpu - a_gpu;
                             const double ds = std::max(0.0, s_gpu_us_per_tok - s_cpu_us_per_tok);
@@ -417,6 +608,15 @@ public:
                         } else {
                             min_seq = 384;
                         }
+                    }
+                    if (min_seq > prefill_seq_cap()) {
+                        // Measured curves never cross: the GPU cannot amortise its KV export -> CPU only
+                        ModelPlacementPlan cpu_plan;
+                        cpu_plan.num_layers = L;
+                        cpu_plan.cpu_layers = L;
+                        cpu_plan.predicted_decode_ms  = (static_cast<double>(total_model_bytes) / (cpu_decode_bw * 1e9)) * 1e3;
+                        cpu_plan.predicted_prefill_ms = cpu_plan.predicted_decode_ms;
+                        return cpu_plan;
                     }
                     plan.mode                = PlacementMode::GpuPrefillCpuDecode;
                     plan.gpu_layers          = L;
@@ -545,7 +745,9 @@ public:
             cpu_packed_fmt || gpu_only_cpu_fmt || (!is_cuda_or_rocm && is_extra_gguf_gpu);
         const bool use_cpu = cpu_allowed();
         const bool use_gpu = allow_gpu && gpu_allowed() && !gpu_unsupported;
-        const bool use_npu = allow_npu && npu_allowed() && !cpu_packed_fmt;
+        // NPU joins only from its measured M crossover (npu_min_m, 0 = unmeasured -> any M)
+        const bool use_npu = allow_npu && npu_allowed() && !cpu_packed_fmt &&
+                             (npu_prof_.npu_min_m == 0 || M >= npu_prof_.npu_min_m);
 
         const double bytes_per_wt = weight_bytes_per_elem(fmt);
         const double row_bytes    = static_cast<double>(K) * bytes_per_wt;
@@ -554,12 +756,44 @@ public:
 
         // Baseline CPU-only prediction (subset = {CPU})
         double cpu_c = 0.0, cpu_s = 0.0;
-        device_cost_terms(0, kMaskCPU, M, K, fmt, row_bytes, in_bytes, out_row_b, cpu_c, cpu_s);
+        bool cpu_cb = false;
+        device_cost_terms(0, kMaskCPU, M, K, fmt, row_bytes, in_bytes, out_row_b, cpu_c, cpu_s, &cpu_cb);
         const double t_cpu_only = cpu_c + static_cast<double>(N) * cpu_s;
         best.cpu_only_us  = t_cpu_only;
         best.predicted_us = t_cpu_only;
         best.speedup_est  = 1.0;
         best.compute_bound = is_compute_bound_cpu(M, N, K, fmt);
+        best.dev_pred_us[0]       = t_cpu_only;
+        best.dev_compute_bound[0] = cpu_cb;
+
+        // Per-device predicted finish time for the final row split (closed-loop calibration input)
+        auto fill_dev_predictions = [&](HeterogeneousOpPlan& p) {
+            p.dev_pred_us = {0.0, 0.0, 0.0};
+            const std::size_t rows[3] = {p.cpu_rows, p.gpu_rows, p.npu_rows};
+            for (int d = 0; d < 3; ++d) {
+                if (rows[d] == 0 || (p.active_mask & (1u << d)) == 0) continue;
+                double c = 0.0, sl = 0.0;
+                bool cb = false;
+                if (d == 1 && p.gpu_slices.size() > 1) {
+                    // Multi-GPU: the slowest slice bounds the GPU group
+                    double worst = 0.0;
+                    for (std::size_t g = 0; g < p.gpu_slices.size() && g < gpu_profs_.size(); ++g) {
+                        for (const auto& gp : gpu_profs_) {
+                            if (gp.caps.device_index != p.gpu_slices[g].device_index) continue;
+                            accel_cost_terms(gp, DeviceClass::GPU, p.active_mask, M, K, fmt,
+                                             row_bytes, in_bytes, out_row_b, c, sl, &cb);
+                            worst = std::max(worst, c + static_cast<double>(p.gpu_slices[g].row_count) * sl);
+                        }
+                    }
+                    p.dev_pred_us[1] = worst;
+                    p.dev_compute_bound[1] = cb;
+                    continue;
+                }
+                device_cost_terms(d, p.active_mask, M, K, fmt, row_bytes, in_bytes, out_row_b, c, sl, &cb);
+                p.dev_pred_us[d] = c + static_cast<double>(rows[d]) * sl;
+                p.dev_compute_bound[d] = cb;
+            }
+        };
 
         if (!use_gpu && !use_npu) return best;
 
@@ -787,6 +1021,7 @@ public:
                 best.speedup_est  = (mg_best_t > 1e-6) ? (t_cpu_only / mg_best_t) : 1.0;
                 best.gpu_backend  = gpu_prof_.caps.backend;
                 best.npu_backend  = npu_prof_.caps.backend;
+                fill_dev_predictions(best);
                 return best;
             }
         }
@@ -835,6 +1070,7 @@ public:
         best.speedup_est  = (best_time > 1e-6) ? (t_cpu_only / best_time) : 1.0;
         best.gpu_backend  = gpu_prof_.caps.backend;
         best.npu_backend  = npu_prof_.caps.backend;
+        fill_dev_predictions(best);
         return best;
     }
 
@@ -900,53 +1136,90 @@ private:
         return ai >= ridge;
     }
 
-    static const char* dtype_profile_key(WeightFormat fmt) noexcept {
+    // Profiled dtype entry for a format (canonical key: F16 -> "f16", Q4_VNNI4 -> "q4_vnni4").
+    // A v5 profile without a dedicated entry falls back to the nearest measured family
+    // (f16 -> bf16, q4_vnni4 -> q4_0, q8_vnni4 -> q8_0) so old profiles keep working.
+    static const HardwareProfile::DtypeRooflineEntry* find_dtype_entry(const HardwareProfile& hw,
+                                                                       WeightFormat fmt) noexcept {
+        const char* key = weight_format_profile_key(fmt);
+        if (!key[0]) return nullptr;
+        if (const auto* d = hw.find_dtype(key)) return d;
         switch (fmt) {
-            case WeightFormat::F32:
-            case WeightFormat::F32_PACKED:  return "f32";
-            case WeightFormat::BF16:
-            case WeightFormat::BF16_PACKED:
-            case WeightFormat::F16:         return "bf16";
-            case WeightFormat::BF16_VNNI2:  return "bf16_vnni2";
-            case WeightFormat::GGUF_Q8_0:
-            case WeightFormat::INT8_SCALED:
-            case WeightFormat::FP8_E4M3:    return "q8_0";
-            case WeightFormat::Q8_VNNI4:    return "q8_vnni4";
-            case WeightFormat::Q4_VNNI4:    return "q4_0";
-            case WeightFormat::GGUF_Q5_0:
-            case WeightFormat::GGUF_Q5_1:   return "q5_0";
-            case WeightFormat::GGUF_Q4_0:
-            case WeightFormat::GGUF_Q4_1:
-            case WeightFormat::GGUF_IQ4_NL:
-            case WeightFormat::ST_AWQ_INT4:
-            case WeightFormat::ST_GPTQ_INT4:
-            case WeightFormat::ST_MXFP4:    return "q4_0";
-            case WeightFormat::GGUF_Q4_K:
-            case WeightFormat::GGUF_IQ4_XS:
-            case WeightFormat::GGUF_Q2_K:
-            case WeightFormat::GGUF_Q3_K:
-            case WeightFormat::GGUF_IQ3_XXS:
-            case WeightFormat::GGUF_IQ2_XXS:return "q4_k";
-            case WeightFormat::GGUF_Q5_K:   return "q5_k";
-            case WeightFormat::GGUF_Q6_K:   return "q6_k";
-            default:                        return "";
+            case WeightFormat::F16:      return hw.find_dtype("bf16");
+            case WeightFormat::Q4_VNNI4: return hw.find_dtype("q4_0");
+            case WeightFormat::Q8_VNNI4: return hw.find_dtype("q8_0");
+            default:                     return nullptr;
         }
     }
 
     const HardwareProfile::DtypeRooflineEntry* find_dtype_roofline(WeightFormat fmt) const noexcept {
-        const char* key = dtype_profile_key(fmt);
-        if (!key[0]) return nullptr;
-        for (const auto& dr : hw_.dtype_rooflines) {
-            if (dr.dtype == key) return &dr;
-        }
-        return nullptr;
+        return find_dtype_entry(hw_, fmt);
     }
 
-    const ContentionEntry* find_contention(std::uint8_t subset_mask) const noexcept {
+    // Measured contention for a device subset. Quantized (DP4A + VNNI) and dense (FP16 / BF16)
+    // workloads contend differently (integer pipes vs FP pipes, different BW mix), so the entry
+    // matching the op's class is preferred; the other class is used only when it is all we have.
+    const ContentionEntry* find_contention(std::uint8_t subset_mask, bool quantized) const noexcept {
+        const ContentionEntry* other = nullptr;
         for (const auto& ce : hw_.contention_matrix) {
-            if (ce.subset_mask == subset_mask) return &ce;
+            if (ce.subset_mask != subset_mask) continue;
+            if (ce.quantized == quantized) return &ce;
+            if (!other) other = &ce;
         }
-        return nullptr;
+        return other;
+    }
+
+    static double npu_score(const AcceleratorProfile& ap) noexcept {
+        return std::max({ap.peak_int8_gops, ap.peak_fp16_gflops, 0.0}) * ap.effective_derate();
+    }
+
+    // Upper bound for the live prefill crossover: the KV capacity of the model is unknown here,
+    // so allow the full profiled CPU prefill window (or 8192 tokens).
+    static constexpr std::size_t prefill_seq_cap() noexcept { return 8192; }
+
+    void rebuild_gpu_group() noexcept {
+        gpu_profs_.clear();
+        if (!has_gpu_) return;
+        const BackendKind win_kind = gpu_prof_.caps.backend;
+        for (const auto& ap : hw_.accelerators) {
+            if (ap.caps.available && ap.caps.device_class == DeviceClass::GPU && ap.caps.backend == win_kind) {
+                gpu_profs_.push_back(ap);
+            }
+        }
+        std::sort(gpu_profs_.begin(), gpu_profs_.end(),
+                  [](const AcceleratorProfile& a, const AcceleratorProfile& b) {
+                      return a.caps.device_index < b.caps.device_index;
+                  });
+    }
+
+    // Concurrent-throughput ratio of device d inside `subset_mask` (1.0 = no contention).
+    // Baseline: the same workload class measured alone (singleton subset entry) when the
+    // probe recorded one, otherwise the device's isolated peak.
+    double contention_ratio(int d, std::uint8_t subset_mask, bool quantized, bool bandwidth,
+                            double isolated_peak) const noexcept {
+        const ContentionEntry* ce = find_contention(subset_mask, quantized);
+        if (!ce) return -1.0;
+        auto pick = [&](const ContentionEntry& e) {
+            if (bandwidth) return d == 0 ? e.cpu_eff_bw_gbps : (d == 1 ? e.gpu_eff_bw_gbps : e.npu_eff_bw_gbps);
+            return d == 0 ? e.cpu_eff_gflops : (d == 1 ? e.gpu_eff_gflops : e.npu_eff_gflops);
+        };
+        const double eff = pick(*ce);
+        if (eff <= 0.0) return -1.0;
+        double base = isolated_peak;
+        const std::uint8_t single = static_cast<std::uint8_t>(1u << d);
+        if (subset_mask != single) {
+            const ContentionEntry* solo = find_contention(single, ce->quantized);
+            if (solo && solo->quantized == ce->quantized && pick(*solo) > 0.0) base = pick(*solo);
+        }
+        return std::clamp(eff / std::max(1e-9, base), 0.25, 1.0);
+    }
+
+    // Shared-memory-bus fallback when no contention entry was measured for this subset
+    double uma_share(std::uint8_t active_mask) const noexcept {
+        const int n_uma = ((active_mask & kMaskCPU) ? 1 : 0)
+                        + (((active_mask & kMaskGPU) && gpu_prof_.caps.is_uma) ? 1 : 0)
+                        + (((active_mask & kMaskNPU) && npu_prof_.caps.is_uma) ? 1 : 0);
+        return n_uma > 1 ? 1.0 / (0.65 * static_cast<double>(n_uma) + 0.35) : 1.0;
     }
 
     // Compute fixed overhead c_d (us) and per-row slope s_d (us/row) for an arbitrary accelerator profile
@@ -960,41 +1233,38 @@ private:
                           double in_bytes,
                           double out_row_b,
                           double& out_c_us,
-                          double& out_s_us_per_row) const noexcept {
+                          double& out_s_us_per_row,
+                          bool* out_compute_bound = nullptr) const noexcept {
         const int d = static_cast<int>(dev_cls);
-        const double scale = runtime_scale(dev_cls);
-        const auto* ce = find_contention(active_mask);
         const auto* dr = find_dtype_roofline(fmt);
+        const bool quant = is_int_quant(fmt);
 
         double peak_gf = 0.0;
         if (dr && d == 1 && dr->gpu_prefill_gflops > 0.0)       peak_gf = dr->gpu_prefill_gflops;
         else if (dr && d == 2 && dr->npu_prefill_gflops > 0.0)  peak_gf = dr->npu_prefill_gflops;
         else if (is_q4_quant(fmt) && ap.peak_int4_gops > 0.0)  peak_gf = ap.peak_int4_gops;
-        else if (is_int_quant(fmt) && ap.peak_int8_gops > 0.0) peak_gf = ap.peak_int8_gops;
+        else if (quant && ap.peak_int8_gops > 0.0)             peak_gf = ap.peak_int8_gops;
         else if (ap.peak_fp16_gflops > 0.0)                    peak_gf = ap.peak_fp16_gflops;
         else if (ap.peak_bf16_gflops > 0.0)                    peak_gf = ap.peak_bf16_gflops;
         else                                                   peak_gf = std::max(1.0, ap.peak_fp32_gflops);
 
         double bw_gbps = std::max(1.0, ap.mem_bw_gbps);
-        if (dr && d == 1 && dr->gpu_decode_gbps > 0.0) {
-            bw_gbps = dr->gpu_decode_gbps;
+        if (dr && d == 1 && dr->gpu_decode_gbps > 0.0) bw_gbps = dr->gpu_decode_gbps;
+
+        if (active_mask != (1u << d)) {
+            const double base_gf = std::max(1.0, quant
+                ? std::max(ap.peak_int8_gops, ap.peak_fp16_gflops > 0.0 ? ap.peak_fp16_gflops : ap.peak_fp32_gflops)
+                : (ap.peak_fp16_gflops > 0.0 ? ap.peak_fp16_gflops : ap.peak_fp32_gflops));
+            const double r_gf = contention_ratio(d, active_mask, quant, false, base_gf);
+            const double r_bw = contention_ratio(d, active_mask, quant, true, std::max(1.0, ap.mem_bw_gbps));
+            if (r_gf > 0.0) peak_gf *= r_gf;
+            if (r_bw > 0.0)      bw_gbps *= r_bw;
+            else if (ap.caps.is_uma) bw_gbps *= uma_share(active_mask);
         }
 
-        if (ce) {
-            const double ce_gf = (d == 1) ? ce->gpu_eff_gflops : ce->npu_eff_gflops;
-            const double ce_bw = (d == 1) ? ce->gpu_eff_bw_gbps : ce->npu_eff_bw_gbps;
-            const double base_gf = std::max(1.0, ap.peak_fp16_gflops > 0.0 ? ap.peak_fp16_gflops : ap.peak_fp32_gflops);
-            if (ce_gf > 0.0) peak_gf *= std::clamp(ce_gf / base_gf, 0.25, 1.0);
-            if (ce_bw > 0.0) bw_gbps *= std::clamp(ce_bw / std::max(1.0, ap.mem_bw_gbps), 0.25, 1.0);
-        } else if (ap.caps.is_uma && active_mask != (1u << d)) {
-            int n_uma = ((active_mask & kMaskCPU) ? 1 : 0)
-                      + (((active_mask & kMaskGPU) && gpu_prof_.caps.is_uma) ? 1 : 0)
-                      + (((active_mask & kMaskNPU) && npu_prof_.caps.is_uma) ? 1 : 0);
-            if (n_uma > 1) bw_gbps /= (0.65 * static_cast<double>(n_uma) + 0.35);
-        }
-
-        peak_gf *= std::clamp(ap.thermal_derate, 0.4, 1.0) * scale;
-        bw_gbps *= std::clamp(ap.thermal_derate, 0.4, 1.0) * scale;
+        const double derate = ap.effective_derate();
+        peak_gf *= derate * calib_.compute_scale(d);
+        bw_gbps *= derate * calib_.bw_scale(d);
 
         double h2d_us = 0.0;
         double d2h_us_per_row = 0.0;
@@ -1002,8 +1272,11 @@ private:
             h2d_us = ap.cache_flush_us;
             d2h_us_per_row = 0.0;
         } else {
-            const double h2d_bw = std::max(1.0, ap.h2d_bw_gbps > 0.0 ? ap.h2d_bw_gbps : 12.0);
-            const double d2h_bw = std::max(1.0, ap.d2h_bw_gbps > 0.0 ? ap.d2h_bw_gbps : 12.0);
+            // Measured staging bandwidth; the KV-export bench is a measured D2H fallback.
+            // Only a completely unprofiled device falls back to a PCIe 3.0 x16 estimate.
+            const double d2h_meas = ap.d2h_bw_gbps > 0.0 ? ap.d2h_bw_gbps : ap.kv_export_bw_gbps;
+            const double h2d_bw = std::max(1.0, ap.h2d_bw_gbps > 0.0 ? ap.h2d_bw_gbps : (d2h_meas > 0.0 ? d2h_meas : 12.0));
+            const double d2h_bw = std::max(1.0, d2h_meas > 0.0 ? d2h_meas : h2d_bw);
             h2d_us         = (in_bytes / (h2d_bw * 1e9)) * 1e6;
             d2h_us_per_row = (out_row_b / (d2h_bw * 1e9)) * 1e6;
         }
@@ -1013,6 +1286,14 @@ private:
         const double t_comp_us     = (flops_per_row / (peak_gf * 1e9)) * 1e6;
         const double t_mem_us      = (row_bytes / (bw_gbps * 1e9)) * 1e6;
         out_s_us_per_row           = std::max(t_comp_us, t_mem_us) + d2h_us_per_row;
+        if (out_compute_bound) *out_compute_bound = t_comp_us >= t_mem_us;
+    }
+
+    // CPU uses the VNNI-packed kernels for this raw format at this M (profiled crossover)
+    bool cpu_packs_vnni(WeightFormat fmt, std::size_t M) const noexcept {
+        if (!hw_.pack_vnni) return false;
+        const std::size_t min_m = vnni_min_m_[static_cast<std::size_t>(fmt)];
+        return min_m > 0 && M >= min_m;
     }
 
     // Compute fixed overhead c_d (us) and per-row slope s_d (us/row) for device d in subset active_mask
@@ -1025,77 +1306,61 @@ private:
                            double in_bytes,
                            double out_row_b,
                            double& out_c_us,
-                           double& out_s_us_per_row) const noexcept {
+                           double& out_s_us_per_row,
+                           bool* out_compute_bound = nullptr) const noexcept {
         if (d == 0) {
-            const double scale = runtime_scale(DeviceClass::CPU);
-            const auto* ce = find_contention(active_mask);
             const auto* dr = find_dtype_roofline(fmt);
+            const bool quant = is_int_quant(fmt);
 
-            double peak_gf = is_int_quant(fmt)
+            double peak_gf = quant
                 ? std::max(1.0, hw_.vnni_peak_gflops > 0.0 ? hw_.vnni_peak_gflops : hw_.peak_gflops)
                 : std::max(1.0, hw_.peak_gflops);
-            if (dr && dr->cpu_prefill_gflops > 0.0) {
-                peak_gf = dr->cpu_prefill_gflops;
-            }
-            if (hw_.pack_vnni && M >= 4) {
-                const char* vnni_key = nullptr;
-                if (is_q4_quant(fmt)) vnni_key = "q4_vnni4";
-                else if (fmt == WeightFormat::GGUF_Q8_0) vnni_key = "q8_vnni4";
-                else if (fmt == WeightFormat::BF16 || fmt == WeightFormat::F16) vnni_key = "bf16_vnni2";
-                if (vnni_key) {
-                    for (const auto& dr_v : hw_.dtype_rooflines) {
-                        if (dr_v.dtype == vnni_key && dr_v.cpu_prefill_gflops > 0.0) {
-                            peak_gf = std::max(peak_gf, dr_v.cpu_prefill_gflops);
-                            break;
-                        }
-                    }
+            if (dr && dr->cpu_prefill_gflops > 0.0) peak_gf = dr->cpu_prefill_gflops;
+            const WeightFormat packed = cpu_packs_vnni(fmt, M) ? vnni_packed_format_for(fmt) : WeightFormat::Empty;
+            if (packed != WeightFormat::Empty) {
+                if (const auto* dv = find_dtype_roofline(packed); dv && dv->cpu_prefill_gflops > 0.0) {
+                    peak_gf = std::max(peak_gf, dv->cpu_prefill_gflops);
                 }
             }
+
             double bw_gbps = std::max(1.0, hw_.mem_bw_gbps);
-            if (dr && dr->cpu_decode_gbps > 0.0) {
-                bw_gbps = std::max(bw_gbps * 0.5, dr->cpu_decode_gbps);
+            if (dr) {
+                // L1d-way-aliased row strides stream at the separately measured aliased GEMV rate
+                const double dec = (hw_.is_l1d_way_aliased(static_cast<std::size_t>(row_bytes)) &&
+                                    dr->cpu_decode_gbps_aliased > 0.0)
+                    ? dr->cpu_decode_gbps_aliased : dr->cpu_decode_gbps;
+                if (dec > 0.0) bw_gbps = std::max(bw_gbps * 0.5, dec);
             }
-            if (hw_.pack_vnni && fmt == WeightFormat::GGUF_Q8_0) {
-                for (const auto& dr_v : hw_.dtype_rooflines) {
-                    if (dr_v.dtype == "q8_vnni4" && dr_v.cpu_decode_gbps > 0.0) {
-                        bw_gbps = std::max(bw_gbps, dr_v.cpu_decode_gbps);
-                        break;
-                    }
-                }
-            }
-
-            if (ce) {
-                if (ce->cpu_eff_gflops > 0.0) {
-                    const double ratio = ce->cpu_eff_gflops / std::max(1.0, hw_.peak_gflops);
-                    peak_gf *= std::clamp(ratio, 0.25, 1.0);
-                }
-                if (ce->cpu_eff_bw_gbps > 0.0) {
-                    bw_gbps *= std::clamp(ce->cpu_eff_bw_gbps / std::max(1.0, hw_.mem_bw_gbps), 0.25, 1.0);
-                }
-            } else if ((active_mask & (kMaskGPU | kMaskNPU)) != 0) {
-                const bool uma_active = ((active_mask & kMaskGPU) && gpu_prof_.caps.is_uma) ||
-                                        ((active_mask & kMaskNPU) && npu_prof_.caps.is_uma);
-                if (uma_active) {
-                    int n_uma = 1 + (((active_mask & kMaskGPU) && gpu_prof_.caps.is_uma) ? 1 : 0)
-                                  + (((active_mask & kMaskNPU) && npu_prof_.caps.is_uma) ? 1 : 0);
-                    bw_gbps /= (0.65 * static_cast<double>(n_uma) + 0.35);
+            if (packed != WeightFormat::Empty && M <= 1) {
+                if (const auto* dv = find_dtype_roofline(packed); dv && dv->cpu_decode_gbps > 0.0) {
+                    bw_gbps = std::max(bw_gbps, dv->cpu_decode_gbps);
                 }
             }
 
-            peak_gf *= scale;
-            bw_gbps *= scale;
+            if (active_mask != kMaskCPU) {
+                const double r_gf = contention_ratio(0, active_mask, quant, false, std::max(1.0, hw_.peak_gflops));
+                const double r_bw = contention_ratio(0, active_mask, quant, true, std::max(1.0, hw_.mem_bw_gbps));
+                if (r_gf > 0.0) peak_gf *= r_gf;
+                if (r_bw > 0.0) bw_gbps *= r_bw;
+                else            bw_gbps *= uma_share(active_mask);
+            }
 
-            out_c_us = 0.8;
+            peak_gf *= calib_.compute_scale(0);
+            bw_gbps *= calib_.bw_scale(0);
+
+            // Fixed cost: one thread-pool fork/join (measured barrier latency when probed)
+            out_c_us = hw_.threadpool.barrier_latency_us > 0.0 ? hw_.threadpool.barrier_latency_us : 0.8;
             const double flops_per_row = 2.0 * static_cast<double>(M) * static_cast<double>(K);
             const double t_comp_us     = (flops_per_row / (peak_gf * 1e9)) * 1e6;
             const double t_mem_us      = (row_bytes / (bw_gbps * 1e9)) * 1e6;
             out_s_us_per_row           = std::max(t_comp_us, t_mem_us);
+            if (out_compute_bound) *out_compute_bound = t_comp_us >= t_mem_us;
             return;
         }
 
         const AcceleratorProfile& ap = (d == 1) ? gpu_prof_ : npu_prof_;
         accel_cost_terms(ap, static_cast<DeviceClass>(d), active_mask, M, K, fmt,
-                         row_bytes, in_bytes, out_row_b, out_c_us, out_s_us_per_row);
+                         row_bytes, in_bytes, out_row_b, out_c_us, out_s_us_per_row, out_compute_bound);
     }
 
     HardwareProfile                 hw_;
@@ -1105,7 +1370,8 @@ private:
     AcceleratorProfile              gpu_prof_;
     std::vector<AcceleratorProfile> gpu_profs_;
     AcceleratorProfile              npu_prof_;
-    std::array<std::atomic<double>, 3> runtime_scale_{};
+    OnlineCalibrator                calib_;
+    std::array<std::size_t, kNumWeightFormats> vnni_min_m_{};
     std::atomic<float> thermal_headroom_{0.0f};
     mutable std::atomic<std::uint64_t> total_ops_{0};
     mutable std::atomic<std::uint64_t> gpu_ops_{0};

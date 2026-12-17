@@ -39,6 +39,8 @@ public:
 
     std::size_t   num_workers() const noexcept  { return workers_.size(); }
     bool          no_sleep() const noexcept     { return no_sleep_; }
+    std::size_t   steal_subchunks() const noexcept { return steal_subchunks_; }
+    void          set_steal_subchunks(std::size_t n) noexcept { steal_subchunks_ = n < 1 ? 1 : (n > 16 ? 16 : n); }
     bool          numa_aware() const noexcept   { return numa_aware_; }
     std::size_t   numa_nodes() const noexcept   { return numa_nodes_; }
     std::uint32_t worker_numa_node(std::size_t wid) const noexcept {
@@ -184,8 +186,9 @@ private:
                     std::size_t half = std::max(grain, ((rem / 2) / grain) * grain);
                     chunk = std::min(rem, half);
                 } else if (coarse_owner_chunks) {
-                    // 4 local sub-chunks keep atomic overhead near zero while still permitting late-stage steals
-                    std::size_t q = std::max(grain, ((rem / 4) / grain) * grain);
+                    // Profiled local sub-chunks (default 4) keep atomic overhead near zero while still
+                    // permitting late-stage steals (drex_probe sweeps {1, 2, 4, 8} per machine)
+                    std::size_t q = std::max(grain, ((rem / steal_subchunks_) / grain) * grain);
                     chunk = (rem <= grain * 2) ? rem : std::min(rem, q);
                 } else {
                     std::size_t h = std::max(grain, ((rem / 2) / grain) * grain);
@@ -256,6 +259,7 @@ private:
     std::vector<std::thread> threads_; // workers_[1..N-1]; worker 0 is caller thread
     bool no_sleep_ = cfg::kNoSleep;
     bool numa_aware_ = cfg::kNumaAware;
+    std::size_t steal_subchunks_ = cfg::kStealSubchunks;   // owner sub-chunks per stealing dispatch
     std::size_t numa_nodes_ = 1;
     std::uint64_t pool_id_ = 0;
 

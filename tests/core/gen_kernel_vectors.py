@@ -57,16 +57,36 @@ def rope_cases():
                                             rope_scaling={"type": "longrope",
                                                           "short_factor": [1.0 + 0.03 * i for i in range(48)],
                                                           "long_factor": [1.0 + 0.7 * i for i in range(48)]}),
+        # factor != max_pos / orig_max: transformers 4.x recomputes the factor, 5.x keeps the explicit one
+        "yarn_factor": transformers.Qwen2Config(**common, rope_theta=1e6, max_position_embeddings=65536,
+                                                rope_scaling={"rope_type": "yarn", "factor": 4.0,
+                                                              "original_max_position_embeddings": 32768}),
+        # transformers 5.x serializes this as nested {full_attention, sliding_attention} rope_parameters
+        "gemma3": transformers.Gemma3TextConfig(**common, rope_theta=1e6, rope_local_base_freq=10000.0,
+                                                rope_scaling={"rope_type": "linear", "factor": 8.0}),
     }
     out = {}
     for name, cfg in cases.items():
-        rs = cfg.rope_scaling or {}
-        rtype = rs.get("rope_type", rs.get("type", "default"))
         if name == "yarn_mscale":
             # DeepSeek applies RoPE over qk_rope_head_dim only
             cfg.head_dim = cfg.qk_rope_head_dim
-        inv, attn = ROPE_INIT_FUNCTIONS[rtype](cfg, "cpu")
-        out[name] = (cfg, inv.numpy().astype(np.float32), float(attn))
+        # transformers 5.x moved rope_theta + rope_scaling into rope_parameters (nested per layer type for Gemma3)
+        rp = getattr(cfg, "rope_parameters", None)
+        kwargs = {}
+        if rp is None:
+            rp = cfg.rope_scaling or {}
+        elif "full_attention" in rp:
+            rp, kwargs = rp["full_attention"], {"layer_type": "full_attention"}
+        rtype = rp.get("rope_type", rp.get("type", "default"))
+        if rtype in ROPE_INIT_FUNCTIONS:
+            inv, attn = ROPE_INIT_FUNCTIONS[rtype](cfg, "cpu", **kwargs)
+            inv = inv.numpy()
+        else:  # 5.x dropped "default" from ROPE_INIT_FUNCTIONS: plain 1 / theta^(2i/d)
+            head_dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+            dim = int(head_dim * (getattr(cfg, "partial_rotary_factor", None) or 1.0))
+            theta = rp.get("rope_theta", getattr(cfg, "rope_theta", None))
+            inv, attn = 1.0 / (theta ** (np.arange(0, dim, 2, dtype=np.int64).astype(np.float32) / dim)), 1.0
+        out[name] = (cfg, np.asarray(inv).astype(np.float32), float(attn))
     return out
 
 
