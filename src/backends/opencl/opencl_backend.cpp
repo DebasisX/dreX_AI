@@ -1362,6 +1362,41 @@ public:
         return bench_bandwidth_gbps_locked(N, K, iters);
     }
 
+    // ---- Schema v6: persist drex_probe's workgroup / image2d / tiling winners across processes ----
+    Status apply_tuned_profile(const TunedAccelConfig& cfg) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cfg.has_profile) {
+            const std::size_t max_wg = std::max<std::size_t>(1, caps_.max_workgroup_size);
+            std::size_t wx = std::clamp<std::size_t>(cfg.profile.wg_x, 1, 64);
+            std::size_t wy = std::clamp<std::size_t>(cfg.profile.wg_y, 1, 64);
+            while (wx * wy > max_wg && wy > 1) wy /= 2;
+            while (wx * wy > max_wg && wx > 1) wx /= 2;
+            wg_x_ = wx;
+            wg_y_ = wy;
+            use_image2d_ = cfg.profile.use_image2d && caps_.supports_image2d && cl_.clCreateImage && k_img2d_;
+            use_tiled_   = cfg.profile.tile_m == 16 && cfg.profile.tile_n == 16 &&
+                           k_bf16_tiled_ && caps_.max_workgroup_size >= 256;
+        }
+        tuned_cfg_ = cfg;
+        has_tuned_cfg_ = true;
+        return {};
+    }
+
+    std::vector<std::string> kernel_variants(WeightFormat fmt, bool decode) const override {
+        std::vector<std::string> v;
+        if (decode) {
+            const bool has_gemv = (fmt == WeightFormat::BF16 && k_gemv_bf16_) ||
+                                  (fmt == WeightFormat::GGUF_Q8_0 && k_gemv_q8_) ||
+                                  (fmt == WeightFormat::GGUF_Q4_0 && k_gemv_q4_);
+            if (has_gemv && caps_.max_workgroup_size >= 64) { v.push_back("gemv"); v.push_back("tile"); }
+        } else if (caps_.max_workgroup_size >= 256 &&
+                   ((fmt == WeightFormat::BF16 && k_bf16_tiled_) || (fmt == WeightFormat::GGUF_Q4_0 && k_q4_tiled_))) {
+            v.push_back("tiled");
+            v.push_back("naive");
+        }
+        return v;
+    }
+
     Result<AcceleratorProfile> profile_device() override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "OpenCL not initialized");
         std::lock_guard<std::mutex> lk(mu_);
@@ -1451,6 +1486,7 @@ public:
         if (tiled_gf > best_gf) {
             best_gf               = tiled_gf;
             use_tiled_            = true;
+            prof.tile_m = prof.tile_n = 16;   // persisted: 16x16 shared-memory tiles won
             prof.peak_fp32_gflops = tiled_gf;
             prof.peak_fp16_gflops = caps_.supports_fp16 ? tiled_gf * 1.6 : tiled_gf;
             prof.peak_bf16_gflops = tiled_gf;
@@ -1546,24 +1582,29 @@ public:
         bool is_wg_gemv = false;
         bool is_wg_gemv_q4 = false;
         bool is_tiled_16 = false;
+        // Profile-driven variants (drex_probe Stage 4): "tile" decode skips the work-group GEMV;
+        // "tiled" / "naive" prefill overrides the global shared-memory tiling choice per dtype.
+        const GpuDtypeKernelPolicy* pol = tuned_policy(desc.weight->format);
+        const bool gemv_ok  = !(pol && pol->decode_variant == "tile");
+        const bool tiled_ok = pol && !pol->prefill_variant.empty() ? (pol->prefill_variant == "tiled") : use_tiled_;
         if (desc.weight->format == WeightFormat::BF16) {
             if (cached_weight_shard && cached_weight_shard->is_image2d && k_img2d_) {
                 kern = k_img2d_;
-            } else if (desc.M == 1 && k_gemv_bf16_ && caps_.max_workgroup_size >= 64) {
+            } else if (desc.M == 1 && gemv_ok && k_gemv_bf16_ && caps_.max_workgroup_size >= 64) {
                 kern = k_gemv_bf16_;
                 is_wg_gemv = true;
-            } else if (desc.M >= 16 && use_tiled_ && k_bf16_tiled_ && caps_.max_workgroup_size >= 256) {
+            } else if (desc.M >= 16 && tiled_ok && k_bf16_tiled_ && caps_.max_workgroup_size >= 256) {
                 kern = k_bf16_tiled_;
                 is_tiled_16 = true;
             } else {
                 kern = k_bf16_;
             }
         } else if (desc.weight->format == WeightFormat::GGUF_Q8_0) {
-            if (desc.M == 1 && k_gemv_q8_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q8_; is_wg_gemv = true; }
+            if (desc.M == 1 && gemv_ok && k_gemv_q8_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q8_; is_wg_gemv = true; }
             else kern = k_q8_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q4_0) {
-            if (desc.M == 1 && k_gemv_q4_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q4_; is_wg_gemv = true; is_wg_gemv_q4 = true; }
-            else if (desc.M >= 8 && use_tiled_ && k_q4_tiled_ && caps_.max_workgroup_size >= 256 && (desc.K % 32) == 0) { kern = k_q4_tiled_; is_tiled_16 = true; }
+            if (desc.M == 1 && gemv_ok && k_gemv_q4_ && caps_.max_workgroup_size >= 64) { kern = k_gemv_q4_; is_wg_gemv = true; is_wg_gemv_q4 = true; }
+            else if (desc.M >= 8 && tiled_ok && k_q4_tiled_ && caps_.max_workgroup_size >= 256 && (desc.K % 32) == 0) { kern = k_q4_tiled_; is_tiled_16 = true; }
             else kern = k_q4_;
         } else if (desc.weight->format == WeightFormat::GGUF_Q5_0 && k_q5_0_) {
             kern = k_q5_0_;

@@ -871,30 +871,14 @@ inline AccelDeepResult stage4_deep_accel(hal::IComputeBackend* b, const hal::Acc
     const int reps = o.reps();
     const auto t_stage = Clock::now();
 
-    // 4a. Backend-native deep measurements (real staging H2D / D2H, VTCM, ...)
+    // 4a. Backend-native deep measurements (real staging H2D / D2H, cache flush, VTCM, ...)
     (void)b->profile_device_deep(dopt, p);
 
-    // 4b. Real upload bandwidth through the weight-shard path (8 MB BF16)
-    {
-        std::vector<aligned_vector<std::uint8_t>> arena;
-        QuantLinearWeight w = make_weight(WeightFormat::BF16, 2048, 2048, arena, nullptr);
-        double best = 1e30;
-        for (int i = 0; i < 2; ++i) {
-            const auto t0 = Clock::now();
-            auto sh = b->upload_weight_shard(w, 0, w.rows);
-            const double s = seconds_since(t0);
-            if (!sh) break;
-            b->free_buffer(*sh);
-            best = std::min(best, s);
-        }
-        if (best < 1e29 && p.h2d_bw_gbps <= 0.0) p.h2d_bw_gbps = (2048.0 * 2048.0 * 2.0) / best / 1e9;
-    }
-
     // 4c. KV export (device -> host) cost model
+    // (h2d / d2h_bw_gbps stay as the backend measured them: 0 means UMA zero-copy, not "unknown")
     if (auto kv = b->bench_kv_sync_overhead(reps)) {
         p.kv_export_fixed_us = kv->first;
         p.kv_export_bw_gbps  = kv->second;
-        if (p.d2h_bw_gbps <= 0.0 || p.d2h_bw_gbps == 12.0) p.d2h_bw_gbps = kv->second;
     }
 
     // 4d. Sustained thermal derate (burst vs last quarter of the sustained window)

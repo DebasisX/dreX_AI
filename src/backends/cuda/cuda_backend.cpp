@@ -4653,6 +4653,33 @@ public:
         return sec > 0.0 ? (2.0 * static_cast<double>(n4) * 16.0 / sec) / 1e9 : 0.0;
     }
 
+    // ---- Schema v6: profile-driven DP4A GEMV cutoff & tensor-core preference ----
+    // DP4A GEMV serves M <= dp4a_max_m (probed GEMV->GEMM crossover, clamped to the 4-row
+    // pre-quantised activation path the resident engines share); 0 when "fp" won decode.
+    std::size_t dp4a_max_m(WeightFormat f) const noexcept {
+        const GpuDtypeKernelPolicy* p = tuned_policy(f);
+        if (!p) return 4;
+        if (p->decode_variant == "fp") return 0;
+        return std::clamp<std::size_t>(p->gemv_max_m, 1, 4);
+    }
+    // Tensor-core MMA kernels for M >= 8 unless the probe measured the SIMT tiles faster
+    bool tc_allowed(WeightFormat f) const noexcept {
+        const GpuDtypeKernelPolicy* p = tuned_policy(f);
+        return !(p && p->prefill_variant == "simt");
+    }
+
+    std::vector<std::string> kernel_variants(WeightFormat fmt, bool decode) const override {
+        const bool dp4a_fmt = fmt == WeightFormat::GGUF_Q8_0 || fmt == WeightFormat::GGUF_Q4_0 ||
+                              fmt == WeightFormat::GGUF_Q5_0 || fmt == WeightFormat::GGUF_Q4_K ||
+                              fmt == WeightFormat::GGUF_Q5_K || fmt == WeightFormat::GGUF_Q6_K;
+        if (decode) {
+            if (dp4a_fmt && f_quant_x_q8_) return {"dp4a", "fp"};
+            return {};
+        }
+        if (cc_major_ >= 8 && (dp4a_fmt || fmt == WeightFormat::BF16)) return {"tc", "simt"};
+        return {};
+    }
+
     Result<AcceleratorProfile> profile_device() override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "CUDA not initialized");
         cuCtxSetCurrent_(ctx_);
@@ -4769,8 +4796,8 @@ public:
             (desc.weight->format == WeightFormat::GGUF_Q8_0 || desc.weight->format == WeightFormat::GGUF_Q4_0 ||
              desc.weight->format == WeightFormat::GGUF_Q5_0 || desc.weight->format == WeightFormat::GGUF_Q4_K ||
              desc.weight->format == WeightFormat::GGUF_Q5_K || desc.weight->format == WeightFormat::GGUF_Q6_K);
-        const bool can_tc   = (desc.M >= 8 && cc_major_ >= 8 && (desc.K % 32) == 0);
-        const bool can_dp4a = (is_dp4a_fmt && desc.M <= 4 && (desc.K % 32) == 0 && f_quant_x_q8_ != nullptr);
+        const bool can_tc   = (desc.M >= 8 && cc_major_ >= 8 && (desc.K % 32) == 0 && tc_allowed(desc.weight->format));
+        const bool can_dp4a = (is_dp4a_fmt && desc.M <= dp4a_max_m(desc.weight->format) && (desc.K % 32) == 0 && f_quant_x_q8_ != nullptr);
         bool use_dp4a = false;
         bool use_tc   = false;
         CUfunction fn = nullptr;
@@ -6395,11 +6422,11 @@ private:
     bool enqueue_linear(CUdeviceptr dX, const CudaDeviceWeight& W, CUdeviceptr dY,
                         std::size_t M, bool x_is_prequantized) noexcept
     {
-        const bool can_tc   = (M >= 8 && parent_.cc_major_ >= 8 && (W.K % 32) == 0);
+        const bool can_tc   = (M >= 8 && parent_.cc_major_ >= 8 && (W.K % 32) == 0 && parent_.tc_allowed(W.fmt));
         const bool is_dp4a_fmt = (W.fmt == WeightFormat::GGUF_Q8_0 || W.fmt == WeightFormat::GGUF_Q4_0 ||
                                   W.fmt == WeightFormat::GGUF_Q5_0 || W.fmt == WeightFormat::GGUF_Q4_K ||
                                   W.fmt == WeightFormat::GGUF_Q5_K || W.fmt == WeightFormat::GGUF_Q6_K);
-        const bool can_dp4a = (M <= 4 && (W.K % 32) == 0 && parent_.f_quant_x_q8_ != nullptr && is_dp4a_fmt);
+        const bool can_dp4a = (M <= parent_.dp4a_max_m(W.fmt) && (W.K % 32) == 0 && parent_.f_quant_x_q8_ != nullptr && is_dp4a_fmt);
         bool use_dp4a = false;
         bool use_tc   = false;
         CUfunction fn = nullptr;
@@ -7392,11 +7419,11 @@ private:
     bool launch_linear_on_rank(RankState& rs, CUdeviceptr dX, const CudaDeviceWeight& W,
                                CUdeviceptr dY, std::size_t M, bool x_preq) noexcept {
         auto* b = rs.backend;
-        const bool can_tc = (M >= 8 && b->cc_major_ >= 8 && (W.K % 32) == 0);
+        const bool can_tc = (M >= 8 && b->cc_major_ >= 8 && (W.K % 32) == 0 && b->tc_allowed(W.fmt));
         const bool is_dp4a = (W.fmt == WeightFormat::GGUF_Q8_0 || W.fmt == WeightFormat::GGUF_Q4_0 ||
                               W.fmt == WeightFormat::GGUF_Q5_0 || W.fmt == WeightFormat::GGUF_Q4_K ||
                               W.fmt == WeightFormat::GGUF_Q5_K || W.fmt == WeightFormat::GGUF_Q6_K);
-        const bool can_dp4a = (M <= 4 && (W.K % 32) == 0 && b->f_quant_x_q8_ != nullptr && is_dp4a);
+        const bool can_dp4a = (M <= b->dp4a_max_m(W.fmt) && (W.K % 32) == 0 && b->f_quant_x_q8_ != nullptr && is_dp4a);
         bool use_dp4a = false, use_tc = false;
         CUfunction fn = nullptr;
         if (W.fmt == WeightFormat::BF16) {

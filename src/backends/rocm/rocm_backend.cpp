@@ -1531,6 +1531,22 @@ public:
         return sec > 0.0 ? (2.0 * static_cast<double>(n4) * 16.0 / sec) / 1e9 : 0.0;
     }
 
+    // ---- Schema v6: profile-driven rocBLAS vs native-kernel crossover ----
+    // rocBLAS serves M > gemv_max_m (probed GEMV->GEMM crossover; pre-v6 static cutoff: M >= 8)
+    // unless the native HIP tiles won the prefill sweep ("native").
+    bool rocblas_for(WeightFormat f, std::size_t M) const noexcept {
+        if (!rocblas_ready_) return false;
+        const GpuDtypeKernelPolicy* p = tuned_policy(f);
+        if (!p) return M >= 8;
+        if (p->prefill_variant == "native") return false;
+        return M > std::clamp<std::size_t>(p->gemv_max_m, 1, 64);
+    }
+
+    std::vector<std::string> kernel_variants(WeightFormat fmt, bool decode) const override {
+        if (!decode && rocblas_ready_ && (fmt == WeightFormat::BF16 || fmt == WeightFormat::F16)) return {"rocblas", "native"};
+        return {};
+    }
+
     Result<AcceleratorProfile> profile_device() override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "ROCm not initialized");
         AcceleratorProfile prof;
@@ -1687,9 +1703,9 @@ public:
         }
 
         bool ok = false;
-        if (rocblas_ready_ && fmt == WeightFormat::BF16 && desc.M >= 8 && !hb) {
+        if (rocblas_for(fmt, desc.M) && fmt == WeightFormat::BF16 && !hb) {
             ok = run_rocblas_bf16(st->dX, st->dW, st->dY, desc.M, desc.row_count, desc.K);
-        } else if (rocblas_ready_ && fmt == WeightFormat::F16 && desc.M >= 8 && !hb && f_dequant_f16_) {
+        } else if (rocblas_for(fmt, desc.M) && fmt == WeightFormat::F16 && !hb && f_dequant_f16_) {
             const std::size_t wb_bytes = desc.row_count * desc.K * sizeof(bf16);
             if (ensure_w_bf16_scratch(wb_bytes)) {
                 unsigned long long tot = static_cast<unsigned long long>(desc.row_count) * desc.K;
@@ -2411,9 +2427,9 @@ private:
             int hb = dB ? 1 : 0;
             void* bias_ptr = dB ? dB : d_dummy_;
             bool done = false;
-            if (backend_.rocblas_ready_ && wm.format == WeightFormat::BF16 && M >= 8 && !hb) {
+            if (backend_.rocblas_for(wm.format, M) && wm.format == WeightFormat::BF16 && !hb) {
                 done = backend_.run_rocblas_bf16(dX, dW, dY, M, wm.rows, wm.cols);
-            } else if (backend_.rocblas_ready_ && wm.format == WeightFormat::F16 && M >= 8 && !hb && backend_.f_dequant_f16_) {
+            } else if (backend_.rocblas_for(wm.format, M) && wm.format == WeightFormat::F16 && !hb && backend_.f_dequant_f16_) {
                 const std::size_t wb = wm.rows * wm.cols * sizeof(bf16);
                 if (backend_.ensure_w_bf16_scratch(wb)) {
                     unsigned long long tot = static_cast<unsigned long long>(wm.rows) * wm.cols;

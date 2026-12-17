@@ -223,6 +223,13 @@ public:
     }
 
 protected:
+    // Tuned per-dtype policy pushed by apply_tuned_profile(), or nullptr (use the backend's defaults)
+    const GpuDtypeKernelPolicy* tuned_policy(WeightFormat f) const noexcept {
+        if (!has_tuned_cfg_) return nullptr;
+        const GpuDtypeKernelPolicy& p = tuned_cfg_.policy(f);
+        return p.tuned ? &p : nullptr;
+    }
+
     TunedAccelConfig tuned_cfg_{};
     bool             has_tuned_cfg_ = false;
 };
