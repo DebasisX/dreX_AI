@@ -3010,12 +3010,18 @@ inline float dot_f32_quant_row(const float* __restrict a,
             float s = 0.0f;
             std::size_t k = 0;
 #if defined(__AVX512F__)
-            __m512 acc = _mm512_setzero_ps();
-            for (; k + 16 <= K; k += 16) {
-                __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k));
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_cvtph_ps(raw), acc);
+            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+            __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+            for (; k + 64 <= K; k += 64) {
+                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  0), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k +  0))), acc0);
+                acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 16), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 16))), acc1);
+                acc2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 32), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 32))), acc2);
+                acc3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 48), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 48))), acc3);
             }
-            s = simd::hsum_avx512(acc);
+            for (; k + 16 <= K; k += 16) {
+                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k))), acc0);
+            }
+            s = simd::hsum_avx512(_mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3)));
 #elif defined(__AVX2__) && defined(__F16C__)
             __m256 acc = _mm256_setzero_ps();
             for (; k + 8 <= K; k += 8) {
@@ -3867,6 +3873,121 @@ inline void gemm_q8_0_mr_nr4(
         }
     }
 }
+
+template <std::size_t MR>
+inline void gemm_f16_mr_nr4(
+    float* __restrict c_out, std::size_t ldc,
+    const float* __restrict a_wide, std::size_t lda,
+    const std::uint16_t* __restrict w_row0, std::size_t ldw,
+    std::size_t K,
+    const float* bias4) noexcept
+{
+    __m512 acc[MR][4];
+    for (std::size_t m = 0; m < MR; ++m)
+        for (std::size_t r = 0; r < 4; ++r)
+            acc[m][r] = _mm512_setzero_ps();
+
+    std::size_t k = 0;
+    for (; k + 16 <= K; k += 16) {
+        __m512 w[4];
+        for (std::size_t r = 0; r < 4; ++r) {
+            w[r] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_row0 + r * ldw + k)));
+        }
+        for (std::size_t m = 0; m < MR; ++m) {
+            __m512 a = _mm512_loadu_ps(a_wide + m * lda + k);
+            for (std::size_t r = 0; r < 4; ++r) {
+                acc[m][r] = _mm512_fmadd_ps(a, w[r], acc[m][r]);
+            }
+        }
+    }
+    for (std::size_t m = 0; m < MR; ++m) {
+        for (std::size_t r = 0; r < 4; ++r) {
+            float sum = simd::hsum_avx512(acc[m][r]);
+            for (std::size_t kt = k; kt < K; ++kt) {
+                sum += a_wide[m * lda + kt] * fp16_to_f32(w_row0[r * ldw + kt]);
+            }
+            c_out[m * ldc + r] = sum + (bias4 ? bias4[r] : 0.0f);
+        }
+    }
+}
+
+inline float gemv_f16_nr1(
+    const float* __restrict a,
+    const std::uint16_t* __restrict w,
+    std::size_t K) noexcept
+{
+    __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
+    __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
+    __m512 acc4 = _mm512_setzero_ps(), acc5 = _mm512_setzero_ps();
+    __m512 acc6 = _mm512_setzero_ps(), acc7 = _mm512_setzero_ps();
+    std::size_t k = 0;
+    for (; k + 128 <= K; k += 128) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +   0), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +   0))), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  16), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +  16))), acc1);
+        acc2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  32), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +  32))), acc2);
+        acc3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  48), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +  48))), acc3);
+        acc4 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  64), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +  64))), acc4);
+        acc5 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  80), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +  80))), acc5);
+        acc6 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  96), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k +  96))), acc6);
+        acc7 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 112), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k + 112))), acc7);
+    }
+    for (; k + 16 <= K; k += 16) {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + k))), acc0);
+    }
+    __m512 sum0 = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    __m512 sum1 = _mm512_add_ps(_mm512_add_ps(acc4, acc5), _mm512_add_ps(acc6, acc7));
+    float s = simd::hsum_avx512(_mm512_add_ps(sum0, sum1));
+    for (; k < K; ++k) {
+        s += a[k] * fp16_to_f32(w[k]);
+    }
+    return s;
+}
+
+inline void gemv_f16_nr2(
+    float out[2],
+    const float* __restrict a,
+    const std::uint16_t* __restrict w_row0,
+    std::size_t ldw,
+    std::size_t K,
+    const float* bias2) noexcept
+{
+    const std::uint16_t* w0 = w_row0;
+    const std::uint16_t* w1 = w_row0 + ldw;
+    __m512 acc0_0 = _mm512_setzero_ps(), acc0_1 = _mm512_setzero_ps();
+    __m512 acc0_2 = _mm512_setzero_ps(), acc0_3 = _mm512_setzero_ps();
+    __m512 acc1_0 = _mm512_setzero_ps(), acc1_1 = _mm512_setzero_ps();
+    __m512 acc1_2 = _mm512_setzero_ps(), acc1_3 = _mm512_setzero_ps();
+
+    std::size_t k = 0;
+    for (; k + 64 <= K; k += 64) {
+        __m512 a0 = _mm512_loadu_ps(a + k +  0);
+        __m512 a1 = _mm512_loadu_ps(a + k + 16);
+        __m512 a2 = _mm512_loadu_ps(a + k + 32);
+        __m512 a3 = _mm512_loadu_ps(a + k + 48);
+        acc0_0 = _mm512_fmadd_ps(a0, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + k +  0))), acc0_0);
+        acc1_0 = _mm512_fmadd_ps(a0, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + k +  0))), acc1_0);
+        acc0_1 = _mm512_fmadd_ps(a1, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + k + 16))), acc0_1);
+        acc1_1 = _mm512_fmadd_ps(a1, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + k + 16))), acc1_1);
+        acc0_2 = _mm512_fmadd_ps(a2, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + k + 32))), acc0_2);
+        acc1_2 = _mm512_fmadd_ps(a2, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + k + 32))), acc1_2);
+        acc0_3 = _mm512_fmadd_ps(a3, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + k + 48))), acc0_3);
+        acc1_3 = _mm512_fmadd_ps(a3, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + k + 48))), acc1_3);
+    }
+    for (; k + 16 <= K; k += 16) {
+        __m512 a0 = _mm512_loadu_ps(a + k);
+        acc0_0 = _mm512_fmadd_ps(a0, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w0 + k))), acc0_0);
+        acc1_0 = _mm512_fmadd_ps(a0, _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1 + k))), acc1_0);
+    }
+    float s0 = simd::hsum_avx512(_mm512_add_ps(_mm512_add_ps(acc0_0, acc0_1), _mm512_add_ps(acc0_2, acc0_3)));
+    float s1 = simd::hsum_avx512(_mm512_add_ps(_mm512_add_ps(acc1_0, acc1_1), _mm512_add_ps(acc1_2, acc1_3)));
+    for (std::size_t kt = k; kt < K; ++kt) {
+        const float av = a[kt];
+        s0 += av * fp16_to_f32(w0[kt]);
+        s1 += av * fp16_to_f32(w1[kt]);
+    }
+    out[0] = s0 + (bias2 ? bias2[0] : 0.0f);
+    out[1] = s1 + (bias2 ? bias2[1] : 0.0f);
+}
 #endif
 
 } // namespace detail
@@ -3897,6 +4018,10 @@ inline void dot4_f32_quant_rows(const float* __restrict a,
     if (W.format == WeightFormat::GGUF_Q4_0) {
         const std::size_t stride = (K / 32) * 18;
         detail::gemm_q4_0_mr_nr4<1>(out, 4, a, K, W.ptr + row0 * stride, stride, bias4);
+        return;
+    }
+    if (W.format == WeightFormat::F16) {
+        detail::gemm_f16_mr_nr4<1>(out, 4, a, K, reinterpret_cast<const std::uint16_t*>(W.ptr) + row0 * K, K, K, bias4);
         return;
     }
     if (W.format == WeightFormat::GGUF_Q4_K) {
@@ -4083,6 +4208,15 @@ inline void compute_quant_m_by_4_f32(
         for (; m < M; ++m)         dot4_f32_quant_rows(a_wide + m * K, W, row0, bias4, c_tmp + m * 4);
         return;
     }
+    if (W.format == WeightFormat::F16) {
+        const std::uint16_t* wr = reinterpret_cast<const std::uint16_t*>(W.ptr) + row0 * K;
+        std::size_t m = 0;
+        for (; m + 6 <= M; m += 6) gemm_f16_mr_nr4<6>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
+        for (; m + 4 <= M; m += 4) gemm_f16_mr_nr4<4>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
+        for (; m + 2 <= M; m += 2) gemm_f16_mr_nr4<2>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
+        for (; m < M; ++m)         gemm_f16_mr_nr4<1>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
+        return;
+    }
 #endif
     for (std::size_t m = 0; m < M; ++m) {
         dot4_f32_quant_rows(a_wide + m * K, W, row0, bias4, c_tmp + m * 4);
@@ -4183,6 +4317,19 @@ inline void compute_quant_rows_bf16(
             }
             return;
         }
+        if (W.format == WeightFormat::F16) {
+#if defined(__AVX512F__)
+            const std::uint16_t* wf = reinterpret_cast<const std::uint16_t*>(W.ptr);
+            const std::size_t nb = n1 - n0;
+            auto& out_f32 = ops::detail::tls_c_scratch(nb);
+            float* op = out_f32.data();
+            for (std::size_t j = 0; j < nb; ++j) {
+                op[j] = gemv_f16_nr1(a_wide, wf + (n0 + j) * K, K) + (bias ? bias[n0 + j] : 0.0f);
+            }
+            simd::f32_to_bf16_row(op, c_base + out_col_offset + n0, nb);
+            return;
+#endif
+        }
         alignas(16) float tmp4[4];
         std::size_t n = n0;
         for (; n + 4 <= n1; n += 4) {
@@ -4223,6 +4370,40 @@ inline void compute_quant_rows_bf16(
         }
         return;
     }
+
+#if defined(__AVX512F__)
+    if (W.format == WeightFormat::F16) {
+        const std::size_t mc = std::min<std::size_t>(M, 48);
+        auto& c_m4 = ops::detail::tls_c_scratch(mc * 4);
+        const std::uint16_t* wf = reinterpret_cast<const std::uint16_t*>(W.ptr);
+        for (std::size_t m0 = 0; m0 < M; m0 += mc) {
+            const std::size_t mb = std::min(mc, M - m0);
+            std::size_t n = n0;
+            for (; n + 4 <= n1; n += 4) {
+                const float* b4 = bias ? (bias + n) : nullptr;
+                const std::uint16_t* wr = wf + n * K;
+                std::size_t m = 0;
+                for (; m + 6 <= mb; m += 6) gemm_f16_mr_nr4<6>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                for (; m + 4 <= mb; m += 4) gemm_f16_mr_nr4<4>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                for (; m + 2 <= mb; m += 2) gemm_f16_mr_nr4<2>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                for (; m < mb; ++m)         gemm_f16_mr_nr4<1>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                for (std::size_t i = 0; i < mb; ++i) {
+                    bf16* cm = c_base + (m0 + i) * out_stride + out_col_offset + n;
+                    const float* src = c_m4.data() + i * 4;
+                    for (std::size_t j = 0; j < 4; ++j) cm[j] = bf16::from_float(src[j]);
+                }
+            }
+            for (; n < n1; ++n) {
+                const float bn = bias ? bias[n] : 0.0f;
+                for (std::size_t i = 0; i < mb; ++i) {
+                    float val = dot_f32_quant_row(a_wide + (m0 + i) * K, W, n) + bn;
+                    c_base[(m0 + i) * out_stride + out_col_offset + n] = bf16::from_float(val);
+                }
+            }
+        }
+        return;
+    }
+#endif
 
     auto& c_m4 = ops::detail::tls_c_scratch(M * 4);
     std::size_t n = n0;
@@ -4394,6 +4575,18 @@ inline void linear_quant_f32_out(
         };
         if (M == 1) pool.parallel_for_static(N, 4, plan.num_threads, run_q8);
         else        pool.parallel_for(N, plan.min_grain, plan.num_threads, run_q8);
+        return;
+    }
+#endif
+
+#if defined(__AVX512F__)
+    if (M == 1 && W_eff.format == WeightFormat::F16) {
+        const std::uint16_t* wf = reinterpret_cast<const std::uint16_t*>(W_eff.ptr);
+        pool.parallel_for_static(N, 16, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
+            for (std::size_t n = n0; n < n1; ++n) {
+                c_base[n] = detail::gemv_f16_nr1(a_ptr, wf + n * K, K) + (bias ? bias[n] : 0.0f);
+            }
+        });
         return;
     }
 #endif
@@ -4624,6 +4817,24 @@ inline void fused_gate_up_swiglu_quant_bf16(
             return;
         }
 #endif
+#if defined(__AVX512F__)
+        if (M == 1 && Wg_eff.format == WeightFormat::F16 && Wu_eff.format == WeightFormat::F16) {
+            const std::size_t nb = n1 - n0;
+            auto& gu_buf = detail::tls_c_scratch(nb * 2);
+            float* gp = gu_buf.data();
+            float* up = gu_buf.data() + nb;
+            const std::uint16_t* wg_ptr = reinterpret_cast<const std::uint16_t*>(Wg_eff.ptr);
+            const std::uint16_t* wu_ptr = reinterpret_cast<const std::uint16_t*>(Wu_eff.ptr);
+            for (std::size_t j = 0; j < nb; ++j) {
+                gp[j] = detail::gemv_f16_nr1(a_ptr, wg_ptr + (n0 + j) * K, K);
+            }
+            for (std::size_t j = 0; j < nb; ++j) {
+                up[j] = detail::gemv_f16_nr1(a_ptr, wu_ptr + (n0 + j) * K, K);
+            }
+            apply_act(gp, up, o_base + n0, nb);
+            return;
+        }
+#endif
         auto& g_m4 = detail::tls_c_scratch(M * 8);
         float* g_ptr = g_m4.data();
         float* u_ptr = g_m4.data() + M * 4;
@@ -4730,6 +4941,16 @@ inline std::size_t linear_argmax_quant(
             }
 #endif
             std::size_t n = n0;
+#if defined(__AVX512F__)
+            if (W_vocab.format == WeightFormat::F16) {
+                const std::uint16_t* wv_ptr = reinterpret_cast<const std::uint16_t*>(W_vocab.ptr);
+                for (; n < n1; ++n) {
+                    float v = detail::gemv_f16_nr1(a_ptr, wv_ptr + n * K, K);
+                    if (v > lb.val) { lb.val = v; lb.idx = n; }
+                }
+                return;
+            }
+#endif
             for (; n + 4 <= n1; n += 4) {
                 dot4_f32_quant_rows(a_ptr, W_vocab, n, nullptr, tmp);
                 for (std::size_t j = 0; j < 4; ++j) {

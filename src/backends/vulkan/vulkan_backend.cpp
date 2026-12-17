@@ -1057,7 +1057,20 @@ private:
         if (w.format == WeightFormat::GGUF_Q4_K && (K % 256) == 0) { pipe = pipe_q4k_; return pipe != 0; }
         if (w.format == WeightFormat::GGUF_Q5_K && (K % 256) == 0) { pipe = pipe_q5k_; return pipe != 0; }
         if (w.format == WeightFormat::GGUF_Q6_K && (K % 256) == 0) { pipe = pipe_q6k_; return pipe != 0; }
-        if (w.format == WeightFormat::F16) { pipe = pipe_f16_; return pipe != 0; }
+        if (w.format == WeightFormat::F16) {
+            if (M == 1 && pipe_gemv_f16_) {
+                pipe = pipe_gemv_f16_;
+                disp = LinDispatch::Gemv4Row;
+                supports_out_bf16 = true;
+            } else if (has_fp16_compute_ && pipe_f16_f16_) {
+                pipe = pipe_f16_f16_;
+                disp = LinDispatch::Tile64x64;
+                supports_out_bf16 = true;
+            } else {
+                pipe = pipe_f16_;
+            }
+            return pipe != 0;
+        }
         if (w.format == WeightFormat::FP8_E4M3 && !w.row_scales) { pipe = pipe_fp8_; is_scaled = true; return pipe != 0; }
         if (w.format == WeightFormat::INT8_SCALED && !w.row_scales) { pipe = pipe_int8_; is_scaled = true; return pipe != 0; }
         return false;
@@ -1289,9 +1302,11 @@ private:
         if (has_fp16_compute_) {
             pipe_bf16_f16_ = make_pipe(vkspirv::k_drex_gemm_bf16_f16, vkspirv::k_drex_gemm_bf16_f16_bytes, pl_4_);
             pipe_q4_f16_   = make_pipe(vkspirv::k_drex_gemm_q4_0_f16, vkspirv::k_drex_gemm_q4_0_f16_bytes, pl_4_);
+            pipe_f16_f16_  = make_pipe(vkspirv::k_drex_gemm_f16_f16,  vkspirv::k_drex_gemm_f16_f16_bytes,  pl_4_);
             if (!pipe_bf16_f16_ || !pipe_q4_f16_) {
                 if (pipe_bf16_f16_) { vk_.vkDestroyPipeline(dev_, pipe_bf16_f16_, nullptr); pipe_bf16_f16_ = 0; }
                 if (pipe_q4_f16_)   { vk_.vkDestroyPipeline(dev_, pipe_q4_f16_, nullptr);   pipe_q4_f16_ = 0; }
+                if (pipe_f16_f16_)  { vk_.vkDestroyPipeline(dev_, pipe_f16_f16_, nullptr);  pipe_f16_f16_ = 0; }
                 has_fp16_compute_ = false;
             }
         }
@@ -1315,6 +1330,7 @@ private:
         pipe_q5k_       = make_pipe(vkspirv::k_drex_gemm_q5_k, vkspirv::k_drex_gemm_q5_k_bytes, pl_4_);
         pipe_q6k_       = make_pipe(vkspirv::k_drex_gemm_q6_k, vkspirv::k_drex_gemm_q6_k_bytes, pl_4_);
         pipe_f16_       = make_pipe(vkspirv::k_drex_gemm_f16, vkspirv::k_drex_gemm_f16_bytes, pl_4_);
+        pipe_gemv_f16_  = make_pipe(vkspirv::k_drex_gemv_f16, vkspirv::k_drex_gemv_f16_bytes, pl_4_);
         pipe_fp8_       = make_pipe(vkspirv::k_drex_gemm_fp8_e4m3, vkspirv::k_drex_gemm_fp8_e4m3_bytes, pl_4_scaled_);
         pipe_int8_      = make_pipe(vkspirv::k_drex_gemm_int8_scaled, vkspirv::k_drex_gemm_int8_scaled_bytes, pl_4_scaled_);
         pipe_flash_gqa_ = make_pipe(vkspirv::k_drex_flash_gqa_bf16, vkspirv::k_drex_flash_gqa_bf16_bytes, pl_flash_);
@@ -1425,7 +1441,7 @@ private:
             dp(pipe_q4_); dp(pipe_q4_f16_); dp(pipe_q4_dp4a_);
             dp(pipe_gemv_q4_); dp(pipe_gemv_q4_q8_dp4a_); dp(pipe_quant_q8_1_);
             dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
-            dp(pipe_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
+            dp(pipe_f16_); dp(pipe_f16_f16_); dp(pipe_gemv_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
             dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_flash_gqa_prefill_); dp(pipe_res_flash_gqa_prefill_f16_); dp(pipe_res_flash_gqa_prefill_hd_); dp(pipe_res_argmax_);
             auto dpl = [&](VkPipelineLayout& l) { if (l) { vk_.vkDestroyPipelineLayout(dev_, l, nullptr); l = 0; } };
             dpl(pl_1_); dpl(pl_2_); dpl(pl_4_); dpl(pl_4_scaled_); dpl(pl_flash_);
@@ -1467,7 +1483,7 @@ private:
     VkPipeline pipe_q4_ = 0, pipe_q4_f16_ = 0, pipe_q4_dp4a_ = 0, pipe_gemv_q4_ = 0;
     VkPipeline pipe_gemv_q4_q8_dp4a_ = 0, pipe_quant_q8_1_ = 0;
     VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
-    VkPipeline pipe_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
+    VkPipeline pipe_f16_ = 0, pipe_f16_f16_ = 0, pipe_gemv_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
     VkPipeline pipe_res_rmsnorm_ = 0, pipe_res_elemwise_ = 0, pipe_res_rope_kv_ = 0;
     VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_flash_gqa_prefill_ = 0, pipe_res_flash_gqa_prefill_f16_ = 0, pipe_res_flash_gqa_prefill_hd_ = 0, pipe_res_argmax_ = 0;
 

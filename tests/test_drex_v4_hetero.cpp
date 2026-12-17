@@ -1476,6 +1476,61 @@ int main() {
                 }
             }
         }
+
+        // 9c. Native IEEE FP16 CPU AVX-512 & Vulkan GEMV/GEMM Parity (M = 1, 4, 6, 37, 64)
+        {
+            const HardwareProfile hw = HardwareProfile::probe_live();
+            RuntimePlanner cp(hw);
+            ThreadPool pool(hw);
+            constexpr std::size_t N = 128, K = 256;
+            std::vector<std::uint16_t> w_f16(N * K);
+            aligned_vector<float> bias(N);
+            for (std::size_t i = 0; i < w_f16.size(); ++i) {
+                w_f16[i] = f32_to_fp16(0.25f * std::sin(0.11f * static_cast<float>(i)));
+            }
+            for (std::size_t r = 0; r < N; ++r) {
+                bias[r] = 0.04f * std::cos(0.17f * static_cast<float>(r));
+            }
+            QuantLinearWeight wf16 = QuantLinearWeight::from_f16(w_f16.data(), N, K);
+
+            for (std::size_t M : {std::size_t{1}, std::size_t{6}, std::size_t{37}}) {
+                aligned_vector<bf16> X(M * K), Y_cpu(M * N);
+                for (std::size_t i = 0; i < X.size(); ++i) X[i] = bf16::from_float(0.3f * std::cos(0.09f * static_cast<float>(i)));
+                drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(Y_cpu.data(), M, N), mdspan2d<const bf16>(X.data(), M, K), wf16, bias.data(), cp, pool);
+                double cpu_err = 0.0;
+                for (std::size_t m = 0; m < M; ++m) {
+                    for (std::size_t n = 0; n < N; ++n) {
+                        double ref = bias[n];
+                        for (std::size_t k = 0; k < K; ++k) {
+                            ref += static_cast<double>(X[m * K + k].to_float()) * static_cast<double>(fp16_to_f32(w_f16[n * K + k]));
+                        }
+                        cpu_err = std::max(cpu_err, std::abs(ref - static_cast<double>(Y_cpu[m * N + n].to_float())));
+                    }
+                }
+                check(cpu_err < 3e-2, "CPU F16 linear matches scalar FP32 reference");
+            }
+
+            for (auto& gpu : live_gpus) {
+                if (gpu->caps().backend != BackendKind::Vulkan) continue;
+                for (std::size_t M : {std::size_t{1}, std::size_t{4}, std::size_t{64}}) {
+                    aligned_vector<bf16> X(M * K), Y_ref(M * N), Y_vk(M * N, bf16::from_float(0.0f));
+                    for (std::size_t i = 0; i < X.size(); ++i) X[i] = bf16::from_float(0.25f * std::sin(0.07f * static_cast<float>(i)));
+                    drex::ops::linear_quant_bf16_out(mdspan2d<bf16>(Y_ref.data(), M, N), mdspan2d<const bf16>(X.data(), M, K), wf16, bias.data(), cp, pool);
+                    LinearOpDesc ld;
+                    ld.input_x = X.data(); ld.output_y = Y_vk.data(); ld.weight = &wf16; ld.bias_f32 = bias.data();
+                    ld.M = M; ld.N_total = N; ld.K = K; ld.row_begin = 32; ld.row_count = 64;
+                    auto tkt = gpu->launch_linear_async(ld, nullptr);
+                    bool ok = static_cast<bool>(tkt) && static_cast<bool>(gpu->wait(*tkt));
+                    double vk_err = 0.0;
+                    for (std::size_t m = 0; m < M; ++m) {
+                        for (std::size_t r = ld.row_begin; r < ld.row_begin + ld.row_count; ++r) {
+                            vk_err = std::max(vk_err, std::abs(static_cast<double>(Y_ref[m * N + r].to_float()) - static_cast<double>(Y_vk[m * N + r].to_float())));
+                        }
+                    }
+                    check(ok && vk_err < 3e-2, "Vulkan F16 GEMV/GEMM matches CPU F16 reference");
+                }
+            }
+        }
     }
 
     // 10. KV-Cache Quantization, CPU Split-KV FlashDecoding & True PagedAttention Parity
