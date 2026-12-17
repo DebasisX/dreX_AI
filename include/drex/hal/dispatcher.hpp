@@ -156,15 +156,17 @@ private:
 // ============================================================================
 class MultiDeviceDispatcher {
 public:
+    // Raw GGUF -> CPU VNNI-4 repack decision. The M crossover is the profiled
+    // `CpuDtypeKernelPolicy::vnni_pack_min_m` (0 = never, 1 = always, N = M >= N); unprobed hosts
+    // keep the legacy analytic default (Q8_0 always, Q4_0 / Q4_K at M >= 4).
     static bool should_use_cpu_vnni_shard(const QuantLinearWeight& W, std::size_t M,
-                                          const HardwareProfile& hw) noexcept {
+                                          const RuntimePlanner& planner) noexcept {
+        const HardwareProfile& hw = planner.hw();
         if (!hw.pack_vnni || !W.ptr || (W.cols % 32) != 0) return false;
-        if (W.format == WeightFormat::GGUF_Q8_0) return true;
-        if (W.format == WeightFormat::GGUF_Q4_0 || W.format == WeightFormat::GGUF_Q4_K) {
-            if (W.format == WeightFormat::GGUF_Q4_K && (W.cols % 256) != 0) return false;
-            return M >= 4; // Q4_VNNI4 (24B/32w) wins compute-bound prefill; raw Q4_0 (18B/32w) wins M=1 decode
-        }
-        return false;
+        if (W.format != WeightFormat::GGUF_Q8_0 && W.format != WeightFormat::GGUF_Q4_0 &&
+            W.format != WeightFormat::GGUF_Q4_K) return false;
+        if (W.format == WeightFormat::GGUF_Q4_K && (W.cols % 256) != 0) return false;
+        return planner.should_pack_vnni(W.format, M);
     }
 
     static void execute_linear_bf16_out(
@@ -207,7 +209,7 @@ public:
 
         // Fast path: small ops or CPU-winning ops pay ZERO accelerator dispatch overhead!
         if (!plan.uses_gpu() && !plan.uses_npu()) {
-            if (shard_cache && should_use_cpu_vnni_shard(W, M, cpu_planner.hw())) {
+            if (shard_cache && should_use_cpu_vnni_shard(W, M, cpu_planner)) {
                 if (const QuantLinearWeight* packed_cpu = shard_cache->get_or_pack_cpu_shard(
                         W, 0, N, cpu_planner.hw().pack_b, true, cpu_planner.hw().gemv_nr, &pool)) {
                     drex::ops::linear_quant_bf16_out(out_y, in_x, *packed_cpu, bias_f32, cpu_planner, pool);
@@ -403,7 +405,7 @@ public:
         const std::size_t K = in_x.extent(1);
         const std::size_t N = W.rows;
 
-        const bool want_vnni = should_use_cpu_vnni_shard(W, M, cpu_planner.hw());
+        const bool want_vnni = should_use_cpu_vnni_shard(W, M, cpu_planner);
         if (row_begin == 0 && row_count == N) {
             if (shard_cache && want_vnni) {
                 if (const QuantLinearWeight* packed_cpu = shard_cache->get_or_pack_cpu_shard(

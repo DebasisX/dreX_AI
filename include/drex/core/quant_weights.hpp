@@ -7,6 +7,7 @@
 #include "drex/core/planner.hpp"
 #include "drex/core/simd_ops.hpp"
 #include "drex/core/types.hpp"
+#include "drex/core/weight_format.hpp"
 #include "drex/core/iq_grids_ext.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/safetensors.hpp"
@@ -50,78 +51,6 @@ inline float fp16_to_f32(std::uint16_t h) noexcept {
 
 inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
     return simd::fp8_e4m3_lut();
-}
-
-enum class WeightFormat : std::uint8_t {
-    Empty = 0,
-    BF16,         // Zero-copy [N, K] bf16
-    BF16_PACKED,  // NR-interleaved [ceil(N/NR), K, NR] bf16 (Pack B)
-    BF16_VNNI2,   // VNNI-2 interleaved [ceil(N/NR), (K+1)/2, NR, 2] bf16 (AMX / AVX-512 / AVX2)
-    F16,          // Zero-copy [N, K] IEEE fp16
-    F32,          // Zero-copy [N, K] fp32
-    F32_PACKED,   // NR-interleaved [ceil(N/NR), K, NR] fp32 (Pack B)
-    FP8_E4M3,     // Zero-copy [N, K] uint8 (E4M3FN) + scale
-    INT8_SCALED,  // Zero-copy [N, K] int8 + per-row or scalar scale
-    GGUF_Q8_0,    // Zero-copy GGUF Q8_0 (34B / 32 elems)
-    Q8_VNNI4,     // VNNI-4 packed [ceil(N/NR), K/32, (NR*4 + NR*32)B] Q8 (vpdpbusd broadcast-A)
-    GGUF_Q4_0,    // Zero-copy GGUF Q4_0 (18B / 32 elems)
-    Q4_VNNI4,     // VNNI-4 packed [ceil(N/NR), K/32, NR*24B] 4-bit (d, m, quad nibbles)
-    GGUF_Q4_1,    // Zero-copy GGUF Q4_1 (20B / 32 elems)
-    GGUF_Q5_0,    // Zero-copy GGUF Q5_0 (22B / 32 elems)
-    GGUF_Q5_1,    // Zero-copy GGUF Q5_1 (24B / 32 elems)
-    GGUF_Q2_K,    // Zero-copy GGUF Q2_K (84B / 256 elems)
-    GGUF_Q3_K,    // Zero-copy GGUF Q3_K (110B / 256 elems)
-    GGUF_Q4_K,    // Zero-copy GGUF Q4_K (144B / 256 elems)
-    GGUF_Q5_K,    // Zero-copy GGUF Q5_K (176B / 256 elems)
-    GGUF_Q6_K,    // Zero-copy GGUF Q6_K (210B / 256 elems)
-    GGUF_IQ4_NL,  // Zero-copy GGUF IQ4_NL (18B / 32 elems)
-    GGUF_IQ4_XS,  // Zero-copy GGUF IQ4_XS (136B / 256 elems)
-    GGUF_IQ3_XXS, // Zero-copy GGUF IQ3_XXS (98B / 256 elems)
-    GGUF_IQ2_XXS, // Zero-copy GGUF IQ2_XXS (66B / 256 elems)
-    ST_AWQ_INT4,  // Safetensors AWQ INT4 [N, K/8] uint32 + group scales + packed qzeros
-    ST_GPTQ_INT4, // Safetensors GPTQ INT4 [N, K/8] uint32 + group scales + packed qzeros
-    ST_MXFP4,     // Safetensors OCP MXFP4 [N, K/2] E2M1 nibbles + [N, K/32] E8M0 uint8 scales
-    GGUF_IQ2_XS,  // Zero-copy GGUF IQ2_XS (74B / 256 elems)  -- llama.cpp IQ2_XXS / IQ1 mixes
-    GGUF_IQ2_S,   // Zero-copy GGUF IQ2_S  (82B / 256 elems)  -- llama.cpp IQ3_XXS mixes (attn q/k)
-    GGUF_IQ3_S,   // Zero-copy GGUF IQ3_S  (110B / 256 elems) -- llama.cpp IQ3_XXS / IQ2_S / IQ2_M mixes
-    GGUF_IQ1_S,   // Zero-copy GGUF IQ1_S  (50B / 256 elems)
-    GGUF_IQ1_M,   // Zero-copy GGUF IQ1_M  (56B / 256 elems)
-};
-
-inline WeightFormat parse_weight_format(const std::string& s) noexcept {
-    if (s == "bf16")                   return WeightFormat::BF16;
-    if (s == "bf16_vnni2" || s == "bf16_vnni") return WeightFormat::BF16_VNNI2;
-    if (s == "f32" || s == "fp32")     return WeightFormat::F32;
-    if (s == "f16" || s == "fp16")     return WeightFormat::F16;
-    if (s == "fp8" || s == "fp8_e4m3") return WeightFormat::FP8_E4M3;
-    if (s == "int8")                   return WeightFormat::INT8_SCALED;
-    if (s == "q8_0" || s == "q8")      return WeightFormat::GGUF_Q8_0;
-    if (s == "q8_vnni4" || s == "q8_vnni" || s == "int8_vnni4" || s == "q8_packed") return WeightFormat::Q8_VNNI4;
-    if (s == "q4_0" || s == "q4")      return WeightFormat::GGUF_Q4_0;
-    if (s == "q4_vnni4" || s == "q4_vnni" || s == "q4_packed") return WeightFormat::Q4_VNNI4;
-    if (s == "q4_1")                   return WeightFormat::GGUF_Q4_1;
-    if (s == "q5_0")                   return WeightFormat::GGUF_Q5_0;
-    if (s == "q5_1")                   return WeightFormat::GGUF_Q5_1;
-    if (s == "q2_k")                   return WeightFormat::GGUF_Q2_K;
-    if (s == "q3_k")                   return WeightFormat::GGUF_Q3_K;
-    if (s == "q4_k")                   return WeightFormat::GGUF_Q4_K;
-    if (s == "q5_k")                   return WeightFormat::GGUF_Q5_K;
-    if (s == "q6_k")                   return WeightFormat::GGUF_Q6_K;
-    if (s == "iq4_nl")                 return WeightFormat::GGUF_IQ4_NL;
-    if (s == "iq4_xs")                 return WeightFormat::GGUF_IQ4_XS;
-    if (s == "iq3_xxs")                return WeightFormat::GGUF_IQ3_XXS;
-    if (s == "iq2_xxs")                return WeightFormat::GGUF_IQ2_XXS;
-    if (s == "iq2_xs")                 return WeightFormat::GGUF_IQ2_XS;
-    if (s == "iq2_s")                  return WeightFormat::GGUF_IQ2_S;
-    if (s == "iq3_s")                  return WeightFormat::GGUF_IQ3_S;
-    if (s == "iq1_s")                  return WeightFormat::GGUF_IQ1_S;
-    if (s == "iq1_m")                  return WeightFormat::GGUF_IQ1_M;
-    if (s == "awq" || s == "awq_int4") return WeightFormat::ST_AWQ_INT4;
-    if (s == "gptq" || s == "gptq_int4") return WeightFormat::ST_GPTQ_INT4;
-    if (s == "mxfp4")                  return WeightFormat::ST_MXFP4;
-    if (s == "bf16_packed")            return WeightFormat::BF16_PACKED;
-    if (s == "f32_packed")             return WeightFormat::F32_PACKED;
-    return WeightFormat::Empty; // auto
 }
 
 inline WeightFormat default_compiled_weight_format() noexcept {
@@ -3993,6 +3922,177 @@ inline void gemv_f16_nr2(
 } // namespace detail
 
 // ============================================================================
+// DREX v5: Profile-Parameterized F16 GEMV (`plan.nr`, `plan.k_unroll`, `plan.prefetch_*`,
+// `plan.direct_bf16_act`) on AVX-512, AVX2+F16C and ARM64 NEON.
+//
+// One orthogonal template replaces the old hardcoded `gemv_f16_nr1` (NR=1, k+=128, no
+// prefetch). drex_probe sweeps NR x UNROLL x HINT on both L1d-way-aliased and unaliased
+// strides; the planner picks the measured winner per row stride at O(1) cost.
+// ============================================================================
+#if defined(__AVX512F__) || (defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))) || defined(__aarch64__)
+#define DREX_HAS_F16_GEMV_VARIANTS 1
+namespace detail {
+
+struct F16Vec {
+#if defined(__AVX512F__)
+    using reg = __m512;
+    static constexpr std::size_t W = 16;
+    static constexpr std::size_t kMaxAcc = 16;   // 32 ZMM: up to 16 accumulators + loads
+    static reg zero() noexcept { return _mm512_setzero_ps(); }
+    static reg load_w(const std::uint16_t* p) noexcept { return _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))); }
+    static reg load_a(const float* p) noexcept { return _mm512_loadu_ps(p); }
+    static reg load_a(const bf16* p) noexcept {
+        return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16));
+    }
+    static reg fma(reg a, reg b, reg c) noexcept { return _mm512_fmadd_ps(a, b, c); }
+    static reg add(reg a, reg b) noexcept { return _mm512_add_ps(a, b); }
+    static float hsum(reg a) noexcept { return simd::hsum_avx512(a); }
+#elif defined(__AVX2__)
+    using reg = __m256;
+    static constexpr std::size_t W = 8;
+    static constexpr std::size_t kMaxAcc = 8;    // 16 YMM
+    static reg zero() noexcept { return _mm256_setzero_ps(); }
+    static reg load_w(const std::uint16_t* p) noexcept { return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))); }
+    static reg load_a(const float* p) noexcept { return _mm256_loadu_ps(p); }
+    static reg load_a(const bf16* p) noexcept {
+        return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))), 16));
+    }
+    static reg fma(reg a, reg b, reg c) noexcept { return _mm256_fmadd_ps(a, b, c); }
+    static reg add(reg a, reg b) noexcept { return _mm256_add_ps(a, b); }
+    static float hsum(reg a) noexcept {
+        __m128 lo = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+        lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+        lo = _mm_add_ss(lo, _mm_movehdup_ps(lo));
+        return _mm_cvtss_f32(lo);
+    }
+#else // __aarch64__ NEON: one "vector" = 8 lanes held in two float32x4_t
+    struct reg { float32x4_t lo, hi; };
+    static constexpr std::size_t W = 8;
+    static constexpr std::size_t kMaxAcc = 12;   // 32 V regs
+    static reg zero() noexcept { return {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)}; }
+    static reg load_w(const std::uint16_t* p) noexcept {
+        uint16x8_t h = vld1q_u16(p);
+        return {vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(h))), vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(h)))};
+    }
+    static reg load_a(const float* p) noexcept { return {vld1q_f32(p), vld1q_f32(p + 4)}; }
+    static reg load_a(const bf16* p) noexcept {
+        uint16x8_t h = vld1q_u16(reinterpret_cast<const std::uint16_t*>(p));
+        return {vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(h), 16)), vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(h), 16))};
+    }
+    static reg fma(reg a, reg b, reg c) noexcept { return {vfmaq_f32(c.lo, a.lo, b.lo), vfmaq_f32(c.hi, a.hi, b.hi)}; }
+    static reg add(reg a, reg b) noexcept { return {vaddq_f32(a.lo, b.lo), vaddq_f32(a.hi, b.hi)}; }
+    static float hsum(reg a) noexcept { return vaddvq_f32(vaddq_f32(a.lo, a.hi)); }
+#endif
+};
+
+inline float act_scalar(const float* a, std::size_t k) noexcept { return a[k]; }
+inline float act_scalar(const bf16* a, std::size_t k) noexcept { return a[k].to_float(); }
+
+// NR rows of W[N, K] (fp16, row stride ldw) dotted with one activation row `a` (fp32 or bf16).
+// UNROLL vectors per K step; independent accumulators per row = min(UNROLL, kMaxAcc / NR).
+template <std::size_t NR, std::size_t UNROLL, int HINT, typename ActT>
+inline void gemv_f16_rows(float* __restrict out,
+                          const ActT* __restrict a,
+                          const std::uint16_t* __restrict w0, std::size_t ldw,
+                          std::size_t K, std::size_t pf_elems,
+                          const float* __restrict bias) noexcept {
+    using V = F16Vec;
+    constexpr std::size_t W = V::W;
+    constexpr std::size_t ACC_RAW = V::kMaxAcc / NR;
+    constexpr std::size_t ACC = ACC_RAW == 0 ? 1 : (ACC_RAW < UNROLL ? ACC_RAW : UNROLL);
+    constexpr std::size_t STEP = W * UNROLL;
+    typename V::reg acc[NR][ACC];
+    for (std::size_t r = 0; r < NR; ++r)
+        for (std::size_t u = 0; u < ACC; ++u) acc[r][u] = V::zero();
+
+    std::size_t k = 0;
+    for (; k + STEP <= K; k += STEP) {
+        if constexpr (HINT != 0) {
+            if (pf_elems > 0) {
+                // one prefetch per 64-byte line (32 fp16 elements) of every streamed row
+                for (std::size_t r = 0; r < NR; ++r)
+                    for (std::size_t off = 0; off < STEP; off += 32)
+                        simd::prefetch_hint<HINT>(w0 + r * ldw + k + pf_elems + off);
+            }
+        }
+        for (std::size_t u = 0; u < UNROLL; ++u) {
+            const typename V::reg av = V::load_a(a + k + u * W);
+            for (std::size_t r = 0; r < NR; ++r) {
+                acc[r][u % ACC] = V::fma(av, V::load_w(w0 + r * ldw + k + u * W), acc[r][u % ACC]);
+            }
+        }
+    }
+    for (; k + W <= K; k += W) {
+        const typename V::reg av = V::load_a(a + k);
+        for (std::size_t r = 0; r < NR; ++r) acc[r][0] = V::fma(av, V::load_w(w0 + r * ldw + k), acc[r][0]);
+    }
+    for (std::size_t r = 0; r < NR; ++r) {
+        typename V::reg t = acc[r][0];
+        for (std::size_t u = 1; u < ACC; ++u) t = V::add(t, acc[r][u]);
+        float sum = V::hsum(t);
+        for (std::size_t kt = k; kt < K; ++kt) sum += act_scalar(a, kt) * fp16_to_f32(w0[r * ldw + kt]);
+        out[r] = sum + (bias ? bias[r] : 0.0f);
+    }
+}
+
+template <typename ActT>
+using GemvF16Fn = void (*)(float*, const ActT*, const std::uint16_t*, std::size_t, std::size_t, std::size_t, const float*);
+
+template <std::size_t NR, typename ActT>
+inline GemvF16Fn<ActT> pick_gemv_f16_fn(std::size_t unroll, int hint) noexcept {
+    if (unroll <= 4) {
+        if (hint == 1) return &gemv_f16_rows<NR, 4, 1, ActT>;
+        if (hint == 2) return &gemv_f16_rows<NR, 4, 2, ActT>;
+        return &gemv_f16_rows<NR, 4, 0, ActT>;
+    }
+    if (hint == 1) return &gemv_f16_rows<NR, 8, 1, ActT>;
+    if (hint == 2) return &gemv_f16_rows<NR, 8, 2, ActT>;
+    return &gemv_f16_rows<NR, 8, 0, ActT>;
+}
+
+// Rows [n0, n1) of W -> out_f32[0 .. n1-n0). NR in {1,2,4,8}, UNROLL in {4,8}, hint in {None,T0,NTA}.
+template <typename ActT>
+inline void gemv_f16_dispatch(float* __restrict out_f32,
+                              const ActT* __restrict a,
+                              const std::uint16_t* __restrict w, std::size_t K,
+                              std::size_t n0, std::size_t n1,
+                              std::size_t nr, std::size_t unroll,
+                              PrefetchHint hint, std::size_t prefetch_bytes,
+                              const float* __restrict bias) noexcept {
+    const int h = static_cast<int>(hint);
+    const std::size_t pf_elems = (hint == PrefetchHint::None) ? 0 : prefetch_bytes / sizeof(std::uint16_t);
+    const std::size_t nr_eff = nr >= 8 ? 8 : (nr >= 4 ? 4 : (nr >= 2 ? 2 : 1));
+    GemvF16Fn<ActT> fn_nr = nr_eff == 8 ? pick_gemv_f16_fn<8, ActT>(unroll, h)
+                          : nr_eff == 4 ? pick_gemv_f16_fn<4, ActT>(unroll, h)
+                          : nr_eff == 2 ? pick_gemv_f16_fn<2, ActT>(unroll, h)
+                                        : pick_gemv_f16_fn<1, ActT>(unroll, h);
+    GemvF16Fn<ActT> fn_1 = pick_gemv_f16_fn<1, ActT>(unroll, h);
+    std::size_t n = n0;
+    for (; n + nr_eff <= n1; n += nr_eff) {
+        fn_nr(out_f32 + (n - n0), a, w + n * K, K, K, pf_elems, bias ? bias + n : nullptr);
+    }
+    for (; n < n1; ++n) {
+        fn_1(out_f32 + (n - n0), a, w + n * K, K, K, pf_elems, bias ? bias + n : nullptr);
+    }
+}
+
+} // namespace detail
+#endif
+
+namespace detail {
+// True when an F16 decode GEMV can consume BF16 activations directly (skipping the FP32 widen pass):
+// requires the variant kernels, M == 1, and the profiled `direct_bf16_act` winner for F16.
+inline bool f16_direct_bf16_ok(WeightFormat fmt, std::size_t M, const OpPlan& plan) noexcept {
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
+    return fmt == WeightFormat::F16 && M == 1 && plan.direct_bf16_act;
+#else
+    (void)fmt; (void)M; (void)plan;
+    return false;
+#endif
+}
+} // namespace detail
+
+// ============================================================================
 // 4-Row (NR=4) Register-Blocked Exact FP32 Quantized GEMV Microkernel:
 // Loads activation vector `a[K]` ONCE into ZMM/YMM registers and computes
 // 4 output rows `W[row0 .. row0+3, K]` simultaneously!
@@ -4111,6 +4211,17 @@ inline bool format_only_needs_act_q8(WeightFormat f, std::size_t K) noexcept {
     return is_act_q8_unpacked_fmt(f, K);
 }
 
+static_assert(sizeof(vnni::ActBlockQ8) == 64, "RuntimePlanner::vnni_mc_tile assumes 64-byte ActBlockQ8");
+
+// VNNI-4 M tile & N panel step: taken from the profile-driven OpPlan (plan_linear_for_format)
+// and only derived analytically when a caller built its plan without a weight format.
+inline std::size_t vnni_tile_mc(const OpPlan& plan, std::size_t M, std::size_t K, std::size_t l2_bytes) noexcept;
+inline std::size_t vnni_panel_step(const OpPlan& plan, std::size_t M, std::size_t K, std::size_t base_nr) noexcept {
+    if (plan.panel_step > 0) return std::max<std::size_t>(base_nr, (plan.panel_step / base_nr) * base_nr);
+    const std::size_t nbk = K / 32;
+    return (M >= 4 && nbk <= 80) ? std::max<std::size_t>(base_nr, 32) : base_nr;
+}
+
 // Profile-guided M-tile size keeping the active ActBlockQ8 slice strictly L2-resident
 // across all weight panels (prevents L2 thrashing at long context M = 512, 1024, 2048+).
 inline std::size_t pick_vnni_mc_tile(std::size_t M, std::size_t K, std::size_t l2_bytes) noexcept {
@@ -4128,13 +4239,20 @@ inline std::size_t pick_vnni_mc_tile(std::size_t M, std::size_t K, std::size_t l
     return std::min(M, mc);
 }
 
+inline std::size_t vnni_tile_mc(const OpPlan& plan, std::size_t M, std::size_t K, std::size_t l2_bytes) noexcept {
+    const bool vnni_plan = plan.fmt == WeightFormat::Q8_VNNI4 || plan.fmt == WeightFormat::Q4_VNNI4;
+    if (vnni_plan && plan.mc > 0) return std::min(M, plan.mc);
+    return ((K / 32) > 80) ? std::min<std::size_t>(M, 192) : pick_vnni_mc_tile(M, K, l2_bytes);
+}
+
 inline void eval_packed_rows(
     float* __restrict dst, std::size_t ldc,
     const float* __restrict a_wide, const vnni::ActBlockQ8* __restrict a_q8,
     std::size_t M, std::size_t K,
     const QuantLinearWeight& W, const float* bias,
     std::size_t n0, std::size_t n1,
-    const bf16* __restrict a_bf16 = nullptr, std::size_t lda_bf16 = 0) noexcept
+    const bf16* __restrict a_bf16 = nullptr, std::size_t lda_bf16 = 0,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t nb = n1 - n0;
     if (W.format == WeightFormat::BF16_VNNI2) {
@@ -4147,9 +4265,9 @@ inline void eval_packed_rows(
         pack::eval_packed_f32_rows(dst, ldc, a_wide, M, K,
             reinterpret_cast<const float*>(W.ptr), W.pack_nr, bias, n0, n1);
     } else if (W.format == WeightFormat::Q8_VNNI4 && a_q8 != nullptr) {
-        pack::eval_q8_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1);
+        pack::eval_q8_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1, kb_blocks);
     } else if (W.format == WeightFormat::Q4_VNNI4 && a_q8 != nullptr) {
-        pack::eval_q4_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1, W.aux_dtype == 1u);
+        pack::eval_q4_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1, W.aux_dtype == 1u, kb_blocks);
     } else {
         for (std::size_t m = 0; m < M; ++m) {
             for (std::size_t j = 0; j < nb; ++j) {
@@ -4240,17 +4358,17 @@ inline void compute_quant_rows_bf16(
         if ((W.format == WeightFormat::Q4_VNNI4 || W.format == WeightFormat::Q8_VNNI4) && a_q8 != nullptr) {
             const std::size_t nbk = K / 32;
             const std::size_t base_nr = (W.pack_nr == 16 || W.pack_nr == 8) ? W.pack_nr : 16;
-            const std::size_t panel_step = (M >= 4 && nbk <= 80) ? std::max<std::size_t>(base_nr, 32) : base_nr;
+            const std::size_t panel_step = vnni_panel_step(plan, M, K, base_nr);
             // Outer-N / Inner-M: streams every cold weight panel from DRAM/L3 ONCE while keeping
-            // panel weights L1d-resident (via KB=64 for wide K) and c_tile tiny in L1d/L2!
-            const std::size_t mc = (nbk > 80) ? std::min<std::size_t>(M, 192) : pick_vnni_mc_tile(M, K, l2_bytes);
+            // panel weights L1d-resident (profiled kb_blocks K-tile) and c_tile in L1d/L2 (profiled mc)!
+            const std::size_t mc = vnni_tile_mc(plan, M, K, l2_bytes);
             auto& c_tile = ops::detail::tls_c_scratch(mc * panel_step);
             for (std::size_t n = n0; n < n1; ) {
                 const std::size_t step = std::min(panel_step - (n % panel_step), n1 - n);
                 for (std::size_t m0 = 0; m0 < M; m0 += mc) {
                     const std::size_t mb = std::min(mc, M - m0);
                     const vnni::ActBlockQ8* aq_tile = a_q8 + m0 * nbk;
-                    eval_packed_rows(c_tile.data(), step, nullptr, aq_tile, mb, K, W, bias, n, n + step, nullptr, 0);
+                    eval_packed_rows(c_tile.data(), step, nullptr, aq_tile, mb, K, W, bias, n, n + step, nullptr, 0, plan.kb_blocks);
                     for (std::size_t i = 0; i < mb; ++i) {
                         simd::f32_to_bf16_row(c_tile.data() + i * step, c_base + (m0 + i) * out_stride + out_col_offset + n, step);
                     }
@@ -4261,7 +4379,7 @@ inline void compute_quant_rows_bf16(
         }
         const std::size_t nb = n1 - n0;
         auto& c_tile = ops::detail::tls_c_scratch(M * nb);
-        eval_packed_rows(c_tile.data(), nb, a_wide, a_q8, M, K, W, bias, n0, n1, a_bf16, lda_bf16);
+        eval_packed_rows(c_tile.data(), nb, a_wide, a_q8, M, K, W, bias, n0, n1, a_bf16, lda_bf16, plan.kb_blocks);
         for (std::size_t m = 0; m < M; ++m) {
             simd::f32_to_bf16_row(c_tile.data() + m * nb, c_base + m * out_stride + out_col_offset + n0, nb);
         }
@@ -4318,13 +4436,18 @@ inline void compute_quant_rows_bf16(
             return;
         }
         if (W.format == WeightFormat::F16) {
-#if defined(__AVX512F__)
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
+            // Profile-driven F16 GEMV: NR / K-unroll / prefetch distance & hint / BF16-direct activations
             const std::uint16_t* wf = reinterpret_cast<const std::uint16_t*>(W.ptr);
             const std::size_t nb = n1 - n0;
             auto& out_f32 = ops::detail::tls_c_scratch(nb);
             float* op = out_f32.data();
-            for (std::size_t j = 0; j < nb; ++j) {
-                op[j] = gemv_f16_nr1(a_wide, wf + (n0 + j) * K, K) + (bias ? bias[n0 + j] : 0.0f);
+            if (a_wide != nullptr) {
+                gemv_f16_dispatch<float>(op, a_wide, wf, K, n0, n1, plan.nr, plan.k_unroll,
+                                         plan.prefetch_hint, plan.prefetch_bytes, bias);
+            } else {
+                gemv_f16_dispatch<bf16>(op, a_bf16, wf, K, n0, n1, plan.nr, plan.k_unroll,
+                                        plan.prefetch_hint, plan.prefetch_bytes, bias);
             }
             simd::f32_to_bf16_row(op, c_base + out_col_offset + n0, nb);
             return;
@@ -4373,7 +4496,10 @@ inline void compute_quant_rows_bf16(
 
 #if defined(__AVX512F__)
     if (W.format == WeightFormat::F16) {
-        const std::size_t mc = std::min<std::size_t>(M, 48);
+        // Profile-driven L2 M-tile (plan.mc) & register-tile rows (plan.mr) for F16 prefill
+        const bool f16_plan = (plan.fmt == WeightFormat::F16);
+        const std::size_t mc = std::min<std::size_t>(M, (f16_plan && plan.mc > 0) ? plan.mc : 48);
+        const std::size_t mr_top = f16_plan ? plan.mr : 6;
         auto& c_m4 = ops::detail::tls_c_scratch(mc * 4);
         const std::uint16_t* wf = reinterpret_cast<const std::uint16_t*>(W.ptr);
         for (std::size_t m0 = 0; m0 < M; m0 += mc) {
@@ -4383,7 +4509,12 @@ inline void compute_quant_rows_bf16(
                 const float* b4 = bias ? (bias + n) : nullptr;
                 const std::uint16_t* wr = wf + n * K;
                 std::size_t m = 0;
-                for (; m + 6 <= mb; m += 6) gemm_f16_mr_nr4<6>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                if (mr_top >= 8) {
+                    for (; m + 8 <= mb; m += 8) gemm_f16_mr_nr4<8>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                }
+                if (mr_top >= 6) {
+                    for (; m + 6 <= mb; m += 6) gemm_f16_mr_nr4<6>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                }
                 for (; m + 4 <= mb; m += 4) gemm_f16_mr_nr4<4>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
                 for (; m + 2 <= mb; m += 2) gemm_f16_mr_nr4<2>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
                 for (; m < mb; ++m)         gemm_f16_mr_nr4<1>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
@@ -4458,12 +4589,12 @@ inline void linear_quant_bf16_out(
     }
 
     const std::size_t N = W_eff.rows;
-    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W_eff.row_bytes()) : planner.plan_gemm(M, N, K);
+    const OpPlan plan = planner.plan_linear_for_format(M, N, K, W_eff.format, W_eff.row_bytes());
 
     const float* a_ptr = nullptr;
     const vnni::ActBlockQ8* a_q8 = nullptr;
     const bool only_q8 = detail::format_only_needs_act_q8(W_eff.format, K);
-    if (!only_q8) {
+    if (!only_q8 && !detail::f16_direct_bf16_ok(W_eff.format, M, plan)) {
         auto& a_wide = detail::tls_a_scratch(M * K);
         simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
         a_ptr = a_wide.data();
@@ -4511,11 +4642,11 @@ inline void linear_quant_f32_out(
     }
 
     const std::size_t N = W_eff.rows;
-    const OpPlan plan = (M == 1) ? planner.plan_gemv_bytes(N, K, W_eff.row_bytes()) : planner.plan_gemm(M, N, K);
+    const OpPlan plan = planner.plan_linear_for_format(M, N, K, W_eff.format, W_eff.row_bytes());
 
     const bool only_q8 = detail::format_only_needs_act_q8(W_eff.format, K);
     const float* a_ptr = nullptr;
-    if (!only_q8) {
+    if (!only_q8 && !detail::f16_direct_bf16_ok(W_eff.format, M, plan)) {
         auto& a_wide = detail::tls_a_scratch(M * K);
         simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
         a_ptr = a_wide.data();
@@ -4535,13 +4666,13 @@ inline void linear_quant_f32_out(
         pool.parallel_for_static(N, g, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
             if ((W_eff.format == WeightFormat::Q4_VNNI4 || W_eff.format == WeightFormat::Q8_VNNI4) && a_q8 != nullptr && M > 32) {
                 const std::size_t nbk = K / 32;
-                const std::size_t mc = detail::pick_vnni_mc_tile(M, K, l2_bytes);
+                const std::size_t mc = detail::vnni_tile_mc(plan, M, K, l2_bytes);
                 for (std::size_t m0 = 0; m0 < M; m0 += mc) {
                     const std::size_t mb = std::min(mc, M - m0);
-                    detail::eval_packed_rows(c_base + m0 * N + n0, N, nullptr, a_q8 + m0 * nbk, mb, K, W_eff, bias, n0, n1, nullptr, 0);
+                    detail::eval_packed_rows(c_base + m0 * N + n0, N, nullptr, a_q8 + m0 * nbk, mb, K, W_eff, bias, n0, n1, nullptr, 0, plan.kb_blocks);
                 }
             } else {
-                detail::eval_packed_rows(c_base + n0, N, a_ptr, a_q8, M, K, W_eff, bias, n0, n1, a_bf16, K);
+                detail::eval_packed_rows(c_base + n0, N, a_ptr, a_q8, M, K, W_eff, bias, n0, n1, a_bf16, K, plan.kb_blocks);
             }
         });
         return;
@@ -4579,12 +4710,16 @@ inline void linear_quant_f32_out(
     }
 #endif
 
-#if defined(__AVX512F__)
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
     if (M == 1 && W_eff.format == WeightFormat::F16) {
         const std::uint16_t* wf = reinterpret_cast<const std::uint16_t*>(W_eff.ptr);
-        pool.parallel_for_static(N, 16, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            for (std::size_t n = n0; n < n1; ++n) {
-                c_base[n] = detail::gemv_f16_nr1(a_ptr, wf + n * K, K) + (bias ? bias[n] : 0.0f);
+        pool.parallel_for_static(N, plan.min_grain ? plan.min_grain : 16, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
+            if (a_ptr != nullptr) {
+                detail::gemv_f16_dispatch<float>(c_base + n0, a_ptr, wf, K, n0, n1, plan.nr, plan.k_unroll,
+                                                 plan.prefetch_hint, plan.prefetch_bytes, bias);
+            } else {
+                detail::gemv_f16_dispatch<bf16>(c_base + n0, a_bf16, wf, K, n0, n1, plan.nr, plan.k_unroll,
+                                                plan.prefetch_hint, plan.prefetch_bytes, bias);
             }
         });
         return;
@@ -4639,16 +4774,18 @@ inline void fused_qkv_quant_bf16_out(
     const std::size_t N_tot = Nq + Nk + Nv;
 
     const std::size_t avg_row_bytes = (Wq_eff.row_bytes() + Wk_eff.row_bytes() + Wv_eff.row_bytes()) / 3;
-    const OpPlan plan = (M == 1)
-        ? planner.plan_gemv_bytes(N_tot, K, avg_row_bytes)
-        : planner.plan_gemm(M, N_tot, K);
+    const OpPlan plan = planner.plan_linear_for_format(M, N_tot, K, Wq_eff.format, avg_row_bytes);
 
     const bool all_only_q8 =
         detail::format_only_needs_act_q8(Wq_eff.format, K) &&
         detail::format_only_needs_act_q8(Wk_eff.format, K) &&
         detail::format_only_needs_act_q8(Wv_eff.format, K);
+    const bool all_f16_direct =
+        detail::f16_direct_bf16_ok(Wq_eff.format, M, plan) &&
+        detail::f16_direct_bf16_ok(Wk_eff.format, M, plan) &&
+        detail::f16_direct_bf16_ok(Wv_eff.format, M, plan);
     const float* a_ptr = nullptr;
-    if (!all_only_q8) {
+    if (!all_only_q8 && !all_f16_direct) {
         auto& a_wide = detail::tls_a_scratch(M * K);
         simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
         a_ptr = a_wide.data();
@@ -4722,15 +4859,16 @@ inline void fused_gate_up_swiglu_quant_bf16(
 
     const std::size_t N = Wg_eff.rows;
     // Account for streaming BOTH gate and up rows per output element!
-    const OpPlan plan = (M == 1)
-        ? planner.plan_gemv_bytes(N, K, Wg_eff.row_bytes() + Wu_eff.row_bytes())
-        : planner.plan_gemm(M, N, K);
+    const OpPlan plan = planner.plan_linear_for_format(M, N, K, Wg_eff.format, Wg_eff.row_bytes(),
+                                                       Wg_eff.row_bytes() + Wu_eff.row_bytes());
 
     const bool both_only_q8 =
         detail::format_only_needs_act_q8(Wg_eff.format, K) &&
         detail::format_only_needs_act_q8(Wu_eff.format, K);
+    const bool both_f16_direct =
+        detail::f16_direct_bf16_ok(Wg_eff.format, M, plan) && detail::f16_direct_bf16_ok(Wu_eff.format, M, plan);
     const float* a_ptr = nullptr;
-    if (!both_only_q8) {
+    if (!both_only_q8 && !both_f16_direct) {
         auto& a_wide = detail::tls_a_scratch(M * K);
         simd::bf16_to_f32_row(A.data_handle(), a_wide.data(), M * K);
         a_ptr = a_wide.data();
@@ -4752,8 +4890,10 @@ inline void fused_gate_up_swiglu_quant_bf16(
             (Wu_eff.format == WeightFormat::Q4_VNNI4 || Wu_eff.format == WeightFormat::Q8_VNNI4);
         if (both_vnni4) {
             const std::size_t nbk = K / 32;
-            const std::size_t panel_step = (M >= 4 && nbk <= 80) ? std::max<std::size_t>(std::size_t{32}, g) : std::max<std::size_t>(std::size_t{16}, g);
-            const std::size_t mc = (nbk > 80) ? std::min<std::size_t>(M, 192) : detail::pick_vnni_mc_tile(M, K, planner.hw().l2_bytes);
+            const std::size_t panel_step = plan.panel_step > 0
+                ? std::max<std::size_t>(g, (plan.panel_step / g) * g)
+                : ((M >= 4 && nbk <= 80) ? std::max<std::size_t>(std::size_t{32}, g) : std::max<std::size_t>(std::size_t{16}, g));
+            const std::size_t mc = detail::vnni_tile_mc(plan, M, K, planner.hw().l2_bytes);
             pool.parallel_for_static(N, panel_step, plan.num_threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
                 auto& gu_buf = detail::tls_c_scratch(mc * panel_step * 2);
                 for (std::size_t n = n0; n < n1; ) {
@@ -4763,8 +4903,8 @@ inline void fused_gate_up_swiglu_quant_bf16(
                         const vnni::ActBlockQ8* aq_tile = a_q8 + m0 * nbk;
                         float* gp = gu_buf.data();
                         float* up = gu_buf.data() + mb * step;
-                        detail::eval_packed_rows(gp, step, nullptr, aq_tile, mb, K, Wg_eff, nullptr, n, n + step, nullptr, 0);
-                        detail::eval_packed_rows(up, step, nullptr, aq_tile, mb, K, Wu_eff, nullptr, n, n + step, nullptr, 0);
+                        detail::eval_packed_rows(gp, step, nullptr, aq_tile, mb, K, Wg_eff, nullptr, n, n + step, nullptr, 0, plan.kb_blocks);
+                        detail::eval_packed_rows(up, step, nullptr, aq_tile, mb, K, Wu_eff, nullptr, n, n + step, nullptr, 0, plan.kb_blocks);
                         for (std::size_t i = 0; i < mb; ++i) {
                             apply_act(gp + i * step, up + i * step, o_base + (m0 + i) * N + n, step);
                         }
@@ -4779,8 +4919,8 @@ inline void fused_gate_up_swiglu_quant_bf16(
             auto& gu_buf = detail::tls_c_scratch(M * nb * 2);
             float* gp = gu_buf.data();
             float* up = gu_buf.data() + M * nb;
-            detail::eval_packed_rows(gp, nb, a_ptr, a_q8, M, K, Wg_eff, nullptr, n0, n1, a_bf16, K);
-            detail::eval_packed_rows(up, nb, a_ptr, a_q8, M, K, Wu_eff, nullptr, n0, n1, a_bf16, K);
+            detail::eval_packed_rows(gp, nb, a_ptr, a_q8, M, K, Wg_eff, nullptr, n0, n1, a_bf16, K, plan.kb_blocks);
+            detail::eval_packed_rows(up, nb, a_ptr, a_q8, M, K, Wu_eff, nullptr, n0, n1, a_bf16, K, plan.kb_blocks);
             for (std::size_t m = 0; m < M; ++m) {
                 apply_act(gp + m * nb, up + m * nb, o_base + m * N + n0, nb);
             }
@@ -4817,7 +4957,7 @@ inline void fused_gate_up_swiglu_quant_bf16(
             return;
         }
 #endif
-#if defined(__AVX512F__)
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
         if (M == 1 && Wg_eff.format == WeightFormat::F16 && Wu_eff.format == WeightFormat::F16) {
             const std::size_t nb = n1 - n0;
             auto& gu_buf = detail::tls_c_scratch(nb * 2);
@@ -4825,11 +4965,27 @@ inline void fused_gate_up_swiglu_quant_bf16(
             float* up = gu_buf.data() + nb;
             const std::uint16_t* wg_ptr = reinterpret_cast<const std::uint16_t*>(Wg_eff.ptr);
             const std::uint16_t* wu_ptr = reinterpret_cast<const std::uint16_t*>(Wu_eff.ptr);
-            for (std::size_t j = 0; j < nb; ++j) {
-                gp[j] = detail::gemv_f16_nr1(a_ptr, wg_ptr + (n0 + j) * K, K);
-            }
-            for (std::size_t j = 0; j < nb; ++j) {
-                up[j] = detail::gemv_f16_nr1(a_ptr, wu_ptr + (n0 + j) * K, K);
+            auto gemv = [&](float* dst, const std::uint16_t* w, std::size_t r0, std::size_t r1) {
+                if (a_ptr != nullptr) {
+                    detail::gemv_f16_dispatch<float>(dst, a_ptr, w, K, r0, r1, plan.nr, plan.k_unroll,
+                                                     plan.prefetch_hint, plan.prefetch_bytes, nullptr);
+                } else {
+                    detail::gemv_f16_dispatch<bf16>(dst, a_bf16, w, K, r0, r1, plan.nr, plan.k_unroll,
+                                                    plan.prefetch_hint, plan.prefetch_bytes, nullptr);
+                }
+            };
+            if (plan.swiglu_contiguous) {
+                // Profiled winner: stream all gate rows, then all up rows (one sequential DRAM stream each)
+                gemv(gp, wg_ptr, n0, n1);
+                gemv(up, wu_ptr, n0, n1);
+            } else {
+                // Profiled winner: interleave gate/up in small row chunks (both streams warm in L2)
+                constexpr std::size_t kChunk = 8;
+                for (std::size_t r = n0; r < n1; r += kChunk) {
+                    const std::size_t e = std::min(n1, r + kChunk);
+                    gemv(gp + (r - n0), wg_ptr, r, e);
+                    gemv(up + (r - n0), wu_ptr, r, e);
+                }
             }
             apply_act(gp, up, o_base + n0, nb);
             return;
@@ -4856,7 +5012,9 @@ inline void fused_gate_up_swiglu_quant_bf16(
         }
     };
 
-    if (M == 1) pool.parallel_for_static(N, 4, plan.num_threads, run_slice);
+    const std::size_t g1 = (Wg_eff.format == WeightFormat::F16 || planner.hw().threadpool.gemv_grain_rows > 0)
+        ? std::max<std::size_t>(4, plan.min_grain) : 4;
+    if (M == 1) pool.parallel_for_static(N, g1, plan.num_threads, run_slice);
     else        pool.parallel_for(N, plan.min_grain, plan.num_threads, run_slice);
 }
 
@@ -4880,7 +5038,7 @@ inline std::size_t linear_argmax_quant(
     const std::size_t V = W_vocab.rows;
     const std::size_t K = W_vocab.cols;
     if (V == 0) return 0;
-    const OpPlan plan = planner.plan_gemv_bytes(V, K, W_vocab.row_bytes());
+    const OpPlan plan = planner.plan_linear_for_format(1, V, K, W_vocab.format, W_vocab.row_bytes());
 
     const bool only_q8 = detail::format_only_needs_act_q8(W_vocab.format, K);
     const float* a_ptr = nullptr;
@@ -4915,7 +5073,7 @@ inline std::size_t linear_argmax_quant(
             if (detail::is_packed_format(W_vocab.format)) {
                 const std::size_t nb = n1 - n0;
                 auto& vbuf = detail::tls_c_scratch(nb);
-                detail::eval_packed_rows(vbuf.data(), nb, a_ptr, a_q8, 1, K, W_vocab, nullptr, n0, n1, hidden_row.data(), K);
+                detail::eval_packed_rows(vbuf.data(), nb, a_ptr, a_q8, 1, K, W_vocab, nullptr, n0, n1, hidden_row.data(), K, plan.kb_blocks);
                 for (std::size_t j = 0; j < nb; ++j) {
                     if (vbuf[j] > lb.val) { lb.val = vbuf[j]; lb.idx = n0 + j; }
                 }
@@ -4941,12 +5099,18 @@ inline std::size_t linear_argmax_quant(
             }
 #endif
             std::size_t n = n0;
-#if defined(__AVX512F__)
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
             if (W_vocab.format == WeightFormat::F16) {
                 const std::uint16_t* wv_ptr = reinterpret_cast<const std::uint16_t*>(W_vocab.ptr);
-                for (; n < n1; ++n) {
-                    float v = detail::gemv_f16_nr1(a_ptr, wv_ptr + n * K, K);
-                    if (v > lb.val) { lb.val = v; lb.idx = n; }
+                constexpr std::size_t kChunk = 64;
+                alignas(64) float vals[kChunk];
+                for (; n < n1; n += kChunk) {
+                    const std::size_t e = std::min(n1, n + kChunk);
+                    detail::gemv_f16_dispatch<float>(vals, a_ptr, wv_ptr, K, n, e, plan.nr, plan.k_unroll,
+                                                     plan.prefetch_hint, plan.prefetch_bytes, nullptr);
+                    for (std::size_t j = 0; j < e - n; ++j) {
+                        if (vals[j] > lb.val) { lb.val = vals[j]; lb.idx = n + j; }
+                    }
                 }
                 return;
             }
@@ -4991,7 +5155,7 @@ inline void linear_batch_argmax_quant(
 
     const std::size_t V = W_vocab.rows;
     const std::size_t K = W_vocab.cols;
-    const OpPlan plan = planner.plan_gemm(M, V, K);
+    const OpPlan plan = planner.plan_linear_for_format(M, V, K, W_vocab.format, W_vocab.row_bytes());
 
     auto& a_wide = detail::tls_a_scratch(M * K);
     simd::bf16_to_f32_row(hidden_rows.data_handle(), a_wide.data(), M * K);
@@ -5018,7 +5182,7 @@ inline void linear_batch_argmax_quant(
             if (detail::is_packed_format(W_vocab.format)) {
                 const std::size_t nb = n1 - n0;
                 auto& c_tile = detail::tls_c_scratch(M * nb);
-                detail::eval_packed_rows(c_tile.data(), nb, a_ptr, a_q8, M, K, W_vocab, nullptr, n0, n1, a_bf16, K);
+                detail::eval_packed_rows(c_tile.data(), nb, a_ptr, a_q8, M, K, W_vocab, nullptr, n0, n1, a_bf16, K, plan.kb_blocks);
                 for (std::size_t m = 0; m < M; ++m) {
                     for (std::size_t j = 0; j < nb; ++j) {
                         float v = c_tile[m * nb + j];

@@ -2,8 +2,11 @@
 
 #include "drex/core/compiled_config.hpp"
 #include "drex/core/hw_profile.hpp"
+#include "drex/core/weight_format.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 
 namespace drex {
@@ -19,6 +22,20 @@ struct OpPlan {
     std::size_t prefetch_bytes = 256;
     bool compute_bound = false;
     cfg::MachineTier tier = cfg::kMachineTier;
+
+    // ---- Schema v6 profile-driven kernel parameters ----
+    WeightFormat fmt             = WeightFormat::Empty;
+    std::size_t  k_unroll        = 4;     // GEMV K-loop vector unroll
+    PrefetchHint prefetch_hint   = PrefetchHint::T0;
+    bool         l1d_aliased     = false; // row stride is a multiple of the L1d way size
+    std::size_t  kb_blocks       = 0;     // VNNI4 panel K-tile in 32-elem blocks (0 = no K tiling)
+    std::size_t  panel_step      = 0;     // VNNI4 N-panel step (0 = kernel default)
+    bool         swiglu_contiguous = true;
+    bool         direct_bf16_act = false;
+    // Attention
+    std::size_t  attn_tile_bc        = 32;
+    std::size_t  split_kv_min_len    = 256;
+    std::size_t  split_kv_max_splits = 16;
 };
 
 // ============================================================================
@@ -30,9 +47,102 @@ struct OpPlan {
 class RuntimePlanner {
 public:
     explicit RuntimePlanner(HardwareProfile profile) noexcept
-        : hw_(std::move(profile)) {}
+        : hw_(std::move(profile)) {
+        rebuild_policy_table();
+    }
 
     const HardwareProfile& hw() const noexcept { return hw_; }
+
+    // O(1) per-format CPU kernel policy (indexed table built once at construction; no string lookups)
+    const CpuDtypeKernelPolicy& policy(WeightFormat fmt) const noexcept {
+        const std::size_t i = static_cast<std::size_t>(fmt);
+        return policy_[i < kNumWeightFormats ? i : 0];
+    }
+
+    // Re-derive the indexed policy table (call after mutating hw() through a copy, e.g. autotuning trials)
+    void rebuild_policy_table() noexcept {
+        for (std::size_t i = 0; i < kNumWeightFormats; ++i) {
+            const char* key = weight_format_profile_key(static_cast<WeightFormat>(i));
+            policy_[i] = hw_.cpu_policy(key[0] ? key : "bf16");
+        }
+    }
+
+    // Override a single format's policy (used by drex_probe sweeps and parity tests)
+    void set_policy(WeightFormat fmt, const CpuDtypeKernelPolicy& pol) noexcept {
+        const std::size_t i = static_cast<std::size_t>(fmt);
+        if (i < kNumWeightFormats) policy_[i] = pol;
+    }
+
+    // ------------------------------------------------------------------------
+    // Profile-driven linear planner: applies the measured per-dtype policy for `fmt`
+    // (alias-aware GEMV NR, K-unroll, prefetch distance & hint, GEMM MR/NR/MC/KB,
+    // fused-SwiGLU layout, BF16 direct activations) and picks the thread count from the
+    // measured fork/join barrier latency vs the predicted single-core time.
+    // ------------------------------------------------------------------------
+    // `row_bytes` is the weight row stride (drives L1d-way alias detection); `stream_row_bytes`
+    // (default = row_bytes) is the bytes streamed per output element (e.g. gate+up for SwiGLU).
+    OpPlan plan_linear_for_format(std::size_t M, std::size_t N, std::size_t K,
+                                  WeightFormat fmt, std::size_t row_bytes,
+                                  std::size_t stream_row_bytes = 0) const noexcept {
+        const CpuDtypeKernelPolicy& pol = policy(fmt);
+        if (stream_row_bytes == 0) stream_row_bytes = row_bytes;
+        OpPlan p = (M <= 1) ? plan_gemv_bytes(N, K, stream_row_bytes) : plan_gemm(M, N, K);
+        p.fmt               = fmt;
+        p.swiglu_contiguous = pol.swiglu_contiguous;
+        p.direct_bf16_act   = pol.direct_bf16_act;
+        p.l1d_aliased       = hw_.is_l1d_way_aliased(row_bytes);
+        if (M <= 1) {
+            p.nr             = std::max<std::size_t>(1, p.l1d_aliased ? pol.gemv_nr_aliased : pol.gemv_nr);
+            p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
+            p.prefetch_bytes = pol.gemv_prefetch_hint == PrefetchHint::None ? 0 : pol.gemv_prefetch_bytes;
+            p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : pol.gemv_prefetch_hint;
+            if (pol.gemv_threads > 0) p.num_threads = std::min(p.num_threads, pol.gemv_threads);
+            p.min_grain = gemv_grain(p.nr, N);
+        } else {
+            const bool vnni4 = (fmt == WeightFormat::Q8_VNNI4 || fmt == WeightFormat::Q4_VNNI4);
+            // Untuned generic formats keep plan_gemm's blocking (compiled AOT or hw tiles) exactly;
+            // tuned policies and formats with dedicated kernels (F16, VNNI-4) use the policy.
+            if (pol.tuned || fmt == WeightFormat::F16 || vnni4) {
+                p.mr = std::max<std::size_t>(1, pol.gemm_mr);
+                p.nr = std::max<std::size_t>(1, pol.gemm_nr);
+                if (pol.gemm_mc > 0) p.mc = std::min(M, pol.gemm_mc);
+                else if (vnni4)      p.mc = 0;   // resolved below
+            }
+            p.kb_blocks = pol.gemm_kb_blocks;
+            if (vnni4) {
+                const std::size_t nbk = K / 32;
+                if (p.mc == 0) p.mc = vnni_mc_tile(M, K);
+                p.panel_step = (M >= 4 && nbk <= 80) ? 32 : 16;
+            }
+            if (p.mc == 0) p.mc = std::min(M, std::max<std::size_t>(1, hw_.tile_mc));
+        }
+        return p;
+    }
+
+    // Analytical L2-resident M tile for VNNI-4 panels (used when no gemm_mc was probed).
+    // Keeps the active ActBlockQ8 slice L2-resident across all weight panels.
+    std::size_t vnni_mc_tile(std::size_t M, std::size_t K) const noexcept {
+        if (M <= 32) return M;
+        const std::size_t nbk = K / 32;
+        if (nbk > 80) return std::min<std::size_t>(M, 192); // K-tiled panels: M tile bounded by c_tile in L2
+        constexpr std::size_t kActBlockBytes = 64;          // sizeof(pack::VnniActBlockQ8) (static_assert in quant_weights.hpp)
+        const std::size_t row_q8_bytes = std::max<std::size_t>(64, nbk * kActBlockBytes);
+        const std::size_t l2_budget = std::max<std::size_t>(128 * 1024, (hw_.l2_bytes * 4) / 10);
+        std::size_t mc = l2_budget / row_q8_bytes;
+#if defined(__AVX512F__)
+        mc = std::clamp<std::size_t>((mc / 12) * 12, 36, 120);
+#else
+        mc = std::clamp<std::size_t>((mc / 8) * 8, 32, 128);
+#endif
+        return std::min(M, mc);
+    }
+
+    // Should a raw GGUF weight be repacked into its CPU VNNI-4/VNNI-2 layout for this M?
+    bool should_pack_vnni(WeightFormat raw_fmt, std::size_t M) const noexcept {
+        if (!hw_.pack_vnni) return false;
+        const std::size_t min_m = policy(raw_fmt).vnni_pack_min_m;
+        return min_m > 0 && M >= min_m;
+    }
 
     double ridge_ai_bf16() const noexcept {
         return hw_.ridge_ai_bf16 > 0.0
@@ -148,27 +258,83 @@ public:
         if (hw_.optimal_gemv_threads == 0 && hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * row_bytes > hw_.l3_bytes)) {
             max_t = std::max(max_t, hw_.physical_cores);
         }
-        std::size_t bytes = N * row_bytes;
-        if (bytes < 16 * 1024) {
+        const std::size_t bytes = N * row_bytes;
+        const std::size_t useful = std::max<std::size_t>(1, N / 16);
+        if (hw_.threadpool.barrier_latency_us > 0.0 && hw_.threadpool.single_core_gbps > 0.0) {
+            // Measured model: T(n) = barrier(n > 1) + bytes / min(n * BW_core, BW_dram_if_cold)
+            p.num_threads = threads_for_stream(static_cast<double>(bytes), std::min(useful, max_t));
+        } else if (bytes < 16 * 1024) {
             p.num_threads = 1;
         } else if (bytes < 48 * 1024) {
-            p.num_threads = std::min<std::size_t>(2, std::max<std::size_t>(1, N / 16));
+            p.num_threads = std::min<std::size_t>(2, useful);
             p.num_threads = std::min(p.num_threads, max_t);
         } else {
-            std::size_t useful = std::max<std::size_t>(1, N / 16);
             p.num_threads = std::clamp<std::size_t>(useful, 1, max_t);
         }
-        p.min_grain = (hw_.machine_tier == cfg::MachineTier::HighEndServer && N >= 1024)
-            ? std::max<std::size_t>(p.nr * 2, 32)
-            : std::max<std::size_t>(p.nr * 2, 16);
+        p.min_grain = gemv_grain(p.nr, N);
         return p;
     }
 
-    OpPlan plan_attention(std::size_t num_heads, std::size_t seq_len) const noexcept {
+    // Number of threads minimising fork/join barrier + streaming time for `bytes` of data
+    std::size_t threads_for_stream(double bytes, std::size_t max_t) const noexcept {
+        max_t = std::max<std::size_t>(1, max_t);
+        const double bw1 = std::max(0.5, hw_.threadpool.single_core_gbps) * 1e3;   // bytes / us
+        const double bw_all = std::max(1.0, hw_.mem_bw_gbps) * 1e3;
+        const bool cold = bytes > static_cast<double>(hw_.l3_bytes);
+        double best_t = bytes / bw1;
+        std::size_t best_n = 1;
+        for (std::size_t n = 2; n <= max_t; ++n) {
+            double bw = bw1 * static_cast<double>(n);
+            if (cold) bw = std::min(bw, bw_all);
+            const double t = hw_.threadpool.barrier_latency_us + bytes / bw;
+            if (t < best_t * 0.97) { best_t = t; best_n = n; }
+        }
+        return best_n;
+    }
+
+    std::size_t gemv_grain(std::size_t nr, std::size_t N) const noexcept {
+        if (hw_.threadpool.gemv_grain_rows > 0) {
+            const std::size_t g = hw_.threadpool.gemv_grain_rows;
+            return std::max<std::size_t>(nr, (g / std::max<std::size_t>(1, nr)) * std::max<std::size_t>(1, nr));
+        }
+        return (hw_.machine_tier == cfg::MachineTier::HighEndServer && N >= 1024)
+            ? std::max<std::size_t>(nr * 2, 32)
+            : std::max<std::size_t>(nr * 2, 16);
+    }
+
+    // Round a probed KV tile to the supported {16, 32, 64} set
+    static std::size_t snap_tile_bc(std::size_t t) noexcept {
+        return t <= 16 ? 16 : (t <= 32 ? 32 : 64);
+    }
+    // Profiled FlashGQA KV tile (decode / generic / split-KV / paged / quant-KV paths)
+    std::size_t attention_tile_bc() const noexcept { return snap_tile_bc(hw_.attention.cpu_tile_bc); }
+    // Profiled KV tile for the AVX-512 4-query prefill fast paths (legacy: 64 at hd=64, 32 at hd=128/256)
+    std::size_t attention_prefill_tile_bc(std::size_t head_dim) const noexcept {
+        if (hw_.attention.cpu_prefill_tile_bc > 0) return snap_tile_bc(hw_.attention.cpu_prefill_tile_bc);
+        return head_dim <= 64 ? 64 : 32;
+    }
+
+    OpPlan plan_attention(std::size_t num_heads, std::size_t seq_len, std::size_t head_dim = 0) const noexcept {
         OpPlan p;
+        p.attn_tile_bc        = snap_tile_bc(hw_.attention.cpu_tile_bc);
+        p.split_kv_min_len    = std::max<std::size_t>(64, hw_.attention.split_kv_min_len);
+        p.split_kv_max_splits = std::clamp<std::size_t>(hw_.attention.split_kv_max_splits, 2, 64);
         std::size_t max_t = hw_.optimal_gemm_threads > 0 ? hw_.optimal_gemm_threads : hw_.physical_cores;
         const std::size_t kv_ops = num_heads * std::max<std::size_t>(1, seq_len);
-        if (kv_ops < 2048) {
+        const double attn_gf = hw_.attention.cpu_attn_gflops(head_dim > 0 ? head_dim : 128);
+        if (hw_.threadpool.barrier_latency_us > 0.0 && attn_gf > 0.0 && head_dim > 0) {
+            // Measured model: per-core attention time (4 * hd FLOP per KV op) vs barrier cost
+            const double per_core_gf = attn_gf / static_cast<double>(std::max<std::size_t>(1, hw_.physical_cores));
+            const double t1_us = (4.0 * static_cast<double>(head_dim) * static_cast<double>(kv_ops)) / (per_core_gf * 1e3);
+            const std::size_t lim = std::clamp<std::size_t>(num_heads, 1, max_t);
+            std::size_t best_n = 1;
+            double best_t = t1_us;
+            for (std::size_t n = 2; n <= lim; ++n) {
+                const double t = hw_.threadpool.barrier_latency_us + t1_us / static_cast<double>(n);
+                if (t < best_t * 0.97) { best_t = t; best_n = n; }
+            }
+            p.num_threads = best_n;
+        } else if (kv_ops < 2048) {
             // Short-context decode fits in L1/L2 (~2 us); run inline on P-core 0 without barrier overhead!
             p.num_threads = 1;
         } else if (kv_ops < 8192) {
@@ -241,6 +407,7 @@ public:
 
 private:
     HardwareProfile hw_;
+    std::array<CpuDtypeKernelPolicy, kNumWeightFormats> policy_{};
     void* hetero_ctx_ = nullptr;
     void (*hetero_fn_)(void*, void*, void*, const void*, const float*, const RuntimePlanner&, void*) = nullptr;
     void*          flash_gqa_ctx_ = nullptr;

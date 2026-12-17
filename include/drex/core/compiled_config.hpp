@@ -2,7 +2,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
+
+// Schema v6 AOT per-dtype CPU kernel policy record (defined before the generated
+// header is included so `drex_compiled_config.hpp` can emit a constexpr table of them).
+namespace drex::cfg {
+struct CompiledCpuDtypePolicy {
+    const char* dtype;
+    std::size_t gemv_nr;
+    std::size_t gemv_nr_aliased;
+    std::size_t gemv_k_unroll;
+    std::size_t gemv_prefetch_bytes;
+    int         gemv_prefetch_hint;   // 0 = none, 1 = T0, 2 = NTA
+    std::size_t gemm_mr;
+    std::size_t gemm_nr;
+    std::size_t gemm_mc;
+    std::size_t gemm_kb_blocks;
+    std::size_t vnni_pack_min_m;
+    bool        swiglu_contiguous;
+    bool        direct_bf16_act;
+};
+} // namespace drex::cfg
 
 // ============================================================================
 // DREX v3 Compile-Time Profile-Guided Configuration
@@ -137,7 +158,47 @@ inline constexpr bool         kGpuHasGraphExec         = false;
 } // namespace drex::cfg
 #endif
 
+#ifndef DREX_COMPILED_V6_PRESENT
+#define DREX_COMPILED_V6_PRESENT 0
 namespace drex::cfg {
+
+inline constexpr bool                          kHasCompiledV6          = false;
+inline constexpr std::size_t                   kCompiledCpuPolicyCount = 0;
+inline constexpr const CompiledCpuDtypePolicy* kCompiledCpuPolicies    = nullptr;
+inline constexpr std::size_t                   kCpuTileBc              = 32;
+inline constexpr std::size_t                   kCpuPrefillTileBc       = 0;   // 0 = legacy per-head_dim tile
+inline constexpr std::size_t                   kSplitKvMinLen          = 256;
+inline constexpr std::size_t                   kSplitKvMaxSplits       = 16;
+inline constexpr std::size_t                   kCpuPrefillChunk        = 0;   // 0 = analytical L3 model
+inline constexpr std::size_t                   kStealSubchunks         = 4;
+inline constexpr std::size_t                   kGemvGrainRows          = 0;   // 0 = analytical grain
+inline constexpr std::size_t                   kL1dWayBytes            = 4096;
+
+} // namespace drex::cfg
+#endif
+
+#ifndef DREX_COMPILED_ACCEL_V6_PRESENT
+#define DREX_COMPILED_ACCEL_V6_PRESENT 0
+namespace drex::cfg {
+
+inline constexpr std::size_t kGpuGemvMaxM          = 4;
+inline constexpr bool        kGpuUseSubgroupRed    = false;
+inline constexpr std::size_t kGpuKvSyncFixedUsX10  = 0;
+inline constexpr std::size_t kGpuKvSyncBwGbpsX10   = 0;
+
+} // namespace drex::cfg
+#endif
+
+namespace drex::cfg {
+
+// AOT per-dtype CPU policy lookup (nullptr when no compiled v6 profile is present)
+inline const CompiledCpuDtypePolicy* compiled_cpu_policy(const char* dtype) noexcept {
+    if (!dtype || !kCompiledCpuPolicies) return nullptr;
+    for (std::size_t i = 0; i < kCompiledCpuPolicyCount; ++i) {
+        if (std::strcmp(kCompiledCpuPolicies[i].dtype, dtype) == 0) return &kCompiledCpuPolicies[i];
+    }
+    return nullptr;
+}
 
 inline const char* machine_tier_name(MachineTier t) noexcept {
     switch (t) {
@@ -192,7 +253,14 @@ inline std::string compiled_config_json() {
     j += "\"preferred_gpu_backend\":\"" + std::string(kPreferredGpuBackendName) + "\",";
     j += "\"gpu_vram_mb\":" + std::to_string(kGpuVramMb) + ",";
     j += "\"decode_optimal_mask\":" + std::to_string(kDecodeOptimalMask) + ",";
-    j += "\"prefill_optimal_mask\":" + std::to_string(kPrefillOptimalMask);
+    j += "\"prefill_optimal_mask\":" + std::to_string(kPrefillOptimalMask) + ",";
+    j += "\"compiled_v6\":" + std::string(kHasCompiledV6 ? "true" : "false") + ",";
+    j += "\"cpu_tile_bc\":" + std::to_string(kCpuTileBc) + ",";
+    j += "\"cpu_prefill_tile_bc\":" + std::to_string(kCpuPrefillTileBc) + ",";
+    j += "\"gemv_grain_rows\":" + std::to_string(kGemvGrainRows) + ",";
+    j += "\"split_kv_min_len\":" + std::to_string(kSplitKvMinLen) + ",";
+    j += "\"steal_subchunks\":" + std::to_string(kStealSubchunks) + ",";
+    j += "\"compiled_dtype_policies\":" + std::to_string(kCompiledCpuPolicyCount);
     j += "}";
     return j;
 }

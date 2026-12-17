@@ -105,6 +105,7 @@ ThreadPool::ThreadPool(const HardwareProfile& hw)
     : no_sleep_(hw.no_sleep),
       numa_aware_(hw.numa_aware),
       numa_nodes_(std::max<std::size_t>(1, hw.numa_nodes)) {
+    set_steal_subchunks(hw.threadpool.steal_subchunks);
 #if defined(_WIN32)
     disable_win_power_throttling_process();
 #endif

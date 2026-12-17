@@ -103,7 +103,7 @@ void DrexRuntime::configure_hetero_hooks() {
                 auto* ctx = static_cast<HeteroHookCtx*>(vctx);
                 auto* W   = static_cast<const QuantLinearWeight*>(vw);
                 auto* p   = static_cast<ThreadPool*>(vpool);
-                if (ctx && ctx->cache && hal::MultiDeviceDispatcher::should_use_cpu_vnni_shard(*W, M, pl.hw())) {
+                if (ctx && ctx->cache && hal::MultiDeviceDispatcher::should_use_cpu_vnni_shard(*W, M, pl)) {
                     if (const QuantLinearWeight* packed_cpu = ctx->cache->get_or_pack_cpu_shard(
                             *W, 0, W->rows, pl.hw().pack_b, true, 0, p)) {
                         return packed_cpu;

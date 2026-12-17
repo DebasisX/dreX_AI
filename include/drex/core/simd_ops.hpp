@@ -262,6 +262,24 @@ inline void prefetch_t0(const void* p) noexcept {
 #endif
 }
 
+inline void prefetch_nta(const void* p) noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    _mm_prefetch(static_cast<const char*>(p), _MM_HINT_NTA);
+#elif defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(p, 0, 0);
+#else
+    (void)p;
+#endif
+}
+
+// Compile-time prefetch hint dispatch: 0 = none, 1 = T0 (all levels), 2 = NTA (streaming)
+template <int HINT>
+inline void prefetch_hint(const void* p) noexcept {
+    if constexpr (HINT == 1) prefetch_t0(p);
+    else if constexpr (HINT == 2) prefetch_nta(p);
+    else (void)p;
+}
+
 // Lookup table for all 256 FP8 E4M3FN values -> exact FP32 (fits in 1 KB L1)
 inline const std::array<float, 256>& fp8_e4m3_lut() noexcept {
     static const std::array<float, 256> lut = []() {

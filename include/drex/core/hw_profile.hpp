@@ -2,6 +2,7 @@
 
 #include "drex/core/compiled_config.hpp"
 #include "drex/core/status.hpp"
+#include "drex/core/weight_format.hpp"
 #include "drex/hal/device.hpp"
 
 #include <cstddef>
@@ -70,6 +71,140 @@ inline IsaLevel parse_isa_name(const std::string& s) noexcept {
     return IsaLevel::Scalar;
 }
 
+
+// ============================================================================
+// DREX v5 / Profile Schema v6 — Universal Profile-Guided Kernel Policies
+// ============================================================================
+inline constexpr std::uint32_t kProfileSchemaVersion = 6;
+
+// Software prefetch locality hint used by streaming GEMV microkernels
+enum class PrefetchHint : std::uint8_t {
+    None = 0, // no software prefetch (rely on HW streamers)
+    T0   = 1, // prefetch into all cache levels (_MM_HINT_T0 / PLDL1KEEP)
+    NTA  = 2, // non-temporal prefetch (_MM_HINT_NTA / PLDL1STRM) — bypasses L2/L3 pollution
+};
+
+inline const char* prefetch_hint_name(PrefetchHint h) noexcept {
+    switch (h) {
+        case PrefetchHint::T0:  return "t0";
+        case PrefetchHint::NTA: return "nta";
+        default:                return "none";
+    }
+}
+
+inline PrefetchHint parse_prefetch_hint(const std::string& s) noexcept {
+    if (s == "t0" || s == "T0")   return PrefetchHint::T0;
+    if (s == "nta" || s == "NTA") return PrefetchHint::NTA;
+    return PrefetchHint::None;
+}
+
+// Per-dtype CPU microkernel policy (empirically selected by drex_probe Stage 2)
+struct CpuDtypeKernelPolicy {
+    bool         tuned               = false; // true once measured (false = analytical default)
+    // GEMV (M = 1, memory bound)
+    std::size_t  gemv_nr             = 4;     // rows of W streamed simultaneously {1, 2, 4, 8}
+    std::size_t  gemv_nr_aliased     = 4;     // NR used when row_bytes % l1d_way_bytes == 0 (L1d set aliasing)
+    std::size_t  gemv_k_unroll       = 4;     // K-loop vector unroll {1, 2, 4, 8}
+    std::size_t  gemv_prefetch_bytes = 256;   // software prefetch distance {0, 128, 256, 512}
+    PrefetchHint gemv_prefetch_hint  = PrefetchHint::T0;
+    std::size_t  gemv_threads        = 0;     // 0 = planner decides (barrier-latency model)
+    // GEMM (M > 1, compute bound)
+    std::size_t  gemm_mr             = 4;     // register-tile rows
+    std::size_t  gemm_nr             = 4;     // register-tile cols
+    std::size_t  gemm_mc             = 64;    // L2-resident M tile (rows of A)
+    std::size_t  gemm_kb_blocks      = 0;     // L1d K-tile in 32-elem blocks for VNNI4 panels (0 = no K tiling)
+    std::size_t  vnni_pack_min_m     = 0;     // 0 = never pack, 1 = always, N = pack when M >= N
+    bool         swiglu_contiguous   = true;  // fused SwiGLU: stream all gate rows then all up rows (vs interleaved)
+    bool         direct_bf16_act     = false; // consume BF16 activations directly (skip FP32 widening)
+};
+
+// Per-dtype accelerator kernel policy (drex_probe Stage 4)
+struct GpuDtypeKernelPolicy {
+    bool        tuned            = false;
+    std::string best_backend     = "";       // backend_kind_name() of fastest API for this dtype ("" = global primary)
+    std::string prefill_variant  = "";       // e.g. "dp4a", "fp16", "fp32", "tile64x64", "tile32x64", "tile64x128", "wmma"
+    std::string decode_variant   = "";       // e.g. "gemv1row", "gemv4row", "gemv8row", "splitk"
+    std::size_t gemv_max_m       = 4;        // largest M still served by the GEMV path {1, 2, 4, 8}
+    std::size_t gemv_split_k     = 1;        // split-K factor for decode GEMV {1, 2, 4, 8}
+    bool        use_image2d      = false;
+    bool        use_subgroup_red = false;
+};
+
+// Attention & KV-cache autotuning results (drex_probe Stage 3 / Stage 4)
+struct AttentionProfile {
+    bool        tuned                  = false;
+    std::size_t cpu_tile_bc            = 32;   // FlashGQA KV tile {16, 32, 64} (decode / generic path)
+    std::size_t cpu_prefill_tile_bc    = 0;    // AVX-512 4-query prefill KV tile {16, 32, 64}; 0 = legacy (64 @ hd64, else 32)
+    std::size_t split_kv_min_len       = 256;  // decode Split-KV FlashDecoding trigger (KV length)
+    std::size_t split_kv_max_splits    = 16;
+    std::size_t cpu_prefill_chunk      = 0;    // 0 = analytical L3 model
+    double      cpu_attn_gflops_hd64   = 0.0;
+    double      cpu_attn_gflops_hd128  = 0.0;
+    double      cpu_attn_gflops_hd256  = 0.0;
+    double      gpu_attn_gflops_hd64   = 0.0;
+    double      gpu_attn_gflops_hd128  = 0.0;
+    double      gpu_attn_gflops_hd256  = 0.0;
+    double      gpu_kv_sync_fixed_us   = 0.0;  // fixed cost of exporting KV from GPU to host (0 = unmeasured)
+    double      gpu_kv_sync_bw_gbps    = 0.0;  // GPU->host KV export bandwidth (0 = unmeasured)
+
+    // Interpolated attention throughput for an arbitrary head_dim (0 if unmeasured)
+    double cpu_attn_gflops(std::size_t head_dim) const noexcept { return interp(head_dim, cpu_attn_gflops_hd64, cpu_attn_gflops_hd128, cpu_attn_gflops_hd256); }
+    double gpu_attn_gflops(std::size_t head_dim) const noexcept { return interp(head_dim, gpu_attn_gflops_hd64, gpu_attn_gflops_hd128, gpu_attn_gflops_hd256); }
+
+private:
+    static double interp(std::size_t hd, double g64, double g128, double g256) noexcept {
+        auto pick = [](double a, double b) { return a > 0.0 ? a : b; };
+        if (hd <= 64)  return pick(g64, pick(g128, g256));
+        if (hd <= 128) {
+            if (g64 > 0.0 && g128 > 0.0) {
+                const double t = (static_cast<double>(hd) - 64.0) / 64.0;
+                return g64 + t * (g128 - g64);
+            }
+            return pick(g128, pick(g64, g256));
+        }
+        if (hd <= 256) {
+            if (g128 > 0.0 && g256 > 0.0) {
+                const double t = (static_cast<double>(hd) - 128.0) / 128.0;
+                return g128 + t * (g256 - g128);
+            }
+            return pick(g256, pick(g128, g64));
+        }
+        return pick(g256, pick(g128, g64));
+    }
+};
+
+// Thread-pool behaviour measured by drex_probe Stage 1
+struct ThreadPoolProfile {
+    bool        tuned              = false;
+    bool        no_sleep           = true;
+    std::size_t steal_subchunks    = 4;    // owner sub-chunks per worker slot in parallel_for_static {1, 2, 4, 8}
+    std::size_t gemv_grain_rows    = 0;    // 0 = planner default (2 * NR)
+    double      barrier_latency_us = 0.0;  // fork/join cost of one empty parallel dispatch (0 = unmeasured)
+    double      single_core_gbps   = 0.0;  // one core streaming an L2/L3-resident GEMV (0 = unmeasured)
+};
+
+// Hardware / driver / OS ABI fingerprint used to detect stale profiles
+struct ProfileFingerprint {
+    std::string cpu_model;
+    std::string isa_name;
+    std::string primary_gpu_name;
+    std::string primary_gpu_driver;
+    std::string kernel_abi_version;
+    std::string probed_timestamp;   // ISO-8601 UTC
+
+    bool empty() const noexcept { return cpu_model.empty() && isa_name.empty() && kernel_abi_version.empty(); }
+
+    // Fingerprint of the running host (CPU model, ISA, OS kernel / build). GPU fields are
+    // filled by the caller once accelerator backends are discovered.
+    static ProfileFingerprint capture_host(const std::string& cpu_model, const std::string& isa);
+
+    // Returns a human-readable reason when `live` differs from this (probed) fingerprint,
+    // or an empty string when the profile is still valid. Empty GPU fields on either side
+    // are ignored (GPU not yet discovered / CPU-only host).
+    std::string stale_reason(const ProfileFingerprint& live) const;
+    bool is_stale_against_live(const ProfileFingerprint& live) const { return !stale_reason(live).empty(); }
+};
+
 struct CoreInfo {
     std::uint32_t os_cpu_id = 0;    // Logical OS CPU index (first SMT sibling of physical core)
     std::uint32_t numa_node = 0;
@@ -119,6 +254,13 @@ struct HardwareProfile {
     std::size_t l2_bytes  = 512 * 1024;
     std::size_t l3_bytes  = 8 * 1024 * 1024;
     std::size_t cache_line_bytes = 64;
+
+    // Schema v6: exact cache associativity & NUMA topology
+    std::size_t l1d_ways       = 0;    // 0 = unknown (analytical fallback = 8 / 12)
+    std::size_t l1d_way_bytes  = 4096; // l1d_bytes / l1d_ways: row strides that are multiples alias L1d sets
+    std::size_t l2_ways        = 0;
+    double      numa_remote_bw_ratio = 1.0; // remote-node / local-node DRAM bandwidth (1.0 on single socket)
+    double      e_to_p_bw_ratio      = 1.0; // E-core / P-core streaming bandwidth ratio on hybrid CPUs
 
     // Autotuned microkernel shapes, unrolling, B-packing & cache blocking tiles
     std::size_t gemm_mr  = 4;    // Microkernel M-register rows
@@ -171,6 +313,11 @@ struct HardwareProfile {
         double gpu_decode_gbps     = 0.0;
         double gpu_decode_eff_pct  = 0.0;
         double npu_prefill_gflops  = 0.0;
+        double cpu_decode_gbps_aliased = 0.0; // GEMV BW on L1d-way-aliased row strides (K = 2048 / 8192)
+
+        // Schema v6: first-class per-dtype kernel policies
+        CpuDtypeKernelPolicy cpu;
+        GpuDtypeKernelPolicy gpu;
     };
 
     struct SubsetRooflineEntry {
@@ -182,11 +329,51 @@ struct HardwareProfile {
     };
 
     // DREX v4.0+ Heterogeneous Accelerators (GPU / NPU), Concurrent Contention & Per-Dtype Rooflines
-    std::uint32_t profile_schema_version = 5;
+    std::uint32_t profile_schema_version = kProfileSchemaVersion;
+    ProfileFingerprint fingerprint;
+    AttentionProfile   attention;
+    ThreadPoolProfile  threadpool;
     std::vector<hal::AcceleratorProfile> accelerators;
     std::vector<hal::ContentionEntry>    contention_matrix;
     std::vector<DtypeRooflineEntry>      dtype_rooflines;
     std::vector<SubsetRooflineEntry>     subset_rooflines;
+
+    // Lookup helpers (nullptr when the dtype was never profiled)
+    const DtypeRooflineEntry* find_dtype(const std::string& key) const noexcept {
+        for (const auto& d : dtype_rooflines) if (d.dtype == key) return &d;
+        return nullptr;
+    }
+    DtypeRooflineEntry* find_dtype(const std::string& key) noexcept {
+        for (auto& d : dtype_rooflines) if (d.dtype == key) return &d;
+        return nullptr;
+    }
+    DtypeRooflineEntry& ensure_dtype(const std::string& key, double bytes_per_elem = 2.0) {
+        if (auto* d = find_dtype(key)) return *d;
+        DtypeRooflineEntry e;
+        e.dtype = key;
+        e.bytes_per_elem = bytes_per_elem;
+        e.cpu = default_cpu_policy(key);
+        dtype_rooflines.push_back(std::move(e));
+        return dtype_rooflines.back();
+    }
+
+    // Analytical (un-probed) CPU policy for a dtype derived from ISA + cache hierarchy.
+    // Reproduces the pre-v6 kernel behaviour exactly so that a missing profile is never slower.
+    CpuDtypeKernelPolicy default_cpu_policy(const std::string& dtype) const noexcept;
+
+    // Effective CPU policy for a dtype: probed entry if tuned, else analytical default.
+    CpuDtypeKernelPolicy cpu_policy(const std::string& dtype) const noexcept {
+        if (const auto* d = find_dtype(dtype); d && d->cpu.tuned) return d->cpu;
+        return default_cpu_policy(dtype);
+    }
+
+    // True when a row stride lands every row on the same L1d set group
+    bool is_l1d_way_aliased(std::size_t row_bytes) const noexcept {
+        return l1d_way_bytes >= 1024 && row_bytes >= l1d_way_bytes && (row_bytes % l1d_way_bytes) == 0;
+    }
+
+    // Analytical CPU prefill chunk (tokens) keeping the per-chunk activation working set L3-resident
+    std::size_t analytic_prefill_chunk(std::size_t bytes_per_tok) const noexcept;
 
     // Live OS/CPUID probe fallback (if no drex_hw_profile.json is provided)
     static HardwareProfile probe_live();

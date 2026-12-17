@@ -209,6 +209,27 @@ struct AcceleratorProfile {
     double ridge_ai_fp16       = 16.0;
     double ridge_ai_q8         = 32.0;
     double ridge_ai_q4         = 64.0;
+
+    // Schema v6: measured deep-profile metrics (0 = unmeasured -> analytical fallback)
+    std::size_t gpu_prefill_chunk_tok   = 0;    // best resident prefill chunk length (tokens)
+    double      kv_export_bw_gbps       = 0.0;  // device -> host KV-cache export bandwidth
+    double      kv_export_fixed_us      = 0.0;  // fixed latency of one KV export (map + sync)
+    double      sustained_thermal_derate = 0.0; // sustained/burst ratio over the long thermal window
+    double      p2p_bw_gbps             = 0.0;  // peer-to-peer bandwidth to the next GPU (multi-GPU)
+    double      npu_compile_latency_ms  = 0.0;  // graph compile / context-binary load time per shape
+    std::size_t npu_min_m               = 0;    // smallest M where the NPU beats the CPU (0 = unmeasured)
+    std::size_t gemv_max_m              = 4;    // GEMV -> GEMM crossover (largest M served by GEMV shaders)
+    bool        use_subgroup_red        = false;// subgroup reductions beat shared-memory reductions
+    double      flash_attn_gflops_hd64  = 0.0;  // measured FlashAttention-2 throughput per head_dim
+    double      flash_attn_gflops_hd128 = 0.0;
+    double      flash_attn_gflops_hd256 = 0.0;
+    bool        deep_profiled           = false;// true when profile_device_deep() populated the fields above
+
+    // Effective thermal derate: prefer the long-window sustained measurement when available
+    double effective_derate() const noexcept {
+        const double d = sustained_thermal_derate > 0.0 ? sustained_thermal_derate : thermal_derate;
+        return d < 0.4 ? 0.4 : (d > 1.0 ? 1.0 : d);
+    }
 };
 
 // Measured concurrent contention entry for active device subset mask (1..7)

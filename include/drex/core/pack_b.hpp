@@ -1319,13 +1319,18 @@ inline void gemv_q8_vnni4_micro(
     gemv_q8_vnni4_scalar<NR>(out, a_q8, b_panel, nb, bias);
 }
 
+// Default L1d K-tile (in 32-element blocks) for VNNI-4 panels when no probed `kb_blocks` is given.
+inline constexpr std::size_t kDefaultQ8Vnni4KbBlocks = 48; // ~27.6 KB of a 16-wide Q8 panel (48 KB L1d)
+inline constexpr std::size_t kDefaultQ4Vnni4KbBlocks = 64; // ~24 KB of a 16-wide Q4 panel
+
 template <std::size_t NR, std::size_t PREFETCH_BYTES = cfg::kPrefetchBytes>
 inline void gemm_q8_vnni4_panel(
     float* __restrict c_panel, std::size_t ldc,
     const VnniActBlockQ8* __restrict a_q8,
     const std::uint8_t* __restrict b_panel,
     std::size_t M, std::size_t valid_n, std::size_t nb,
-    const float* __restrict bias) noexcept
+    const float* __restrict bias,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t blk_bytes = q8_vnni4_block_bytes(NR);
     (void)blk_bytes;
@@ -1337,8 +1342,8 @@ inline void gemm_q8_vnni4_panel(
 
         // L1d-resident K-tiling for wide K (e.g. Gemma 3 FFN K=6912 where b_panel > 48KB L1d):
         // keeps 48 blocks (~27.6KB) of b_panel hot in L1d across all MR=12 / MR=4 M-sweeps.
-        if (nb > 80 && M >= 16 && valid_n == 16) {
-            constexpr std::size_t kKb = 48;
+        const std::size_t kKb = kb_blocks > 0 ? kb_blocks : kDefaultQ8Vnni4KbBlocks;
+        if (nb > 80 && nb > kKb && M >= 16 && valid_n == 16) {
             const std::size_t m_bulk = (M / 4) * 4;
             for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
                 const std::size_t b1 = std::min(nb, b0 + kKb);
@@ -1885,7 +1890,8 @@ inline void eval_q8_vnni4_rows(
     const VnniActBlockQ8* __restrict a_q8, std::size_t M, std::size_t K,
     const std::uint8_t* __restrict packed_b, std::size_t pack_nr,
     const float* __restrict bias_full,
-    std::size_t n0, std::size_t n1) noexcept
+    std::size_t n0, std::size_t n1,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t nr          = (pack_nr == 16 || pack_nr == 8) ? pack_nr : 16;
     const std::size_t nb          = K / 32;
@@ -1906,13 +1912,13 @@ inline void eval_q8_vnni4_rows(
             else          gemv_q8_vnni4_micro<8>(tmp, a_q8, b_panel, nb, bptr);
             std::memcpy(c_slice + col, tmp, nr * sizeof(float));
         } else if (off == 0) {
-            if (nr == 16) gemm_q8_vnni4_panel<16>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
-            else          gemm_q8_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
+            if (nr == 16) gemm_q8_vnni4_panel<16>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
+            else          gemm_q8_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
         } else {
             // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
             auto& full = detail_packed_scratch(M * nr);
-            if (nr == 16) gemm_q8_vnni4_panel<16>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
-            else          gemm_q8_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+            if (nr == 16) gemm_q8_vnni4_panel<16>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
+            else          gemm_q8_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
             for (std::size_t m = 0; m < M; ++m)
                 for (std::size_t r = 0; r < valid_n; ++r)
                     c_slice[m * ldc + col + r] = full[m * nr + off + r] + (bptr ? bptr[r] : 0.0f);
@@ -2250,7 +2256,8 @@ inline void gemm_q4_vnni4_panel(
     const VnniActBlockQ8* __restrict a_q8,
     const std::uint8_t* __restrict b_panel,
     std::size_t M, std::size_t valid_n, std::size_t nb,
-    const float* __restrict bias) noexcept
+    const float* __restrict bias,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t blk_bytes = q4_vnni4_block_bytes(NR);
     std::size_t m = 0;
@@ -2263,8 +2270,8 @@ inline void gemm_q4_vnni4_panel(
         // L1d-resident K-tiling for wide K (e.g., W_down K=4864 where b_panel > 48KB L1d):
         // keeps 64 blocks (~24KB) of b_panel hot in L1d across all MR=12 sweeps!
         if constexpr (SYM_Q4_0) {
-            if (nb > 80 && M >= 24 && valid_n == 16) {
-                constexpr std::size_t kKb = 64;
+            const std::size_t kKb = kb_blocks > 0 ? kb_blocks : kDefaultQ4Vnni4KbBlocks;
+            if (nb > 80 && nb > kKb && M >= 24 && valid_n == 16) {
                 const std::size_t m_bulk = (M / 4) * 4;
                 for (std::size_t b0 = 0; b0 < nb; b0 += kKb) {
                     const std::size_t b1 = std::min(nb, b0 + kKb);
@@ -2890,7 +2897,8 @@ inline void eval_q4_vnni4_rows(
     const std::uint8_t* __restrict packed_b, std::size_t pack_nr,
     const float* __restrict bias_full,
     std::size_t n0, std::size_t n1,
-    bool sym_q4_0 = false) noexcept
+    bool sym_q4_0 = false,
+    std::size_t kb_blocks = 0) noexcept
 {
     const std::size_t nr          = (pack_nr == 16 || pack_nr == 8) ? pack_nr : 16;
     const std::size_t nb          = K / 32;
@@ -2912,8 +2920,8 @@ inline void eval_q4_vnni4_rows(
             std::memcpy(c_slice + col, tmp, nr * sizeof(float));
         } else if (off == 0) {
             if (nr == 16) {
-                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
-                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
+                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
+                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr, kb_blocks);
             } else {
                 gemm_q4_vnni4_panel<8>(c_slice + col, ldc, a_q8, b_panel, M, valid_n, nb, bptr);
             }
@@ -2921,8 +2929,8 @@ inline void eval_q4_vnni4_rows(
             // Range starts inside a panel: same panel kernel on the whole panel, keep the needed columns.
             auto& full = detail_packed_scratch(M * nr);
             if (nr == 16) {
-                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
-                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
+                if (sym_q4_0) gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, true>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
+                else          gemm_q4_vnni4_panel<16, cfg::kPrefetchBytes, false>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr, kb_blocks);
             } else {
                 gemm_q4_vnni4_panel<8>(full.data(), nr, a_q8, b_panel, M, nr, nb, nullptr);
             }
