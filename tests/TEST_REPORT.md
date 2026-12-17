@@ -18,7 +18,7 @@ speed or output quality of real checkpoints.
 | Model families vs HF oracle, safetensors BF16 (14 families) | **14/14 pass** |
 | GGUF formats incl. llama.cpp-style IQ3_XXS / IQ2_XXS / IQ1_S / Q4_K_M mixes | **pass** (Gemma 1/2/3 K-quant drift resolved, 3.1) |
 | On-load dtype conversion (bf16, f32, bf16_vnni2, q8_0, q8_vnni4, q4_0, Pack-B) | pass; Q8_0/Q4_0 byte-identical with llama.cpp |
-| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2) |
+| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2); since the native F16 kernels, F16 is held to a 1-BF16-ulp bound instead (section 5) |
 | `drex_serve` (OpenAI HTTP + SSE, continuous batching, int8/q4_0 KV) | **27/27 pass** |
 | Vulkan backend incl. GPU-resident engine (lavapipe) | **pass** |
 | OpenCL backend (PoCL) incl. flash attention and GPU-resident engine | **pass** (kernel fixed, 3.3) |
@@ -85,7 +85,7 @@ ill-conditioned positions it is slightly less precise than llama.cpp. Still wort
 K-quant checkpoint against llama.cpp.
 
 ### 3.2 Batch invariance (all weight formats)
-Fixed by #18–#27. A token's logits are now bit-identical whether it is decoded alone or with other sequences, for
+Fixed by #18–#27 (see section 5 for later changes: native F16 kernels and the VNNI-4 tile fix). A token's logits are now bit-identical whether it is decoded alone or with other sequences, for
 every weight format: BF16, F32, F16, all GGUF quantisations, on-load Q8_0/Q4_0, and all Pack-B layouts (BF16
 packed NR 4/8/16, BF16 VNNI-2 NR 8/16 incl. AMX, Q8/Q4 VNNI-4).
 
@@ -145,3 +145,29 @@ Passed / failed / skipped per suite from the final `tests/run_all.py` run (`lega
 | server-arm64-sve2 | 14/0 | – | pass | 27/0 | |
 
 No failures on any profile. Skips are the hardware backends this host does not have (section 3.4).
+
+## 5. Update 2026-12-17: profile schema v6, transformers 5, VNNI-4 batch fix
+
+Same host type (4-core Sapphire Rapids Xeon, no GPU/NPU). `ctest`: all 7 programs pass (`drex_test_kernels` 19/0/0
+with the fixture generated, `drex_test_tokenizer`, `drex_test_hardware`, `drex_test_v6_profile` 13/0, `test_drex_core`,
+`test_drex_hetero`; `drex_test_models` skipped its checks because the model fixtures were not built this round).
+
+| # | Change | Effect | Test |
+|---|---|---|---|
+| 28 | Kernel tile sizes, GEMV rows, prefetch, VNNI-4 K-tiles, Flash-GQA `B_c`, Split-KV and prefill thresholds, thread-pool sub-chunks and GPU GEMV→GEMM cutoffs read from the probed profile (schema v6) | defaults unchanged on unprobed machines | every selectable variant vs FP64 in `drex_test_kernels`; `drex_test_v6_profile` |
+| 29 | Config files saved by transformers 5 (`rope_parameters`, Gemma 3 nested layout) were read only partly | YaRN / LongRoPE / Llama-3 models saved with transformers 5 got wrong RoPE frequencies | `rope_parameters_v5_layout_matches_v4_rope_scaling`; RoPE vectors from transformers 4.57.6 and 5.27.1 |
+| 30 | YaRN `factor` was recomputed from `max_position_embeddings / original_max_position_embeddings` when the original length was given | differed from current transformers when the two disagree | new `yarn_factor` RoPE case |
+| 31 | Q8_VNNI4 `MR = 12` tile used `float(i − sum128) × d`, the other tiles `fmsub(i, d, d·sum128)` | batches of ≥ 12 rows differed in the last bit from single rows | VNNI-4 batch check, also at K = 4096 |
+| 32 | Q4_VNNI4 (symmetric Q4_0): GEMV and `MR = 8 / 4` tiles folded the −8 offset in floating point, the `MR = 12` tile in exact INT32 | same as 31 | same |
+
+Speed of 31–32 on this host: Q8_VNNI4 prefill 4–9 % faster, Q4_VNNI4 `M = 1..8` about 5–8 % faster, nothing slower
+beyond noise.
+
+**F16 exception.** The native F16 kernels (added before this round) use a multi-accumulator GEMV for decode and a
+register-blocked GEMM for prefill; they add in different orders, so F16 batched rows are not bit-identical to
+single rows. Making them identical would cost decode or prefill speed, so the kernel suite checks a bound instead:
+within 1e-5 of the row's largest output and 1 BF16 ulp (measured drift about 2e-7, BF16 outputs identical in the
+test).
+
+Not covered here: `drex_probe` on real GPU/NPU hardware and end-to-end model comparisons against llama.cpp after
+the v6 changes (they need the target laptop).

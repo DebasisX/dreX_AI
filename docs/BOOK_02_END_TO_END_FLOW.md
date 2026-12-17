@@ -7,11 +7,12 @@ This book traces the **exact execution path** through `dreX_AI`, naming the exac
 ## 1. Stage A: Hardware Probe → `drex_hw_profile.json` → `drex_compiled_config.hpp`
 
 1. **Live Probe (`HardwareProfile::probe_live()` in `src/hw_profile.cpp`):**
-   - Reads CPU ISA flags (`CPUID`/`XGETBV` on x86, `getauxval` on ARM64), physical/logical cores, P-core vs E-core topology, L1d/L2/L3 cache sizes, RAM, and NUMA nodes.
+   - Reads CPU ISA flags (`CPUID`/`XGETBV` on x86, `getauxval` on ARM64), physical/logical cores, P-core vs E-core topology, L1d/L2/L3 cache sizes and associativity (`l1d_ways`, `l2_ways`), RAM, and NUMA nodes.
    - Calls `compute_roofline_metrics()` to compute `ridge_ai_bf16`, `ridge_ai_q8`, `ridge_batch_bf16`, `ridge_batch_q8`, and `machine_tier`.
 2. **Autotuner (`tools/drex_probe.cpp` or `drex::run_device_profiler()` in `android/app/src/main/cpp/hw_profiler_bridge.hpp`):**
    - Sweeps `gemm_mr × gemm_nr`, `k_unroll`, `tile_mc × tile_kc`, `e_to_p_ratio`, `gemv_nr`, `optimal_gemv_threads`, `prefetch_distance_bytes`, `pack_b`, and `pack_vnni`.
-   - Saves `drex_hw_profile.json` (`HardwareProfile::save_json()`).
+   - Schema v6 stages add the thread-pool profile (barrier latency, steal sub-chunks), a `CpuDtypeKernelPolicy` per weight format, the `AttentionProfile` (Flash-GQA `B_c`, Split-KV thresholds, prefill chunk, attention GFLOP/s), deep per-accelerator tuning, dense + quantized contention, and a hardware/driver fingerprint.
+   - Saves `drex_hw_profile.json` (`HardwareProfile::save_json()`). At runtime `DrexRuntime` compares the stored fingerprint with the live machine and warns once if it is stale.
    - On desktop/server builds, `HardwareProfile::emit_compiled_header()` can generate `drex_compiled_config.hpp`, which `include/drex/core/compiled_config.hpp` includes via `__has_include("drex_compiled_config.hpp")`.
 
 ---

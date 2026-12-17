@@ -23,7 +23,7 @@ This book documents the internal C++23 architecture of `dreX_AI`, file by file.
 
 ## 2. Components (`include/drex/components/`)
 
-- `model_config.hpp`: Universal `ModelConfig` parsed from HuggingFace `config.json` or GGUF metadata (supports Qwen 2/2.5/3/3.5/3.6/3.8, Llama 3/4, Mistral/Mixtral, Gemma 1/2/3, Phi-3/4, and DeepSeek-V2/V3/R1 fields including sliding windows, logit soft-capping, GeGLU, 4-norm sandwich, RoPE scaling types, and MLA rank dimensions).
+- `model_config.hpp`: Universal `ModelConfig` parsed from HuggingFace `config.json` or GGUF metadata (supports Qwen 2/2.5/3/3.5/3.6/3.8, Llama 3/4, Mistral/Mixtral, Gemma 1/2/3, Phi-3/4, and DeepSeek-V2/V3/R1 fields including sliding windows, logit soft-capping, GeGLU, 4-norm sandwich, RoPE scaling types, and MLA rank dimensions). RoPE settings are read from both the transformers 4.x `rope_scaling` block and the transformers 5.x `rope_parameters` block (including Gemma 3's nested per-layer-type layout), and an explicit YaRN `factor` is always kept.
 - `embedding.hpp`: Token embedding lookup (+ optional `sqrt(hidden_size)` embedding scaling for Gemma).
 - `rms_norm.hpp`: Vectorized RMSNorm + zero-centered `1 + weight` mode (`norm_zero_centered`) for Gemma/Qwen3.5.
 - `rope.hpp` & `nd_rope.hpp`: 1D, `llama3`, `linear`, `yarn`, `dynamic`, `longrope`, Gemma 3 dual-RoPE (`rope_local_`), and N-dimensional Rotary Position Embeddings.

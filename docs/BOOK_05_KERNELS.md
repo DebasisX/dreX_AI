@@ -28,11 +28,13 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
    - If the optimal plan splits across GPU and/or NPU, it launches async GPU/NPU tickets on disjoint row ranges `[0 .. npu_rows)`, `[npu_rows .. npu_rows + gpu_rows)`, runs the CPU's disjoint shard `[cpu_begin .. N)` immediately on the local `ThreadPool` (using cached per-shard `Pack-B`/`VNNI` weights!), and then calls `wait()` on each accelerator ticket. If any accelerator returns an error (`DeviceLost`, `UnsupportedDtype`, etc.), the CPU transparently computes the failed shard so inference **never fails or loses accuracy**.
 2. **Tier 1 — Decode GEMV (`M == 1`):**
    - Completely memory-bandwidth bound ($\text{AI} \le 2$ FLOP/byte).
-   - Dispatches to `optimal_gemv_threads` (capped to avoid cross-cluster cache coherence thrashing) and unrolls `gemv_nr` output rows simultaneously (typically `4` or `8`) so each input activation vector $x_k$ is loaded into registers **once** and reused across `gemv_nr` weight rows.
-   - The GEMV is the Tier-2 GEMM microkernel run with `MR = 1`, so a row decoded alone is **bit-identical** to the same row decoded in a batch (batch invariance).
+   - Dispatches to `optimal_gemv_threads` (capped to avoid cross-cluster cache coherence thrashing) and unrolls `gemv_nr` output rows simultaneously so each input activation vector $x_k$ is loaded into registers **once** and reused across `gemv_nr` weight rows.
+   - Since profile schema v6 the GEMV shape comes from the weight format's `CpuDtypeKernelPolicy` (`RuntimePlanner::plan_linear_for_format`): rows `{1,2,4,8}`, K-unroll, prefetch distance and hint (`none` / `T0` / `NTA`), and thread count. When a weight row's byte length is a multiple of `l1d_way_bytes` (e.g. `K = 2048` or `8192` in F16/BF16), consecutive rows map to the same L1d sets, so the planner switches to the separately measured `gemv_nr_aliased`.
+   - For BF16 and the packed formats the GEMV is the Tier-2 GEMM microkernel run with `MR = 1`, so a row decoded alone is **bit-identical** to the same row decoded in a batch (batch invariance). F16 is the exception: its decode GEMV splits each dot product across SIMD lanes while its batched GEMM accumulates along K, so results may differ in the last bit (bounded in the tests to ≤ 1e-5 of the row maximum, ≤ 1 BF16 ulp).
 3. **Tier 2 — 3-Level Cache-Blocked CPU GEMM (`M > 1`):**
    - Compute-bound prefill and batched decode ($B \ge 2$).
    - Tiles the loop nest into `MC × K` (activation panel, capped at ~1 MiB), `NC` weight panels, and `MR × NR` (register-resident FMA accumulator tile). BF16 GEMMs do not split K, so each output is summed in the same order as in the GEMV.
+   - `MC`/`MR` for F16, the L2-resident M-tile for VNNI-4, and the VNNI-4 L1d K-tile (`kb_blocks`, previously fixed at 48 blocks for `Q8_VNNI4` and 64 for `Q4_VNNI4`) all come from the format's profiled policy, as does whether a raw `Q8_0`/`Q4_0`/`Q4_K` weight is repacked to VNNI-4 for this `M` (`vnni_pack_min_m`).
    - Uses `BF16_VNNI2` (`vdpbf16ps` / `vbfmmlaq_f32`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32` / `vmmlaq_s32`), `AMX` (`_tile_dpbf16ps` / `_tile_dpbssd`), or `Pack-B` contiguous panels when enabled.
 4. **Tier 3 — Zero-Copy Direct Dequant-on-the-Fly Microkernels:**
    - When weights stay untouched in mmap (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, plus zero-copy Safetensors `ST_AWQ_INT4`, `ST_GPTQ_INT4`, and OCP `ST_MXFP4`), DREX dequantizes directly inside SIMD registers (`AVX-512`, `AVX2`, `ARM64 NEON/DotProd/I8MM/SVE2`) without ever materializing an unpacked `FP32` or `BF16` matrix in RAM.
@@ -47,6 +49,12 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 - **AVX2 (`ymm0`–`ymm15`, 16 × 256-bit regs):** 8 `f32` lanes per register; typically `MR = 6`, `NR = 16` (12 accumulator regs + 4 scratch regs, zero register spills!).
 - **ARM64 NEON (`v0`–`v31`, 32 × 128-bit regs):** 4 `f32` lanes per register; `MR = 4..8`, `NR = 8..16` with `vdotq_s32` (DotProd), `vmmlaq_s32` (I8MM 2×8 × 8×2 matrix-multiply-accumulate), and `vbfmmlaq_f32` (BF16).
 - **ARM64 SVE / SVE2:** Vector-length-agnostic `svfloat32_t` predicated loops (`svwhilelt_b32`) handling arbitrary tail sizes without scalar cleanup code.
+
+### 2.1b Native F16 Kernels (`quant_weights.hpp`)
+`F16` (IEEE binary16) weights run without converting to BF16. On AVX-512, AVX2+F16C (`vcvtph2ps`) and ARM64 NEON (native FP16 loads), rows are widened to FP32 inside the kernel:
+- **Decode (`gemv_f16_dispatch` → `gemv_f16_rows`):** compiled variants for 1, 2, 4 and 8 rows × K-unroll × prefetch hint, selected by the F16 policy (this replaced the old fixed one-row `gemv_f16_nr1`); activations can be read as BF16 directly (`direct_bf16_act`) instead of being widened to FP32 first.
+- **Prefill / batches (`gemm_f16_mr_nr4<MR>`):** `MR ∈ {6, 4, 2, 1}` × `NR = 4` register tiles, with `MC` from the policy.
+- Every combination is checked against an FP64 reference in `drex_test_kernels` (`f16_gemv_gemm_all_policy_variants_vs_fp64`).
 
 ### 2.2 Intel AMX Tile Kernels (`include/drex/core/amx_kernels.hpp`)
 On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile registers (`tmm0`–`tmm7`, each 1 KB = `16 × 64` bytes):
@@ -72,6 +80,8 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 | `ST_AWQ_INT4` / `ST_GPTQ_INT4` | group (`128`) | 4 / 8 elem | ~4.25 | Zero-copy Safetensors `uint32` packed nibbles + group scales + `qzeros` |
 | `ST_MXFP4` | 32 | 16 + 1 | 4.25 | OCP `E2M1` 4-bit nibbles (`K/2`) + `E8M0` uint8 block scales (`K/32`) |
 
+> **Packed VNNI-4 batch invariance:** the 1-, 4-, 8- and 12-row `Q8_VNNI4` / `Q4_VNNI4` tiles (`pack_b.hpp`) and the L1d K-tiled long-K path all fold each 32-value block's activation offset with the same rounding (`fmsub` for Q8; integer `-8` offset for symmetric Q4_0), so a token's outputs do not depend on how many rows share the batch.
+
 > **CPU Integer Dot-Product Fast Paths (x86 AVX-VNNI & ARM64 NEON DotProd/I8MM, `quant_weights.hpp`):** In addition to `Q4_0`, `Q8_0`, `Q8_VNNI4`, and `Q4_VNNI4` online-packed 4-bit panels (`pack_b_q4_vnni4_from_q4_0`), DREX implements 4-row and 1-row integer dot kernels (`dot4_q5_0_act_q8`, `dot4_q4_k_act_q8`, `dot4_q5_k_act_q8`, `dot4_q6_k_act_q8`, plus `dot1_*` tails) using `dpbusd256_u8s8` on x86 and `vdotq_s32`/`vusdotq` on ARM64 NEON (`max_rel = 0.0067–0.0106` live verified).
 
 ---
@@ -79,7 +89,7 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 ## 3. GPU Compute Kernels (Mobile & Desktop)
 
 ### 3.1 OpenCL Backend (`src/backends/opencl/opencl_backend.cpp`)
-Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compiles embedded 5-part OpenCL C kernels once and caches the driver-compiled machine binary (`CL_PROGRAM_BINARIES`) on disk keyed by `(device_name, driver_version, source_length)` for near-instant subsequent startups.
+Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compiles embedded 5-part OpenCL C kernels once and caches the driver-compiled machine binary (`CL_PROGRAM_BINARIES`) on disk keyed by `(device_name, driver_version, source_length)` for near-instant subsequent startups. The workgroup size (`wg_x`/`wg_y`) and `image2d_t` choice that `drex_probe` measures are re-applied in every process through `apply_tuned_profile()` (before schema v6 a fresh process reset them to `16` and buffers).
 
 **Embedded Kernels & Resident Engine (`OpenCLResidentTransformer`):**
 1. **`drex_nop` & `drex_bw_stream`:** Measure true command-queue launch latency (µs) and cold-DRAM / VRAM `float4` streaming bandwidth (GB/s).
@@ -89,7 +99,9 @@ Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compil
 5. **Zero-Host-Sync Resident Engine (`kOpenClKernelsSrcPart5` → `OpenCLResidentTransformer`):** Keeps hidden states and KV cache (`[B, L, nkv, max_seq, hd]`) resident on the OpenCL command queue with `drex_res_rmsnorm`, `drex_res_fused_res_norm`, `drex_res_add_bf16`, `drex_res_swiglu_bf16`, `drex_res_rope_kv`, `drex_res_flash_gqa`, `drex_res_gather_rows`, `drex_argmax_stage1_bf16` / `drex_argmax_stage2`, and `drex_res_bf16_to_f32` — single `clEnqueueReadBuffer` only for final tokens/logits (`prefill_max_err = 0.00098 BF16 / 0.00586 Q4_0` live on Intel Iris Xe).
 
 ### 3.2 Vulkan Compute Backend (`src/backends/vulkan/`)
-Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android Mali/Adreno/Xclipse, Raspberry Pi 4/5 Mesa `v3dv`, Windows, and Linux). All 19 GLSL 450 shaders in `src/backends/vulkan/shaders/` are AOT-compiled with `glslc -O` into `src/backends/vulkan/vulkan_spirv.hpp` (zero runtime GLSL compiler dependency!):
+Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android Mali/Adreno/Xclipse, Raspberry Pi 4/5 Mesa `v3dv`, Windows, and Linux). All 33 GLSL 450 shaders in `src/backends/vulkan/shaders/` are AOT-compiled with `glslc -O` into `src/backends/vulkan/vulkan_spirv.hpp` (zero runtime GLSL compiler dependency!).
+
+`select_linear_pipe()` picks the shader per weight format from the profiled `GpuDtypeKernelPolicy`: GEMV while `M <= gemv_max_m` (the probed GEMV→GEMM crossover, `4` when unprobed), then the profiled prefill variant first and DP4A > FP16 > FP32 only as the fallback order. The old fixed `M <= 4` / `Tile64x64` / DP4A-first rules are now just the defaults.
 
 | Shader File | Pipeline Handle | Workgroup | Purpose & Dispatch Rule |
 |---|---|---|---|
@@ -98,7 +110,12 @@ Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android
 | `drex_gemm_{f16,fp8_e4m3,int8_scaled}.comp` | `pipe_f16_` / `pipe_fp8_` / `pipe_int8_` | `16×16×1` | Native Safetensors `F16`, `FP8_E4M3`, `INT8_SCALED` GEMM |
 | `drex_gemm_{q8_0,q4_0,q5_0}.comp` | `pipe_q8_` / `pipe_q4_` / `pipe_q5_0_` | `16×16×1` | Direct 32-elem GGUF block dequant GEMM |
 | `drex_gemm_{q4_k,q5_k,q6_k}.comp` | `pipe_q4k_` / `pipe_q5k_` / `pipe_q6k_` | `16×16×1` | Direct 256-elem GGUF K-quant dequant GEMM |
+| `drex_gemm_{bf16_f16,f16_f16,q4_0_f16}.comp` | `pipe_bf16_f16_` / `pipe_f16_f16_` / `pipe_q4_f16_` | `16×16` | FP16-compute tiled GEMM (64×64 tiles) on GPUs with native FP16 |
+| `drex_quantize_q8_1.comp` + `drex_gemm_{q8_0,q4_0}_dp4a.comp` | `pipe_quant_q8_1_` / `pipe_q8_dp4a_` / `pipe_q4_dp4a_` | `64×1` / `16×16` | Activations quantised once to `Q8_1`, then integer DP4A GEMM (`BM = BN = 64`, `BK = 32`) |
+| `drex_gemv_{f16,q8_0,q4_0}.comp` | `pipe_gemv_f16_` / `pipe_gemv_q8_` / `pipe_gemv_q4_` | `32×4` / `16×4` | Multi-row decode GEMV (4 or 8 output rows per workgroup) |
+| `drex_gemv_{q8_0,q4_0}_q8_dp4a.comp` | `pipe_gemv_q8_q8_dp4a_` / `pipe_gemv_q4_q8_dp4a_` | `16×4` | DP4A decode GEMV on `Q8_1` activations |
 | `drex_flash_gqa_bf16.comp` | `pipe_flash_gqa_` | `64×1×1` | `B_c = 32` tiled causal GPU FlashAttention-2 (`head_dim <= 256`) |
+| `drex_res_flash_gqa_prefill{,_f16,_hd}.comp` | resident prefill pipelines | `16×16` | Tiled FlashAttention-2 prefill: generic, `head_dim = 64` (`BQ = 64`, `BKV = 32`), and `head_dim = 128/256` (`BQ = BKV = 32`, used by Gemma 3) |
 | `drex_res_{rmsnorm,elemwise,rope_kv,flash_gqa,argmax}.comp` | `pipe_res_*_` | `64×1×1` | **5 Zero-Host-Sync Resident SPIR-V shaders** (`bf16x2` word-atomic writes, `vkCmdPipelineBarrier` between dependent dispatches inside a single `VkCommandBuffer` submission with `vkResetDescriptorPool`) |
 
 > Upgrading `drex_gemm_bf16.comp` to 16×16 `shared` tiling more than doubled live Vulkan throughput on Intel Iris Xe (from ~50 GF/s to **132.4 GF/s**), and `VulkanResidentTransformer` runs prefill, greedy decode, batched decode, and speculative verify in **one `vkQueueSubmit` per forward pass** (`prefill_max_err = 0.00083 BF16 / 0.00572 Q4_0` live verified).
@@ -151,8 +168,8 @@ Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows S
 - **Rotary Position Embeddings (`rope.hpp`):** Precomputed `cos`/`sin` tables for 1D RoPE (LLMs), 2D Vision RoPE (ViT), and 3D M-RoPE (Qwen2-VL / Qwen2.5-VL multimodal temporal+height+width positions).
 - **Fused Gate + Up + SwiGLU (`swiglu_ffn.hpp`):** Vectorized `silu(gate) * up` using polynomial `expf` approximation inside SIMD registers.
 - **FlashAttention-2 Block-Tiled Online-Softmax GQA (`kernels.hpp` + GPU OpenCL/Vulkan/CUDA/Metal):**
-  - **CPU (`drex::ops::flash_gqa_bf16`):** Tiles the KV sequence into blocks of `B_c = 32` tokens, computing 32 Q·K dot products with `t + 2` software prefetching, rescaling the output accumulator **once per 32 tokens** (32× fewer rescales), and running vectorized `fast_exp` + `axpy_f32_bf16` across **AVX-512, AVX2, and ARM64 NEON** (also vectorizing `add_inplace_bf16`, `gelu_tanh_inplace_bf16`, and `apply_rope_half_split_bf16` on ARM64 NEON).
-  - **GPU (`execute_flash_gqa` across OpenCL, Vulkan SPIR-V, CUDA NVRTC, and Apple Metal MSL):** 64-thread workgroup per `(head, qi)` with `B_c = 32` shared-memory online-softmax tiling (`head_dim <= 256`, zero $O(S^2)$ matrix). Roofline-guarded via `RuntimePlanner::set_flash_gqa_hook` (`flops >= 3e7`) so short contexts stay zero-overhead on CPU while long contexts offload automatically to the fastest GPU (live verified at `max_err = 4.77e-7` on both OpenCL and Vulkan).
+  - **CPU (`drex::ops::flash_gqa_bf16`):** Tiles the KV sequence into blocks of `B_c` tokens (`16`, `32` or `64`, measured per machine by `drex_probe` Stage 3 and stored as `AttentionProfile::cpu_tile_bc`; `32` when unprobed), computing `B_c` Q·K dot products with `t + 2` software prefetching, rescaling the output accumulator **once per tile** (`B_c`× fewer rescales), and running vectorized `fast_exp` + `axpy_f32_bf16` across **AVX-512, AVX2, and ARM64 NEON** (also vectorizing `add_inplace_bf16`, `gelu_tanh_inplace_bf16`, and `apply_rope_half_split_bf16` on ARM64 NEON).
+  - **GPU (`execute_flash_gqa` across OpenCL, Vulkan SPIR-V, CUDA NVRTC, and Apple Metal MSL):** 64-thread workgroup per `(head, qi)` with `B_c = 32` shared-memory online-softmax tiling (`head_dim <= 256`, zero $O(S^2)$ matrix). Roofline-guarded via `RuntimePlanner::set_flash_gqa_hook` so short contexts stay zero-overhead on CPU while long contexts offload automatically to the fastest GPU. With a v6 profile the hook compares measured CPU vs GPU attention GFLOP/s at the model's `head_dim` plus the measured transfer cost (`h2d`/`d2h` bandwidth, KV-sync latency) instead of the old fixed `+150 µs` overhead and `0.75×` threshold (live verified at `max_err = 4.77e-7` on both OpenCL and Vulkan).
 - **Gated DeltaNet (`gated_deltanet.hpp`):** Recurrent linear-attention state update for Qwen3.5 / 3.6 / 3.8 3:1 hybrid layers ($O(1)$ per-token memory regardless of context length), with `hetero_fn` GPU/NPU offload for `in_proj_qkvz`, `in_proj_ba`, and `out_proj`.
 - **Grouped-GEMM MoE (`moe_ffn.hpp`):** For `M > 1` prefill/batching, buckets tokens by active expert and runs compact multi-token GEMMs (`hetero_fn` routed to GPU/NPU when available) alongside softmax or DeepSeek sigmoid routing (`routing_bias` + `routed_scaling_factor`).
 
@@ -164,7 +181,7 @@ Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows S
   - Supports `BF16`, `INT8` (1 B/elem + `fp32` head-slice scale), `FP8_E4M3` (E4M3FN byte + L1 256-entry LUT), and `Q4_0` (0.5 B/elem packed nibbles + `fp32` scale).
   - Executed by `ops::flash_gqa_quant_kv` on CPU and `drex_kv_scatter_int8` / `drex_kv_scatter_q4_0` / `drex_flash_gqa_resident_quant` inside `CudaResidentTransformer`.
 - **Split-KV FlashDecoding (`kernels.hpp`, `cuda_backend.cpp`):**
-  - Eliminates GPU/CPU under-utilization at `M == 1`, long context (`kv_len >= 256` on CPU, `drex_flash_decoding_split_kv` + `drex_flash_decoding_reduce` on CUDA with split-bucketed CUDA Graphs): partitions KV length across parallel blocks/workers and combines `(max_logit, lse, weighted_v)` with exact online log-sum-exp rescaling.
+  - Eliminates GPU/CPU under-utilization at `M == 1`, long context (on CPU from `kv_len >= AttentionProfile::split_kv_min_len`, default `256`, with at most `split_kv_max_splits` splits — both probed per machine; `drex_flash_decoding_split_kv` + `drex_flash_decoding_reduce` on CUDA with split-bucketed CUDA Graphs): partitions KV length across parallel blocks/workers and combines `(max_logit, lse, weighted_v)` with exact online log-sum-exp rescaling.
 - **True PagedAttention Kernel (`paged_kv_cache.hpp`, `gqa_attention.hpp`, `resident_engine.hpp`):**
   - `ops::flash_gqa_paged_bf16` (CPU) and `IResidentTransformer::forward_paged_greedy` (`CudaResidentTransformer` block-table lookup over 16-token KV pages) eliminate contiguous `[max_batch, max_seq]` padding waste and feed `ContinuousBatchScheduler::paged_worker_loop`.
 - **Universal Decoder & Vision/Diffusion Kernel Extensions:**
