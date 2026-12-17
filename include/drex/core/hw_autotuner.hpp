@@ -974,7 +974,7 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
             se.label = hal::hw_mask_name(m);
             const hal::ContentionEntry* ce = nullptr;
             for (const auto& c : hw.contention_matrix) {
-                if (c.subset_mask == m) { ce = &c; break; }
+                if (c.subset_mask == m && !c.quantized) { ce = &c; break; }
             }
             if (ce && ce->aggregate_gflops > 0.0) {
                 se.peak_gflops = ce->aggregate_gflops;

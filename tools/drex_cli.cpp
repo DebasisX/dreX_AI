@@ -328,6 +328,14 @@ void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOption
         }
         if (avail.empty()) std::cout << "    (None detected — running pure CPU Peak Mode)\n";
     }
+    std::cout << "  --- Online Calibration (measured / predicted throughput) ---\n";
+    {
+        std::istringstream cal(rt.calibration_summary());
+        for (std::string ln; std::getline(cal, ln);) std::cout << "    " << ln << "\n";
+    }
+    if (!rt.profile_stale_reason().empty()) {
+        std::cout << "  [!] Profile is STALE: " << rt.profile_stale_reason() << " (re-run drex_probe)\n";
+    }
     std::cout << "=======================================================================\n\n";
 }
 

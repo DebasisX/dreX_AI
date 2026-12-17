@@ -156,10 +156,15 @@ public:
     void set_hw_mask(std::uint8_t mask) noexcept;
     std::uint8_t hw_mask() const noexcept { return opts_.hw_mask; }
     std::string placement_summary() const;
+    // Closed-loop OnlineCalibrator state (per-device compute / bandwidth / phase corrections)
+    std::string calibration_summary() const;
+    // Non-empty when the loaded drex_hw_profile.json was probed on different hardware / drivers
+    const std::string& profile_stale_reason() const noexcept { return profile_stale_reason_; }
     std::size_t vocab_size() const noexcept { return model_ ? model_->vocab_size() : 0; }
 
 private:
     void configure_hetero_hooks();
+    void check_profile_staleness(const hal::IComputeBackend* primary_gpu);
     Result<std::unique_ptr<IModel>> load_model_impl(const std::filesystem::path& model_path);
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
 
@@ -176,6 +181,9 @@ private:
     HeteroHookCtx                              hetero_ctx_;
     std::unique_ptr<IModel>                    model_;
     std::unique_ptr<IModel>                    draft_model_;
+    bool                                       profile_from_json_ = false;
+    bool                                       stale_warned_      = false;
+    std::string                                profile_stale_reason_;
 };
 
 } // namespace drex

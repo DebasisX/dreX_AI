@@ -1085,6 +1085,11 @@ inline void stage5_quant_contention(HardwareProfile& hw, hal::IComputeBackend* g
                       << " (" << ce.npu_eff_bw_gbps << ") -> Agg=" << ce.aggregate_gflops << " | " << ce.aggregate_bw_gbps << "\n";
         }
     };
+    // Isolated baselines of the same quantized workload: the planner divides each concurrent
+    // entry by its singleton to get a pure contention ratio (independent of kernel shape).
+    measure(hal::kMaskCPU);
+    if (gpu) measure(hal::kMaskGPU);
+    if (npu) measure(hal::kMaskNPU);
     if (gpu) measure(hal::kMaskCPU | hal::kMaskGPU);
     if (npu) measure(hal::kMaskCPU | hal::kMaskNPU);
     if (gpu && npu) {

@@ -583,6 +583,16 @@ void HardwareProfile::apply_env_overrides() noexcept {
     }
 }
 
+ProfileFingerprint HardwareProfile::live_fingerprint() {
+    HardwareProfile p;
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    probe_x86_isa(p);
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    probe_arm_isa(p);
+#endif
+    return ProfileFingerprint::capture_host(p.cpu_model, isa_name(p.best_isa));
+}
+
 HardwareProfile HardwareProfile::probe_live() {
     HardwareProfile p;
     p.logical_cores = std::max<std::size_t>(1, std::thread::hardware_concurrency());

@@ -4,11 +4,31 @@
 #include "drex/hal/backend.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <string>
 
 namespace drex {
 
 namespace {
+
+// Live GPU-prefill crossover: the placement's M* re-solved with the OnlineCalibrator's phase scales
+std::size_t live_prefill_min_seq(const RuntimePlanner& planner, const hal::ModelPlacementPlan& pl) noexcept {
+    const auto* hp = static_cast<const hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+    return hp ? hp->adapted_prefill_min_seq(pl) : pl.prefill_gpu_min_seq;
+}
+
+// Phase-Aware Hybrid only: feed the CPU chunked-prefill time back so the GPU crossover tracks
+// background CPU load / throttling (tiny prompts are dominated by fixed overheads: skipped).
+void record_cpu_prefill_phase(const RuntimePlanner& planner, const hal::ModelPlacementPlan& pl,
+                              std::size_t seq, std::size_t past,
+                              std::chrono::steady_clock::time_point t0) noexcept {
+    if (pl.mode != hal::PlacementMode::GpuPrefillCpuDecode || seq < 16 || pl.prefill_s_cpu_us <= 0.0) return;
+    auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+    if (!hp) return;
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    hp->record_phase(hal::DeviceClass::CPU, us, hp->predict_prefill_us(pl, hal::DeviceClass::CPU, seq, past));
+}
+
 
 // Auto-detect text weight prefix ("model." vs "model.language_model.")
 std::string detect_text_prefix(const SafetensorsArchive& arch) {
@@ -1186,6 +1206,24 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
     if (!planner.hetero_fn() || !planner.hetero_planner_ptr() || layers_.empty()) return false;
     auto* hp  = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
     if ((hp->allowed_mask() & hal::kMaskGPU) == 0) return false;
+    {
+        // Workload-specific GPU API for THIS model (weight format + head_dim): the probe's
+        // per-dtype winner or the measured end-to-end score. Chosen once per model so the
+        // resident engine never alternates between two APIs on the same GPU.
+        WeightFormat model_fmt = WeightFormat::BF16;
+        for (const auto& lay : layers_) {
+            if (lay.attn_type == LayerAttnType::FullAttention && !lay.is_moe) {
+                model_fmt = lay.full_attn.weights().wq.format;
+                break;
+            }
+        }
+        auto& reg = hal::BackendRegistry::instance();
+        auto registered = [](const hal::AcceleratorProfile& ap, void* vreg) -> bool {
+            return static_cast<hal::BackendRegistry*>(vreg)->get(ap.caps.backend) != nullptr;
+        };
+        const hal::BackendKind k = hp->select_gpu_for_workload(model_fmt, cfg_.head_dim, registered, &reg);
+        if (k != hal::BackendKind::CPU) reg.set_preferred_backend(hal::DeviceClass::GPU, k);
+    }
     auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
     if (!gpu || !gpu->is_available()) return false;
 
@@ -1229,6 +1267,8 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
     fp.intermediate_size = cfg_.intermediate_size;
     fp.vocab_size        = cfg_.vocab_size;
     fp.max_seq_len       = kv_cache_.max_seq_len();
+    fp.head_dim          = cfg_.head_dim;
+    fp.num_heads         = cfg_.num_attention_heads;
     const std::size_t kv_elem_bytes = (kv_cache_.dtype() == KvCacheDtype::BF16) ? sizeof(bf16) : 1u;
     fp.kv_bytes_per_layer =
         2ull * kv_cache_.batch_size() * cfg_.num_key_value_heads * kv_cache_.max_seq_len() * cfg_.head_dim * kv_elem_bytes;
@@ -1579,7 +1619,7 @@ Result<std::size_t> Qwen2Model::prefill(
 
     bool ran_layers = false;
     if (res_ready && placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode &&
-        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= placement_.prefill_gpu_min_seq) {
+        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= live_prefill_min_seq(planner, placement_)) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
         const std::size_t past = kv_cache_.seq_len();
@@ -1592,6 +1632,7 @@ Result<std::size_t> Qwen2Model::prefill(
             std::array<std::size_t, 1> sl{seq}, pl{past};
             std::uint64_t ops = 0, rows = 0;
             Status st = fail(ErrorCode::InternalError, "");
+            const auto t_gpu0 = std::chrono::steady_clock::now();
             {
                 ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
                 st = resident_->forward_layers(hidden_.data(), hidden_.data(), sl, pl, ops, rows);
@@ -1599,7 +1640,13 @@ Result<std::size_t> Qwen2Model::prefill(
             if (st) {
                 kv_cache_.advance(seq);
                 gpu_kv_len_ = past + seq;
-                if (hp) hp->record_resident_forward(ops, rows);
+                if (hp) {
+                    hp->record_resident_forward(ops, rows);
+                    // Closed loop: measured GPU prefill vs the placement cost model (KV export timed later)
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_gpu0).count();
+                    hp->record_phase(hal::DeviceClass::GPU, us,
+                                     hp->predict_prefill_us(placement_, hal::DeviceClass::GPU, seq, past, false));
+                }
                 ran_layers = true;
             }
         }
@@ -1608,6 +1655,8 @@ Result<std::size_t> Qwen2Model::prefill(
     std::size_t last_chunk_len = seq;
     if (!ran_layers) {
         sync_gpu_kv_to_cpu(0);
+        const std::size_t cpu_past0 = kv_cache_.seq_len();
+        const auto t_cpu0 = std::chrono::steady_clock::now();
         // Profiled L3 sweet-spot (drex_probe Stage 3) or the analytical L3 model when unprobed
         const std::size_t bytes_per_tok_mid = std::max<std::size_t>(1, cfg_.intermediate_size * 4);
         const std::size_t kCpuPrefillChunk = planner.hw().attention.cpu_prefill_chunk > 0
@@ -1626,6 +1675,7 @@ Result<std::size_t> Qwen2Model::prefill(
             run_layers(seq, planner, pool);
         }
         cpu_kv_len_ = kv_cache_.seq_len();
+        record_cpu_prefill_phase(planner, placement_, seq, cpu_past0, t_cpu0);
     }
 
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (last_chunk_len - 1) * H, 1, H);
@@ -2110,7 +2160,7 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
     }
     bool ran_layers = false;
     if (res_ready && placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode &&
-        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= placement_.prefill_gpu_min_seq) {
+        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= live_prefill_min_seq(planner, placement_)) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
         const std::size_t past = kv_cache_.seq_len();
@@ -2123,6 +2173,7 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
             std::array<std::size_t, 1> sl{seq}, pl{past};
             std::uint64_t ops = 0, rows = 0;
             Status st = fail(ErrorCode::InternalError, "");
+            const auto t_gpu0 = std::chrono::steady_clock::now();
             {
                 ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
                 st = resident_->forward_layers(hidden_.data(), hidden_.data(), sl, pl, ops, rows);
@@ -2130,7 +2181,13 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
             if (st) {
                 kv_cache_.advance(seq);
                 gpu_kv_len_ = past + seq;
-                if (hp) hp->record_resident_forward(ops, rows);
+                if (hp) {
+                    hp->record_resident_forward(ops, rows);
+                    // Closed loop: measured GPU prefill vs the placement cost model (KV export timed later)
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_gpu0).count();
+                    hp->record_phase(hal::DeviceClass::GPU, us,
+                                     hp->predict_prefill_us(placement_, hal::DeviceClass::GPU, seq, past, false));
+                }
                 ran_layers = true;
             }
         }
@@ -2138,6 +2195,8 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
     std::size_t last_chunk_len = seq;
     if (!ran_layers) {
         sync_gpu_kv_to_cpu(0);
+        const std::size_t cpu_past0 = kv_cache_.seq_len();
+        const auto t_cpu0 = std::chrono::steady_clock::now();
         // Profiled L3 sweet-spot (drex_probe Stage 3) or the analytical L3 model when unprobed
         const std::size_t bytes_per_tok_mid = std::max<std::size_t>(1, cfg_.intermediate_size * 4);
         const std::size_t kCpuPrefillChunk = planner.hw().attention.cpu_prefill_chunk > 0
@@ -2156,6 +2215,7 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
             run_layers(seq, planner, pool);
         }
         cpu_kv_len_ = kv_cache_.seq_len();
+        record_cpu_prefill_phase(planner, placement_, seq, cpu_past0, t_cpu0);
     }
 
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (last_chunk_len - 1) * H, 1, H);
