@@ -166,13 +166,12 @@ void DrexRuntime::configure_hetero_hooks() {
         hal::TunedAccelConfig cfg;
         cfg.profile     = ap;
         cfg.has_profile = true;
-        const char* bname = hal::backend_kind_name(ap.caps.backend);
         for (std::size_t f = 0; f < kNumWeightFormats; ++f) {
             const char* key = weight_format_profile_key(static_cast<WeightFormat>(f));
             if (!key[0]) continue;
             const auto* dr = hw.find_dtype(key);
             if (!dr || !dr->gpu.tuned) continue;
-            if (!dr->gpu.best_backend.empty() && dr->gpu.best_backend != bname) continue;
+            if (!dr->gpu.best_backend.empty() && !hal::backend_name_matches(dr->gpu.best_backend, ap.caps.backend)) continue;
             cfg.dtype[f] = dr->gpu;
         }
         b->apply_tuned_profile(cfg);

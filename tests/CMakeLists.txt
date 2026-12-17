@@ -19,3 +19,4 @@ drex_add_test(drex_test_kernels    SOURCES core/test_kernels.cpp    LABELS "core
 drex_add_test(drex_test_tokenizer  SOURCES core/test_tokenizer.cpp  LABELS "core")
 drex_add_test(drex_test_models     SOURCES models/test_model_e2e.cpp LABELS "models")
 drex_add_test(drex_test_hardware   SOURCES hardware/test_backends.cpp LABELS "hardware")
+drex_add_test(drex_test_v6_profile SOURCES hardware/test_v6_profile.cpp LABELS "hardware")

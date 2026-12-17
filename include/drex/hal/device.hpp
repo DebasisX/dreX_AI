@@ -85,6 +85,18 @@ inline const char* backend_kind_name(BackendKind k) noexcept {
     }
 }
 
+// Case-insensitive match of a persisted backend name ("opencl", "OpenCL", ...) against a kind
+inline bool backend_name_matches(const std::string& s, BackendKind k) noexcept {
+    const char* n = backend_kind_name(k);
+    std::size_t i = 0;
+    for (; i < s.size() && n[i] != '\0'; ++i) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != n[i]) return false;
+    }
+    return i == s.size() && n[i] == '\0';
+}
+
 inline BackendKind parse_backend_kind(const std::string& s) noexcept {
     if (s == "opencl")   return BackendKind::OpenCL;
     if (s == "cuda")     return BackendKind::CUDA;

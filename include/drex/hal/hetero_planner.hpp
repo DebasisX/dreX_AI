@@ -178,7 +178,7 @@ public:
                               is_int_quant(fmt) ? ap.peak_int8_gops : 0.0}) * derate;
         if (const auto* dr = find_dtype_entry(hw, fmt)) {
             const bool measured_here = dr->gpu.tuned
-                ? (dr->gpu.best_backend == backend_kind_name(ap.caps.backend))
+                ? backend_name_matches(dr->gpu.best_backend, ap.caps.backend)
                 : false;
             if (measured_here) {
                 if (dr->gpu_decode_gbps > 0.0)    bw = dr->gpu_decode_gbps;
@@ -196,6 +196,12 @@ public:
         const double t_attn    = (4.0 * 24.0 * 16.0 * hd * 512.0 * 512.0 * 0.5) / (attn_gf * 1e9);
         const double t_fixed   = (ap.launch_latency_us + ap.sync_latency_us) * 1e-6 * 24.0;
         return 1.0 / std::max(1e-9, t_decode + t_prefill + t_attn + t_fixed);
+    }
+
+    // Profiled dtype roofline entry used for `fmt` (canonical key + v5 fallbacks), or nullptr
+    static const HardwareProfile::DtypeRooflineEntry* dtype_entry_for(const HardwareProfile& hw,
+                                                                       WeightFormat fmt) noexcept {
+        return find_dtype_entry(hw, fmt);
     }
 
     // Measured FlashAttention-2 throughput of an accelerator at head_dim (0 = unmeasured)
@@ -234,7 +240,7 @@ public:
             for (const auto& ap : hw.accelerators) {
                 if (!ap.caps.available || ap.caps.device_class != DeviceClass::GPU) continue;
                 if (usable && !usable(ap, ctx)) continue;
-                if (dr->gpu.best_backend == backend_kind_name(ap.caps.backend)) return &ap;
+                if (backend_name_matches(dr->gpu.best_backend, ap.caps.backend)) return &ap;
             }
         }
         for (const auto& ap : hw.accelerators) {
@@ -477,7 +483,7 @@ public:
             : 0.0;
         double gpu_dec_eff_bw = gpu_bw;
         const bool dtype_measured_on_gpu = use_gpu_hw && dr_fmt && dr_fmt->gpu.tuned &&
-            dr_fmt->gpu.best_backend == backend_kind_name(gpu_prof_.caps.backend);
+            backend_name_matches(dr_fmt->gpu.best_backend, gpu_prof_.caps.backend);
         if (use_gpu_hw && dr_fmt) {
             // Measured per-dtype ceiling on this backend replaces the theoretical peak outright
             if (dtype_measured_on_gpu && dr_fmt->gpu_prefill_gflops > 0.0) gpu_gf = dr_fmt->gpu_prefill_gflops * gpu_derate;
