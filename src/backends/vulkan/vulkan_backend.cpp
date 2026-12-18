@@ -575,6 +575,168 @@ public:
         return sec > 0.0 ? (2.0 * static_cast<double>(n4) * 16.0 / sec) / 1e9 : 0.0;
     }
 
+    Result<std::pair<double, double>> bench_kv_sync_overhead(int iters) override {
+        if (!available_) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
+        std::lock_guard<std::mutex> lk(mu_);
+        constexpr std::size_t kSmall = 64ull * 1024ull;
+        constexpr std::size_t kLarge = 4ull * 1024ull * 1024ull;
+        VkBufAlloc d_src   = alloc_buf(kLarge, false);
+        VkBufAlloc d_stage = alloc_buf(kLarge, true);
+        if (!d_src.buf || !d_stage.buf || !d_stage.mapped) {
+            free_buf(d_src);
+            free_buf(d_stage);
+            return fail(ErrorCode::OutOfDeviceMemory, "Vulkan KV sync bench alloc failed");
+        }
+        std::vector<std::uint8_t> host_dst(kLarge, 0);
+
+        VkCommandBuffer cmd = nullptr;
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vk_.vkAllocateCommandBuffers(dev_, &cbai, &cmd);
+        VkFence fence = 0;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        vk_.vkCreateFence(dev_, &fci, nullptr, &fence);
+
+        auto time_export = [&](std::size_t bytes) -> Result<double> {
+            if (!cmd || !fence || !vk_.vkCmdCopyBuffer) {
+                return fail(ErrorCode::InternalError, "Vulkan copy unavailable");
+            }
+            double best = 1e30;
+            const int reps = std::max(1, iters) + 1;
+            for (int r = 0; r < reps; ++r) {
+                vk_.vkResetCommandBuffer(cmd, 0);
+                vk_.vkResetFences(dev_, 1, &fence);
+                VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+                vk_.vkBeginCommandBuffer(cmd, &cbbi);
+                VkBufferCopy region{0, 0, static_cast<VkDeviceSize>(bytes)};
+                vk_.vkCmdCopyBuffer(cmd, d_src.buf, d_stage.buf, 1, &region);
+                vk_.vkEndCommandBuffer(cmd);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+                const auto t0 = std::chrono::steady_clock::now();
+                if (vk_.vkQueueSubmit(queue_, 1, &si, fence) != VK_SUCCESS ||
+                    vk_.vkWaitForFences(dev_, 1, &fence, 1, UINT64_MAX) != VK_SUCCESS) {
+                    return fail(ErrorCode::DeviceLost, "Vulkan KV sync copy failed");
+                }
+                std::memcpy(host_dst.data(), d_stage.mapped, bytes);
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (r > 0 && s > 0.0 && s < best) best = s;
+            }
+            return best;
+        };
+
+        auto ts = time_export(kSmall);
+        auto tl = time_export(kLarge);
+        if (fence) vk_.vkDestroyFence(dev_, fence, nullptr);
+        if (cmd)   vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &cmd);
+        free_buf(d_src);
+        free_buf(d_stage);
+        if (!ts) return std::unexpected(ts.error());
+        if (!tl) return std::unexpected(tl.error());
+
+        const double dbytes   = static_cast<double>(kLarge - kSmall);
+        const double dt       = std::max(1e-7, *tl - *ts);
+        const double bw       = std::clamp(dbytes / dt / 1e9, 1.0, 200.0);
+        const double fixed_us = std::max(0.0, *ts * 1e6 - static_cast<double>(kSmall) / (bw * 1e3));
+        return std::make_pair(fixed_us, bw);
+    }
+
+    Result<double> bench_flash_gqa_gflops(std::size_t head_dim, std::size_t seq, int iters) override {
+        if (!available_) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
+        if (head_dim == 0 || head_dim > 256 || seq == 0 || !pipe_res_flash_gqa_prefill_) {
+            return IComputeBackend::bench_flash_gqa_gflops(head_dim, seq, iters);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        constexpr std::size_t kHeads = 16, kKvHeads = 4;
+        const bool use_f16_tiled = (head_dim == 64 && pipe_res_flash_gqa_prefill_f16_ != 0);
+        const bool use_hd_tiled  = (!use_f16_tiled && head_dim > 64 && pipe_res_flash_gqa_prefill_hd_ != 0);
+        VkPipeline flash_pipe = use_f16_tiled
+            ? pipe_res_flash_gqa_prefill_f16_
+            : (use_hd_tiled ? pipe_res_flash_gqa_prefill_hd_ : pipe_res_flash_gqa_prefill_);
+        const std::uint32_t gy = use_f16_tiled
+            ? static_cast<std::uint32_t>((seq + 63) / 64)
+            : (use_hd_tiled ? static_cast<std::uint32_t>((seq + 31) / 32)
+                            : static_cast<std::uint32_t>((seq + 15) / 16));
+
+        const std::size_t q_bytes  = seq * kHeads * head_dim * sizeof(bf16);
+        const std::size_t kv_bytes = kKvHeads * seq * head_dim * sizeof(bf16);
+        VkBufAlloc dQ    = alloc_buf(q_bytes);
+        VkBufAlloc dK    = alloc_buf(kv_bytes, false);
+        VkBufAlloc dV    = alloc_buf(kv_bytes, false);
+        VkBufAlloc dOut  = alloc_buf(q_bytes, false);
+        VkBufAlloc dMeta = alloc_buf(16);
+        VkBufAlloc dDum  = alloc_buf(64);
+        if (!dQ.buf || !dK.buf || !dV.buf || !dOut.buf || !dMeta.buf || !dDum.buf) {
+            free_buf(dQ); free_buf(dK); free_buf(dV); free_buf(dOut); free_buf(dMeta); free_buf(dDum);
+            return fail(ErrorCode::OutOfDeviceMemory, "Vulkan resident FlashGQA bench alloc failed");
+        }
+        if (dQ.mapped) {
+            auto* qp = static_cast<bf16*>(dQ.mapped);
+            std::fill(qp, qp + seq * kHeads * head_dim, bf16::from_float(0.01f));
+        }
+        if (dMeta.mapped) std::memset(dMeta.mapped, 0, 16);
+
+        VkDescriptorSet dset = 0;
+        VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, 1, &dsl_8_};
+        if (vk_.vkAllocateDescriptorSets(dev_, &dsai, &dset) != VK_SUCCESS) {
+            free_buf(dQ); free_buf(dK); free_buf(dV); free_buf(dOut); free_buf(dMeta); free_buf(dDum);
+            return fail(ErrorCode::InternalError, "Vulkan FlashGQA bench descriptor alloc failed");
+        }
+        const VkBufAlloc* b8[8] = {&dQ, &dK, &dV, &dOut, &dMeta, &dDum, &dDum, &dDum};
+        VkDescriptorBufferInfo bi8[8]{};
+        VkWriteDescriptorSet w8[8]{};
+        for (int i = 0; i < 8; ++i) {
+            bi8[i] = {b8[i]->buf, 0, b8[i]->sz};
+            w8[i]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dset, static_cast<std::uint32_t>(i),
+                      0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi8[i], nullptr};
+        }
+        vk_.vkUpdateDescriptorSets(dev_, 8, w8, 0, nullptr);
+
+        VkCommandBuffer cmd = nullptr;
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        vk_.vkAllocateCommandBuffers(dev_, &cbai, &cmd);
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        vk_.vkBeginCommandBuffer(cmd, &cbbi);
+        vk_.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, flash_pipe);
+        vk_.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl_flash_8_, 0, 1, &dset, 0, nullptr);
+        VkResFlashPC pc{
+            1u, static_cast<std::uint32_t>(seq), static_cast<std::uint32_t>(kHeads), static_cast<std::uint32_t>(kKvHeads),
+            static_cast<std::uint32_t>(head_dim), static_cast<std::uint32_t>(seq), 0u, 1u,
+            1.0f / std::sqrt(static_cast<float>(head_dim)), 0u
+        };
+        vk_.vkCmdPushConstants(cmd, pl_flash_8_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>(kHeads), gy, 1);
+        vk_.vkEndCommandBuffer(cmd);
+
+        VkFence fence = 0;
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+        vk_.vkCreateFence(dev_, &fci, nullptr, &fence);
+        auto submit_wait = [&]() -> bool {
+            vk_.vkResetFences(dev_, 1, &fence);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr};
+            return (vk_.vkQueueSubmit(queue_, 1, &si, fence) == VK_SUCCESS) &&
+                   (vk_.vkWaitForFences(dev_, 1, &fence, 1, UINT64_MAX) == VK_SUCCESS);
+        };
+
+        bool ok = submit_wait() && submit_wait();
+        double best = 1e30;
+        if (ok) {
+            const int reps = std::max(1, iters);
+            for (int r = 0; r < reps; ++r) {
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!submit_wait()) { ok = false; break; }
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (s > 0.0 && s < best) best = s;
+            }
+        }
+        if (fence) vk_.vkDestroyFence(dev_, fence, nullptr);
+        if (cmd)   vk_.vkFreeCommandBuffers(dev_, cmd_pool_, 1, &cmd);
+        if (dset)  vk_.vkFreeDescriptorSets(dev_, desc_pool_, 1, &dset);
+        free_buf(dQ); free_buf(dK); free_buf(dV); free_buf(dOut); free_buf(dMeta); free_buf(dDum);
+        if (!ok || best >= 1e29) return fail(ErrorCode::DeviceLost, "Vulkan resident FlashGQA bench failed");
+        const double flops = 4.0 * static_cast<double>(head_dim) * static_cast<double>(kHeads)
+                           * static_cast<double>(seq) * static_cast<double>(seq + 1) * 0.5;
+        return flops / best / 1e9;
+    }
+
     Result<AcceleratorProfile> profile_device() override {
         if (!available_) return fail(ErrorCode::BackendUnavailable, "Vulkan not initialized");
         AcceleratorProfile prof;

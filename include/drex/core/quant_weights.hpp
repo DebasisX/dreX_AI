@@ -4035,19 +4035,30 @@ inline void gemv_f16_rows(float* __restrict out,
     }
 }
 
+template <std::size_t NR, std::size_t UNROLL, int HINT, typename ActT>
+inline void gemv_f16_slice(float* __restrict out, const ActT* __restrict a,
+                           const std::uint16_t* __restrict w, std::size_t K, std::size_t count,
+                           std::size_t pf_elems, const float* __restrict bias) noexcept {
+    std::size_t n = 0;
+    for (; n + NR <= count; n += NR)
+        gemv_f16_rows<NR, UNROLL, HINT>(out + n, a, w + n * K, K, K, pf_elems, bias ? bias + n : nullptr);
+    for (; n < count; ++n)
+        gemv_f16_rows<1, UNROLL, HINT>(out + n, a, w + n * K, K, K, pf_elems, bias ? bias + n : nullptr);
+}
+
 template <typename ActT>
 using GemvF16Fn = void (*)(float*, const ActT*, const std::uint16_t*, std::size_t, std::size_t, std::size_t, const float*);
 
 template <std::size_t NR, typename ActT>
 inline GemvF16Fn<ActT> pick_gemv_f16_fn(std::size_t unroll, int hint) noexcept {
     if (unroll <= 4) {
-        if (hint == 1) return &gemv_f16_rows<NR, 4, 1, ActT>;
-        if (hint == 2) return &gemv_f16_rows<NR, 4, 2, ActT>;
-        return &gemv_f16_rows<NR, 4, 0, ActT>;
+        if (hint == 1) return &gemv_f16_slice<NR, 4, 1, ActT>;
+        if (hint == 2) return &gemv_f16_slice<NR, 4, 2, ActT>;
+        return &gemv_f16_slice<NR, 4, 0, ActT>;
     }
-    if (hint == 1) return &gemv_f16_rows<NR, 8, 1, ActT>;
-    if (hint == 2) return &gemv_f16_rows<NR, 8, 2, ActT>;
-    return &gemv_f16_rows<NR, 8, 0, ActT>;
+    if (hint == 1) return &gemv_f16_slice<NR, 8, 1, ActT>;
+    if (hint == 2) return &gemv_f16_slice<NR, 8, 2, ActT>;
+    return &gemv_f16_slice<NR, 8, 0, ActT>;
 }
 
 // Rows [n0, n1) of W -> out_f32[0 .. n1-n0). NR in {1,2,4,8}, UNROLL in {4,8}, hint in {None,T0,NTA}.
@@ -4066,14 +4077,7 @@ inline void gemv_f16_dispatch(float* __restrict out_f32,
                           : nr_eff == 4 ? pick_gemv_f16_fn<4, ActT>(unroll, h)
                           : nr_eff == 2 ? pick_gemv_f16_fn<2, ActT>(unroll, h)
                                         : pick_gemv_f16_fn<1, ActT>(unroll, h);
-    GemvF16Fn<ActT> fn_1 = pick_gemv_f16_fn<1, ActT>(unroll, h);
-    std::size_t n = n0;
-    for (; n + nr_eff <= n1; n += nr_eff) {
-        fn_nr(out_f32 + (n - n0), a, w + n * K, K, K, pf_elems, bias ? bias + n : nullptr);
-    }
-    for (; n < n1; ++n) {
-        fn_1(out_f32 + (n - n0), a, w + n * K, K, K, pf_elems, bias ? bias + n : nullptr);
-    }
+    fn_nr(out_f32, a, w + n0 * K, K, n1 - n0, pf_elems, bias ? bias + n0 : nullptr);
 }
 
 } // namespace detail
@@ -5102,7 +5106,7 @@ inline std::size_t linear_argmax_quant(
 #if defined(DREX_HAS_F16_GEMV_VARIANTS)
             if (W_vocab.format == WeightFormat::F16) {
                 const std::uint16_t* wv_ptr = reinterpret_cast<const std::uint16_t*>(W_vocab.ptr);
-                constexpr std::size_t kChunk = 64;
+                constexpr std::size_t kChunk = 256;
                 alignas(64) float vals[kChunk];
                 for (; n < n1; n += kChunk) {
                     const std::size_t e = std::min(n1, n + kChunk);

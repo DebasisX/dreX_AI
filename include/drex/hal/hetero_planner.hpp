@@ -422,10 +422,14 @@ public:
         return tr > 0 ? (100.0 * static_cast<double>(gpu_rows_.load(std::memory_order_relaxed)) / static_cast<double>(tr)) : 0.0;
     }
 
-    void record_resident_forward(std::uint64_t linear_ops, std::uint64_t rows) const noexcept {
+    void record_forward_totals(std::uint64_t linear_ops, std::uint64_t rows) const noexcept {
         total_ops_.fetch_add(linear_ops, std::memory_order_relaxed);
-        gpu_ops_.fetch_add(linear_ops, std::memory_order_relaxed);
         total_rows_.fetch_add(rows, std::memory_order_relaxed);
+    }
+
+    void record_resident_forward(std::uint64_t linear_ops, std::uint64_t rows) const noexcept {
+        record_forward_totals(linear_ops, rows);
+        gpu_ops_.fetch_add(linear_ops, std::memory_order_relaxed);
         gpu_rows_.fetch_add(rows, std::memory_order_relaxed);
     }
 
@@ -462,8 +466,13 @@ public:
             else if (fp.primary_weight_fmt == WeightFormat::BF16 || fp.primary_weight_fmt == WeightFormat::F16) vnni_key = "bf16_vnni2";
             if (vnni_key) {
                 for (const auto& dr : hw_.dtype_rooflines) {
-                    if (dr.dtype == vnni_key && dr.cpu_prefill_gflops > 0.0) {
-                        cpu_prefill_gf = std::max(cpu_prefill_gf, dr.cpu_prefill_gflops);
+                    if (dr.dtype == vnni_key) {
+                        if (dr.cpu_prefill_gflops > 0.0) cpu_prefill_gf = std::max(cpu_prefill_gf, dr.cpu_prefill_gflops);
+                        if (dr.cpu_decode_gbps > 0.0 && cpu_packs_vnni(fp.primary_weight_fmt, 1)) {
+                            const double raw_bpe = std::max(0.25, weight_bytes_per_elem(fp.primary_weight_fmt));
+                            const double pk_bpe  = std::max(raw_bpe, dr.bytes_per_elem);
+                            cpu_decode_bw = std::max(cpu_decode_bw, dr.cpu_decode_gbps * (raw_bpe / pk_bpe));
+                        }
                         break;
                     }
                 }
@@ -821,10 +830,51 @@ public:
             for (int iter = 0; iter < 3 && active != 0; ++iter) {
                 double inv_s_sum = 0.0;
                 double c_over_s_sum = 0.0;
+                bool   cb[3] = {false, false, false};
                 for (int d = 0; d < 3; ++d) {
                     if ((active & (1u << d)) == 0) continue;
-                    device_cost_terms(d, active, M, K, fmt, row_bytes, in_bytes, out_row_b, c[d], s[d]);
+                    device_cost_terms(d, active, M, K, fmt, row_bytes, in_bytes, out_row_b, c[d], s[d], &cb[d]);
                     if (s[d] <= 1e-12) s[d] = 1e-12;
+                }
+                // Conservation of UMA physical DRAM bandwidth across co-running devices:
+                // per-device scaling cannot let aggregate effective BW exceed measured Stage 5 contention BW.
+                if (gpu_prof_.caps.is_uma && (active & (active - 1u)) != 0) {
+                    if (const ContentionEntry* ce = find_contention(active, is_int_quant(fmt));
+                        ce && ce->aggregate_bw_gbps > 0.0) {
+                        double uma_bw_sum = 0.0;
+                        int n_uma_bw = 0;
+                        for (int d = 0; d < 3; ++d) {
+                            if ((active & (1u << d)) == 0 || cb[d]) continue;
+                            if (d == 1 && !gpu_prof_.caps.is_uma) continue;
+                            if (d == 2 && !npu_prof_.caps.is_uma) continue;
+                            double rb = row_bytes;
+                            if (d == 0 && cpu_packs_vnni(fmt, M) && M <= 1) {
+                                const WeightFormat pk = vnni_packed_format_for(fmt);
+                                if (pk != WeightFormat::Empty) rb = static_cast<double>(K) * weight_bytes_per_elem(pk);
+                            }
+                            uma_bw_sum += rb / (s[d] * 1e3);
+                            ++n_uma_bw;
+                        }
+                        if (n_uma_bw > 1 && uma_bw_sum > ce->aggregate_bw_gbps) {
+                            const double bw_scale = uma_bw_sum / ce->aggregate_bw_gbps;
+                            for (int d = 0; d < 3; ++d) {
+                                if ((active & (1u << d)) == 0 || cb[d]) continue;
+                                if (d == 1 && !gpu_prof_.caps.is_uma) continue;
+                                if (d == 2 && !npu_prof_.caps.is_uma) continue;
+                                s[d] *= bw_scale;
+                            }
+                        }
+                        if (M == 1 && use_cpu &&
+                            (active & kMaskCPU) && (active & kMaskGPU) && !cb[0] && !cb[1] &&
+                            ce->aggregate_bw_gbps <= hw_.mem_bw_gbps * 1.10) {
+                            valid = false;
+                            active = 0;
+                            break;
+                        }
+                    }
+                }
+                for (int d = 0; d < 3; ++d) {
+                    if ((active & (1u << d)) == 0) continue;
                     inv_s_sum    += 1.0 / s[d];
                     c_over_s_sum += c[d] / s[d];
                 }
@@ -1249,7 +1299,11 @@ private:
         else                                                   peak_gf = std::max(1.0, ap.peak_fp32_gflops);
 
         double bw_gbps = std::max(1.0, ap.mem_bw_gbps);
-        if (dr && d == 1 && dr->gpu_decode_gbps > 0.0) bw_gbps = dr->gpu_decode_gbps;
+        if (dr && d == 1 && dr->gpu_decode_gbps > 0.0 &&
+            (!dr->gpu.tuned || dr->gpu.best_backend.empty() ||
+             backend_name_matches(dr->gpu.best_backend, ap.caps.backend))) {
+            bw_gbps = dr->gpu_decode_gbps;
+        }
 
         if (active_mask != (1u << d)) {
             const double base_gf = std::max(1.0, quant
@@ -1324,6 +1378,7 @@ private:
             }
 
             double bw_gbps = std::max(1.0, hw_.mem_bw_gbps);
+            double eff_row_bytes = row_bytes;
             if (dr) {
                 // L1d-way-aliased row strides stream at the separately measured aliased GEMV rate
                 const double dec = (hw_.is_l1d_way_aliased(static_cast<std::size_t>(row_bytes)) &&
@@ -1334,6 +1389,7 @@ private:
             if (packed != WeightFormat::Empty && M <= 1) {
                 if (const auto* dv = find_dtype_roofline(packed); dv && dv->cpu_decode_gbps > 0.0) {
                     bw_gbps = std::max(bw_gbps, dv->cpu_decode_gbps);
+                    eff_row_bytes = static_cast<double>(K) * weight_bytes_per_elem(packed);
                 }
             }
 
@@ -1352,7 +1408,7 @@ private:
             out_c_us = hw_.threadpool.barrier_latency_us > 0.0 ? hw_.threadpool.barrier_latency_us : 0.8;
             const double flops_per_row = 2.0 * static_cast<double>(M) * static_cast<double>(K);
             const double t_comp_us     = (flops_per_row / (peak_gf * 1e9)) * 1e6;
-            const double t_mem_us      = (row_bytes / (bw_gbps * 1e9)) * 1e6;
+            const double t_mem_us      = (eff_row_bytes / (bw_gbps * 1e9)) * 1e6;
             out_s_us_per_row           = std::max(t_comp_us, t_mem_us);
             if (out_compute_bound) *out_compute_bound = t_comp_us >= t_mem_us;
             return;

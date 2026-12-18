@@ -322,6 +322,9 @@ CpuDtypeKernelPolicy HardwareProfile::default_cpu_policy(const std::string& dtyp
         p.gemv_k_unroll       = c->gemv_k_unroll;
         p.gemv_prefetch_bytes = c->gemv_prefetch_bytes;
         p.gemv_prefetch_hint  = static_cast<PrefetchHint>(std::clamp(c->gemv_prefetch_hint, 0, 2));
+        p.gemv_prefetch_bytes_aliased = c->gemv_prefetch_bytes_aliased;
+        p.gemv_prefetch_hint_aliased  = static_cast<PrefetchHint>(std::clamp(c->gemv_prefetch_hint_aliased, 0, 2));
+        p.gemv_threads        = c->gemv_threads;
         p.gemm_mr             = c->gemm_mr;
         p.gemm_nr             = c->gemm_nr;
         p.gemm_mc             = c->gemm_mc;
@@ -369,6 +372,8 @@ CpuDtypeKernelPolicy HardwareProfile::default_cpu_policy(const std::string& dtyp
     } else if (dtype == "q4_0" || dtype == "q4_k") {
         p.vnni_pack_min_m = pack_vnni ? 4 : 0;
     }
+    p.gemv_prefetch_bytes_aliased = p.gemv_prefetch_bytes;
+    p.gemv_prefetch_hint_aliased = p.gemv_prefetch_hint;
     return p;
 }
 
@@ -567,8 +572,8 @@ void HardwareProfile::apply_env_overrides() noexcept {
         const char* env_hint = std::getenv("DREX_PREFETCH_HINT");
         for (auto& de : dtype_rooflines) {
             if (env_gnr) { de.cpu.gemv_nr = de.cpu.gemv_nr_aliased = std::clamp<std::size_t>(env_gnr, 1, 8); }
-            if (env_pf && env_pf[0]) de.cpu.gemv_prefetch_bytes = static_cast<std::size_t>(std::max(0, std::atoi(env_pf)));
-            if (env_hint && env_hint[0]) de.cpu.gemv_prefetch_hint = parse_prefetch_hint(env_hint);
+            if (env_pf && env_pf[0]) de.cpu.gemv_prefetch_bytes = de.cpu.gemv_prefetch_bytes_aliased = static_cast<std::size_t>(std::max(0, std::atoi(env_pf)));
+            if (env_hint && env_hint[0]) de.cpu.gemv_prefetch_hint = de.cpu.gemv_prefetch_hint_aliased = parse_prefetch_hint(env_hint);
         }
     }
 
@@ -1193,7 +1198,11 @@ Result<HardwareProfile> HardwareProfile::load_json(const std::filesystem::path& 
                 if (auto* x = cp->get("gemv_nr_aliased"))     c.gemv_nr_aliased     = std::clamp<std::size_t>(x->as_size(c.gemv_nr_aliased), 1, 16);
                 if (auto* x = cp->get("gemv_k_unroll"))       c.gemv_k_unroll       = std::clamp<std::size_t>(x->as_size(c.gemv_k_unroll), 1, 16);
                 if (auto* x = cp->get("gemv_prefetch_bytes")) c.gemv_prefetch_bytes = x->as_size(c.gemv_prefetch_bytes);
+                c.gemv_prefetch_bytes_aliased = c.gemv_prefetch_bytes;
+                if (auto* x = cp->get("gemv_prefetch_bytes_aliased")) c.gemv_prefetch_bytes_aliased = x->as_size(c.gemv_prefetch_bytes_aliased);
                 if (auto* x = cp->get("gemv_prefetch_hint"))  c.gemv_prefetch_hint  = parse_prefetch_hint(x->as_string_or("none"));
+                c.gemv_prefetch_hint_aliased = c.gemv_prefetch_hint;
+                if (auto* x = cp->get("gemv_prefetch_hint_aliased"))  c.gemv_prefetch_hint_aliased  = parse_prefetch_hint(x->as_string_or("none"));
                 if (auto* x = cp->get("gemv_threads"))        c.gemv_threads        = x->as_size(0);
                 if (auto* x = cp->get("gemm_mr"))             c.gemm_mr             = std::clamp<std::size_t>(x->as_size(c.gemm_mr), 1, 16);
                 if (auto* x = cp->get("gemm_nr"))             c.gemm_nr             = std::clamp<std::size_t>(x->as_size(c.gemm_nr), 1, 16);
@@ -1472,7 +1481,9 @@ Status HardwareProfile::save_json(const std::filesystem::path& path) const {
           << "\"gemv_nr_aliased\": " << de.cpu.gemv_nr_aliased << ", "
           << "\"gemv_k_unroll\": " << de.cpu.gemv_k_unroll << ", "
           << "\"gemv_prefetch_bytes\": " << de.cpu.gemv_prefetch_bytes << ", "
+          << "\"gemv_prefetch_bytes_aliased\": " << de.cpu.gemv_prefetch_bytes_aliased << ", "
           << "\"gemv_prefetch_hint\": \"" << prefetch_hint_name(de.cpu.gemv_prefetch_hint) << "\", "
+          << "\"gemv_prefetch_hint_aliased\": \"" << prefetch_hint_name(de.cpu.gemv_prefetch_hint_aliased) << "\", "
           << "\"gemv_threads\": " << de.cpu.gemv_threads << ", "
           << "\"gemm_mr\": " << de.cpu.gemm_mr << ", "
           << "\"gemm_nr\": " << de.cpu.gemm_nr << ", "
@@ -1613,13 +1624,14 @@ Status HardwareProfile::emit_compiled_header(const std::filesystem::path& header
     f << "inline constexpr bool kHasCompiledV6 = true;\n";
     if (!pols.empty()) {
         f << "inline constexpr CompiledCpuDtypePolicy kCompiledCpuPolicyTable[] = {\n";
-        f << "    // dtype, gemv_nr, gemv_nr_aliased, k_unroll, pf_bytes, pf_hint, mr, nr, mc, kb_blocks, vnni_min_m, swiglu_contig, direct_bf16\n";
+        f << "    // dtype, gemv_nr, gemv_nr_aliased, k_unroll, pf_bytes, pf_hint, mr, nr, mc, kb_blocks, vnni_min_m, swiglu_contig, direct_bf16, pf_bytes_aliased, pf_hint_aliased, gemv_threads\n";
         for (const auto& [name, c] : pols) {
             f << "    {\"" << name << "\", " << c.gemv_nr << ", " << c.gemv_nr_aliased << ", " << c.gemv_k_unroll << ", "
               << c.gemv_prefetch_bytes << ", " << static_cast<int>(c.gemv_prefetch_hint) << ", "
               << c.gemm_mr << ", " << c.gemm_nr << ", " << c.gemm_mc << ", " << c.gemm_kb_blocks << ", "
               << c.vnni_pack_min_m << ", " << (c.swiglu_contiguous ? "true" : "false") << ", "
-              << (c.direct_bf16_act ? "true" : "false") << "},\n";
+              << (c.direct_bf16_act ? "true" : "false") << ", " << c.gemv_prefetch_bytes_aliased << ", "
+              << static_cast<int>(c.gemv_prefetch_hint_aliased) << ", " << c.gemv_threads << "},\n";
         }
         f << "};\n";
         f << "inline constexpr std::size_t                   kCompiledCpuPolicyCount = " << pols.size() << ";\n";

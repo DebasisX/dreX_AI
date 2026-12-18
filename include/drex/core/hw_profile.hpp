@@ -107,6 +107,8 @@ struct CpuDtypeKernelPolicy {
     std::size_t  gemv_k_unroll       = 4;     // K-loop vector unroll {1, 2, 4, 8}
     std::size_t  gemv_prefetch_bytes = 256;   // software prefetch distance {0, 128, 256, 512}
     PrefetchHint gemv_prefetch_hint  = PrefetchHint::T0;
+    std::size_t  gemv_prefetch_bytes_aliased = gemv_prefetch_bytes;
+    PrefetchHint gemv_prefetch_hint_aliased  = gemv_prefetch_hint;
     std::size_t  gemv_threads        = 0;     // 0 = planner decides (barrier-latency model)
     // GEMM (M > 1, compute bound)
     std::size_t  gemm_mr             = 4;     // register-tile rows

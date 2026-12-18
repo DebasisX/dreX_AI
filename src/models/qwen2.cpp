@@ -1379,28 +1379,45 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         return desc;
     };
 
-    if (allow_tp_now) {
-        auto desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
-        auto tp_res = hal::create_multi_gpu_resident_transformer(gpus, desc);
-        if (tp_res) {
-            resident_ = std::move(*tp_res);
-            return true;
-        }
-        placement_ = hp->plan_model_placement(fp, gpu->free_memory_bytes());
-        if (placement_.gpu_layers == 0) return false;
-    }
-
     auto desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
-    auto res = gpu->create_resident_transformer(desc);
-    if (!res) {
-        placement_ = hal::ModelPlacementPlan{};
-        return false;
+    if (allow_tp_now) {
+        auto tp_res = hal::create_multi_gpu_resident_transformer(gpus, desc);
+        if (tp_res && (placement_.mode != hal::PlacementMode::GpuPrefillCpuDecode || (*tp_res)->supports_kv_sync())) {
+            resident_ = std::move(*tp_res);
+        } else {
+            placement_ = hp->plan_model_placement(fp, gpu->free_memory_bytes());
+            if (placement_.gpu_layers == 0) return false;
+            desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
+        }
     }
-    if (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode && !(*res)->supports_kv_sync()) {
-        placement_ = hal::ModelPlacementPlan{};
-        return false;
+    if (!resident_) {
+        auto res = gpu->create_resident_transformer(desc);
+        if (!res || (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode && !(*res)->supports_kv_sync())) {
+            placement_ = hal::ModelPlacementPlan{};
+            return false;
+        }
+        resident_ = std::move(*res);
     }
-    resident_ = std::move(*res);
+    if (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode) {
+        // Keep the measured CPU kernels and VNNI cache. Per-op accelerator hooks
+        // would split decode again and upload extra copies of resident weights.
+        cpu_decode_planner_ = std::make_unique<RuntimePlanner>(planner);
+        cpu_decode_planner_->set_hetero_hook(nullptr, nullptr);
+        cpu_decode_planner_->set_flash_gqa_hook(nullptr, nullptr);
+        cpu_decode_planner_->set_hetero_planner_ptr(nullptr);
+        cpu_decode_planner_->set_prefer_fused_cpu_hook(nullptr, nullptr);
+
+        // Count logical projections once, including the vocabulary projection.
+        cpu_decode_rows_ = lmw.rows;
+        cpu_decode_ops_ = 1;
+        for (const auto& layer : desc.layers) {
+            for (const auto* w : {&layer.wq, &layer.wk, &layer.wv, &layer.wo,
+                                  &layer.w_gate, &layer.w_up, &layer.w_down}) {
+                cpu_decode_rows_ += w->rows;
+                ++cpu_decode_ops_;
+            }
+        }
+    }
     return true;
 }
 
@@ -1955,12 +1972,13 @@ Result<std::size_t> Qwen2Model::decode_next(
     }
 
     sync_gpu_kv_to_cpu(0);
-    run_layers(1, planner, pool);
+    const auto& decode_planner = cpu_decode_planner_ ? *cpu_decode_planner_ : planner;
+    run_layers(1, decode_planner, pool);
     cpu_kv_len_ = kv_cache_.seq_len();
 
     mdspan2d<const bf16> last_in_2d(hidden_.data(), 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
-    final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
+    final_norm_.forward(last_in_2d, last_out_2d, decode_planner, pool);
 
     std::size_t tok = 0;
     if (cfg_.final_logit_softcapping > 0.0f &&
@@ -1968,13 +1986,17 @@ Result<std::size_t> Qwen2Model::decode_next(
         const std::size_t V = cfg_.vocab_size;
         if (logits_scratch_.size() < V) logits_scratch_.resize(V);
         lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
-                                std::span<float>(logits_scratch_.data(), V), planner, pool);
+                                std::span<float>(logits_scratch_.data(), V), decode_planner, pool);
         apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
         tok = lm_head_.sample_from_logits(
             std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
     } else {
         tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
+                              sampling, rng_, logits_scratch_, decode_planner, pool, recent_tokens_[0], generated_recent(0));
+    }
+    if (cpu_decode_planner_) {
+        if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr()))
+            hp->record_forward_totals(cpu_decode_ops_, cpu_decode_rows_);
     }
     record_recent_token(0, tok);
     return tok;

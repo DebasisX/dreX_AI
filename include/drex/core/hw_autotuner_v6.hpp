@@ -90,6 +90,20 @@ inline double best_time(Fn&& fn, int reps) {
     return best;
 }
 
+template <typename Fn>
+inline double median_time(Fn&& fn, int reps) {
+    std::vector<double> samples(std::max(3, reps));
+    fn();
+    for (double& sample : samples) {
+        const auto t0 = Clock::now();
+        fn();
+        sample = seconds_since(t0);
+    }
+    std::sort(samples.begin(), samples.end());
+    const auto mid = samples.size() / 2;
+    return (samples[mid] + samples[(samples.size() - 1) / 2]) * 0.5;
+}
+
 // Cold working-set size: >= 2.5x L3 so streams come from DRAM, bounded to keep the probe fast
 inline std::size_t cold_bytes(const HardwareProfile& hw, const V6Options& o) {
     const std::size_t lo = o.mobile ? (24ull << 20) : (48ull << 20);
@@ -194,6 +208,20 @@ inline double gemv_gbps(const RuntimePlanner& pl, ThreadPool& pool, const QuantL
     mdspan2d<bf16> cv(c.data(), 1, N);
     const double s = best_time([&] { ops::linear_quant_bf16_out(cv, av, w, nullptr, pl, pool); }, reps);
     return s < 1e29 ? static_cast<double>(N) * static_cast<double>(K) * bpe / s / 1e9 : 0.0;
+}
+
+inline double gemv_gbps_cold(const RuntimePlanner& pl, ThreadPool& pool,
+                             const std::array<QuantLinearWeight, 2>& slabs, int reps) {
+    const auto N = slabs[0].rows, K = slabs[0].cols;
+    aligned_vector<bf16> a(K, bf16::from_float(0.01f)), c(N);
+    mdspan2d<const bf16> av(a.data(), 1, K);
+    mdspan2d<bf16> cv(c.data(), 1, N);
+    std::size_t next = 0;
+    const double s = median_time([&] {
+        ops::linear_quant_bf16_out(cv, av, slabs[next], nullptr, pl, pool);
+        next ^= 1;
+    }, reps);
+    return s > 0.0 ? static_cast<double>(N) * K * 2.0 / s / 1e9 : 0.0;
 }
 
 // GEMM GFLOP/s at M rows through the real linear_quant path
@@ -363,19 +391,22 @@ inline RuntimePlanner planner_with(const HardwareProfile& hw, WeightFormat f, co
 // Dual-stride GEMV sweep for F16 (NR x unroll x hint x distance x direct-BF16) and BF16 (NR x distance)
 inline void sweep_dense_gemv(HardwareProfile& hw, ThreadPool& pool, const V6Options& o,
                              WeightFormat fmt, CpuDtypeKernelPolicy& pol, CpuPolicyTable& tab) {
-    const double bpe = 2.0;
     const std::size_t way = std::max<std::size_t>(1024, hw.l1d_way_bytes);
-    // aliased: row_bytes = 1x / 2x way (e.g. K=2048 / 4096 on 4 KB ways); unaliased: 3/4 of that
-    const std::size_t K_alias   = std::max<std::size_t>(512, (way * 2) / 2);
-    const std::size_t K_unalias = round_up((K_alias * 3) / 4, 64);
-    const std::size_t cb = cold_bytes(hw, o);
+    const std::size_t K_alias = std::max<std::size_t>(512, way / 2);
+    const std::size_t K_unalias = round_up(way * 3 / 4, 64);
+    const std::size_t cb = std::max<std::size_t>(48ull << 20, hw.l3_bytes * 5 / 2);
     std::vector<aligned_vector<std::uint8_t>> arena;
-    QuantLinearWeight w_un = make_weight(fmt, round_up(cb / (K_unalias * 2), 64), K_unalias, arena, &pool);
-    QuantLinearWeight w_al = make_weight(fmt, round_up(cb / (K_alias * 2), 64), K_alias, arena, &pool);
+    auto make_slabs = [&](std::size_t K) {
+        arena.clear();
+        const auto rows = round_up((cb + K * 2 - 1) / (K * 2), 64);
+        return std::array<QuantLinearWeight, 2>{make_weight(fmt, rows, K, arena, &pool),
+                                                make_weight(fmt, rows, K, arena, &pool)};
+    };
+    auto slabs = make_slabs(K_unalias);
     const int reps = o.reps();
     pol.tuned = true;
-    auto score = [&](const CpuDtypeKernelPolicy& p, const QuantLinearWeight& w) {
-        return gemv_gbps(planner_with(hw, fmt, p), pool, w, bpe, reps);
+    auto score = [&](const CpuDtypeKernelPolicy& p) {
+        return gemv_gbps_cold(planner_with(hw, fmt, p), pool, slabs, reps);
     };
 
     std::vector<std::size_t> nrs = (fmt == WeightFormat::F16)
@@ -383,23 +414,23 @@ inline void sweep_dense_gemv(HardwareProfile& hw, ThreadPool& pool, const V6Opti
         : std::vector<std::size_t>{1, 4, 8};
     std::vector<std::size_t> unrolls = (fmt == WeightFormat::F16) ? std::vector<std::size_t>{4, 8} : std::vector<std::size_t>{pol.gemv_k_unroll};
 
-    // (1) Unaliased: NR x unroll with no prefetch (incumbent = analytic default)
-    double best = score(pol, w_un);
+    // Start from hardware prefetch even when the probe was built with a previous profile.
+    pol.gemv_threads = 0;
+    pol.gemv_prefetch_hint = PrefetchHint::None;
+    pol.gemv_prefetch_bytes = 0;
+    double best = score(pol);
     for (std::size_t nr : nrs) {
         for (std::size_t u : unrolls) {
             CpuDtypeKernelPolicy c = pol;
-            c.gemv_nr = c.gemv_nr_aliased = nr;
+            c.gemv_nr = nr;
             c.gemv_k_unroll = u;
-            c.gemv_prefetch_hint = PrefetchHint::None;
-            c.gemv_prefetch_bytes = 0;
-            if (c.gemv_nr == pol.gemv_nr && c.gemv_k_unroll == pol.gemv_k_unroll &&
-                c.gemv_prefetch_hint == pol.gemv_prefetch_hint) continue;
-            const double g = score(c, w_un);
+            if (c.gemv_nr == pol.gemv_nr && c.gemv_k_unroll == pol.gemv_k_unroll) continue;
+            const double g = score(c);
             if (g > best * kWinMargin) { best = g; pol = c; }
         }
     }
-    // (2) Prefetch hint x distance on the winning NR / unroll
-    {
+    // Sweep prefetch on the winning NR / unroll for the active stride.
+    auto sweep_prefetch = [&](bool aliased, double& incumbent) {
         std::vector<std::size_t> dists = o.exhaustive ? std::vector<std::size_t>{128, 256, 512, 1024}
                                        : (o.quick ? std::vector<std::size_t>{256} : std::vector<std::size_t>{256, 512});
         std::vector<PrefetchHint> hints = (fmt == WeightFormat::F16)
@@ -409,34 +440,58 @@ inline void sweep_dense_gemv(HardwareProfile& hw, ThreadPool& pool, const V6Opti
         for (PrefetchHint h : hints) {
             for (std::size_t d : dists) {
                 CpuDtypeKernelPolicy c = base;
-                c.gemv_prefetch_hint = h;
-                c.gemv_prefetch_bytes = d;
-                const double g = score(c, w_un);
-                if (g > best * kWinMargin) { best = g; pol = c; }
+                if (aliased) {
+                    c.gemv_prefetch_hint_aliased = h;
+                    c.gemv_prefetch_bytes_aliased = d;
+                } else {
+                    c.gemv_prefetch_hint = h;
+                    c.gemv_prefetch_bytes = d;
+                }
+                const double g = score(c);
+                if (g > incumbent * kWinMargin) { incumbent = g; pol = c; }
             }
         }
-    }
+    };
+    sweep_prefetch(false, best);
     // (3) F16: consume BF16 activations directly (skip the FP32 widen pass)
     if (fmt == WeightFormat::F16) {
         CpuDtypeKernelPolicy c = pol;
         c.direct_bf16_act = !pol.direct_bf16_act;
-        const double g = score(c, w_un);
+        const double g = score(c);
         if (g > best * kWinMargin) { best = g; pol = c; }
     }
     tab.dec_gbps[static_cast<std::size_t>(fmt)] = best;
 
-    // (4) Aliased stride: re-sweep NR only (L1d set conflicts change the best row blocking)
+    // (4) Aliased stride: measure NR with hardware prefetch alone, then tune software prefetch
     {
-        double best_a = score(pol, w_al);
-        const std::size_t inc = pol.gemv_nr_aliased;
+        slabs = make_slabs(K_alias);
+        pol.gemv_nr_aliased = 1;
+        pol.gemv_prefetch_hint_aliased = PrefetchHint::None;
+        pol.gemv_prefetch_bytes_aliased = 0;
+        double best_a = score(pol);
+        if (fmt == WeightFormat::F16) {
+            const auto nt = pool.num_workers();
+            std::vector<std::size_t> teams = {nt, nt / 2};
+            if (hw.p_core_count && hw.p_core_count < nt) teams.push_back(hw.p_core_count);
+            if (o.exhaustive) teams.push_back(nt * 3 / 4);
+            for (auto threads : teams) {
+                if (threads == 0) continue;
+                auto candidate = pol;
+                candidate.gemv_threads = threads;
+                const double g = score(candidate);
+                if (g > best_a * kWinMargin) { best_a = g; pol = candidate; }
+            }
+        }
         for (std::size_t nr : nrs) {
-            if (nr == inc) continue;
+            if (nr == 1) continue;
             CpuDtypeKernelPolicy c = pol;
             c.gemv_nr_aliased = nr;
-            const double g = score(c, w_al);
+            const double g = score(c);
             if (g > best_a * kWinMargin) { best_a = g; pol.gemv_nr_aliased = nr; }
         }
+        sweep_prefetch(true, best_a);
         tab.dec_gbps_aliased[static_cast<std::size_t>(fmt)] = best_a;
+        arena.clear();
     }
 
     // (5) F16 SwiGLU stream order (contiguous gate-then-up vs interleaved chunks)
@@ -603,7 +658,6 @@ inline CpuPolicyTable stage2_cpu_policies(HardwareProfile& hw, ThreadPool& pool,
         switch (sp.fmt) {
             case WeightFormat::F16:
                 sweep_dense_gemv(hw, pool, o, sp.fmt, pol, tab);
-                sweep_gemv_threads(hw, pool, o, sp.fmt, sp.bpe, pol, tab);
                 sweep_f16_gemm(hw, pool, o, pol);
                 break;
             case WeightFormat::BF16:
@@ -914,6 +968,8 @@ inline AccelDeepResult stage4_deep_accel(hal::IComputeBackend* b, const hal::Acc
         if (!sh_dec) continue;
         auto sh_pre = b->upload_weight_shard(w_pre, 0, w_pre.rows);
         GpuDtypeKernelPolicy& pol = cfg.policy(f);
+        // Backends consult a per-format policy only while its tuned flag is set.
+        pol.tuned = true;
         pol.best_backend = hal::backend_kind_name(b->kind());
         auto apply = [&] { (void)b->apply_tuned_profile(cfg); };
         auto t_dec = [&](std::size_t M) { apply(); return accel_linear_time(b, w_dec, *sh_dec, M, reps); };
@@ -969,7 +1025,6 @@ inline AccelDeepResult stage4_deep_accel(hal::IComputeBackend* b, const hal::Acc
             }
             pol.gemv_max_m = max_m;
         }
-        pol.tuned = true;
         res.pol = pol;
         r.dtype_policies.push_back(res);
         if (sh_pre) b->free_buffer(*sh_pre);
@@ -1119,7 +1174,7 @@ inline void print_policy_report(const HardwareProfile& hw) {
     std::cout << "\n==================== PER-DTYPE KERNEL POLICIES (Schema v" << kProfileSchemaVersion
               << ") ====================\n";
     std::cout << std::left << std::setw(11) << "Dtype" << std::setw(7) << "Tuned" << std::setw(10) << "GEMV NR"
-              << std::setw(8) << "Unroll" << std::setw(12) << "Prefetch" << std::setw(8) << "Thr"
+              << std::setw(8) << "Unroll" << std::setw(22) << "Prefetch/aliased" << std::setw(8) << "Thr"
               << std::setw(10) << "MRxNR" << std::setw(6) << "MC" << std::setw(5) << "KB" << std::setw(9) << "PackM"
               << std::setw(7) << "BF16a" << std::setw(12) << "Dec GB/s" << "GPU (dec/pre/maxM)\n";
     std::cout << std::string(128, '-') << "\n";
@@ -1128,6 +1183,8 @@ inline void print_policy_report(const HardwareProfile& hw) {
         std::ostringstream nr, pf, mrnr, pk, gpu, bw;
         nr << c.gemv_nr << "/" << c.gemv_nr_aliased << "a";
         pf << prefetch_hint_name(c.gemv_prefetch_hint) << ":" << c.gemv_prefetch_bytes;
+        if (de.cpu_decode_gbps_aliased > 0.0)
+            pf << "/" << prefetch_hint_name(c.gemv_prefetch_hint_aliased) << ":" << c.gemv_prefetch_bytes_aliased;
         mrnr << c.gemm_mr << "x" << c.gemm_nr;
         pk << (c.vnni_pack_min_m == 0 ? std::string("never") : (">=" + std::to_string(c.vnni_pack_min_m)));
         bw << std::fixed << std::setprecision(1) << de.cpu_decode_gbps;
@@ -1139,7 +1196,7 @@ inline void print_policy_report(const HardwareProfile& hw) {
             gpu << "--";
         }
         std::cout << std::left << std::setw(11) << de.dtype << std::setw(7) << (c.tuned ? "yes" : "no")
-                  << std::setw(10) << nr.str() << std::setw(8) << c.gemv_k_unroll << std::setw(12) << pf.str()
+                  << std::setw(10) << nr.str() << std::setw(8) << c.gemv_k_unroll << std::setw(22) << pf.str()
                   << std::setw(8) << (c.gemv_threads ? std::to_string(c.gemv_threads) : std::string("auto"))
                   << std::setw(10) << mrnr.str() << std::setw(6) << c.gemm_mc << std::setw(5) << c.gemm_kb_blocks
                   << std::setw(9) << pk.str() << std::setw(7) << (c.direct_bf16_act ? "yes" : "no")

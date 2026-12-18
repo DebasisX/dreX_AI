@@ -162,15 +162,15 @@ std::size_t batch_rows_vs_single(const QuantLinearWeight& W, const std::vector<b
     return d;
 }
 
-// How far batched rows drift from the same row computed alone: largest FP32 difference relative to the row's
-// largest output, and largest BF16-output difference in units in the last place.
+long ordered_bf16(double v) {
+    const auto bits = static_cast<long>(bf16::from_float(static_cast<float>(v)).bits);
+    return (bits & 0x8000) ? -(bits & 0x7fff) : bits;
+}
+
+// Largest FP32 difference relative to the row maximum, and BF16 drift in units in the last place.
 struct BatchDrift { double f32_rel = 0.0; long bf16_ulps = 0; };
 BatchDrift batch_rows_drift(const QuantLinearWeight& W, const std::vector<bf16>& xb, std::size_t M, std::size_t K) {
     BatchDrift r;
-    auto ordered = [](double v) {  // BF16 bit pattern as a monotonic integer
-        const auto b = static_cast<long>(bf16::from_float(static_cast<float>(v)).bits);
-        return (b & 0x8000) ? -(b & 0x7FFF) : b;
-    };
     const auto bat = drex_linear(W, xb, M), bat16 = drex_linear_bf16(W, xb, M);
     for (std::size_t m = 0; m < M; ++m) {
         std::vector<bf16> xr(xb.begin() + m * K, xb.begin() + (m + 1) * K);
@@ -179,7 +179,7 @@ BatchDrift batch_rows_drift(const QuantLinearWeight& W, const std::vector<bf16>&
         for (std::size_t n = 0; n < W.rows; ++n) {
             row_max = std::max(row_max, std::fabs(one[n]));
             d_max = std::max(d_max, std::fabs(one[n] - bat[m * W.rows + n]));
-            r.bf16_ulps = std::max(r.bf16_ulps, std::labs(ordered(one16[n]) - ordered(bat16[m * W.rows + n])));
+            r.bf16_ulps = std::max(r.bf16_ulps, std::labs(ordered_bf16(one16[n]) - ordered_bf16(bat16[m * W.rows + n])));
         }
         if (row_max > 0.0) r.f32_rel = std::max(r.f32_rel, d_max / row_max);
     }
@@ -290,7 +290,19 @@ DREX_TEST(fused_gate_up_swiglu_and_qkv_all_formats, "core,quant,fused,batching")
             }
             worst_ref = std::max(worst_ref, rel_l2(want, got));
             if (M == v.M_MAX) full_gu = got;
-            else {
+            else if (fmt == "f16" && M == 1) {
+                std::vector<float> gate(g.begin(), g.end()), up(u.begin(), u.end());
+                std::vector<bf16> unfused(half);
+                ops::apply_swiglu_f32_to_bf16(gate.data(), up.data(), unfused.data(), half);
+                for (std::size_t i = 0; i < half; ++i)
+                    t.expect(o[i].bits == unfused[i].bits, "f16: fused and separate GEMV agree at " + std::to_string(i));
+
+                // As in the F16 linear test, GEMV and GEMM use different reduction orders.
+                long drift = 0;
+                for (std::size_t i = 0; i < got.size(); ++i)
+                    drift = std::max(drift, std::labs(ordered_bf16(full_gu[i]) - ordered_bf16(got[i])));
+                t.expect(drift <= 1, "f16: fused SwiGLU GEMV vs GEMM drift " + std::to_string(drift) + " BF16 ULP");
+            } else {
                 std::vector<double> sub(full_gu.begin(), full_gu.begin() + M * half);
                 worst_m += static_cast<double>(n_diff(sub, got));
             }
@@ -819,8 +831,8 @@ DREX_TEST(f16_gemv_gemm_all_policy_variants_vs_fp64, "core,gemv,gemm,v6") {
                                 pol.tuned = true;
                                 pol.gemv_nr = pol.gemv_nr_aliased = nr;
                                 pol.gemv_k_unroll = un;
-                                pol.gemv_prefetch_hint = h;
-                                pol.gemv_prefetch_bytes = pf;
+                                pol.gemv_prefetch_hint = pol.gemv_prefetch_hint_aliased = h;
+                                pol.gemv_prefetch_bytes = pol.gemv_prefetch_bytes_aliased = pf;
                                 pol.direct_bf16_act = direct;
                                 RuntimePlanner pl(e.hw);
                                 pl.set_policy(WeightFormat::F16, pol);

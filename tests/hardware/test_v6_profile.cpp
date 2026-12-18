@@ -11,6 +11,10 @@
 #include <fstream>
 #include <string>
 
+#ifdef near
+#undef near
+#endif
+
 using namespace drex;
 using namespace drex::hal;
 
@@ -111,6 +115,8 @@ DREX_TEST(schema_v6_json_round_trip_all_sections, "hardware,profile,v6") {
     auto& f16 = hw.ensure_dtype("f16", 2.0);
     f16.cpu.tuned = true; f16.cpu.gemv_nr = 2; f16.cpu.gemv_nr_aliased = 1; f16.cpu.gemv_k_unroll = 8;
     f16.cpu.gemv_prefetch_bytes = 0; f16.cpu.gemv_prefetch_hint = PrefetchHint::None; f16.cpu.gemm_mr = 6;
+    f16.cpu.gemv_prefetch_hint_aliased = PrefetchHint::NTA;
+    f16.cpu.gemv_prefetch_bytes_aliased = 512;
     f16.cpu.gemm_mc = 96; f16.cpu.direct_bf16_act = true; f16.cpu.swiglu_contiguous = false;
     f16.cpu_decode_gbps = 41.5; f16.cpu_decode_gbps_aliased = 33.25;
     f16.gpu.tuned = true; f16.gpu.best_backend = "Vulkan"; f16.gpu.decode_variant = "gemv"; f16.gpu.prefill_variant = "fp16";
@@ -146,6 +152,17 @@ DREX_TEST(schema_v6_json_round_trip_all_sections, "hardware,profile,v6") {
                      rf->cpu.gemv_prefetch_hint == PrefetchHint::None && rf->cpu.gemm_mr == 6 && rf->cpu.gemm_mc == 96 &&
                      rf->cpu.direct_bf16_act && !rf->cpu.swiglu_contiguous,
                  "f16 CPU kernel policy round-trips");
+        t.expect(rf->cpu.gemv_prefetch_bytes_aliased == 512 && rf->cpu.gemv_prefetch_hint_aliased == PrefetchHint::NTA,
+                 "aliased prefetch round-trips");
+        RuntimePlanner planner(r);
+        for (std::size_t k : {1536, 2048, 8192}) {
+            const auto plan = planner.plan_linear_for_format(1, 1000, k, WeightFormat::F16, k * 2);
+            const bool aliased = k != 1536;
+            t.expect(plan.l1d_aliased == aliased && plan.nr == (aliased ? 1 : 2) &&
+                         plan.prefetch_bytes == (aliased ? 512 : 0) &&
+                         plan.prefetch_hint == (aliased ? PrefetchHint::NTA : PrefetchHint::None),
+                     "row stride selects the measured NR and prefetch policy");
+        }
         t.near(rf->cpu_decode_gbps_aliased, 33.25, 1e-6, "aliased GEMV bandwidth");
         t.expect(rf->gpu.tuned && rf->gpu.best_backend == "Vulkan" && rf->gpu.decode_variant == "gemv" &&
                      rf->gpu.prefill_variant == "fp16" && rf->gpu.gemv_max_m == 2 && rf->gpu.gemv_split_k == 4,
@@ -172,6 +189,41 @@ DREX_TEST(schema_v6_json_round_trip_all_sections, "hardware,profile,v6") {
     t.expect(r.contention_matrix.size() == 2 && nq == 1, "dense + quantized contention entries kept apart");
     t.expect(r.fingerprint.primary_gpu_driver == "31.0.101.5186" && r.fingerprint.cpu_model == hw.cpu_model,
              "fingerprint round-trips");
+}
+
+DREX_TEST(f16_cold_aliased_team_respects_thread_limit, "hardware,profile,v6") {
+    HardwareProfile hw;
+    hw.physical_cores = hw.optimal_gemv_threads = 4;
+    hw.l1d_way_bytes = 4096;
+    hw.l3_bytes = 1 << 20;
+    hw.mem_bw_gbps = 30;
+    hw.threadpool.barrier_latency_us = 1;
+    hw.threadpool.single_core_gbps = 16;
+    auto& pol = hw.ensure_dtype("f16", 2.0).cpu;
+    pol.tuned = true;
+    auto team = [&] {
+        return RuntimePlanner(hw).plan_linear_for_format(1, 4096, 2048, WeightFormat::F16, 4096).num_threads;
+    };
+    t.expect(team() == 2, "automatic team follows the bandwidth model");
+    pol.gemv_threads = 4;
+    t.expect(team() == 4, "measured F16 team can exceed the analytical estimate");
+    hw.optimal_gemv_threads = 3;
+    t.expect(team() == 3, "configured thread limit takes precedence");
+}
+
+DREX_TEST(schema_v6_shared_prefetch_compat, "hardware,profile,v6") {
+    const auto path = std::filesystem::temp_directory_path() / "drex_v6_shared_prefetch.json";
+    {
+        std::ofstream f(path);
+        f << R"({"profile_schema_version":6,"dtype_rooflines":[{"dtype":"f16","cpu_policy":)"
+             R"({"tuned":true,"gemv_prefetch_bytes":128,"gemv_prefetch_hint":"nta"}}]})";
+    }
+    auto loaded = HardwareProfile::load_json(path);
+    std::filesystem::remove(path);
+    if (!t.expect(static_cast<bool>(loaded), "load older v6 profile")) return;
+    const auto policy = loaded->cpu_policy("f16");
+    t.expect(policy.gemv_prefetch_bytes_aliased == 128 && policy.gemv_prefetch_hint_aliased == PrefetchHint::NTA,
+             "older v6 profile shares its prefetch policy across strides");
 }
 
 DREX_TEST(schema_v5_profile_loads_with_v6_defaults, "hardware,profile,v6") {

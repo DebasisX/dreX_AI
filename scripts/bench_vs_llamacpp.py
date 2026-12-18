@@ -639,7 +639,7 @@ def build_latex_source(report: Dict[str, Any]) -> str:
     p0 = prompts[0]
     p_hi = prompts[-1]
 
-    lmeta = report.get("llamacpp", {}).get("meta", {})
+    lmeta = l_cfgs.get("cpu", {}).get("meta") or report["llamacpp"].get("meta", {})
     lbuild = f"b{lmeta.get('build_number', '?')}" if lmeta.get("build_number") else "local"
 
     def kpi_card(title: str, drex_v: float, ref_v: float, ref_name: str) -> str:
@@ -696,6 +696,9 @@ def build_latex_source(report: Dict[str, Any]) -> str:
     tg_keys = [(f"Decode (\\texttt{{tg{g}}}, past=0)", f"tg{g}")]
     pg_keys = [(f"Combined (\\texttt{{pg{p},{g}}})", f"pg{p},{g}") for p in prompts]
 
+    cpu_mode = "all" if d_all else "cpu"
+    gpu_mode = "all" if d_all else "gpu"
+
     def _build_t1_rows(keys: List[Tuple[str, str]]) -> List[str]:
         rows: List[str] = []
         for lbl, key in keys:
@@ -705,7 +708,7 @@ def build_latex_source(report: Dict[str, Any]) -> str:
                 f"    {lbl} & {_fmt_metric_tex(d_all.get(key), va >= top and va > 0)} "
                 f"& {_fmt_metric_tex(d_cpu.get(key), vc >= top and vc > 0)} "
                 f"& {_fmt_metric_tex(l_cpu.get(key), vl >= top and vl > 0)} "
-                f"& {winner_cell(max(va, vc), vl)} \\\\"
+                f"& {winner_cell(va if d_all else vc, vl)} \\\\"
             )
         return rows
 
@@ -718,7 +721,7 @@ def build_latex_source(report: Dict[str, Any]) -> str:
                 f"    {lbl} & {_fmt_metric_tex(d_all.get(key), va >= top and va > 0)} "
                 f"& {_fmt_metric_tex(d_gpu.get(key), vg >= top and vg > 0)} "
                 f"& {_fmt_metric_tex(l_vk.get(key), vv >= top and vv > 0)} "
-                f"& {winner_cell(max(va, vg), vv, 'dreX\\_AI', 'llama Vulkan')} \\\\"
+                f"& {winner_cell(va if d_all else vg, vv, 'dreX\\_AI', 'llama Vulkan')} \\\\"
             )
         return rows
 
@@ -788,33 +791,56 @@ def build_latex_source(report: Dict[str, Any]) -> str:
 {{{tbl_font}
 \begin{{tabularx}}{{\textwidth}}{{@{{}}l R R R r@{{}}}}
   \toprule
-  \textbf{{Workload (tok/s)}} & \textbf{{dreX\_AI (\texttt{{all}})}} & \textbf{{dreX\_AI (\texttt{{cpu}})}} & \textbf{{llama.cpp CPU}} & \textbf{{Winner (vs.\ CPU)}} \\
+  \textbf{{Workload (tok/s)}} & \textbf{{dreX\_AI (\texttt{{all}})}} & \textbf{{dreX\_AI (\texttt{{cpu}})}} & \textbf{{llama.cpp CPU}} & \textbf{{{cpu_mode} vs.\ CPU}} \\
   \midrule
 {chr(10).join(t1_lines)}
   \bottomrule
 \end{{tabularx}}}}"""
 
-    table2_block = rf"""%-----------TABLE 2: GPU & BEST-VS-BEST-----------
-\section{{GPU-Only (Vulkan) \& Best-vs-Best End-to-End}}
+    table2_block = rf"""%-----------TABLE 2: GPU & HYBRID-----------
+\section{{GPU Throughput and Comparison with llama.cpp Vulkan}}
 \renewcommand{{\arraystretch}}{{{tbl_stretch}}}
 \setlength{{\tabcolsep}}{{5pt}}
 \noindent
 {{{tbl_font}
 \begin{{tabularx}}{{\textwidth}}{{@{{}}l R R R r@{{}}}}
   \toprule
-  \textbf{{Workload (tok/s)}} & \textbf{{dreX\_AI (\texttt{{all}})}} & \textbf{{dreX\_AI (\texttt{{gpu}})}} & \textbf{{llama.cpp Vulkan}} & \textbf{{Best Overall}} \\
+  \textbf{{Workload (tok/s)}} & \textbf{{dreX\_AI (\texttt{{all}})}} & \textbf{{dreX\_AI (\texttt{{gpu}})}} & \textbf{{llama.cpp Vulkan}} & \textbf{{{gpu_mode} vs.\ Vulkan}} \\
   \midrule
 {chr(10).join(t2_lines)}
   \bottomrule
 \end{{tabularx}}}}"""
 
-    takeaways_block = rf"""%-----------KEY TAKEAWAYS-----------
-\section{{Key Takeaways \& Runtime Execution Placement}}
+    notes = []
+    if d_all and l_cpu and l_vk:
+        keys = [key for _, key in pp_keys + tg_keys + pg_keys
+                if all(_val(m.get(key)) > 0 for m in (d_all, l_cpu, l_vk))]
+        wins = sum(_val(d_all[k]) > _best_llama(k)[0] for k in keys)
+        if keys:
+            notes.append(rf"\textbf{{Head-to-head results.}} The \texttt{{--hw all}} run beat both llama.cpp backends "
+                         rf"on {wins} of {len(keys)} workloads. Each table compares this mode with the named baseline. "
+                         r"Bold values mark the highest mean across the three throughput columns.")
+    notes.append(rf"\textbf{{Placement.}} \texttt{{--hw all}} used \textit{{{pl_all}}}. "
+                 rf"The CPU and GPU runs used \textit{{{pl_cpu}}} and \textit{{{pl_gpu}}}, respectively.")
+    policy = report.get("f16_cpu_policy")
+    if policy:
+        def prefetch(suffix: str) -> str:
+            hint = policy.get("gemv_prefetch_hint" + suffix, policy["gemv_prefetch_hint"])
+            distance = policy.get("gemv_prefetch_bytes" + suffix, policy["gemv_prefetch_bytes"])
+            if hint == "none" or not distance:
+                return "software prefetch off"
+            return f"{_tex_escape(hint.upper())} prefetch at {distance} bytes"
+
+        notes.append(rf"\textbf{{F16 decode.}} The probe selected a K unroll of {policy['gemv_k_unroll']}. "
+                     rf"For strides that alias the L1 data cache, it selected NR={policy['gemv_nr_aliased']} "
+                     rf"with {prefetch('_aliased')}. For other strides it selected NR={policy['gemv_nr']} "
+                     rf"with {prefetch('')}.")
+    notes.append(rf"\textbf{{Reading the results.}} Each entry shows mean throughput $\pm$ standard deviation "
+                 rf"over {report['reps']} timed repetitions. Higher throughput is better.")
+    items = "\n".join(r"  \item[\textcolor{BrickRed}{$\bullet$}] \small " + note for note in notes)
+    takeaways_block = rf"""\section{{Results and Runtime Placement}}
 \begin{{itemize}}[leftmargin=0.18in, itemsep=3.5pt, topsep=2pt, parsep=0pt]
-  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Active Placements:}} \texttt{{--hw all}} $\rightarrow$ \textit{{{pl_all}}}; \texttt{{--hw cpu}} $\rightarrow$ \textit{{{pl_cpu}}}; \texttt{{--hw gpu}} $\rightarrow$ \textit{{{pl_gpu}}}.
-  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Roofline-Driven CPU Dispatch:}} Profile-guided VNNI-4 uses \texttt{{MR=12}} \texttt{{Q4\_VNNI4}} (\texttt{{NR=16}} AVX-512 \texttt{{vpdpbusd}} with exact INT32 zero-point cancellation and L1d \texttt{{KB=64}} K-tiling) for $M \ge 4$ prefill, and streams compact raw \texttt{{Q4\_0}} directly for memory-bound $M = 1$ decode.
-  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Profile-Guided Phase-Aware Routing:}} In \texttt{{--hw all}}, DREX's $O(1)$ roofline planner compares measured CPU VNNI-4 vs.\ Vulkan DP4A prefill ceilings and GPU dispatch overhead, routing long prefill to tiled Vulkan FlashAttention-2 + \texttt{{Q8\_1}} DP4A GEMM whenever GPU wins while executing memory-bound decode on AVX-512 VNNI-4 CPU with zero copy overhead.
-  \item[\textcolor{{BrickRed}}{{$\bullet$}}] \small \textbf{{Apples-to-Apples Parity:}} Both engines executed the exact same quantized GGUF tensor weights, greedy sampling (\texttt{{temp=0.0}}), EOS ignored, warm-up excluded, and isolated \texttt{{pp}} $\rightarrow$ \texttt{{tg}} $\rightarrow$ \texttt{{pg}} phases across {report['reps']} timed repetitions.
+{items}
 \end{{itemize}}"""
 
     hw_table_block = rf"""%-----------HARDWARE & PROTOCOL TABLE-----------
@@ -1254,6 +1280,11 @@ def main() -> int:
         "llamacpp": llama_res,
     }
 
+    model_type = llama_res["configs"].get("cpu", {}).get("meta", {}).get("model_type", "")
+    if model_type.upper().endswith(" F16"):
+        entry = next((d for d in hw.get("dtype_rooflines", []) if d["dtype"] == "f16"), {})
+        if entry.get("cpu_policy"):
+            report["f16_cpu_policy"] = entry["cpu_policy"]
     out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     out_tex = generate_pdf_report(report, out_pdf, ROOT / ".cache")
     print_console_summary(report, out_pdf, out_json)

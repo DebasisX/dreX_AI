@@ -140,6 +140,7 @@ public:
     void reset() noexcept override;
     void invalidate_placement() noexcept override {
         resident_.reset();
+        cpu_decode_planner_.reset();
         resident_attempted_ = false;
         gpu_paged_kv_ready_ = false;
         paged_kv_on_gpu_    = false;
@@ -228,6 +229,9 @@ private:
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_generated_tokens_;
 
     std::unique_ptr<hal::IResidentTransformer> resident_;
+    std::unique_ptr<RuntimePlanner>            cpu_decode_planner_;
+    std::uint64_t                              cpu_decode_rows_ = 0;
+    std::uint64_t                              cpu_decode_ops_ = 0;
     hal::ModelPlacementPlan                    placement_;
     bool                                       resident_attempted_ = false;
     bool                                       gpu_paged_kv_ready_ = false;

@@ -22,6 +22,10 @@ struct CompiledCpuDtypePolicy {
     std::size_t vnni_pack_min_m;
     bool        swiglu_contiguous;
     bool        direct_bf16_act;
+    // Trailing defaults also accept headers emitted by earlier v6 probes.
+    std::size_t gemv_prefetch_bytes_aliased = gemv_prefetch_bytes;
+    int         gemv_prefetch_hint_aliased  = gemv_prefetch_hint;
+    std::size_t gemv_threads = 0;
 };
 } // namespace drex::cfg
 

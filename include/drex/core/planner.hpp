@@ -97,13 +97,24 @@ public:
             if (pol.tuned || fmt == WeightFormat::F16) {
                 p.nr             = std::max<std::size_t>(1, p.l1d_aliased ? pol.gemv_nr_aliased : pol.gemv_nr);
                 p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
-                p.prefetch_bytes = pol.gemv_prefetch_hint == PrefetchHint::None ? 0 : pol.gemv_prefetch_bytes;
-                p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : pol.gemv_prefetch_hint;
+                const auto hint = p.l1d_aliased ? pol.gemv_prefetch_hint_aliased : pol.gemv_prefetch_hint;
+                const auto bytes = p.l1d_aliased ? pol.gemv_prefetch_bytes_aliased : pol.gemv_prefetch_bytes;
+                p.prefetch_bytes = hint == PrefetchHint::None ? 0 : bytes;
+                p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : hint;
             } else {
                 p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
                 p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : PrefetchHint::T0;
             }
-            if (pol.gemv_threads > 0) p.num_threads = std::min(p.num_threads, pol.gemv_threads);
+            if (pol.gemv_threads > 0) {
+                // A cold F16 sweep measures the team directly. The streaming model can
+                // underestimate it when a single core cannot sustain its burst bandwidth.
+                if (fmt == WeightFormat::F16 && p.l1d_aliased && N * stream_row_bytes > hw_.l3_bytes) {
+                    const auto limit = hw_.optimal_gemv_threads ? hw_.optimal_gemv_threads : hw_.physical_cores;
+                    p.num_threads = std::max<std::size_t>(1, std::min({N / 16, limit, pol.gemv_threads}));
+                } else {
+                    p.num_threads = std::min(p.num_threads, pol.gemv_threads);
+                }
+            }
             p.min_grain = gemv_grain(p.nr, N);
         } else {
             const bool vnni4 = (fmt == WeightFormat::Q8_VNNI4 || fmt == WeightFormat::Q4_VNNI4);
