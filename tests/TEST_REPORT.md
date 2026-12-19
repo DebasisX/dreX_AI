@@ -174,11 +174,12 @@ the v6 changes (they need the target laptop).
 
 ## 6. Update 2026-12-19: execution strategies, screened LM head, build scripts
 
-Host: Windows 11 laptop, i7-1165G7 (AVX-512 VNNI), Iris Xe. `ctest`: 10 of 11 programs pass.
+Host: Windows 11 laptop, i7-1165G7 (AVX-512 VNNI), Iris Xe. `ctest`: all 11 programs pass.
 
-**Known failure:** `drex_test_hardware` fails in `backend_directml_linear_parity_all_formats` (22 of 44 checks; most are
-quantised formats where the DirectML backend does not start the operation). It failed before this round too. The benchmarked strategies
-use Vulkan and the CPU, not DirectML.
+**Fixed:** `backend_directml_linear_parity_all_formats` failed for all 22 weight formats. DirectML requires tensor sizes
+that are a multiple of 4 bytes, and an FP16 tensor with an odd number of elements (odd batch x odd row count; the fixture
+has 37 rows) is not. The backend now rounds the sizes it gives to DirectML. All formats match the reference for batches of
+1, 16 and 45 on Iris Xe. No NPU was available to test.
 
 | Suite | Covers |
 |---|---|

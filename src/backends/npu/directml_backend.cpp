@@ -119,6 +119,11 @@ static bool dequant_weight_slice_to_f32(const QuantLinearWeight& W,
     return true;
 }
 
+// DirectML requires buffer tensor sizes to be a multiple of 4 bytes, which an FP16 tensor with an odd element
+// count is not. Buffers are allocated in 16-byte steps, so the rounded size always fits. Use it only for tensor
+// descriptions and bindings: copies from host memory must keep the exact size.
+static constexpr UINT64 dml_tensor_bytes(UINT64 bytes) noexcept { return (bytes + 3ULL) & ~3ULL; }
+
 struct CachedGemmOp {
     IDMLCompiledOperator* compiled   = nullptr;
     ID3D12Resource*       persistent = nullptr;
@@ -667,9 +672,9 @@ public:
         btd.SizeInDescriptors   = std::max<UINT>(op->desc_count, 8u);
         bind_table_->Reset(&btd);
 
-        DML_BUFFER_BINDING bA{st->x_res, 0, x_sz};
-        DML_BUFFER_BINDING bB{st->w_res, 0, w_sz};
-        DML_BUFFER_BINDING bC{st->b_res, 0, b_sz};
+        DML_BUFFER_BINDING bA{st->x_res, 0, dml_tensor_bytes(x_sz)};
+        DML_BUFFER_BINDING bB{st->w_res, 0, dml_tensor_bytes(w_sz)};
+        DML_BUFFER_BINDING bC{st->b_res, 0, dml_tensor_bytes(b_sz)};
         DML_BINDING_DESC inputs[3] = {
             {DML_BINDING_TYPE_BUFFER, &bA},
             {DML_BINDING_TYPE_BUFFER, &bB},
@@ -677,7 +682,7 @@ public:
         };
         bind_table_->BindInputs(3, inputs);
 
-        DML_BUFFER_BINDING bY{st->y_res, 0, y_sz};
+        DML_BUFFER_BINDING bY{st->y_res, 0, dml_tensor_bytes(y_sz)};
         DML_BINDING_DESC output{DML_BINDING_TYPE_BUFFER, &bY};
         bind_table_->BindOutputs(1, &output);
 
@@ -893,10 +898,10 @@ private:
 
         const DML_TENSOR_DATA_TYPE dtype = use_fp16_ ? DML_TENSOR_DATA_TYPE_FLOAT16 : DML_TENSOR_DATA_TYPE_FLOAT32;
         const UINT64 elem_sz = use_fp16_ ? 2ULL : 4ULL;
-        DML_BUFFER_TENSOR_DESC a_td{dtype, DML_TENSOR_FLAG_NONE, 4, a_sizes, nullptr, M * K * elem_sz, 0};
-        DML_BUFFER_TENSOR_DESC b_td{dtype, DML_TENSOR_FLAG_NONE, 4, b_sizes, nullptr, N * K * elem_sz, 0};
-        DML_BUFFER_TENSOR_DESC c_td{dtype, DML_TENSOR_FLAG_NONE, 4, c_sizes, c_strides, N * elem_sz, 0};
-        DML_BUFFER_TENSOR_DESC y_td{dtype, DML_TENSOR_FLAG_NONE, 4, y_sizes, nullptr, M * N * elem_sz, 0};
+        DML_BUFFER_TENSOR_DESC a_td{dtype, DML_TENSOR_FLAG_NONE, 4, a_sizes, nullptr, dml_tensor_bytes(M * K * elem_sz), 0};
+        DML_BUFFER_TENSOR_DESC b_td{dtype, DML_TENSOR_FLAG_NONE, 4, b_sizes, nullptr, dml_tensor_bytes(N * K * elem_sz), 0};
+        DML_BUFFER_TENSOR_DESC c_td{dtype, DML_TENSOR_FLAG_NONE, 4, c_sizes, c_strides, dml_tensor_bytes(N * elem_sz), 0};
+        DML_BUFFER_TENSOR_DESC y_td{dtype, DML_TENSOR_FLAG_NONE, 4, y_sizes, nullptr, dml_tensor_bytes(M * N * elem_sz), 0};
 
         DML_TENSOR_DESC a_desc{DML_TENSOR_TYPE_BUFFER, &a_td};
         DML_TENSOR_DESC b_desc{DML_TENSOR_TYPE_BUFFER, &b_td};
@@ -1013,16 +1018,16 @@ private:
         btd.SizeInDescriptors   = std::max<UINT>(op->desc_count, 8u);
         bind_table_->Reset(&btd);
 
-        DML_BUFFER_BINDING bA{dX, 0, x_sz};
-        DML_BUFFER_BINDING bB{dW, 0, w_sz};
-        DML_BUFFER_BINDING bC{dB, 0, b_sz};
+        DML_BUFFER_BINDING bA{dX, 0, dml_tensor_bytes(x_sz)};
+        DML_BUFFER_BINDING bB{dW, 0, dml_tensor_bytes(w_sz)};
+        DML_BUFFER_BINDING bC{dB, 0, dml_tensor_bytes(b_sz)};
         DML_BINDING_DESC inputs[3] = {
             {DML_BINDING_TYPE_BUFFER, &bA},
             {DML_BINDING_TYPE_BUFFER, &bB},
             {dB ? DML_BINDING_TYPE_BUFFER : DML_BINDING_TYPE_NONE, dB ? &bC : nullptr},
         };
         bind_table_->BindInputs(3, inputs);
-        DML_BUFFER_BINDING bY{dY, 0, y_sz};
+        DML_BUFFER_BINDING bY{dY, 0, dml_tensor_bytes(y_sz)};
         DML_BINDING_DESC outd{DML_BINDING_TYPE_BUFFER, &bY};
         bind_table_->BindOutputs(1, &outd);
         if (op->persistent && op->pers_bytes > 0) {
