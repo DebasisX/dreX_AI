@@ -138,9 +138,27 @@ public:
         ThreadPool& pool) override;
 
     void reset() noexcept override;
+    strategy::ModelWorkload describe_workload() const override;
+    void set_strategy(const strategy::StrategyPlan* plan) override;
+    void kernels_changed(const RuntimePlanner& planner) override { if (cpu_decode_planner_) make_cpu_planner(planner); }
+    strategy::StrategyPlan resolve_plan(const RuntimePlanner& planner) override;
+    strategy::Placement executed_placement() const noexcept override { return executed_; }
+    std::string fallback_reason() const override { return fallback_reason_; }
+    double time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
+                         const RuntimePlanner& planner, ThreadPool& pool) override;
+
+    HeadScreen* head_screen(ThreadPool& pool) override {
+        if (!head_screen_) head_screen_ = HeadScreen::build(lm_head_.weight(), pool);
+        return head_screen_.get();
+    }
+    void release_head_screen() noexcept override { head_screen_.reset(); }
+
     void invalidate_placement() noexcept override {
         resident_.reset();
+        resident_key_.reset();
+        resident_active_ = false;
         cpu_decode_planner_.reset();
+        fallback_reason_.clear();
         resident_attempted_ = false;
         gpu_paged_kv_ready_ = false;
         paged_kv_on_gpu_    = false;
@@ -179,7 +197,23 @@ public:
 private:
     Qwen2Model() = default;
 
+    struct ResidentKey {
+        hal::BackendKind kind   = hal::BackendKind::CPU;
+        std::uint32_t    index  = 0;
+        std::size_t      layers = 0;
+        bool             lm_head = false;
+        // A resident with an LM head also serves plans that do not use it
+        bool serves(const ResidentKey& need) const noexcept {
+            return kind == need.kind && index == need.index && layers == need.layers && (lm_head || !need.lm_head);
+        }
+    };
+
     bool ensure_resident_ready(const RuntimePlanner& planner);
+    bool activate_resident(const RuntimePlanner& planner);
+    // Planner for this forward: a CPU-only strategy must not reach the per-operator accelerator hooks
+    const RuntimePlanner& route(const RuntimePlanner& planner);
+    void make_cpu_planner(const RuntimePlanner& planner);
+    Status check_kv() const;
     void sync_gpu_kv_to_cpu(std::size_t batch_idx = 0);
     void run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
                     std::span<const std::array<std::size_t, 3>> pos3d = {});
@@ -207,6 +241,7 @@ private:
     std::vector<QwenLayer> layers_;
     RMSNorm         final_norm_;
     LmHead          lm_head_;
+    std::unique_ptr<HeadScreen> head_screen_; // only while a strategy or the tuner uses it
     RotaryEmbedding rope_;
     std::optional<RotaryEmbedding> rope_local_; // Optional Gemma 3 local sliding-window RoPE
     KVCache         kv_cache_;
@@ -239,6 +274,13 @@ private:
     bool                                       cpu_kv_only_seq_    = false;
     std::size_t                                gpu_kv_len_         = 0;
     std::size_t                                cpu_kv_len_         = 0;
+
+    std::optional<strategy::StrategyPlan>      strategy_;          // fixed plan; empty = automatic placement
+    std::optional<ResidentKey>                 resident_key_;      // what resident_ was built as
+    bool                                       resident_active_ = false; // resident_ serves the current plan
+    std::string                                fallback_reason_;   // why the plan is not running as requested
+    strategy::Placement                        executed_ = strategy::Placement::CpuOnly;
+    bool                                       kv_lost_  = false;  // device KV unreachable mid-sequence
 };
 
 using QwenModel = Qwen2Model;

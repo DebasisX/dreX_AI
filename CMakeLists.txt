@@ -152,6 +152,8 @@ set(DREX_CORE_SOURCES
     src/models/qwen2.cpp
     src/models/qwen_image.cpp
     src/runtime.cpp
+    src/strategy_store.cpp
+    src/strategy_manager.cpp
     src/backends/backend_registry.cpp
     src/backends/opencl/opencl_backend.cpp
     src/backends/vulkan/vulkan_backend.cpp

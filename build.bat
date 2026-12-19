@@ -18,9 +18,10 @@ if /I "%ACTION%"=="shared" (
 )
 
 call "%ROOT_DIR%\build_lib.bat"
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 call "%ROOT_DIR%\scripts\win_env.bat"
 
 "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --parallel
-exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
+exit /b 0

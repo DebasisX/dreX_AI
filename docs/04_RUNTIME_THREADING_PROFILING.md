@@ -23,7 +23,7 @@ Key methods: `probe_live()` (detect now), `load_json/save_json`, `compute_roofli
 
 ## 4.2 The probe (`tools/drex_probe.cpp`)
 
-A micro-benchmark suite that fills the profile (schema v6). The classic 8-step sweep runs with the v6 stages interleaved; each number is measured empirically in GFLOP/s, GB/s or µs:
+A micro-benchmark suite that fills the profile (schema v7). The classic 8-step sweep runs with the v6 and v7 stages interleaved; each number is measured empirically in GFLOP/s, GB/s or µs:
 
 1. **GEMM microkernel shape**: try `(MR,NR)` in `{4x3, 4x4, 6x4, 4x6}` on a Qwen-sized problem (`M=64,N=1536,K=1536`), keep the fastest.
 2. **K-unroll**: run the raw 4x4 microkernel with unroll 1, 2, 4.
@@ -85,7 +85,7 @@ A token requires ~150 tiny parallel regions. A standard pool (mutex + condition 
 
 ### Design
 * **Persistent workers** created once; worker 0 is the **caller's thread**, pinned to P-core 0.
-* **`no_sleep` (default)**: workers busy-wait (`_mm_pause`/yield) on an atomic **generation counter**; publishing a new task increments it. `no_sleep=false` falls back to a condition variable (saves battery).
+* **`no_sleep` (default)**: workers busy-wait (`_mm_pause`/yield) on an atomic **generation counter**; publishing a new task increments it. After 200 ms without work they park on a condition variable; `no_sleep=false` parks much sooner (saves battery).
 * **`WorkSlot`** (`alignas(64)` to avoid false sharing): `{atomic next, end}` per worker.
 * **Weighted initial partition**: each worker's share ∝ `speed_weight` (P=1.0, E=`e_to_p_ratio`).
 * **Stealing**: when a worker's slot is empty it steals **half** of the busiest *same-NUMA-node* peer's remaining range first, then remote. `parallel_for_static` hands each owner its range in `steal_subchunks` pieces (probed; default from the compiled header), so idle workers can take the tail without heavy atomic traffic.

@@ -299,6 +299,20 @@ public:
         return gpu_prof_.caps.backend;
     }
 
+    // Use exactly this GPU API for this planner instance (a fixed strategy names its backend).
+    // False when the profile has no entry for it; the current choice is then kept.
+    bool pin_gpu(BackendKind kind, std::uint32_t device_index) noexcept {
+        for (const auto& ap : hw_.accelerators) {
+            if (!ap.caps.available || ap.caps.device_class != DeviceClass::GPU) continue;
+            if (ap.caps.backend != kind || ap.caps.device_index != device_index) continue;
+            gpu_prof_ = ap;
+            has_gpu_  = true;
+            rebuild_gpu_group();
+            return true;
+        }
+        return false;
+    }
+
     bool has_gpu() const noexcept { return has_gpu_; }
     bool has_npu() const noexcept { return has_npu_; }
     std::size_t gpu_count() const noexcept { return gpu_profs_.size(); }

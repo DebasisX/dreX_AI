@@ -8,7 +8,8 @@ Most inference engines ship static runtime heuristics and hardcode a single comp
 
 ## Why DREX?
 
-- **Profile-Guided, Static After Compilation:** [`drex_probe`](tools/drex_probe.cpp) ([`hw_autotuner.hpp`](include/drex/core/hw_autotuner.hpp) + [`hw_autotuner_v6.hpp`](include/drex/core/hw_autotuner_v6.hpp)) benchmarks your CPU, GPUs, and NPUs — real GFLOP/s, cold-DRAM/VRAM bandwidth, launch latency, multi-device bus contention — and writes **profile schema v6**: a kernel policy per weight format (GEMV rows / unroll / prefetch, GEMM tiles, VNNI-4 K-tile and repack crossover), attention tiles and split-KV thresholds, thread-pool granularity, and per-accelerator kernel variants. The same numbers are baked into `drex_compiled_config.hpp` at build time, so the hot paths carry no static tile constants.
+- **Profile-Guided, Static After Compilation:** [`drex_probe`](tools/drex_probe.cpp) ([`hw_autotuner.hpp`](include/drex/core/hw_autotuner.hpp) + [`hw_autotuner_v6.hpp`](include/drex/core/hw_autotuner_v6.hpp) + [`hw_autotuner_v7.hpp`](include/drex/core/hw_autotuner_v7.hpp)) benchmarks your CPU, GPUs, and NPUs — real GFLOP/s, cold-DRAM/VRAM bandwidth, launch latency, multi-device bus contention — and writes **profile schema v7**: a kernel policy per weight format (GEMV rows / unroll / prefetch, GEMM tiles, VNNI-4 K-tile and repack crossover), attention tiles and split-KV thresholds, thread-pool granularity, and per-accelerator kernel variants. The same numbers are baked into `drex_compiled_config.hpp` at build time, so the hot paths carry no static tile constants.
+- **Finds the Best Strategy for Each Model by Itself:** after loading a model, DREX measures where prefill and decode should run and which kernels to use, on the real model and within a 10 s startup budget. A plan replaces the current one only after repeated paired measurements prove it faster with identical tokens. The result is stored and reused, and nothing is searched during generation. `--tune deep` searches longer. See [Execution Strategies](docs/BOOK_04_HARDWARE_PROFILING.md#1b-execution-strategies-includedrexcorestrategyhpp-srcstrategy_managercpp).
 - **Self-Correcting at Runtime:** A hardware/driver fingerprint warns when `drex_hw_profile.json` no longer matches the machine, and a lock-free [`OnlineCalibrator`](include/drex/hal/online_calibrator.hpp) compares predicted vs measured time per device so CPU/GPU/NPU splits re-balance within 3–5 steps under thermal throttling or background load.
 - **100% Compute Utilization (`GPU -> NPU -> CPU`):** Capacity-tiered placement keeps entire models inside VRAM/VTCM (`GpuResidentFull` / `NpuResidentFull`) with zero host round-trips, or cascades overflow layers `GPU -> NPU -> CPU` (`TieredGpuNpuCpu`) and shards large prefills across all accelerators concurrently.
 - **Zero-Host-Sync Resident Engines Across Every GPU & NPU:** Native [`IResidentTransformer`](include/drex/hal/resident_engine.hpp) implementations keep hidden states, KV caches, RMSNorm, RoPE, SwiGLU/GeGLU, Split-KV FlashDecoding, and argmax completely on-device across **CUDA** (with fused decode kernels & bucketed **CUDA Graphs**), **Multi-GPU Tensor Parallelism** (`cuMemcpyPeerAsync` NVLink/P2P), **ROCm/HIP**, **OpenCL**, **Vulkan** (33 AOT SPIR-V shaders), **Apple Metal** (`MTLResourceStorageModeShared`), and **Qualcomm Hexagon HTP NPU**.
@@ -51,23 +52,23 @@ Every registered model architecture runs across DREX's CPU SIMD/AMX/NEON/SVE ker
 
 ```text
 drex_AI/
-├── CMakeLists.txt                   # Builds drex_static, lib/drex_lib, drex_probe, drex_cli, drex_serve + 7 CTest programs
+├── CMakeLists.txt                   # Builds drex_static, lib/drex_lib, drex_probe, drex_cli, drex_serve + 10 C++ CTest programs
 ├── machine_setup.bat / .sh          # One-shot installer, persistent PATH/SDKs, DLL staging, probe & build
-├── profile.bat / .sh                # drex_probe (schema v6) -> drex_hw_profile.json & compile headers
+├── profile.bat / .sh                # drex_probe (schema v7) -> drex_hw_profile.json & compile headers
 ├── build_lib.bat / .sh              # Optimized lib/drex_lib (.dll/.so) + drex_cli build
 ├── bench.bat / .sh                  # Shared-library benchmarks (--dtype, --batch, --hw-*)
 ├── bench_vs_llamacpp.bat            # End-to-end apples-to-apples dreX_AI vs llama.cpp benchmark & PDF report generator
 ├── chat_win.bat / chat_linux.sh     # Interactive chat, /bench, /peak, /tune, /hw launcher
 ├── include/drex/
-│   ├── core/                        # SIMD/AMX/NEON/SVE kernels, Pack-B, quant_weights, hw_profile (schema v6), hw_autotuner(_v6), planner, ThreadPool
+│   ├── core/                        # SIMD/AMX/NEON/SVE kernels, Pack-B, quant_weights, hw_profile (schema v7), hw_autotuner(_v6/_v7), strategy search, HeadScreen, planner, ThreadPool
 │   ├── hal/                         # IComputeBackend, IResidentTransformer, HeterogeneousPlanner, OnlineCalibrator, WeightShardCache, NpuBinaryCache
 │   ├── loader/                      # mmap_file, gguf, safetensors, json_lite, image_io, bpe_tokenizer (BPE + SentencePiece)
 │   ├── components/                  # GqaAttention, MlaAttention, GatedDeltaNet, MoeFfn, SwigluFfn, VisionEncoder, VAE, KVCache
 │   ├── models/                      # IModel, Qwen2Model (universal decoder registry), QwenImagePipeline
-│   └── runtime/                     # DrexRuntime, PagedKVCache, ContinuousBatchScheduler, c_api.h
+│   └── runtime/                     # DrexRuntime, StrategyManager/Store, PerfMonitor, PagedKVCache, ContinuousBatchScheduler, c_api.h
 ├── src/
 │   ├── backends/                    # cuda/, rocm/, opencl/, vulkan/, metal/, npu/ (directml, qnn_htp, openvino, hailo)
-│   └── models/                      # qwen2.cpp, qwen_image.cpp (+ runtime.cpp, hw_profile.cpp, parallel.cpp)
+│   └── models/                      # qwen2.cpp, qwen_image.cpp (+ runtime.cpp, strategy_manager.cpp, strategy_store.cpp, hw_profile.cpp, parallel.cpp)
 ├── tools/                           # drex_probe.cpp, drex_cli.cpp, drex_serve.cpp
 ├── tests/                           # core/ models/ hardware/ devices/ suites (incl. drex_test_v6_profile) + run_all.py (see tests/README.md), legacy test_drex_core/test_drex_hetero/test_python_shared
 ├── scripts/                         # win_env.bat, persist_win_env.ps1, install_qnn_libs.bat, bench_vs_llamacpp.py, synth_models.py, bench_models.py, hailo_export_linear_hef.py
@@ -164,16 +165,17 @@ python3 tests/run_all.py                                   # fixtures + every de
 python3 tests/run_all.py --profiles laptop-avx2 --no-fixtures
 ```
 - **`drex_test_kernels`:** all 22 GGUF formats, fused ops, on-load packing, RoPE (vs `transformers` 4.x **and** 5.x, including `rope_parameters` configs), norms, attention, sampling, and every probe-selectable kernel variant (F16 GEMV/GEMM, VNNI-4 K-tiles, FlashGQA tiles). Includes **batch-invariance** checks for M ∈ {1,2,3,4,5,8,17}: every format must give bit-identical rows, except F16 (bounded last-bit drift, see below).
+- **`drex_test_strategy`, `drex_test_tuner`, `drex_test_manager`:** strategy records and promotion rules, the kernel search and the screened LM head (its token must always equal the F16 argmax), and the full tuning cycle on a simulated model.
 - **`drex_test_tokenizer`:** llama.cpp reference vocabularies, pre-tokenizer fuzzing, chat templates, streaming UTF-8.
 - **`drex_test_models`:** 14 model families vs HuggingFace logits/greedy tokens for BF16, Pack-B and every quant; batched decode must match single-sequence decode token-for-token.
 - **`drex_test_hardware`:** GPU/NPU backend start-up and parity (Vulkan/OpenCL run on software drivers in CI).
-- **`drex_test_v6_profile`:** schema v6 round-trip, v5 backward-compatible loading, stale-fingerprint detection, the online calibrator, and simulated placement on six machine types (UMA laptop, RTX desktop, dual-socket Xeon, Apple/Snapdragon UMA, Raspberry Pi 5 + Hailo, a thermally throttled laptop).
+- **`drex_test_v6_profile`:** profile round-trip, v5 backward-compatible loading, stale-fingerprint detection, the online calibrator, and simulated placement on six machine types (UMA laptop, RTX desktop, dual-socket Xeon, Apple/Snapdragon UMA, Raspberry Pi 5 + Hailo, a thermally throttled laptop).
 - Results go to `tests/results/REPORT.md`; the full write-up of what passes and what is untested is in [`tests/TEST_REPORT.md`](tests/TEST_REPORT.md).
 
 **Reproducibility:** on a given build and CPU, decode is bit-identical at any batch size for every weight format (BF16 and packed VNNI-4 included) except F16, whose decode GEMV and batched GEMM sum in different orders for speed; the tests bound that drift to ≤ 1e-5 of the row maximum and ≤ 1 BF16 ulp. Results are not bit-identical across ISAs (AVX2 vs AVX-512 vs AMX vs NEON).
 
 ### Automated Verification (`ctest`)
-`ctest` runs the seven programs above plus the legacy suites (the kernel fixture comes from `python3 tests/core/gen_kernel_vectors.py`, which needs `gguf`, `numpy`, `torch` and `transformers` 4.x or 5.x):
+`ctest` runs the programs above plus the legacy suites (the kernel fixture comes from `python3 tests/core/gen_kernel_vectors.py`, which needs `gguf`, `numpy`, `torch` and `transformers` 4.x or 5.x):
 ```powershell
 ctest --test-dir build --output-on-failure -V
 ```
@@ -181,42 +183,57 @@ ctest --test-dir build --output-on-failure -V
 - **`test_drex_hetero`:** $O(1)$ water-filling & capacity-tiered planner, `--hw-*` subsets, CPU VNNI K-quant parity, live GPU (`OpenCL` / `Vulkan` / `DirectML` / `CUDA`) parity across all quants + FlashAttention-2, GPU-resident decode/batch/speculative checks, quantized KV-cache, True PagedAttention, Grouped MoE, Llama/Gemma/DeepSeek MLA components, VAE Conv2D hook, and NPU QNN/DirectML/OpenVINO/Hailo tests.
 - **`test_python_shared` (11 checks):** End-to-end C ABI + `ctypes` validation across `DrexRuntime`, `DrexImagePipeline`, `SamplingParams`, and batching (`B=1` vs `B=3`).
 
-### Verified Apples-to-Apples Benchmark vs. `llama.cpp` (15–0 Long-Context Sweep)
-Measured on **11th Gen Intel Core i7-1165G7** (4P/8T, `avx512_vnni`, 16 GB RAM, Iris Xe iGPU) with `Qwen2.5-0.5B-Instruct` (`qwen2.5-0.5b-q4_0.gguf`), `r=3`, `t=4`, `temp=0.0`, `dtype=auto` against official `llama.cpp` `b13333` (`ggml-cpu-icelake` & `ggml-vulkan`). Run `.\bench_vs_llamacpp.bat --prompts "128,256,512,1024,2048,4096,8192" --gen 128` to reproduce or view [`benchmark_report.pdf`](benchmark_report.pdf):
+### Apples-to-Apples Benchmark vs. `llama.cpp` (`--hw all` ahead in 15 of 15 workloads on each of 3 models)
+Measured on an **11th Gen Intel Core i7-1165G7** (4C/8T, `avx512_vnni`, 16 GB RAM, Iris Xe iGPU) against official `llama.cpp` `b13333` (CPU and Vulkan builds). 2026-12-19, `-t 4`, greedy, 3 timed runs per test; before every test of both engines a 5 s cooldown and 2 untimed warm-up runs. Values are mean ± standard deviation.
 
-| Metric | `dreX_AI` (`--hw all`) | `dreX_AI` (`--hw cpu`) | `dreX_AI` (`--hw gpu`) | `llama.cpp` CPU (`-ngl 0`) | `llama.cpp` Vulkan (`-ngl 99`) | Best vs. `llama.cpp` |
+**Qwen2.5-0.5B-Instruct Q4_0:**
+
+| Metric (tok/s) | `dreX_AI` (`all`) | `dreX_AI` (`cpu`) | `dreX_AI` (`gpu`) | `llama.cpp` CPU (`-ngl 0`) | `llama.cpp` Vulkan (`-ngl 99`) | `all` vs. `llama.cpp` |
 |---|---:|---:|---:|---:|---:|---|
-| **`pp128`** (tok/s) | **1,388.64 ± 18.23** | 1,033.23 ± 14.39 | 1,380.13 ± 26.36 | 549.36 ± 14.66 | 959.80 ± 23.73 | **1.45× vs Vulkan** / **2.53× vs CPU** |
-| **`pp256`** (tok/s) | **1,476.24 ± 7.53** | 1,025.62 ± 8.43 | 1,389.00 ± 45.81 | 955.56 ± 62.14 | 1,246.04 ± 33.46 | **1.18× vs Vulkan** / **1.54× vs CPU** |
-| **`pp512`** (tok/s) | **1,503.89 ± 9.41** | 941.44 ± 7.69 | 1,402.21 ± 6.93 | 1,083.30 ± 16.51 | 1,328.93 ± 4.67 | **1.13× vs Vulkan** / **1.39× vs CPU** |
-| **`pp1024`** (tok/s) | **1,367.29 ± 8.14** | 561.09 ± 75.12 | 1,355.03 ± 5.57 | 922.53 ± 20.29 | 1,239.36 ± 15.43 | **1.10× vs Vulkan** / **1.48× vs CPU** |
-| **`pp2048`** (tok/s) | **1,040.21 ± 139.70** | 440.96 ± 2.43 | 929.58 ± 85.49 | 780.26 ± 2.21 | 838.21 ± 7.80 | **1.24× vs Vulkan** / **1.33× vs CPU** |
-| **`pp4096`** (tok/s) | 700.40 ± 7.75 | 318.08 ± 2.30 | **728.40 ± 7.79** | 514.34 ± 5.86 | 641.95 ± 7.14 | **1.13× vs Vulkan** / **1.42× vs CPU** |
-| **`pp8192`** (tok/s) | 510.63 ± 2.59 | 206.60 ± 1.53 | **513.29 ± 3.70** | 291.43 ± 4.81 | 428.27 ± 3.82 | **1.20× vs Vulkan** / **1.76× vs CPU** |
-| **`tg128`** (tok/s) | 61.48 ± 0.74 | **62.37 ± 1.76** | 52.39 ± 0.94 | 48.82 ± 0.19 | 46.89 ± 0.08 | **1.28× vs CPU** / **1.33× vs Vulkan** |
-| **`pg128,128`** (tok/s) | **111.16 ± 3.72** | 110.41 ± 4.85 | 97.93 ± 0.62 | 87.90 ± 1.75 | 86.75 ± 1.52 | **1.26× vs CPU** / **1.28× vs Vulkan** |
-| **`pg256,128`** (tok/s) | **159.68 ± 1.09** | 144.51 ± 11.70 | 134.75 ± 3.74 | 121.01 ± 1.04 | 126.73 ± 1.17 | **1.26× vs Vulkan** / **1.32× vs CPU** |
-| **`pg512,128`** (tok/s) | **236.77 ± 2.27** | 212.71 ± 1.42 | 196.75 ± 4.64 | 185.77 ± 2.83 | 191.61 ± 3.21 | **1.24× vs Vulkan** / **1.27× vs CPU** |
-| **`pg1024,128`** (tok/s) | **345.74 ± 3.73** | 270.99 ± 7.14 | 273.04 ± 9.32 | 264.34 ± 3.45 | 287.40 ± 5.52 | **1.20× vs Vulkan** / **1.31× vs CPU** |
-| **`pg2048,128`** (tok/s) | **439.34 ± 3.91** | 297.16 ± 4.92 | 346.65 ± 8.93 | 332.86 ± 0.94 | 390.16 ± 6.91 | **1.13× vs Vulkan** / **1.32× vs CPU** |
-| **`pg4096,128`** (tok/s) | **468.09 ± 4.65** | 259.21 ± 2.27 | 375.04 ± 3.33 | 334.20 ± 2.42 | 424.29 ± 2.91 | **1.10× vs Vulkan** / **1.40× vs CPU** |
-| **`pg8192,128`** (tok/s) | **396.88 ± 1.64** | 185.77 ± 3.63 | 333.50 ± 4.16 | 242.51 ± 2.66 | 343.11 ± 3.28 | **1.16× vs Vulkan** / **1.64× vs CPU** |
+| `pp128` | **1,600.88 ± 25.51** | 1,399.65 ± 14.50 | 1,593.71 ± 18.87 | 674.58 ± 17.54 | 1,075.29 ± 62.48 | 2.37× vs CPU / 1.49× vs Vulkan |
+| `pp256` | **1,675.52 ± 7.73** | 1,314.14 ± 9.74 | 1,674.43 ± 23.54 | 1,113.73 ± 3.51 | 1,499.38 ± 15.31 | 1.50× vs CPU / 1.12× vs Vulkan |
+| `pp512` | 1,704.61 ± 8.26 | 1,311.72 ± 4.63 | **1,710.41 ± 3.15** | 1,160.98 ± 8.25 | 1,518.63 ± 74.99 | 1.47× vs CPU / 1.12× vs Vulkan |
+| `pp1024` | 1,561.99 ± 6.87 | 1,145.58 ± 10.38 | **1,565.08 ± 1.71** | 992.64 ± 6.84 | 1,435.08 ± 1.93 | 1.57× vs CPU / 1.09× vs Vulkan |
+| `pp2048` | 1,343.24 ± 1.89 | 609.46 ± 14.49 | **1,344.38 ± 1.39** | 818.87 ± 40.82 | 1,148.55 ± 7.54 | 1.64× vs CPU / 1.17× vs Vulkan |
+| `pp4096` | **1,045.57 ± 0.37** | 452.05 ± 10.73 | 1,044.14 ± 0.39 | 534.38 ± 5.07 | 742.82 ± 4.27 | 1.96× vs CPU / 1.41× vs Vulkan |
+| `pp8192` | **665.70 ± 4.06** | 293.54 ± 5.73 | 664.24 ± 4.76 | 337.09 ± 0.82 | 513.02 ± 3.08 | 1.97× vs CPU / 1.30× vs Vulkan |
+| `tg128` | **99.58 ± 5.11** | 93.43 ± 11.17 | 56.26 ± 0.65 | 71.88 ± 10.51 | 51.97 ± 0.23 | 1.39× vs CPU / 1.92× vs Vulkan |
+| `pg128,128` | **172.08 ± 7.47** | 164.14 ± 4.18 | 105.81 ± 0.42 | 113.23 ± 14.96 | 98.98 ± 0.61 | 1.52× vs CPU / 1.74× vs Vulkan |
+| `pg256,128` | **235.05 ± 8.44** | 226.33 ± 13.48 | 151.01 ± 0.54 | 151.50 ± 7.17 | 142.67 ± 0.86 | 1.55× vs CPU / 1.65× vs Vulkan |
+| `pg512,128` | **354.08 ± 17.58** | 305.61 ± 5.19 | 230.17 ± 0.62 | 222.70 ± 1.34 | 221.38 ± 0.72 | 1.59× vs CPU / 1.60× vs Vulkan |
+| `pg1024,128` | **495.01 ± 7.67** | 383.52 ± 17.77 | 340.09 ± 0.61 | 297.68 ± 13.60 | 343.68 ± 1.17 | 1.66× vs CPU / 1.44× vs Vulkan |
+| `pg2048,128` | **604.68 ± 5.22** | 429.15 ± 2.22 | 463.30 ± 1.64 | 384.88 ± 8.91 | 476.65 ± 12.61 | 1.57× vs CPU / 1.27× vs Vulkan |
+| `pg4096,128` | **637.01 ± 6.92** | 374.83 ± 3.55 | 530.34 ± 0.11 | 382.06 ± 2.65 | 502.14 ± 1.78 | 1.67× vs CPU / 1.27× vs Vulkan |
+| `pg8192,128` | **531.47 ± 0.74** | 267.61 ± 0.89 | 479.48 ± 5.45 | 278.75 ± 1.82 | 424.14 ± 5.34 | 1.91× vs CPU / 1.25× vs Vulkan |
 
-**More models, same laptop and `llama.cpp` build (`b13333`), 15/15 metrics won** — best `dreX_AI` mode vs the better of `llama.cpp` CPU and Vulkan:
+**Llama-3.2-1B F16 and Gemma-3-1B Q8_0**, `--hw all` vs. the better of `llama.cpp` CPU and Vulkan:
 
 | Metric (tok/s) | Llama-3.2-1B **F16** `dreX_AI` | `llama.cpp` best | | Gemma-3-1B **Q8_0** `dreX_AI` | `llama.cpp` best | |
 |---|---:|---:|---|---:|---:|---|
-| `pp128` | 399.51 | 195.07 | **2.05×** | 782.50 | 479.36 | **1.63×** |
-| `pp512` | 403.30 | 260.92 | **1.55×** | 867.65 | 556.12 | **1.56×** |
-| `pp2048` | 362.66 | 244.68 | **1.48×** | 651.65 | 449.43 | **1.45×** |
-| `pp8192` | 262.70 | 153.42 | **1.71×** | 599.35 | 356.52 | **1.68×** |
-| `tg128` | 14.27 | 13.67 | **1.04×** | 29.94 | 25.80 | **1.16×** |
-| `pg512,128` | 60.83 | 55.83 | **1.09×** | 123.91 | 91.76 | **1.35×** |
-| `pg8192,128` | 179.61 | 124.64 | **1.44×** | 444.89 | 288.92 | **1.54×** |
+| `pp128` | 413.25 | 210.48 | **1.96×** | 511.14 | 494.64 | **1.03×** |
+| `pp256` | 417.47 | 206.03 | **2.03×** | 795.67 | 561.59 | **1.42×** |
+| `pp512` | 426.25 | 183.34 | **2.32×** | 877.19 | 576.19 | **1.52×** |
+| `pp1024` | 412.39 | 203.15 | **2.03×** | 850.18 | 557.95 | **1.52×** |
+| `pp2048` | 357.79 | 235.15 | **1.52×** | 824.30 | 541.75 | **1.52×** |
+| `pp4096` | 316.03 | 201.56 | **1.57×** | 718.65 | 463.79 | **1.55×** |
+| `pp8192` | 256.49 | 151.65 | **1.69×** | 643.20 | 391.54 | **1.64×** |
+| `tg128` | 16.43 | 14.58 | **1.13×** | 30.49 | 26.51 | **1.15×** |
+| `pg128,128` | 30.71 | 26.64 | **1.15×** | 53.90 | 49.48 | **1.09×** |
+| `pg256,128` | 45.50 | 38.26 | **1.19×** | 74.39 | 70.14 | **1.06×** |
+| `pg512,128` | 69.36 | 57.75 | **1.20×** | 112.96 | 101.05 | **1.12×** |
+| `pg1024,128` | 105.39 | 86.67 | **1.22×** | 177.83 | 153.66 | **1.16×** |
+| `pg2048,128` | 154.10 | 116.65 | **1.32×** | 267.06 | 218.15 | **1.22×** |
+| `pg4096,128` | 191.79 | 134.07 | **1.43×** | 398.66 | 280.69 | **1.42×** |
+| `pg8192,128` | 194.38 | 123.53 | **1.57×** | 474.32 | 313.64 | **1.51×** |
 
-Full sweeps: [`benchmark_report_llama32_1b_f16.pdf`](benchmark_report_llama32_1b_f16.pdf) and [`benchmark_report_gemma3_1b_q8.pdf`](benchmark_report_gemma3_1b_q8.pdf) (raw data in the matching `.json`). These runs predate the schema-v6 autotuner; re-run after `drex_probe` to measure the profile-driven kernels.
+- **Configuration.** Each strategy was found by the engine's own measurements (`--deep`) before the benchmark started: GPU prefill + CPU decode for all three models, with different kernels. A normal start finds one within its 10 s budget and validates it over the next starts.
+- **Close results.** In 87 of the 90 comparisons (15 workloads, 2 `llama.cpp` backends, 3 models) the slowest `dreX_AI` run also beat the fastest `llama.cpp` run. The other three are Gemma `pp128` vs Vulkan, `pg128,128` vs CPU and `pg256,128` vs CPU, where single runs overlap.
+- **CPU only.** Without the GPU, `dreX_AI` is slower than `llama.cpp` CPU on 13 of 15 Llama F16 workloads (all but `tg128` and `pg128,128`) and on 5 of 15 Qwen workloads (`pp2048`–`pp8192`, `pg4096,128`, `pg8192,128`).
+- **F16 decode.** The Llama strategy uses the [screened LM head](docs/BOOK_04_HARDWARE_PROFILING.md#screened-lm-head): an 8-bit copy of the LM head rules out tokens that cannot win, and the rest are evaluated in F16. The chosen token is the F16 argmax. This applies to greedy decoding only.
 
-See [`benchmark_report.pdf`](benchmark_report.pdf) for the full 3-page report with charts, and [**Book 14 (`BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md`)**](docs/BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md) for the complete roofline engineering breakdown (`MR=12` AVX-512 VNNI-4 + Vulkan `Q8_1` DP4A GEMM + Tiled FlashAttention-2 + Phase-Aware Hybrid routing). Additional multi-platform benchmark tables (Android Snapdragon 8 Elite / HTP, Apple Silicon Metal, CUDA Graphs) will follow.
+Reproduce with `.\bench_vs_llamacpp.bat --prompts "128,256,512,1024,2048,4096,8192" --gen 128 --deep` (add `--model <file.gguf>` for another model). Full reports: [`Qwen`](benchmark_report.pdf), [`Llama`](benchmark_report_llama32_1b_f16.pdf), [`Gemma`](benchmark_report_gemma3_1b_q8.pdf).
+
+See [`benchmark_report.pdf`](benchmark_report.pdf) for the full 4-page report with charts, and [**Book 14 (`BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md`)**](docs/BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md) for the complete roofline engineering breakdown (`MR=12` AVX-512 VNNI-4 + Vulkan `Q8_1` DP4A GEMM + Tiled FlashAttention-2 + Phase-Aware Hybrid routing). Additional multi-platform benchmark tables (Android Snapdragon 8 Elite / HTP, Apple Silicon Metal, CUDA Graphs) will follow.
 
 ---
 

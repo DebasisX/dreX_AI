@@ -171,3 +171,22 @@ test).
 
 Not covered here: `drex_probe` on real GPU/NPU hardware and end-to-end model comparisons against llama.cpp after
 the v6 changes (they need the target laptop).
+
+## 6. Update 2026-12-19: execution strategies, screened LM head, build scripts
+
+Host: Windows 11 laptop, i7-1165G7 (AVX-512 VNNI), Iris Xe. `ctest`: 10 of 11 programs pass.
+
+**Known failure:** `drex_test_hardware` fails in `backend_directml_linear_parity_all_formats` (22 of 44 checks; most are
+quantised formats where the DirectML backend does not start the operation). It failed before this round too. The benchmarked strategies
+use Vulkan and the CPU, not DirectML.
+
+| Suite | Covers |
+|---|---|
+| `drex_test_strategy` | strategy records and storage, promotion rules, roofline report |
+| `drex_test_tuner` | joint kernel search; screened LM head vs full F16 argmax on 400 inputs including ties and near-ties (0 differences) |
+| `drex_test_manager` | full tuning cycle on a simulated model |
+
+* Llama-3.2-1B F16 with tuning on and off gives identical tokens (6 prompts x 80 tokens, greedy).
+* `build_lib.bat`, `build.bat`, `profile.bat`, `bench.bat` and `build-android.bat` treated an exit code of -1 as success,
+  so a failed link ended with "Ready". They now stop with exit code 1 (checked for `build_lib.bat` with a stub compiler).
+* Not covered: `drex_test_models` without generated fixtures, Android, and GPUs or NPUs of other vendors.

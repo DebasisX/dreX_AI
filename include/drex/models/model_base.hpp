@@ -6,6 +6,8 @@
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/status.hpp"
+#include "drex/core/strategy.hpp"
+#include "drex/core/workload.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/loader/safetensors.hpp"
 #include "drex/runtime/paged_kv_cache.hpp"
@@ -156,6 +158,37 @@ public:
     virtual bool is_eos(std::size_t token_id) const noexcept = 0;
     virtual std::size_t kv_seq_len() const noexcept = 0;
     virtual std::string placement_summary(const RuntimePlanner* = nullptr) const { return "CPU-Only"; }
+
+    // ---- Strategy planning (drex/runtime/strategy_manager.hpp) ----
+    // Operator shapes, formats and KV needs of the loaded weights. Empty ops = not plannable.
+    virtual strategy::ModelWorkload describe_workload() const { return {}; }
+
+    // Execute exactly this plan until it is replaced; nullptr returns to automatic placement.
+    // Call only between requests: KV contents are dropped. Nothing is allocated until the next forward.
+    virtual void set_strategy(const strategy::StrategyPlan* plan) { (void)plan; }
+    // The planner's single-token kernels changed in the middle of a sequence: use them from the next
+    // token on and keep the sequence. Only for plans that differ in nothing else.
+    virtual void kernels_changed(const RuntimePlanner& planner) { (void)planner; }
+
+    // The plan in use. Under automatic placement: what that placement resolved to on this machine
+    // (this may upload weights to the accelerator, exactly as the first forward would).
+    virtual strategy::StrategyPlan resolve_plan(const RuntimePlanner& planner) { (void)planner; return {}; }
+
+    // Placement the last forward really used, which differs from the requested one after a fallback
+    virtual strategy::Placement executed_placement() const noexcept { return strategy::Placement::CpuOnly; }
+    virtual std::string fallback_reason() const { return {}; }
+
+    // Shortcut for greedy decoding on this model's LM head, built on the first call. nullptr = not available
+    virtual HeadScreen* head_screen(ThreadPool& pool) { (void)pool; return nullptr; }
+    virtual void release_head_screen() noexcept {}
+
+    // Seconds for up to `instances` executions of `op` with M = 1 on this model's real weights,
+    // starting at the `first`-th occurrence (wraps around). <= 0 = the model has no such operator.
+    virtual double time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
+                                 const RuntimePlanner& planner, ThreadPool& pool) {
+        (void)op; (void)first; (void)instances; (void)planner; (void)pool;
+        return 0.0;
+    }
     virtual std::size_t vocab_size() const noexcept { return config().vocab_size; }
 };
 

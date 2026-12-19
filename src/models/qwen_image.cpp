@@ -832,6 +832,7 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
         int best_gpu_tier = -1;
         double best_gpu_score = -1.0;
         hal::BackendKind best_gpu_kind = hal::BackendKind::OpenCL;
+        std::uint32_t best_gpu_index = 0;
         bool found_gpu = false;
         for (const auto& ap : hw.accelerators) {
             if (!ap.caps.available || ap.caps.device_class != hal::DeviceClass::GPU) continue;
@@ -842,14 +843,13 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
                 best_gpu_tier  = tier;
                 best_gpu_score = score;
                 best_gpu_kind  = ap.caps.backend;
+                best_gpu_index = ap.caps.device_index;
                 found_gpu      = true;
             }
         }
-        if (found_gpu) {
-            reg.set_preferred_backend(hal::DeviceClass::GPU, best_gpu_kind);
-        }
 
         hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
+        if (found_gpu) hetero_planner_->pin_gpu(best_gpu_kind, best_gpu_index);
         hetero_planner_->set_allowed_mask(opts_.hw_mask);
         if (hetero_planner_->gpu_allowed() || hetero_planner_->npu_allowed()) {
             if (!hal::is_cpu_packed_format(opts_.runtime_quant)) {
@@ -881,7 +881,7 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
                         if (head_dim > 256 || seq_q == 0 || num_heads == 0 || num_kv_heads == 0) return false;
                         auto* ctx = static_cast<HeteroHookCtx*>(vctx);
                         if (!ctx || !ctx->planner || !ctx->planner->gpu_allowed()) return false;
-                        auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
+                        auto* gpu = hal::selected_backend(*ctx->planner, hal::DeviceClass::GPU);
                         if (!gpu || !gpu->is_available()) return false;
 
                         hal::FlashGqaDesc fd;

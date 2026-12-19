@@ -6,6 +6,7 @@
 #include "drex/core/status.hpp"
 #include "drex/core/types.hpp"
 #include "drex/hal/backend.hpp"
+#include "drex/hal/backend_select.hpp"
 #include "drex/hal/hetero_planner.hpp"
 
 #include <chrono>
@@ -199,9 +200,9 @@ public:
 
         auto& reg = BackendRegistry::instance();
         IComputeBackend* gpu = gpu_override ? gpu_override
-            : (!gpu_overrides.empty() ? gpu_overrides[0] : reg.best_for_class(DeviceClass::GPU));
+            : (!gpu_overrides.empty() ? gpu_overrides[0] : selected_backend(*hetero_planner, DeviceClass::GPU));
         IComputeBackend* npu = npu_override ? npu_override
-            : reg.best_for_class(DeviceClass::NPU);
+            : selected_backend(*hetero_planner, DeviceClass::NPU);
 
         HeterogeneousOpPlan plan = hetero_planner->plan_linear(
             M, N, K, W.format, (gpu != nullptr || !gpu_overrides.empty()), npu != nullptr);

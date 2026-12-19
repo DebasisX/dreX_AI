@@ -375,6 +375,7 @@ def run_llamacpp_bench(
     reps: int,
     threads: int,
     cooldown: float = 0.0,
+    warmups: int = 2,
 ) -> Dict[str, Any]:
     results: Dict[str, Any] = {"configs": {}}
     p_csv = ",".join(str(p) for p in prompts)
@@ -386,6 +387,8 @@ def run_llamacpp_bench(
     for idx, (cfg_name, ngl, fa) in enumerate(configs):
         if idx > 0 and cooldown > 0:
             time.sleep(cooldown)
+        # Warmups are full runs of the same test. llama-bench keeps the samples in order, so the first
+        # `warmups` of them are dropped; its own single warmup is off, or it would get one more than dreX.
         cmd = [
             str(llama_bench),
             "-m", str(gguf_path),
@@ -396,10 +399,10 @@ def run_llamacpp_bench(
         ]
         for p in prompts:
             cmd += ["-pg", f"{p},{gen_tokens}"]
-        cmd += ["-fa", str(fa), "-r", str(reps), "-o", "json"]
+        cmd += ["-fa", str(fa), "-r", str(warmups + reps), "--no-warmup", "--delay", str(math.ceil(cooldown)), "-o", "json"]
 
-        print(f"[llama.cpp] Running {cfg_name} (-ngl {ngl} -t {threads} -fa {fa} -r {reps}) ...", flush=True)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        print(f"[llama.cpp] Running {cfg_name} (-ngl {ngl} -t {threads} -fa {fa}, {warmups} warmups + {reps} timed) ...", flush=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=6 * 3600)
         if proc.returncode != 0:
             print(f"[llama.cpp] Warning: {cfg_name} exited {proc.returncode}: {proc.stderr.strip()}", flush=True)
             continue
@@ -424,8 +427,11 @@ def run_llamacpp_bench(
                 }
             np_ = int(row.get("n_prompt", 0) or 0)
             ng_ = int(row.get("n_gen", 0) or 0)
-            avg_ts = float(row.get("avg_ts", 0.0) or 0.0)
-            std_ts = float(row.get("stddev_ts", 0.0) or 0.0)
+            samples = [float(x) for x in row.get("samples_ts") or []]
+            if len(samples) != warmups + reps:
+                raise RuntimeError(f"llama-bench returned {len(samples)} samples, expected {warmups + reps}")
+            samples = samples[warmups:]
+            avg_ts, std_ts = _mean_std(samples)
             if np_ > 0 and ng_ == 0:
                 key = f"pp{np_}"
             elif np_ == 0 and ng_ > 0:
@@ -434,7 +440,7 @@ def run_llamacpp_bench(
                 key = f"pg{np_},{ng_}"
             else:
                 continue
-            metrics[key] = {"avg_ts": avg_ts, "stddev_ts": std_ts}
+            metrics[key] = {"avg_ts": avg_ts, "stddev_ts": std_ts, "samples": samples}
 
         results["configs"][cfg_name] = {"meta": meta, "metrics": metrics}
         if meta and "meta" not in results:
@@ -448,6 +454,48 @@ def _mean_std(vals: List[float]) -> Tuple[float, float]:
     return m, math.sqrt(v)
 
 
+MODE_MASKS = {"cpu": HW_CPU, "gpu": HW_GPU, "npu": HW_NPU, "all": HW_ALL}
+
+
+def bench_context(prompts: List[int], gen_tokens: int) -> int:
+    return max(2048, max(prompts) + gen_tokens + 64)
+
+
+def _runtime(profile_path: Path, max_seq: int, hw_mask: int, lib: Optional[str], tune: Optional[str] = None) -> DrexRuntime:
+    return DrexRuntime(
+        hw_profile_json=str(profile_path) if profile_path.exists() else None,
+        max_seq_len=max_seq,
+        max_batch_size=1,
+        dtype="auto",
+        hw_mask=hw_mask,
+        lib_path=lib,
+        tune=tune,
+    )
+
+
+def settle_strategy(model_path: Path, profile_path: Path, max_seq: int, hw_mask: int, deep: bool,
+                    lib: Optional[str] = None) -> Dict[str, Any]:
+    """Start the engine until its own tuning is finished, so no measured run includes or follows tuning.
+
+    Each start spends at most its startup budget. `deep` runs the explicit long search first.
+    """
+    history: List[Dict[str, Any]] = []
+    for i in range(12):
+        tune = "deep" if deep and i == 0 else None
+        with _runtime(profile_path, max_seq, hw_mask, lib, tune) as rt:
+            rt.load_model(model_path)
+            if not rt.strategy_summary():
+                break  # no tuner in this library, or nothing to tune
+            rep = rt.strategy_report()
+            history.append({"mode": tune or "auto", "seconds": rep.get("seconds", 0.0),
+                            "measured": rep.get("measured", False), "note": rep.get("note", ""), "report": rep})
+            print(f"[dreX_AI]   start {i + 1} ({history[-1]['mode']}): {rep.get('seconds', 0.0):.1f} s, "
+                  f"{rt.strategy_summary()} - {rep.get('note', '')}", flush=True)
+            if rep.get("from_cache") and not rep.get("measured"):
+                break
+    return {"tuning_starts": [h for h in history if h["measured"]]}
+
+
 def run_drex_bench(
     model_path: Path,
     profile_path: Path,
@@ -456,87 +504,74 @@ def run_drex_bench(
     reps: int,
     modes: List[str],
     cooldown: float = 0.0,
+    warmups: int = 2,
+    tuned: Optional[Dict[str, Dict[str, Any]]] = None,
+    lib: Optional[str] = None,
 ) -> Dict[str, Any]:
-    mask_map = {"cpu": HW_CPU, "gpu": HW_GPU, "npu": HW_NPU, "all": HW_ALL}
-    max_seq = max(2048, max(prompts) + gen_tokens + 64)
+    max_seq = bench_context(prompts, gen_tokens)
     sp = SamplingParams(temperature=0.0)
     out: Dict[str, Any] = {"modes": {}}
-
-    for idx, mode in enumerate(modes):
-        if idx > 0 and cooldown > 0:
-            time.sleep(cooldown)
-        hw_mask = mask_map[mode]
-        print(f"[dreX_AI] Running mode '{mode}' (dtype=auto, r={reps}) ...", flush=True)
-        with DrexRuntime(
-            hw_profile_json=str(profile_path) if profile_path.exists() else None,
-            max_seq_len=max_seq,
-            max_batch_size=1,
-            dtype="auto",
-            hw_mask=hw_mask,
-        ) as rt:
+    for mode in modes:
+        time.sleep(cooldown)
+        print(f"[dreX_AI] Running mode '{mode}' (dtype=auto, {warmups} warmups + {reps} timed) ...", flush=True)
+        with _runtime(profile_path, max_seq, MODE_MASKS[mode], lib) as rt:
             rt.load_model(model_path)
-            # Initial warmup (shard packing / OpenCL compilation excluded from timing)
-            rt.reset()
-            wt = rt.prefill([100 + (i % 50) for i in range(min(64, max(prompts)))], sampling=sp)
-            for _ in range(4):
-                wt = rt.decode_next(wt, sampling=sp)
-            placement = rt.placement_summary()
+            strategy: Dict[str, Any] = {}
+            if rt.strategy_summary():
+                strategy = {"summary": rt.strategy_summary(), "report": rt.strategy_report(), **(tuned or {}).get(mode, {})}
+                print(f"[dreX_AI] Strategy: {strategy['summary']} "
+                      f"(tuning took {strategy['report'].get('seconds', 0.0):.1f} s)", flush=True)
 
-            metrics: Dict[str, Dict[str, float]] = {}
-
-            # Match llama-bench's exact test order & isolation: pp (all P) -> tg -> pg (all P)
-            for p_len in prompts:
+            # One run of a test returns a rate per metric: {metric: tokens per second}
+            def run_pp(p_len: int) -> Dict[str, float]:
                 prompt = [100 + (i % 50) for i in range(p_len)]
                 rt.reset()
+                t0 = time.perf_counter()
                 rt.prefill(prompt, sampling=sp)
-                pp_list: List[float] = []
-                for _ in range(reps):
-                    rt.reset()
-                    t0 = time.perf_counter()
-                    rt.prefill(prompt, sampling=sp)
-                    t1 = time.perf_counter()
-                    pp_list.append(p_len / (t1 - t0))
-                pm, ps = _mean_std(pp_list)
-                metrics[f"pp{p_len}"] = {"avg_ts": pm, "stddev_ts": ps}
+                return {f"pp{p_len}": p_len / (time.perf_counter() - t0)}
 
-            # Pure tg (past=0)
-            rt.reset()
-            t = rt.prefill([100], sampling=sp)
-            for _ in range(4):
-                t = rt.decode_next(t, sampling=sp)
-            tg0_list: List[float] = []
-            for _ in range(reps):
+            def run_tg() -> Dict[str, float]:
                 rt.reset()
-                t = rt.prefill([100], sampling=sp)
+                tok = rt.prefill([100], sampling=sp)
                 t0 = time.perf_counter()
                 for _ in range(gen_tokens):
-                    t = rt.decode_next(t, sampling=sp)
-                t1 = time.perf_counter()
-                tg0_list.append(gen_tokens / (t1 - t0))
-            m, s = _mean_std(tg0_list)
-            metrics[f"tg{gen_tokens}"] = {"avg_ts": m, "stddev_ts": s}
+                    tok = rt.decode_next(tok, sampling=sp)
+                return {f"tg{gen_tokens}": gen_tokens / (time.perf_counter() - t0)}
 
-            # Combined pg (prefill + decode) for each P
-            for p_len in prompts:
+            def run_pg(p_len: int) -> Dict[str, float]:
                 prompt = [100 + (i % 50) for i in range(p_len)]
-                pg_list, tg_after_list = [], []
-                for _ in range(reps):
-                    rt.reset()
-                    t0 = time.perf_counter()
-                    tok = rt.prefill(prompt, sampling=sp)
-                    t1 = time.perf_counter()
-                    for _ in range(gen_tokens - 1):
-                        tok = rt.decode_next(tok, sampling=sp)
-                    t2 = time.perf_counter()
-                    tg_after_list.append((gen_tokens - 1) / (t2 - t1))
-                    pg_list.append((p_len + gen_tokens) / (t2 - t0))
+                rt.reset()
+                t0 = time.perf_counter()
+                tok = rt.prefill(prompt, sampling=sp)
+                t1 = time.perf_counter()
+                for _ in range(gen_tokens - 1):
+                    tok = rt.decode_next(tok, sampling=sp)
+                t2 = time.perf_counter()
+                return {f"tg{gen_tokens}_after_{p_len}": (gen_tokens - 1) / (t2 - t1),
+                        f"pg{p_len},{gen_tokens}": (p_len + gen_tokens) / (t2 - t0)}
 
-                tm, ts = _mean_std(tg_after_list)
-                gm, gs = _mean_std(pg_list)
-                metrics[f"tg{gen_tokens}_after_{p_len}"] = {"avg_ts": tm, "stddev_ts": ts}
-                metrics[f"pg{p_len},{gen_tokens}"] = {"avg_ts": gm, "stddev_ts": gs}
+            metrics: Dict[str, Dict[str, Any]] = {}
 
-            out["modes"][mode] = {"placement": placement, "metrics": metrics}
+            def bench(run: Any, *args: int) -> None:
+                time.sleep(cooldown)
+                for _ in range(warmups):
+                    run(*args)
+                rows = [run(*args) for _ in range(reps)]
+                for key in rows[0]:
+                    vals = [r[key] for r in rows]
+                    m, s = _mean_std(vals)
+                    metrics[key] = {"avg_ts": m, "stddev_ts": s, "samples": vals}
+
+            # Same order and isolation as llama-bench: pp (all P) -> tg -> pg (all P)
+            for p_len in prompts:
+                bench(run_pp, p_len)
+            bench(run_tg)
+            for p_len in prompts:
+                bench(run_pg, p_len)
+
+            out["modes"][mode] = {"placement": rt.placement_summary(), "metrics": metrics}
+            if strategy:
+                out["modes"][mode]["strategy"] = strategy
     return out
 
 
@@ -623,6 +658,63 @@ def ensure_latex_compiler(cache_dir: Path) -> Tuple[str, Path]:
     for cand in tec_dir.rglob("tectonic.exe"):
         return ("tectonic", cand)
     raise FileNotFoundError(f"tectonic.exe not found after extracting to {tec_dir}")
+
+
+def build_roofline_block(strategy: Optional[Dict[str, Any]]) -> str:
+    """Hardware ceiling, prediction and measurement of the selected strategy, then the strategies it was compared with."""
+    rep = (strategy or {}).get("report", {})
+    roofs = rep.get("roofline", [])
+    if not roofs:
+        return ""
+    rows, notes = [], []
+    for e in roofs:
+        name = f"{_tex_escape(e['phase'].capitalize())} ({_tex_escape(e['device'])})"
+        if not e.get("known"):
+            rows.append(rf"  {name} & \multicolumn{{7}}{{l}}{{\textcolor{{MutedGray}}{{a rate is missing from the hardware profile}}}} \\")
+            continue
+        flag = r"\textsuperscript{*}" if e["above_ceiling"] else ""
+        rows.append(
+            rf"  {name} & {e['peak_gflops']:,.0f} / {e['peak_gbps']:.1f} & {e['intensity']:,.1f} & {e['bound']} "
+            rf"& {e['ceiling_ms']:,.1f} & {e['predicted_ms']:,.1f} & {e['achieved_ms']:,.1f} & {100 * e['efficiency']:.0f}\%{flag} \\")
+        side = "slower" if e["unexplained_ms"] >= 0 else "faster"
+        notes.append(f"{e['phase']}: {abs(e['unexplained_ms']):.1f} ms {side} than predicted, {e['overhead_ms']:.2f} ms launch overhead")
+    if rep.get("active", {}).get("plan", {}).get("screened_head"):
+        notes.append("the decode ceiling counts all weight bytes, although the screened LM head reads fewer")
+    if any(e.get("above_ceiling") for e in roofs):
+        notes.append("* faster than the profiled ceiling, so that ceiling is too low")
+
+    def ms(m: Dict[str, Any], key: str) -> str:
+        return f"{m[key]:,.1f}" if m else "--"
+
+    tried = [rf"  {_tex_escape(c['label'])} & {_tex_escape(c['state'].replace('_', ' '))} & {ms(c.get('measured', {}), 'first_ms')} "
+             rf"& {ms(c.get('measured', {}), 'step_ms')} & {_tex_escape(c['reason'])} \\" for c in rep.get("candidates", [])[:14]]
+    challengers = "" if not tried else rf"""
+\vspace{{6pt}}
+\noindent
+{{\footnotesize
+\begin{{tabularx}}{{\textwidth}}{{@{{}}L l r r L@{{}}}}
+  \toprule
+  \textbf{{Candidate at this start}} & \textbf{{Result}} & \textbf{{TTFT (ms)}} & \textbf{{ITL (ms)}} & \textbf{{Reason}} \\
+  \midrule
+{chr(10).join(tried)}
+  \bottomrule
+\end{{tabularx}}}}"""
+    return rf"""
+\newpage
+\section{{Roofline Analysis of the Selected Strategy}}
+\noindent
+{{\footnotesize
+\begin{{tabularx}}{{\textwidth}}{{@{{}}L r r l r r r r@{{}}}}
+  \toprule
+  \textbf{{Phase}} & \textbf{{Peak GF/s / GB/s}} & \textbf{{F/B}} & \textbf{{Bound}} & \textbf{{Ceiling (ms)}} & \textbf{{Predicted (ms)}} & \textbf{{Achieved (ms)}} & \textbf{{Efficiency}} \\
+  \midrule
+{chr(10).join(rows)}
+  \bottomrule
+\end{{tabularx}}}}
+
+\vspace{{4pt}}
+{{\footnotesize Selected: \textit{{{_tex_escape(strategy['summary'])}}}. {_tex_escape('; '.join(notes))}. Ceiling and prediction come from the hardware profile; achieved times were measured while tuning.}}
+{challengers}"""
 
 
 def build_latex_source(report: Dict[str, Any]) -> str:
@@ -820,10 +912,40 @@ def build_latex_source(report: Dict[str, Any]) -> str:
             notes.append(rf"\textbf{{Head-to-head results.}} The \texttt{{--hw all}} run beat both llama.cpp backends "
                          rf"on {wins} of {len(keys)} workloads. Each table compares this mode with the named baseline. "
                          r"Bold values mark the highest mean across the three throughput columns.")
+            close = [f"{k} vs {name}" for k in keys for name, l in (("CPU", l_cpu), ("Vulkan", l_vk))
+                     if _val(d_all[k]) > _val(l[k]) and d_all[k].get("samples") and l[k].get("samples")
+                     and min(d_all[k]["samples"]) <= max(l[k]["samples"])]
+            if close:
+                notes.append(r"\textbf{Close results.} dreX\_AI wins on the mean, but its slowest run was not faster than the fastest "
+                             r"llama.cpp run in: " + "; ".join(rf"\texttt{{{_tex_escape(c)}}}" for c in close) + ".")
+    if d_cpu and l_cpu:
+        both = [key for _, key in pp_keys + tg_keys + pg_keys if _val(d_cpu.get(key)) > 0 and _val(l_cpu.get(key)) > 0]
+        behind = [k for k in both if _val(d_cpu[k]) <= _val(l_cpu[k])]
+        if behind:
+            notes.append(rf"\textbf{{CPU only.}} Without the GPU (\texttt{{--hw cpu}}), dreX\_AI is slower than llama.cpp CPU on "
+                         rf"{len(behind)} of {len(both)} workloads: " + "; ".join(rf"\texttt{{{_tex_escape(k)}}}" for k in behind) + ".")
     notes.append(rf"\textbf{{Placement.}} \texttt{{--hw all}} used \textit{{{pl_all}}}. "
                  rf"The CPU and GPU runs used \textit{{{pl_cpu}}} and \textit{{{pl_gpu}}}, respectively.")
+    strat = d_modes.get("all", {}).get("strategy")
+    if strat:
+        rep = strat["report"]
+        starts = strat.get("tuning_starts") or []
+        spent = sum(x["seconds"] for x in starts)
+        deep = any(x["mode"] == "deep" for x in starts)
+        deep_note = "" if not deep else " with an explicit deep search" if len(starts) == 1 else ", one of them an explicit deep search"
+        origin = (f"found by the engine's own tuning in {len(starts)} start{'s' if len(starts) != 1 else ''}{deep_note}, "
+                  f"{spent:.0f} s in total, before any measurement" if starts
+                  else "loaded from the strategy cache" if rep.get("from_cache")
+                  else f"found in {rep.get('seconds', 0.0):.1f} s of startup tuning")
+        notes.append(rf"\textbf{{Strategy.}} \texttt{{--hw all}} ran \textit{{{_tex_escape(strat['summary'])}}}, {origin}.")
+    if strat and strat["report"].get("active", {}).get("plan", {}).get("screened_head"):
+        notes.append(r"\textbf{LM head.} For greedy decoding dreX\_AI first rules out vocabulary rows with an 8-bit copy of the LM head "
+                     r"and a proven error bound, then evaluates every remaining row with the original F16 weights. The token is "
+                     r"the F16 argmax, but fewer bytes are read. llama.cpp evaluates all rows in F16, "
+                     r"as dreX\_AI does when it samples or applies penalties.")
     policy = report.get("f16_cpu_policy")
-    if policy:
+    # Tuned kernels replace the profile's policy, so describing the profile would be wrong
+    if policy and not (strat and strat["report"].get("active", {}).get("plan", {}).get("kernels")):
         def prefetch(suffix: str) -> str:
             hint = policy.get("gemv_prefetch_hint" + suffix, policy["gemv_prefetch_hint"])
             distance = policy.get("gemv_prefetch_bytes" + suffix, policy["gemv_prefetch_bytes"])
@@ -843,6 +965,10 @@ def build_latex_source(report: Dict[str, Any]) -> str:
 {items}
 \end{{itemize}}"""
 
+    warm, cool = report.get("warmups"), report.get("cooldown")
+    llama_extra = "" if warm is None else f" --no-warmup --delay {math.ceil(cool)}"
+    protocol = ("Warm-up excluded," if warm is None else
+                f"Before every test of both engines: {cool:g} s cooldown, then {warm} untimed warm-up runs of that test. Then")
     hw_table_block = rf"""%-----------HARDWARE & PROTOCOL TABLE-----------
 \section{{Machine Hardware Profile \& Benchmark Protocol}}
 \renewcommand{{\arraystretch}}{{1.28}}
@@ -856,9 +982,9 @@ def build_latex_source(report: Dict[str, Any]) -> str:
   \textbf{{CPU Roofline}} & FP/BF16 Peak: {report['cpu_peak_gf']:.1f} GF/s \textbar\ VNNI-4 Peak: {report['cpu_vnni_gf']:.1f} GOPS \textbar\ Cold DRAM BW: {report['cpu_bw_gbps']:.1f} GB/s \\
   \textbf{{Accelerators}} & \small {_tex_escape(report['accel_details'])} \\
   \textbf{{Model Weights}} & \small\nolinkurl{{{model_path_posix}}} \\
-  \textbf{{llama.cpp Flags}} & \small\texttt{{-t {report['threads']} -p {prompts_csv} -n {g} -r {report['reps']}}} (CPU: \texttt{{-ngl 0 -fa 0}}; Vulkan: \texttt{{-ngl 99 -fa 1}}) \\
+  \textbf{{llama.cpp Flags}} & \small\texttt{{-t {report['threads']} -p {prompts_csv} -n {g} -r {report.get('warmups', 0) + report['reps']}{llama_extra}}} (CPU: \texttt{{-ngl 0 -fa 0}}; Vulkan: \texttt{{-ngl 99 -fa 1}}) \\
   \textbf{{dreX\_AI Config}} & \small\texttt{{dtype=auto}}, profile=\texttt{{{_tex_escape(report['profile_name'])}}}, modes=\texttt{{{_tex_escape(modes_csv)}}} \\
-  \textbf{{Test Protocol}} & \small Warm-up excluded, {report['reps']} timed repetitions per phase, greedy (\texttt{{temp=0.0}}), EOS ignored, isolated \texttt{{pp}}$\rightarrow$\texttt{{tg}}$\rightarrow$\texttt{{pg}} ordering. \\
+  \textbf{{Test Protocol}} & \small {protocol} {report['reps']} timed repetitions, greedy (\texttt{{temp=0.0}}), EOS ignored, isolated \texttt{{pp}}$\rightarrow$\texttt{{tg}}$\rightarrow$\texttt{{pg}} ordering. \\
   \bottomrule
 \end{{tabularx}}"""
 
@@ -1146,6 +1272,7 @@ def build_latex_source(report: Dict[str, Any]) -> str:
 \vspace{{4pt}}
 
 {body_pages}
+{build_roofline_block(strat)}
 
 \end{{document}}
 """
@@ -1215,7 +1342,10 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=3, help="Timed repetitions (default: 3)")
     ap.add_argument("--threads", type=int, default=0, help="llama.cpp thread count (default: physical_cores)")
     ap.add_argument("--modes", default="cpu,gpu,all", help="dreX_AI hardware modes (default: cpu,gpu,all)")
-    ap.add_argument("--cooldown", type=float, default=5.0, help="Cooldown seconds between engine configs for fair laptop thermals (default: 5.0)")
+    ap.add_argument("--cooldown", type=float, default=5.0, help="Cooldown seconds before every test of every engine (default: 5.0)")
+    ap.add_argument("--warmups", type=int, default=2, help="Untimed runs of each test before its timed repetitions, both engines (default: 2)")
+    ap.add_argument("--deep", action="store_true", help="Run dreX_AI's explicit deep tuning once per mode before measuring")
+    ap.add_argument("--lib", default=None, help="Path to the dreX_AI shared library (default: the repository's build)")
     ap.add_argument("--out", default=str(ROOT / "benchmark_report.pdf"), help="Output PDF path")
     ap.add_argument("--json", default=str(ROOT / "benchmark_report.json"), help="Output JSON path")
     ap.add_argument("--render-only", default=None, help="Skip benchmarking and compile .tex/.pdf directly from an existing JSON report")
@@ -1248,10 +1378,18 @@ def main() -> int:
     llama_bench = ensure_llama_bench(args.llama_bench, cache_dir)
     llama_gguf = ensure_llamacpp_compatible_gguf(model_path, cache_dir)
 
-    llama_res = run_llamacpp_bench(llama_bench, llama_gguf, prompts, args.gen, args.reps, threads, args.cooldown)
+    # Tuning comes first, so that neither engine is measured on a machine it has just heated up
+    tuned: Dict[str, Dict[str, Any]] = {}
+    for mode in modes:
+        print(f"[dreX_AI] Tuning mode '{mode}' ...", flush=True)
+        tuned[mode] = settle_strategy(model_path, profile_path, bench_context(prompts, args.gen), MODE_MASKS[mode], args.deep, args.lib)
+    time.sleep(max(args.cooldown, 30.0))
+
+    llama_res = run_llamacpp_bench(llama_bench, llama_gguf, prompts, args.gen, args.reps, threads, args.cooldown, args.warmups)
     if args.cooldown > 0:
         time.sleep(args.cooldown)
-    drex_res = run_drex_bench(model_path, profile_path, prompts, args.gen, args.reps, modes, args.cooldown)
+    drex_res = run_drex_bench(model_path, profile_path, prompts, args.gen, args.reps, modes, args.cooldown,
+                              args.warmups, tuned, args.lib)
 
     accels = [a for a in hw.get("accelerators", []) if a.get("available")]
     gpu_names = sorted({a.get("name", "") for a in accels if a.get("device_class") == "gpu"})
@@ -1274,6 +1412,8 @@ def main() -> int:
         "prompts": prompts,
         "gen_tokens": args.gen,
         "reps": args.reps,
+        "warmups": args.warmups,
+        "cooldown": args.cooldown,
         "threads": threads,
         "modes": modes,
         "drex": drex_res,

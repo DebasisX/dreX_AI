@@ -1,0 +1,285 @@
+// StrategyManager end to end on a mock model: one operator whose speed depends only on its kernel policy.
+// The good kernel is twice as fast, so timing noise on a busy test machine cannot change the outcome.
+#include "common/drex_test.hpp"
+#include "drex/runtime/strategy_manager.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+
+using namespace drex;
+using namespace drex::strategy;
+
+namespace {
+
+constexpr std::size_t kN = 2048, kK = 2048;
+
+void spin_ms(double ms) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double, std::milli>(ms);
+    while (std::chrono::steady_clock::now() < end) {}
+}
+
+class MockModel final : public IModel {
+public:
+    bool wrong_when_tuned = false;
+    bool screening_is_faster = false; // the screened LM head halves the decode time
+    std::size_t paged_forwards = 0;
+    std::size_t forwards = 0;
+    std::function<void()> on_forward;
+
+    static bool fast(const RuntimePlanner& pl) {
+        const auto& p = pl.policy_for(WeightFormat::F16, 1, kN, kK);
+        return p.gemv_nr == 1 && p.gemv_k_unroll == 8 && p.gemv_prefetch_bytes == 0 && !p.direct_bf16_act;
+    }
+
+    const ModelConfig& config() const noexcept override { return cfg_; }
+    Result<std::size_t> prefill(std::span<const std::size_t> tokens, const SamplingParams&, const RuntimePlanner& pl, ThreadPool&) override {
+        kv_ = tokens.size();
+        return next(tokens.back(), 1.0, pl);
+    }
+    Result<std::size_t> decode_next(std::size_t token, const SamplingParams&, const RuntimePlanner& pl, ThreadPool&) override {
+        ++kv_;
+        return next(token, (fast(pl) ? 0.5 : 1.0) * head_factor(pl), pl);
+    }
+    Result<aligned_vector<float>> forward_logits(std::span<const std::size_t>, const RuntimePlanner&, ThreadPool&) override {
+        aligned_vector<float> v(3);
+        v[0] = 1.0f; v[1] = 2.0f; v[2] = 3.0f;
+        return v;
+    }
+    bool supports_paged_attention() const noexcept override { return true; }
+    Result<std::vector<std::size_t>> forward_paged_batch(
+        std::span<const std::size_t> tokens, std::span<const std::size_t> lens, std::span<const std::size_t>,
+        std::span<const std::uint32_t>, std::size_t, PagedKVCache&, const SamplingParams&, const RuntimePlanner&, ThreadPool&) override {
+        ++paged_forwards;
+        spin_ms(0.2);
+        std::vector<std::size_t> out;
+        std::size_t at = 0;
+        for (const std::size_t n : lens) { at += n; out.push_back((tokens[at - 1] * 31 + 7) % 1000); }
+        return out;
+    }
+    void reset() noexcept override { kv_ = 0; }
+    bool is_eos(std::size_t) const noexcept override { return false; }
+    std::size_t kv_seq_len() const noexcept override { return kv_; }
+
+    ModelWorkload describe_workload() const override {
+        ModelWorkload w;
+        w.architecture = "mock"; w.kv_dtype = "bf16";
+        w.layers = 4; w.vocab = 1000; w.max_seq_len = 512; w.kv_bytes_per_token = 64;
+        OperatorShape o;
+        o.role = "ffn"; o.fmt = WeightFormat::F16; o.N = kN; o.K = kK; o.row_bytes = kK * 2; o.per_forward = 4;
+        w.add(o);
+        o.role = "lm_head"; o.K = kK / 2; o.row_bytes = kK; o.per_forward = 1; o.last_token_only = true;
+        w.add(o);
+        return w;
+    }
+    double time_operator(const OperatorShape&, std::size_t, std::size_t n, const RuntimePlanner& pl, ThreadPool&) override {
+        return (fast(pl) ? 0.5e-3 : 1e-3) * head_factor(pl) * static_cast<double>(n); // simulated, costs no test time
+    }
+    HeadScreen* head_screen(ThreadPool& pool) override {
+        if (!screen_) screen_ = HeadScreen::build(head_, pool);
+        return screen_.get();
+    }
+    void release_head_screen() noexcept override { screen_.reset(); }
+    bool has_screen() const { return screen_ != nullptr; }
+
+private:
+    Result<std::size_t> next(std::size_t token, double ms, const RuntimePlanner& pl) {
+        ++forwards;
+        if (on_forward) on_forward();
+        spin_ms(ms);
+        return (token * 31 + 7 + (wrong_when_tuned && fast(pl) ? 1 : 0)) % 1000;
+    }
+    double head_factor(const RuntimePlanner& pl) const { return screening_is_faster && pl.head_screen() ? 0.5 : 1.0; }
+    ModelConfig cfg_{};
+    std::size_t kv_ = 0;
+    std::vector<std::uint16_t> file_ = std::vector<std::uint16_t>(64 * 64, 0x3C00);
+    QuantLinearWeight head_{WeightFormat::F16, reinterpret_cast<const std::uint8_t*>(file_.data()), 64, 64};
+    std::unique_ptr<HeadScreen> screen_;
+};
+
+// One "process start" per manager; the cache directory and the mock survive between them
+struct Fixture {
+    std::filesystem::path root;
+    HardwareProfile       hw = HardwareProfile::probe_live();
+    RuntimePlanner        planner{hw};
+    ThreadPool            pool{hw};
+    MockModel             model;
+
+    explicit Fixture(const char* name) : root(std::filesystem::temp_directory_path() / name) {
+        wipe();
+        CpuDtypeKernelPolicy slow;
+        slow.tuned = true;
+        slow.gemv_nr = slow.gemv_nr_aliased = 2;
+        slow.gemv_k_unroll = slow.gemv_k_unroll_aliased = 4;
+        planner.set_policy(WeightFormat::F16, slow);
+    }
+    ~Fixture() { wipe(); }
+    void wipe() const { std::error_code ec; std::filesystem::remove_all(root, ec); }
+
+    StrategyManager manager(std::size_t server_batch = 0) {
+        TuneOptions o;
+        o.server_batch = server_batch;
+        o.cache_dir = root;
+        return StrategyManager(model, planner, pool, nullptr, kCpuBit, o);
+    }
+    std::filesystem::path record(const StrategyManager& m) const { return root / "strategies" / (m.report().key + ".json"); }
+    static std::string read(const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return {std::istreambuf_iterator<char>(f), {}};
+    }
+};
+
+} // namespace
+
+DREX_TEST(cold_start_finds_stores_and_reuses_the_winner, "core,strategy") {
+    Fixture f("drex_manager_cold");
+    {
+        auto m = f.manager();
+        t.expect(static_cast<bool>(m.start(TuneMode::Auto)), "start");
+        const auto* a = m.active();
+        if (!t.expect(a != nullptr, "a strategy is active: " + m.report().note)) return;
+        t.expect(a->plan.kernels.size() >= 1 && MockModel::fast(f.planner), "the fast kernel was discovered and installed");
+        t.expect(a->status == Validation::Validated && a->pairs >= 5 && a->ci_low > 0.0, "with paired evidence");
+        t.expect(m.report().seconds <= 10.0, "within the startup budget");
+        t.expect(f.model.kv_seq_len() == 0, "no trial tokens are left in the KV cache");
+    }
+    f.model.forwards = 0;
+    auto m = f.manager();
+    f.planner.clear_shape_policies();
+    t.expect(static_cast<bool>(m.start(TuneMode::Auto)), "second start");
+    t.expect(m.report().from_cache && !m.report().measured && f.model.forwards == 0, "a cache hit measures nothing");
+    t.expect(MockModel::fast(f.planner), "the stored kernel is installed");
+}
+
+DREX_TEST(lm_head_is_screened_only_when_that_is_faster, "core,strategy") {
+    {
+        Fixture f("drex_manager_full_head");
+        auto m = f.manager();
+        (void)m.start(TuneMode::Auto);
+        t.expect(m.active() && !m.active()->plan.screened_head && !f.model.has_screen(), "no gain: every row is evaluated, and nothing is kept");
+    }
+    Fixture f("drex_manager_screen");
+    f.model.screening_is_faster = true;
+    {
+        auto m = f.manager();
+        (void)m.start(TuneMode::Auto);
+        t.expect(m.active() && m.active()->plan.screened_head && !m.active()->plan.kernels.empty(), "found together with the kernel");
+        t.expect(f.planner.head_screen() && f.model.has_screen(), "and in use");
+    }
+    f.planner.set_head_screen(nullptr);
+    f.model.release_head_screen();
+    f.model.forwards = 0;
+    auto m = f.manager();
+    (void)m.start(TuneMode::Auto);
+    t.expect(f.model.forwards == 0 && f.planner.head_screen() && f.model.has_screen(), "a cache hit builds it again and measures nothing");
+    (void)m.start(TuneMode::Off);
+    t.expect(!f.planner.head_screen(), "off evaluates every row");
+}
+
+DREX_TEST(off_measures_and_stores_nothing, "core,strategy") {
+    Fixture f("drex_manager_off");
+    auto m = f.manager();
+    t.expect(static_cast<bool>(m.start(TuneMode::Off)), "start");
+    t.expect(m.active() == nullptr && f.model.forwards == 0 && !std::filesystem::exists(f.root), "untouched");
+}
+
+DREX_TEST(fast_but_wrong_kernel_is_refused, "core,strategy") {
+    Fixture f("drex_manager_wrong");
+    f.model.wrong_when_tuned = true;
+    auto m = f.manager();
+    t.expect(static_cast<bool>(m.start(TuneMode::Auto)), "start");
+    t.expect(m.active() && m.active()->plan.kernels.empty() && !MockModel::fast(f.planner), "the default stays");
+    bool reported = false;
+    for (const auto& c : m.report().candidates) reported = reported || c.state == CandidateState::Incorrect;
+    t.expect(reported, "the report says why");
+}
+
+DREX_TEST(verify_changes_nothing, "core,strategy") {
+    Fixture f("drex_manager_verify");
+    auto m = f.manager();
+    (void)m.start(TuneMode::Auto);
+    const std::string before = Fixture::read(f.record(m));
+    f.model.forwards = 0;
+    t.expect(static_cast<bool>(m.start(TuneMode::Verify)), "verify");
+    t.expect(f.model.forwards > 0 && m.report().measured, "trials ran");
+    t.expect(!before.empty() && Fixture::read(f.record(m)) == before, "the stored record is byte-identical");
+    t.expect(MockModel::fast(f.planner), "the winner is still in use");
+}
+
+DREX_TEST(drift_reopens_the_comparison_once, "core,strategy") {
+    Fixture f("drex_manager_drift");
+    {
+        auto m = f.manager();
+        (void)m.start(TuneMode::Auto);
+        m.note_drift("test");
+        t.expect(MockModel::fast(f.planner), "drift alone does not change the running plan");
+    }
+    {
+        auto m = f.manager();
+        (void)m.start(TuneMode::Auto);
+        bool with_default = false;
+        for (const auto& c : m.report().candidates) with_default = with_default || c.plan == StrategyPlan{};
+        t.expect(m.report().measured && with_default, "the winner meets the default again");
+        t.expect(m.active() && m.active()->plan.kernels.size() >= 1, "and keeps its place");
+    }
+    auto m = f.manager();
+    (void)m.start(TuneMode::Auto);
+    t.expect(m.report().from_cache && !m.report().measured, "settled: the next start is a cache hit");
+}
+
+DREX_TEST(damaged_cache_is_reported_and_rebuilt, "core,strategy") {
+    Fixture f("drex_manager_damaged");
+    std::filesystem::path path;
+    {
+        auto m = f.manager();
+        (void)m.start(TuneMode::Auto);
+        path = f.record(m);
+    }
+    { std::ofstream o(path, std::ios::binary | std::ios::trunc); o << "{\"schema\":1,\"act"; }
+    auto m = f.manager();
+    t.expect(static_cast<bool>(m.start(TuneMode::Auto)), "start succeeds");
+    t.expect(!m.report().warnings.empty() && m.report().measured, "warned and tuned again");
+    auto again = f.manager();
+    (void)again.start(TuneMode::Auto);
+    t.expect(again.report().from_cache && !again.report().measured, "the record is usable again");
+}
+
+DREX_TEST(cancelled_tuning_is_safe_and_resumes, "core,strategy") {
+    Fixture f("drex_manager_cancel");
+    {
+        auto m = f.manager();
+        f.model.on_forward = [&] { m.cancel(); };
+        t.expect(static_cast<bool>(m.start(TuneMode::Deep)), "a cancelled run is not an error");
+        f.model.on_forward = nullptr;
+        t.expect(m.report().cancelled && !MockModel::fast(f.planner), "nothing unproven is in use");
+    }
+    auto m = f.manager();
+    (void)m.start(TuneMode::Auto);
+    t.expect(m.active() && m.active()->plan.kernels.size() >= 1, "the next start completes the search");
+}
+
+DREX_TEST(batched_serving_has_its_own_strategy, "core,strategy") {
+    Fixture f("drex_manager_server");
+    {
+        auto m = f.manager(8);
+        t.expect(static_cast<bool>(m.start(TuneMode::Auto)), "start");
+        const auto* s = m.server_active();
+        if (!t.expect(s != nullptr && m.active() != nullptr, "both workloads have a strategy: " + m.report().server_note)) return;
+        t.expect(f.model.paged_forwards > 0 && s->plan.placement == Placement::CpuOnly && s->measured.valid(), "batches were measured");
+        t.expect(m.report().server_key != m.report().key, "under a key of their own");
+        t.expect(MockModel::fast(f.planner), "a batch of one still gets the tuned single-token kernel");
+        t.expect(m.report().seconds <= 10.0, "both stages share one budget");
+    }
+    f.model.forwards = f.model.paged_forwards = 0;
+    auto m = f.manager(8);
+    (void)m.start(TuneMode::Auto);
+    t.expect(m.server_active() && f.model.forwards == 0 && f.model.paged_forwards == 0, "the next start measures nothing");
+    m.on_request(128);
+    m.on_server_batch();
+    t.expect(m.active() && MockModel::fast(f.planner), "switching between the two keeps the kernels");
+}
+
+DREX_TEST_MAIN("manager")

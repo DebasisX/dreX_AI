@@ -157,6 +157,17 @@ class DrexStats(ctypes.Structure):
     ]
 
 
+class _DrexTuneOptions(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("mode", ctypes.c_char_p),
+        ("startup_budget_s", ctypes.c_double),
+        ("deep_budget_s", ctypes.c_double),
+        ("prompt_tokens", ctypes.c_size_t),
+        ("cache_dir", ctypes.c_char_p),
+    ]
+
+
 @dataclass
 class StatsSummary:
     prompt_tokens: int
@@ -236,6 +247,19 @@ class _DrexCLib:
 
         lib.drex_get_placement_summary.argtypes = [vp, ctypes.c_char_p, ctypes.c_size_t]
         lib.drex_get_placement_summary.restype = ctypes.c_int
+
+        # Absent from libraries built before execution strategies existed
+        self.has_strategy = hasattr(lib, "drex_tune")
+        if self.has_strategy:
+            lib.drex_set_tune_options.argtypes = [vp, ctypes.POINTER(_DrexTuneOptions)]
+            lib.drex_set_tune_options.restype = ctypes.c_int
+            lib.drex_tune.argtypes = [vp, cp]
+            lib.drex_tune.restype = ctypes.c_int
+            lib.drex_cancel_tuning.argtypes = [vp]
+            lib.drex_cancel_tuning.restype = ctypes.c_int
+            for fn in (lib.drex_get_strategy_summary, lib.drex_get_strategy_report):
+                fn.argtypes = [vp, ctypes.c_char_p, ctypes.c_size_t]
+                fn.restype = ctypes.c_int
 
         lib.drex_vocab_size.argtypes = [vp]
         lib.drex_vocab_size.restype = ctypes.c_size_t
@@ -356,7 +380,13 @@ class DrexRuntime:
         pack_b: Optional[bool] = None,
         hw_mask: str | int = HW_ALL,
         lib_path: Optional[str | os.PathLike[str]] = None,
+        tune: Optional[str] = None,
+        startup_budget_s: float = 0.0,
+        deep_budget_s: float = 0.0,
+        prompt_tokens_hint: int = 0,
+        cache_dir: Optional[str | os.PathLike[str]] = None,
     ) -> None:
+        """`tune`: auto, quick, deep, verify or off (None: DREX_TUNE, else auto). Zeros keep the defaults."""
         self._clib = get_clib(lib_path)
         pb_flag = -1 if pack_b is None else (1 if pack_b else 0)
         prof = str(hw_profile_json).encode("utf-8") if hw_profile_json else b""
@@ -367,6 +397,49 @@ class DrexRuntime:
         )
         if not self._handle:
             raise RuntimeError("drex_create_v2 failed")
+        if tune or startup_budget_s or deep_budget_s or prompt_tokens_hint or cache_dir:
+            self._need_strategy()
+            opts = _DrexTuneOptions(
+                struct_size=ctypes.sizeof(_DrexTuneOptions),
+                mode=tune.encode("utf-8") if tune else None,
+                startup_budget_s=float(startup_budget_s),
+                deep_budget_s=float(deep_budget_s),
+                prompt_tokens=int(prompt_tokens_hint),
+                cache_dir=str(cache_dir).encode("utf-8") if cache_dir else None,
+            )
+            if self._clib.lib.drex_set_tune_options(self._handle, ctypes.byref(opts)) != 0:
+                raise ValueError(self.last_error())
+
+    def _need_strategy(self) -> None:
+        if not self._clib.has_strategy:
+            raise RuntimeError(f"{self._clib.path} was built without execution strategies; rebuild it")
+
+    def _text(self, fn) -> str:
+        n = fn(self._handle, None, 0)
+        if n <= 0:
+            return ""
+        buf = ctypes.create_string_buffer(n + 1)
+        fn(self._handle, buf, len(buf))
+        return buf.value.decode("utf-8", errors="replace")
+
+    def tune(self, mode: str = "quick") -> dict:
+        """Tune (quick, deep) or verify the loaded model now; returns the strategy report."""
+        self._need_strategy()
+        if self._clib.lib.drex_tune(self._handle, mode.encode("utf-8")) != 0:
+            raise RuntimeError(f"drex_tune failed: {self.last_error()}")
+        return self.strategy_report()
+
+    def cancel_tuning(self) -> None:
+        """Stop a tune() running in another thread; its progress is kept."""
+        self._need_strategy()
+        self._clib.lib.drex_cancel_tuning(self._handle)
+
+    def strategy_summary(self) -> str:
+        return self._text(self._clib.lib.drex_get_strategy_summary) if self._clib.has_strategy else ""
+
+    def strategy_report(self) -> dict:
+        self._need_strategy()
+        return json.loads(self._text(self._clib.lib.drex_get_strategy_report) or "{}")
 
     def __del__(self) -> None:
         self.close()

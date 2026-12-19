@@ -26,5 +26,5 @@ This book documents `include/drex/core/parallel.hpp` and `src/parallel.cpp`.
 
 - `dispatch_team` increments `generation_` (`std::memory_order_seq_cst`), wakes `sleep_cv_` only if `parked_count_ > 0`, runs `fn(ctx, 0)` inline, and spins on `completed_ < active_threads - 1` with `DREX_CPU_PAUSE()` (`_mm_pause()` on x86, `yield` on ARM64).
 - In `worker_loop`:
-  - If `no_sleep_ == true`: spins indefinitely on `generation_`.
+  - If `no_sleep_ == true`: spins on `generation_` and parks only after 200 ms without work, or while an integrated GPU needs the shared power budget.
   - If `no_sleep_ == false` (forced on `__ANDROID__`): spins for `kSpinIterations` (`40000` on Android, `12000` elsewhere) and then parks on `sleep_cv_`.

@@ -14,6 +14,10 @@ REM ============================================================================
 set "WIN_ENV_CHECK_ONLY=0"
 if /I "%~1"=="--check-only" set "WIN_ENV_CHECK_ONLY=1"
 
+REM vcvars64.bat and setvars.bat call helper scripts from their own folder by bare name. This variable forbids
+REM that, and the Intel library paths would then be missing without any message (LNK1104: libircmt.lib).
+set "NoDefaultCurrentDirectoryInExePath="
+
 set "HAS_MSVC=0"
 set "HAS_ONEAPI=0"
 set "VCVARS_BAT="

@@ -1,6 +1,7 @@
 #include "drex/core/parallel.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 
 #if defined(_WIN32)
@@ -224,6 +225,7 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
     pin_current_thread(workers_[worker_id].os_cpu_id, workers_[worker_id].processor_group);
 
     std::uint64_t seen_gen = 0;
+    constexpr auto kIdleBeforePark = std::chrono::milliseconds(200);
 #if defined(__ANDROID__)
     constexpr int kSpinIterations = 40000;
 #else
@@ -233,20 +235,25 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
     while (true) {
         bool woke = false;
         if (no_sleep_) {
-            // Always-Active Zero-Sleep Mode: never park on mutex/CV, keep core warm,
-            // EXCEPT when explicitly yielding thermal/TDP headroom to a UMA GPU!
+            // Always-Active Mode: keep spinning between operators and tokens, so that a dispatch finds
+            // every worker awake. Park only while a UMA GPU needs the power budget, or after a pause far
+            // longer than any gap inside a generation: an idle engine must not heat the machine.
+            auto idle_since = std::chrono::steady_clock::now();
+            std::uint32_t spins = 0;
+            bool idle = false;
             while (!stop_.load(std::memory_order_acquire)) {
+                if ((++spins & 0xFFFu) == 0) idle = std::chrono::steady_clock::now() - idle_since > kIdleBeforePark;
                 if (generation_.load(std::memory_order_acquire) != seen_gen) {
                     woke = true;
                     break;
                 }
-                if (accel_yield_.load(std::memory_order_acquire)) {
+                if (idle || accel_yield_.load(std::memory_order_acquire)) {
                     parked_count_.fetch_add(1, std::memory_order_seq_cst);
                     {
                         std::unique_lock<std::mutex> lk(sleep_mtx_);
                         sleep_cv_.wait(lk, [&]() {
                             return generation_.load(std::memory_order_acquire) != seen_gen ||
-                                   !accel_yield_.load(std::memory_order_acquire) ||
+                                   (!idle && !accel_yield_.load(std::memory_order_acquire)) ||
                                    stop_.load(std::memory_order_acquire);
                         });
                     }

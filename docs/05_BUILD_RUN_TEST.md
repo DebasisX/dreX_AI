@@ -40,13 +40,15 @@ On Linux / macOS / Raspberry Pi, run `./machine_setup.sh --auto` (add `--with-ha
 | `DREX_DTYPE` | `auto` | Runtime weight format: `bf16, bf16_vnni2, f32, q8_0, q8_vnni4, q4_0, bf16_packed, f32_packed` |
 | `DREX_PACK_B` | probed | Interleave weights into NR panels |
 | `DREX_PACK_VNNI` | probed | Use VNNI-2/4 panel packing when pack_b |
-| `DREX_NO_SLEEP` | `1` | Spin threads (low latency) vs park |
+| `DREX_NO_SLEEP` | `1` | `1`: spin between tokens, park after 200 ms without work; `0`: park much sooner |
 | `DREX_NUMA` | auto | NUMA-aware allocation + stealing |
 | `DREX_ISA` | `auto` | Force ISA |
 | `DREX_THREADS` | physical cores | Worker count |
 | `DREX_PE_RATIO` | 0.60 | E-core weight |
 | `DREX_BATCH_SIZE` | 1 | Batch capacity |
 | `DREX_MR/NR/GEMV_NR/UNROLL/PREFETCH_DIST/MC/NC/KC` | probed | Manual kernel tuning |
+| `DREX_TUNE` | `auto` | Strategy tuning mode (`auto`, `quick`, `deep`, `verify`, `off`) |
+| `DREX_CACHE_DIR` | per-user cache folder | Where tuned strategies are stored |
 | `DREX_REPROFILE`, `DREX_QUICK_PROBE`, `DREX_BUILD_DIR` | — | Script controls |
 
 ## 5.4 CLI (`tools/drex_cli.cpp`)
@@ -56,6 +58,7 @@ drex_cli --mode chat|bench|llm --model <dir|file.gguf> --prompt "text" --max-tok
          [--top-k 40 --top-p 0.9 --min-p 0.0 --repeat-penalty 1.0 --presence-penalty 0 --frequency-penalty 0 --seed 42]
          [--tokenizer <dir>] [--tokens 1,2,3] [--batch N] [--dtype auto|f32|bf16|bf16_vnni2|q8_0|q8_vnni4|q4_0] [--pack-b]
          [--hw-cpu | --hw-gpu | --hw-npu | --hw-all | --hw cpu+gpu] [--no-hetero]
+         [--tune auto|quick|deep|verify|off] [--tune-budget <s>] [--strategy-cache <dir>] [--show-strategy] [--strategy-report <file>]
          [--speculative] [--draft-model <gguf>] [--draft-k 4] [--max-seq 2048] [--profile drex_hw_profile.json]
 modes: chat | bench | llm | t2i | i2i | edit   (image modes take --dit --vae --text-encoder --width --height --steps --cfg --seed)
 ```
@@ -76,14 +79,17 @@ python3 tests/run_all.py --profiles server-x86-amx --no-fixtures
 | Binary | What it checks |
 |---|---|
 | `drex_test_kernels` | 22 GGUF formats, fused ops, packing, RoPE (vs transformers 4.x/5.x, incl. the v5 `rope_parameters` layout), norms, FlashGQA, sampling; every probe-selectable kernel variant (F16 GEMV NR/unroll/prefetch, VNNI-4 `kb_blocks`, Flash-GQA `B_c`) vs FP64; bitwise batch invariance for M ∈ {1,2,3,4,5,8,17} (F16: bounded drift ≤ 1e-5 / 1 BF16 ulp) |
+| `drex_test_strategy` | Strategy records and storage, promotion rules, roofline report |
+| `drex_test_tuner` | Joint kernel search; the screened LM head always returns the F16 argmax |
+| `drex_test_manager` | Full tuning cycle on a simulated model: provisional → validated, rejected candidates, budgets |
 | `drex_test_tokenizer` | llama.cpp reference vocabs, pre-tokenizer fuzz vs Python `regex`, chat templates |
 | `drex_test_models` | 14 families vs HuggingFace for BF16/Pack-B/quants; batched == single decode for 12 tokens |
 | `drex_test_hardware` | GPU/NPU backend init/teardown and parity |
-| `drex_test_v6_profile` | Profile schema v6 round trip, v5 compatibility, stale fingerprints, `OnlineCalibrator`, and zero-static placement on six simulated machines |
+| `drex_test_v6_profile` | Profile round trip, v5 compatibility, stale fingerprints, `OnlineCalibrator`, and zero-static placement on six simulated machines |
 
 Device profiles (`tests/devices/profiles.json`): `laptop-avx2`, `laptop-avx2-vnni`, `laptop-avx512`, `server-x86-amx`, `android-arm64-i8mm`, Raspberry Pi 4/5 and an SVE2 ARM server (AArch64 profiles cross-compile and run under QEMU, or on a phone with `--adb`).
 
-Legacy suites (also run by `ctest`, 7 programs in total with the 5 `drex_test_*` suites above):
+Legacy suites (also run by `ctest`, 10 C++ programs in total with the 8 `drex_test_*` suites above):
 
 ```powershell
 ctest --test-dir build --output-on-failure -V          # Runs the drex_test_* suites, test_drex_core, test_drex_hetero (+ test_python_shared when Python is found)

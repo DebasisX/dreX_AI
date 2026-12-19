@@ -18,6 +18,8 @@ add_library(drex_jni SHARED
     "${DREX_ROOT}/src/models/qwen2.cpp"
     "${DREX_ROOT}/src/models/qwen_image.cpp"
     "${DREX_ROOT}/src/runtime.cpp"
+    "${DREX_ROOT}/src/strategy_store.cpp"
+    "${DREX_ROOT}/src/strategy_manager.cpp"
     "${DREX_ROOT}/src/backends/backend_registry.cpp"
     "${DREX_ROOT}/src/backends/opencl/opencl_backend.cpp"
     "${DREX_ROOT}/src/backends/vulkan/vulkan_backend.cpp"

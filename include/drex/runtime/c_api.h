@@ -123,6 +123,25 @@ DREX_API int            drex_get_stats(drex_runtime_t* rt, drex_stats_t* out_sta
 DREX_API int            drex_get_compiled_config(char* out_buf, size_t buf_size);
 DREX_API const char*    drex_last_error(drex_runtime_t* rt);
 
+/* Execution strategy: measured on this machine, stored per user, reused on later starts.
+ * Modes: "auto" (stored strategy, else up to startup_budget_s of tuning while loading), "quick", "deep",
+ * "verify", "off". Without drex_set_tune_options the DREX_TUNE environment variable decides, else auto. */
+typedef struct drex_tune_options {
+    size_t      struct_size;        /* sizeof(drex_tune_options_t): later versions only append fields */
+    const char* mode;               /* NULL = DREX_TUNE, else auto */
+    double      startup_budget_s;   /* 0 = default (10) */
+    double      deep_budget_s;      /* 0 = default (900) */
+    size_t      prompt_tokens;      /* typical prompt length, 0 = default (128) */
+    const char* cache_dir;          /* NULL = per-user default */
+} drex_tune_options_t;
+
+DREX_API int            drex_set_tune_options(drex_runtime_t* rt, const drex_tune_options_t* opts); /* before drex_load_model */
+DREX_API int            drex_tune(drex_runtime_t* rt, const char* mode);  /* between requests; drops the current sequence */
+DREX_API int            drex_cancel_tuning(drex_runtime_t* rt);           /* from another thread while drex_tune runs */
+/* Both return the full length without the terminator; call again with a larger buffer if it did not fit */
+DREX_API int            drex_get_strategy_summary(drex_runtime_t* rt, char* out_buf, size_t buf_size);
+DREX_API int            drex_get_strategy_report(drex_runtime_t* rt, char* out_buf, size_t buf_size); /* JSON */
+
 /* Qwen-Image-2.1 Batched Diffusion Pipeline C ABI */
 DREX_API drex_image_t*   drex_image_create(const char* hw_profile_json_path,
                                         const char* dit_path, const char* dit_config,

@@ -1,9 +1,11 @@
 #include "drex/runtime/runtime.hpp"
+#include "drex/loader/json_write.hpp"
 #include "drex/models/qwen_image.hpp"
 #include "drex/runtime/c_api.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +15,10 @@
 namespace drex {
 
 namespace {
+
+double ms_since(std::chrono::steady_clock::time_point t0) noexcept {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
 
 // Fast rolling Prompt-Lookup / N-gram drafter (zero extra RAM, zero model weights!):
 // Searches `history` from newest to oldest for a suffix matching the last 3 or 2 tokens
@@ -123,6 +129,7 @@ void DrexRuntime::configure_hetero_hooks() {
     planner_->set_flash_gqa_hook(nullptr, nullptr);
     planner_->set_hetero_planner_ptr(nullptr);
     planner_->set_cpu_vnni_hook(nullptr, nullptr);
+    planner_->set_head_screen(nullptr);
     planner_->set_prefer_fused_cpu_hook(nullptr, nullptr);
 
     auto register_cpu_vnni = [&]() {
@@ -180,27 +187,16 @@ void DrexRuntime::configure_hetero_hooks() {
     // Workload-specific GPU choice: the probe's per-dtype winner for the runtime dtype, else the
     // measured end-to-end score (decode BW + prefill GF/s + FlashAttention-2 GF/s).
     // Models re-select for their real weight format / head_dim at placement time.
+    // The choice is kept in this runtime's planner, never in the process-wide registry.
+    if (!hetero_planner_) hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
     {
-        WeightFormat ref_fmt = opts_.runtime_quant;
-        if (ref_fmt == WeightFormat::Empty) ref_fmt = WeightFormat::BF16;
         auto registered = [](const hal::AcceleratorProfile& ap, void* vreg) -> bool {
             return static_cast<hal::BackendRegistry*>(vreg)->get(ap.caps.backend) != nullptr;
         };
-        if (const auto* g = hal::HeterogeneousPlanner::select_gpu(hw, ref_fmt, 0, registered, &reg)) {
-            reg.set_preferred_backend(hal::DeviceClass::GPU, g->caps.backend);
-        }
+        const WeightFormat ref_fmt = opts_.runtime_quant == WeightFormat::Empty ? WeightFormat::BF16 : opts_.runtime_quant;
+        hetero_planner_->select_gpu_for_workload(ref_fmt, 0, registered, &reg);
     }
-    check_profile_staleness(reg.best_for_class(hal::DeviceClass::GPU));
-
-    if (!hetero_planner_) hetero_planner_ = std::make_unique<hal::HeterogeneousPlanner>(hw);
-    if (auto* pg = reg.best_for_class(hal::DeviceClass::GPU)) {
-        auto same_kind = [](const hal::AcceleratorProfile& ap, void* vk) -> bool {
-            return ap.caps.backend == *static_cast<hal::BackendKind*>(vk);
-        };
-        hal::BackendKind k = pg->kind();
-        WeightFormat ref_fmt = opts_.runtime_quant == WeightFormat::Empty ? WeightFormat::BF16 : opts_.runtime_quant;
-        hetero_planner_->select_gpu_for_workload(ref_fmt, 0, same_kind, &k);
-    }
+    check_profile_staleness(hal::selected_backend(*hetero_planner_, hal::DeviceClass::GPU));
     if (!shard_cache_)    shard_cache_    = std::make_unique<hal::WeightShardCache>();
     hetero_planner_->set_allowed_mask(opts_.hw_mask);
 
@@ -219,9 +215,8 @@ void DrexRuntime::configure_hetero_hooks() {
             [](void* vctx, std::size_t M, std::size_t N, std::size_t K, std::uint8_t fmt) -> bool {
                 auto* ctx = static_cast<HeteroHookCtx*>(vctx);
                 if (!ctx || !ctx->planner) return true;
-                auto& r = hal::BackendRegistry::instance();
-                const bool has_gpu = (r.best_for_class(hal::DeviceClass::GPU) != nullptr);
-                const bool has_npu = (r.best_for_class(hal::DeviceClass::NPU) != nullptr);
+                const bool has_gpu = (hal::selected_backend(*ctx->planner, hal::DeviceClass::GPU) != nullptr);
+                const bool has_npu = (hal::selected_backend(*ctx->planner, hal::DeviceClass::NPU) != nullptr);
                 const auto plan = ctx->planner->plan_linear(
                     M, N, K, static_cast<WeightFormat>(fmt), has_gpu, has_npu);
                 return !plan.uses_gpu() && !plan.uses_npu();
@@ -252,7 +247,7 @@ void DrexRuntime::configure_hetero_hooks() {
 
                     const auto& hw_ref = ctx->planner->hw();
                     const hal::AcceleratorProfile* gpu_prof = nullptr;
-                    auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
+                    auto* gpu = hal::selected_backend(*ctx->planner, hal::DeviceClass::GPU);
                     if (!gpu || !gpu->is_available()) return false;
                     for (const auto& ap : hw_ref.accelerators) {
                         if (ap.caps.available && ap.caps.backend == gpu->kind() &&
@@ -334,6 +329,12 @@ void DrexRuntime::set_hw_mask(std::uint8_t mask) noexcept {
     configure_hetero_hooks();
     if (model_) model_->invalidate_placement();
     if (draft_model_) draft_model_->invalidate_placement();
+    // A plan made for another set of devices must not survive the change. Nothing is measured here.
+    if (strategy_) {
+        try {
+            if (strategy_->report().mode != strategy::TuneMode::Off) strategy_->load_only(mask);
+        } catch (...) { strategy_.reset(); model_->set_strategy(nullptr); planner_->clear_shape_policies(); }
+    }
 }
 
 std::string DrexRuntime::placement_summary() const {
@@ -405,18 +406,67 @@ Status DrexRuntime::load_model(const std::filesystem::path& model_path) {
     if (shard_cache_) shard_cache_->clear();
     auto m = load_model_impl(model_path);
     if (!m) return std::unexpected(m.error());
+    strategy_.reset(); // refers to the model being replaced
     model_ = std::move(*m);
-    if (opts_.kv_dtype != KvCacheDtype::BF16) model_->set_kv_dtype(opts_.kv_dtype);
-    return {};
+    return start_strategy();
 }
 
 Status DrexRuntime::load_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
     if (shard_cache_) shard_cache_->clear();
     auto m = load_model_cfg_impl(cfg, weights_path);
     if (!m) return std::unexpected(m.error());
+    strategy_.reset();
     model_ = std::move(*m);
+    return start_strategy();
+}
+
+Status DrexRuntime::start_strategy() {
     if (opts_.kv_dtype != KvCacheDtype::BF16) model_->set_kv_dtype(opts_.kv_dtype);
-    return {};
+    strategy::TuneMode mode = strategy::TuneMode::Auto;
+    if (opts_.tune) mode = *opts_.tune;
+    else if (const char* e = std::getenv("DREX_TUNE"); e && e[0]) {
+        if (const auto m = strategy::parse_tune_mode(e)) mode = *m;
+        else std::fprintf(stderr, "[drex] WARNING: DREX_TUNE='%s' is not auto, quick, deep, verify or off; using auto\n", e);
+    }
+    strategy_ = std::make_unique<strategy::StrategyManager>(*model_, *planner_, *pool_, hetero_planner_.get(),
+                                                            opts_.hw_mask, opts_.tuning);
+    return tune(mode);
+}
+
+Status DrexRuntime::tune(strategy::TuneMode mode) {
+    if (!strategy_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    drift_reported_ = false;
+    auto st = strategy_->start(mode);
+    // Trials must not steer later decisions: the calibrator starts from the profile again
+    if (hetero_planner_ && strategy_->report().measured) {
+        hetero_planner_->calibrator().reset();
+        hetero_planner_->reset_telemetry();
+    }
+    return st;
+}
+
+std::string DrexRuntime::strategy_report() const {
+    return strategy_ ? json::dump(strategy_->report_json()) : std::string("{}");
+}
+
+void DrexRuntime::begin_request(std::size_t prompt_tokens) {
+    if (!strategy_ || model_->kv_seq_len() != 0) return; // mid-sequence: the KV cache belongs to the current plan
+    check_drift();
+    strategy_->on_request(prompt_tokens);
+}
+
+void DrexRuntime::note_prefill(std::size_t tokens, double ms) noexcept {
+    if (strategy_) strategy_->monitor().on_prefill(tokens, ms);
+}
+
+void DrexRuntime::note_decode(double ms) noexcept {
+    if (strategy_) strategy_->monitor().on_decode(model_->kv_seq_len(), ms);
+}
+
+void DrexRuntime::check_drift() {
+    if (drift_reported_ || !strategy_->monitor().drifted()) return;
+    drift_reported_ = true;
+    strategy_->note_drift(strategy_->monitor().reason());
 }
 
 Status DrexRuntime::load_draft_model(const std::filesystem::path& draft_model_path) {
@@ -441,7 +491,12 @@ Result<std::size_t> DrexRuntime::prefill(std::span<const std::size_t> tokens,
                                         const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     if (hetero_planner_) hetero_planner_->reset_telemetry();
-    return model_->prefill(tokens, sampling, *planner_, *pool_);
+    begin_request(tokens.size());
+    const bool fresh = model_->kv_seq_len() == 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto r = model_->prefill(tokens, sampling, *planner_, *pool_);
+    if (r && fresh) note_prefill(tokens.size(), ms_since(t0));
+    return r;
 }
 
 Result<std::vector<std::size_t>> DrexRuntime::prefill_batch(
@@ -449,6 +504,7 @@ Result<std::vector<std::size_t>> DrexRuntime::prefill_batch(
     const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     if (hetero_planner_) hetero_planner_->reset_telemetry();
+    if (!sequences.empty()) begin_request(sequences[0].size());
     return model_->prefill_batch(sequences, sampling, *planner_, *pool_);
 }
 
@@ -457,13 +513,17 @@ Result<std::size_t> DrexRuntime::prefill_multimodal(std::span<const std::size_t>
                                                    std::array<std::size_t, 3> grid_thw,
                                                    const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    begin_request(tokens.size());
     return model_->prefill_multimodal(tokens, image_patches, grid_thw, sampling, *planner_, *pool_);
 }
 
 Result<std::size_t> DrexRuntime::decode_next(std::size_t token_id,
                                             const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
-    return model_->decode_next(token_id, sampling, *planner_, *pool_);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto r = model_->decode_next(token_id, sampling, *planner_, *pool_);
+    if (r) note_decode(ms_since(t0));
+    return r;
 }
 
 Result<std::vector<std::size_t>> DrexRuntime::decode_batch(
@@ -483,6 +543,9 @@ Result<std::vector<std::size_t>> DrexRuntime::forward_paged_batch(
     const SamplingParams& sampling)
 {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    // Plans change only when no sequence is in flight
+    if (strategy_ && std::all_of(past_lens.begin(), past_lens.end(), [](std::size_t p) { return p == 0; }))
+        strategy_->on_server_batch();
     return model_->forward_paged_batch(
         tokens_packed, seq_lens, past_lens, block_tables, max_blocks_per_seq,
         paged_kv, sampling, *planner_, *pool_);
@@ -506,6 +569,7 @@ Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
     using clock = std::chrono::steady_clock;
+    begin_request(prompt_sequences[0].size());
     auto t0 = clock::now();
     auto first = model_->prefill_batch(prompt_sequences, sampling, *planner_, *pool_);
     auto t1 = clock::now();
@@ -577,12 +641,14 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
+    begin_request(prompt_tokens.size());
 
     using clock = std::chrono::steady_clock;
     auto t0 = clock::now();
     auto first = model_->prefill(prompt_tokens, sampling, *planner_, *pool_);
     auto t1 = clock::now();
     if (!first) return std::unexpected(first.error());
+    note_prefill(prompt_tokens.size(), std::chrono::duration<double, std::milli>(t1 - t0).count());
 
     std::vector<std::size_t> generated;
     generated.reserve(max_new_tokens);
@@ -602,6 +668,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
         auto s1 = clock::now();
         if (!nxt) return std::unexpected(nxt.error());
         itls.push_back(std::chrono::duration<double, std::milli>(s1 - s0).count());
+        note_decode(itls.back());
         tok = *nxt;
         generated.push_back(tok);
         if (on_token) on_token(tok);
@@ -646,6 +713,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
     if (use_draft_model) draft_model_->reset();
+    begin_request(prompt_tokens.size());
 
     SamplingParams greedy_sp;
     greedy_sp.temperature = 0.0f;
@@ -942,6 +1010,61 @@ DREX_API int drex_get_placement_summary(drex_runtime_t* h, char* out_buf, size_t
         out_buf[n] = '\0';
         return static_cast<int>(n);
     });
+}
+
+static int copy_text(const std::string& s, char* out_buf, size_t buf_size) {
+    if (out_buf && buf_size > 0) {
+        const std::size_t n = std::min(s.size(), buf_size - 1);
+        std::memcpy(out_buf, s.data(), n);
+        out_buf[n] = '\0';
+    }
+    return static_cast<int>(s.size());
+}
+
+DREX_API int drex_set_tune_options(drex_runtime_t* h, const drex_tune_options_t* o) {
+    if (!h || !h->rt) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        constexpr std::size_t kFirstVersion = offsetof(drex_tune_options_t, cache_dir) + sizeof(const char*);
+        if (!o || o->struct_size < kFirstVersion) { h->last_error = "drex_tune_options_t: struct_size is not set"; return -1; }
+        std::optional<drex::strategy::TuneMode> mode;
+        if (o->mode && o->mode[0]) {
+            mode = drex::strategy::parse_tune_mode(o->mode);
+            if (!mode) { h->last_error = std::string("Unknown tuning mode: ") + o->mode; return -1; }
+        }
+        drex::strategy::TuneOptions t;
+        if (o->startup_budget_s > 0.0) t.startup_budget_s = o->startup_budget_s;
+        if (o->deep_budget_s > 0.0)    t.deep_budget_s    = o->deep_budget_s;
+        if (o->prompt_tokens > 0)      t.prompt_tokens    = o->prompt_tokens;
+        if (o->cache_dir && o->cache_dir[0]) t.cache_dir = o->cache_dir;
+        h->rt->set_tuning(mode, std::move(t));
+        return 0;
+    });
+}
+
+DREX_API int drex_tune(drex_runtime_t* h, const char* mode) {
+    if (!h || !h->rt || !mode) return -1;
+    return drex_c_guard(h, -1, [&]() {
+        const auto m = drex::strategy::parse_tune_mode(mode);
+        if (!m) { h->last_error = std::string("Unknown tuning mode: ") + mode; return -1; }
+        if (auto st = h->rt->tune(*m); !st) { h->last_error = st.error().message; return -1; }
+        return 0;
+    });
+}
+
+DREX_API int drex_cancel_tuning(drex_runtime_t* h) {
+    if (!h || !h->rt) return -1;
+    h->rt->cancel_tuning();
+    return 0;
+}
+
+DREX_API int drex_get_strategy_summary(drex_runtime_t* h, char* out_buf, size_t buf_size) {
+    if (!h || !h->rt) return -1;
+    return drex_c_guard(h, -1, [&]() { return copy_text(h->rt->strategy_summary(), out_buf, buf_size); });
+}
+
+DREX_API int drex_get_strategy_report(drex_runtime_t* h, char* out_buf, size_t buf_size) {
+    if (!h || !h->rt) return -1;
+    return drex_c_guard(h, -1, [&]() { return copy_text(h->rt->strategy_report(), out_buf, buf_size); });
 }
 
 DREX_API size_t drex_vocab_size(drex_runtime_t* h) {

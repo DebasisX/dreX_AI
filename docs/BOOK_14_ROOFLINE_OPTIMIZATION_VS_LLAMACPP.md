@@ -1,6 +1,6 @@
 # Book 14 — End-to-End Roofline Optimization & Apples-to-Apples Benchmark vs. `llama.cpp`
 
-> **Scope:** Complete engineering case study on an Intel Tiger Lake AVX-512 VNNI laptop (`i7-1165G7` + Intel Iris Xe iGPU) taking `dreX_AI` from its initial default baseline (`pp512 = 579 tok/s`, lagging `llama.cpp` CPU) all the way to the physical silicon roofline (**`pp64 = 1,088–1,167 tok/s`**, **`pp512 = 1,024–1,095 tok/s`**, **`tg128 = 89.7 tok/s`**, **`pg512,128 = 266.0 tok/s`**), beating `llama.cpp` CPU **5–0** across every benchmark workload and `llama.cpp` Vulkan **4–1** dynamically via `dtype=auto`.
+> **Scope:** Engineering case study on an Intel Tiger Lake AVX-512 VNNI laptop (`i7-1165G7` + Intel Iris Xe iGPU), from the first CPU baseline (`pp512 = 579 tok/s` on Qwen2.5-0.5B Q4_0, behind `llama.cpp` CPU) to the current results (`pp512 = 1,705 tok/s`, `tg128 = 99.6 tok/s`). With `--hw all`, `dreX_AI` is ahead of both `llama.cpp` CPU and Vulkan on the mean in all 15 workloads on each of three models, using strategies it found by its own measurements. CPU-only mode is still behind `llama.cpp` CPU on long Qwen prompts and most F16 workloads; the results section lists them.
 
 ---
 
@@ -102,11 +102,13 @@ Every change below is **100% profile-guided and dynamic** (zero model-specific h
 | **2× Fused Residual + RMSNorm** | `1.98 ms` | `1.69 ms` | `4.70 ms` |
 | **Total 24-Layer Time → Throughput** | `449.63 ms` (**1,138.7 tok/s**) | **`334.70 ms` (1,529.7 tok/s)** | **`431.23 ms` (1,187.3 tok/s)** |
 
-### Final End-to-End Apples-to-Apples Benchmark (`bench_vs_llamacpp.bat`, `r = 3`, `t = 4`, `dtype = auto`)
+### Result of the CPU Stage (Earlier Build)
+
+This table shows what the CPU kernel work above achieved at the time, before the Vulkan prefill and the execution strategies. The current results are in the full sweep below.
 
 Model: `Qwen2.5-0.5B-Instruct/qwen2.5-0.5b-q4_0.gguf` · `llama.cpp` official `b13333` (`ggml-cpu-icelake.dll` + `ggml-vulkan.dll`) · greedy (`temp = 0.0`) · isolated `pp → tg → pg` order with 5s thermal cooldown.
 
-| Metric | `dreX_AI` Baseline (`all`) | **`dreX_AI` Final (`all`)** | **`dreX_AI` Final (`cpu`)** | `llama.cpp` CPU (`-ngl 0 -t 4 -fa 0`) | `llama.cpp` Vulkan (`-ngl 99 -t 4 -fa 1`) | Speedup vs. `llama.cpp` CPU |
+| Metric | `dreX_AI` Baseline (`all`) | **After CPU stage (`all`)** | **After CPU stage (`cpu`)** | `llama.cpp` CPU (`-ngl 0 -t 4 -fa 0`) | `llama.cpp` Vulkan (`-ngl 99 -t 4 -fa 1`) | Speedup vs. `llama.cpp` CPU |
 |---|---:|---:|---:|---:|---:|---:|
 | **`pp64`** (tok/s) | 718.91 ± 16.02 | **1,087.71 ± 4.37** | **1,167.49 ± 7.70** | 463.80 ± 22.55 | 959.66 ± 1.33 | **2.35× (`all`) / 2.52× (`cpu`)** |
 | **`pp512`** (tok/s) | 579.19 ± 3.13 | **1,024.13 ± 8.78** | **1,094.69 ± 9.72** | 803.63 ± 39.16 | 1,552.02 ± 12.53 | **1.27× (`all`) / 1.36× (`cpu`)** |
@@ -114,10 +116,10 @@ Model: `Qwen2.5-0.5B-Instruct/qwen2.5-0.5b-q4_0.gguf` · `llama.cpp` official `b
 | **`pg64,128`** (tok/s) | 116.46 ± 0.61 | **112.63 ± 4.53** | **101.43 ± 1.46** | 71.84 ± 1.61 | 72.27 ± 0.53 | **1.57× (`all`)** (+56% vs. Vulkan) |
 | **`pg512,128`** (tok/s) | 249.96 ± 0.62 | **266.00 ± 0.97** | **244.80 ± 2.12** | 173.82 ± 15.54 | 205.45 ± 2.75 | **1.53× (`all`)** (+29% vs. Vulkan) |
 
-- **Result:** `dreX_AI` beats `llama.cpp` CPU **5–0** across all workloads (`+27%` to `+152%`) and beats `llama.cpp` Vulkan **4–1** (every decode, short prefill, and combined end-to-end prompt+decode workload).
+- **Result at this stage:** ahead of `llama.cpp` CPU in all 5 workloads (`+27%` to `+152%`) and of `llama.cpp` Vulkan in 4 of 5. `pp512` was still behind Vulkan, which the next section addresses.
 - **Numerical & Model-Quality Parity:** Verified `test_drex_core` (`25/25 PASS`), `test_drex_hetero` (all PASS), and side-by-side generation parity with `llama-completion.exe` on identical weights and prompts (confirming identical token sequences and factual limitations of 0.5B Q4_0 under both runtimes).
 
-### Phase-Aware Vulkan `Q8_1` DP4A + Tiled FlashAttention-2 Breakthrough (`15–0` Full Sweep)
+### Phase-Aware Vulkan `Q8_1` DP4A + Tiled FlashAttention-2 (Full Sweep)
 
 To beat `llama.cpp` Vulkan on long-context prefill (`M >= 512..8192`) while preserving CPU decode leadership, DREX's Vulkan backend and Stage 8 autotuner were upgraded cleanly:
 
@@ -125,59 +127,68 @@ To beat `llama.cpp` Vulkan on long-context prefill (`M >= 512..8192`) while pres
 2. **`64×64×32` Bank-Conflict-Free DP4A GEMM (`drex_gemm_q4_0_dp4a.comp`):** Replaces float dequant/FMA GEMM with native `VK_KHR_shader_integer_dot_product` (`dotPacked4x8EXT`) and bank-conflict-free shared tiles (`Bs` strided `lx*2`, `lx*2+32`), hitting **`1,309.6 GOPS`** in Stage 8 GPU autotuning.
 3. **Subgroup-Shuffle `Q8_1` DP4A GEMV (`drex_gemv_q4_0_q8_dp4a.comp`):** Uses `gl_SubgroupSize >= 16u` `subgroupShuffleXor` with zero shared-memory barriers on Intel Iris Xe SIMD32.
 4. **Core GLSL 450 Tiled FlashAttention-2 Prefill (`drex_res_flash_gqa_prefill_f16.comp` + `drex_res_flash_gqa_prefill.comp`):** `BQ=64, BKV=32` tiled causal GQA prefill (`head_dim == 64` fast path + `16×16` fallback up to `head_dim <= 128`) using raw packed BF16x2 shared-memory tiles and FP32 accumulation (zero FP16 overflow, ~17.5 KB SLM).
-5. **Profile-Guided Phase-Aware Routing (`Phase-Aware Hybrid`):** Stage 8 autotuning measures matched `2048×2048` prefill throughput on CPU (`1,138.4 GOPS`) vs. Vulkan (`1,309.6 GOPS`) + decode bandwidth, automatically routing `M >= 96` prefill to Vulkan GPU and `M = 1` decode + KV generation to AVX-512 VNNI-4 CPU (`zero copy overhead`).
+5. **Profile-Guided Phase-Aware Routing (`Phase-Aware Hybrid`):** Stage 8 autotuning measures matched `2048×2048` prefill throughput on CPU (`1,138.4 GOPS`) vs. Vulkan (`1,309.6 GOPS`) + decode bandwidth, routing prefill to the Vulkan GPU and `M = 1` decode + KV generation to AVX-512 VNNI-4 CPU (`zero copy overhead`). Today the execution strategy makes this choice by measuring the loaded model ([Book 4, §1b](BOOK_04_HARDWARE_PROFILING.md#how-a-strategy-wins)).
 
-Measured across **`128, 256, 512, 1024, 2048, 4096, 8192` input tokens × `128` generated tokens** (`r = 3`, `t = 4`, `dtype = auto`, saved in [`../benchmark_report.pdf`](../benchmark_report.pdf)):
+Current results (2026-12-19, `-t 4`, greedy, 3 timed runs per test; before every test of both engines a 5 s cooldown and 2 untimed warm-up runs; full report in [`../benchmark_report.pdf`](../benchmark_report.pdf)):
 
-| Metric | `dreX_AI` (`all`) | `dreX_AI` (`cpu`) | `dreX_AI` (`gpu`) | `llama.cpp` CPU (`-ngl 0`) | `llama.cpp` Vulkan (`-ngl 99`) | Best vs. `llama.cpp` |
+| Metric (tok/s) | `dreX_AI` (`all`) | `dreX_AI` (`cpu`) | `dreX_AI` (`gpu`) | `llama.cpp` CPU (`-ngl 0`) | `llama.cpp` Vulkan (`-ngl 99`) | `all` vs. `llama.cpp` |
 |---|---:|---:|---:|---:|---:|---|
-| **`pp128`** (tok/s) | **1,388.64 ± 18.23** | 1,033.23 ± 14.39 | 1,380.13 ± 26.36 | 549.36 ± 14.66 | 959.80 ± 23.73 | **1.45× vs Vulkan** / **2.53× vs CPU** |
-| **`pp256`** (tok/s) | **1,476.24 ± 7.53** | 1,025.62 ± 8.43 | 1,389.00 ± 45.81 | 955.56 ± 62.14 | 1,246.04 ± 33.46 | **1.18× vs Vulkan** / **1.54× vs CPU** |
-| **`pp512`** (tok/s) | **1,503.89 ± 9.41** | 941.44 ± 7.69 | 1,402.21 ± 6.93 | 1,083.30 ± 16.51 | 1,328.93 ± 4.67 | **1.13× vs Vulkan** / **1.39× vs CPU** |
-| **`pp1024`** (tok/s) | **1,367.29 ± 8.14** | 561.09 ± 75.12 | 1,355.03 ± 5.57 | 922.53 ± 20.29 | 1,239.36 ± 15.43 | **1.10× vs Vulkan** / **1.48× vs CPU** |
-| **`pp2048`** (tok/s) | **1,040.21 ± 139.70** | 440.96 ± 2.43 | 929.58 ± 85.49 | 780.26 ± 2.21 | 838.21 ± 7.80 | **1.24× vs Vulkan** / **1.33× vs CPU** |
-| **`pp4096`** (tok/s) | 700.40 ± 7.75 | 318.08 ± 2.30 | **728.40 ± 7.79** | 514.34 ± 5.86 | 641.95 ± 7.14 | **1.13× vs Vulkan** / **1.42× vs CPU** |
-| **`pp8192`** (tok/s) | 510.63 ± 2.59 | 206.60 ± 1.53 | **513.29 ± 3.70** | 291.43 ± 4.81 | 428.27 ± 3.82 | **1.20× vs Vulkan** / **1.76× vs CPU** |
-| **`tg128`** (tok/s) | 61.48 ± 0.74 | **62.37 ± 1.76** | 52.39 ± 0.94 | 48.82 ± 0.19 | 46.89 ± 0.08 | **1.28× vs CPU** / **1.33× vs Vulkan** |
-| **`pg128,128`** (tok/s) | **111.16 ± 3.72** | 110.41 ± 4.85 | 97.93 ± 0.62 | 87.90 ± 1.75 | 86.75 ± 1.52 | **1.26× vs CPU** / **1.28× vs Vulkan** |
-| **`pg256,128`** (tok/s) | **159.68 ± 1.09** | 144.51 ± 11.70 | 134.75 ± 3.74 | 121.01 ± 1.04 | 126.73 ± 1.17 | **1.26× vs Vulkan** / **1.32× vs CPU** |
-| **`pg512,128`** (tok/s) | **236.77 ± 2.27** | 212.71 ± 1.42 | 196.75 ± 4.64 | 185.77 ± 2.83 | 191.61 ± 3.21 | **1.24× vs Vulkan** / **1.27× vs CPU** |
-| **`pg1024,128`** (tok/s) | **345.74 ± 3.73** | 270.99 ± 7.14 | 273.04 ± 9.32 | 264.34 ± 3.45 | 287.40 ± 5.52 | **1.20× vs Vulkan** / **1.31× vs CPU** |
-| **`pg2048,128`** (tok/s) | **439.34 ± 3.91** | 297.16 ± 4.92 | 346.65 ± 8.93 | 332.86 ± 0.94 | 390.16 ± 6.91 | **1.13× vs Vulkan** / **1.32× vs CPU** |
-| **`pg4096,128`** (tok/s) | **468.09 ± 4.65** | 259.21 ± 2.27 | 375.04 ± 3.33 | 334.20 ± 2.42 | 424.29 ± 2.91 | **1.10× vs Vulkan** / **1.40× vs CPU** |
-| **`pg8192,128`** (tok/s) | **396.88 ± 1.64** | 185.77 ± 3.63 | 333.50 ± 4.16 | 242.51 ± 2.66 | 343.11 ± 3.28 | **1.16× vs Vulkan** / **1.64× vs CPU** |
-
-- **Result:** `dreX_AI` sweeps **15–0** across every single prompt prefill (`pp128`–`pp8192`), pure decode (`tg128`), and combined end-to-end prompt+decode (`pg128,128`–`pg8192,128`) benchmark against **both** `llama.cpp CPU` and `llama.cpp Vulkan`.
-
+| `pp128` | **1,600.88 ± 25.51** | 1,399.65 ± 14.50 | 1,593.71 ± 18.87 | 674.58 ± 17.54 | 1,075.29 ± 62.48 | 2.37× vs CPU / 1.49× vs Vulkan |
+| `pp256` | **1,675.52 ± 7.73** | 1,314.14 ± 9.74 | 1,674.43 ± 23.54 | 1,113.73 ± 3.51 | 1,499.38 ± 15.31 | 1.50× vs CPU / 1.12× vs Vulkan |
+| `pp512` | 1,704.61 ± 8.26 | 1,311.72 ± 4.63 | **1,710.41 ± 3.15** | 1,160.98 ± 8.25 | 1,518.63 ± 74.99 | 1.47× vs CPU / 1.12× vs Vulkan |
+| `pp1024` | 1,561.99 ± 6.87 | 1,145.58 ± 10.38 | **1,565.08 ± 1.71** | 992.64 ± 6.84 | 1,435.08 ± 1.93 | 1.57× vs CPU / 1.09× vs Vulkan |
+| `pp2048` | 1,343.24 ± 1.89 | 609.46 ± 14.49 | **1,344.38 ± 1.39** | 818.87 ± 40.82 | 1,148.55 ± 7.54 | 1.64× vs CPU / 1.17× vs Vulkan |
+| `pp4096` | **1,045.57 ± 0.37** | 452.05 ± 10.73 | 1,044.14 ± 0.39 | 534.38 ± 5.07 | 742.82 ± 4.27 | 1.96× vs CPU / 1.41× vs Vulkan |
+| `pp8192` | **665.70 ± 4.06** | 293.54 ± 5.73 | 664.24 ± 4.76 | 337.09 ± 0.82 | 513.02 ± 3.08 | 1.97× vs CPU / 1.30× vs Vulkan |
+| `tg128` | **99.58 ± 5.11** | 93.43 ± 11.17 | 56.26 ± 0.65 | 71.88 ± 10.51 | 51.97 ± 0.23 | 1.39× vs CPU / 1.92× vs Vulkan |
+| `pg128,128` | **172.08 ± 7.47** | 164.14 ± 4.18 | 105.81 ± 0.42 | 113.23 ± 14.96 | 98.98 ± 0.61 | 1.52× vs CPU / 1.74× vs Vulkan |
+| `pg256,128` | **235.05 ± 8.44** | 226.33 ± 13.48 | 151.01 ± 0.54 | 151.50 ± 7.17 | 142.67 ± 0.86 | 1.55× vs CPU / 1.65× vs Vulkan |
+| `pg512,128` | **354.08 ± 17.58** | 305.61 ± 5.19 | 230.17 ± 0.62 | 222.70 ± 1.34 | 221.38 ± 0.72 | 1.59× vs CPU / 1.60× vs Vulkan |
+| `pg1024,128` | **495.01 ± 7.67** | 383.52 ± 17.77 | 340.09 ± 0.61 | 297.68 ± 13.60 | 343.68 ± 1.17 | 1.66× vs CPU / 1.44× vs Vulkan |
+| `pg2048,128` | **604.68 ± 5.22** | 429.15 ± 2.22 | 463.30 ± 1.64 | 384.88 ± 8.91 | 476.65 ± 12.61 | 1.57× vs CPU / 1.27× vs Vulkan |
+| `pg4096,128` | **637.01 ± 6.92** | 374.83 ± 3.55 | 530.34 ± 0.11 | 382.06 ± 2.65 | 502.14 ± 1.78 | 1.67× vs CPU / 1.27× vs Vulkan |
+| `pg8192,128` | **531.47 ± 0.74** | 267.61 ± 0.89 | 479.48 ± 5.45 | 278.75 ± 1.82 | 424.14 ± 5.34 | 1.91× vs CPU / 1.25× vs Vulkan |
 
 ### More Models: Llama-3.2-1B F16 & Gemma-3-1B Q8_0 (15/15 each)
 
-Same laptop and `llama.cpp` build (`b13333`); best `dreX_AI` mode vs the better of `llama.cpp` CPU and Vulkan. The F16 result relies on the native F16 kernels (AVX-512 `gemv_f16_dispatch` decode + `gemm_f16_mr_nr4` prefill on CPU, FP16 tiled GEMM + resident FA2 on Vulkan) instead of converting F16 weights to BF16.
+Same laptop, `llama.cpp` build and protocol; `--hw all` vs the better of `llama.cpp` CPU and Vulkan. F16 weights run on native F16 kernels (AVX-512 `gemv_f16_dispatch` decode + `gemm_f16_mr_nr4` prefill on CPU, FP16 tiled GEMM + resident FA2 on Vulkan), not converted to BF16.
 
 | Metric (tok/s) | Llama-3.2-1B **F16** `dreX_AI` | `llama.cpp` best | | Gemma-3-1B **Q8_0** `dreX_AI` | `llama.cpp` best | |
 |---|---:|---:|---|---:|---:|---|
-| `pp128` | 399.51 | 195.07 | **2.05×** | 782.50 | 479.36 | **1.63×** |
-| `pp512` | 403.30 | 260.92 | **1.55×** | 867.65 | 556.12 | **1.56×** |
-| `pp2048` | 362.66 | 244.68 | **1.48×** | 651.65 | 449.43 | **1.45×** |
-| `pp8192` | 262.70 | 153.42 | **1.71×** | 599.35 | 356.52 | **1.68×** |
-| `tg128` | 14.27 | 13.67 | **1.04×** | 29.94 | 25.80 | **1.16×** |
-| `pg512,128` | 60.83 | 55.83 | **1.09×** | 123.91 | 91.76 | **1.35×** |
-| `pg8192,128` | 179.61 | 124.64 | **1.44×** | 444.89 | 288.92 | **1.54×** |
+| `pp128` | 413.25 | 210.48 | **1.96×** | 511.14 | 494.64 | **1.03×** |
+| `pp256` | 417.47 | 206.03 | **2.03×** | 795.67 | 561.59 | **1.42×** |
+| `pp512` | 426.25 | 183.34 | **2.32×** | 877.19 | 576.19 | **1.52×** |
+| `pp1024` | 412.39 | 203.15 | **2.03×** | 850.18 | 557.95 | **1.52×** |
+| `pp2048` | 357.79 | 235.15 | **1.52×** | 824.30 | 541.75 | **1.52×** |
+| `pp4096` | 316.03 | 201.56 | **1.57×** | 718.65 | 463.79 | **1.55×** |
+| `pp8192` | 256.49 | 151.65 | **1.69×** | 643.20 | 391.54 | **1.64×** |
+| `tg128` | 16.43 | 14.58 | **1.13×** | 30.49 | 26.51 | **1.15×** |
+| `pg128,128` | 30.71 | 26.64 | **1.15×** | 53.90 | 49.48 | **1.09×** |
+| `pg256,128` | 45.50 | 38.26 | **1.19×** | 74.39 | 70.14 | **1.06×** |
+| `pg512,128` | 69.36 | 57.75 | **1.20×** | 112.96 | 101.05 | **1.12×** |
+| `pg1024,128` | 105.39 | 86.67 | **1.22×** | 177.83 | 153.66 | **1.16×** |
+| `pg2048,128` | 154.10 | 116.65 | **1.32×** | 267.06 | 218.15 | **1.22×** |
+| `pg4096,128` | 191.79 | 134.07 | **1.43×** | 398.66 | 280.69 | **1.42×** |
+| `pg8192,128` | 194.38 | 123.53 | **1.57×** | 474.32 | 313.64 | **1.51×** |
 
-Full sweeps: [`benchmark_report_llama32_1b_f16.pdf`](../benchmark_report_llama32_1b_f16.pdf) and [`benchmark_report_gemma3_1b_q8.pdf`](../benchmark_report_gemma3_1b_q8.pdf) (raw data in the matching `.json`).
+- **Configuration.** Each strategy was found by the engine's own measurements (`--deep`) before the benchmark started: GPU prefill + CPU decode for all three models, with different kernels. A normal start finds one within its 10 s budget and validates it over the next starts.
+- **Close results.** In 87 of the 90 comparisons (15 workloads, 2 `llama.cpp` backends, 3 models) the slowest `dreX_AI` run also beat the fastest `llama.cpp` run. The other three are Gemma `pp128` vs Vulkan, `pg128,128` vs CPU and `pg256,128` vs CPU, where single runs overlap.
+- **CPU only.** Without the GPU, `dreX_AI` is slower than `llama.cpp` CPU on 13 of 15 Llama F16 workloads (all but `tg128` and `pg128,128`) and on 5 of 15 Qwen workloads (`pp2048`–`pp8192`, `pg4096,128`, `pg8192,128`).
+- **F16 decode.** The Llama strategy uses the [screened LM head](BOOK_04_HARDWARE_PROFILING.md#screened-lm-head): an 8-bit copy of the LM head rules out tokens that cannot win, and the rest are evaluated in F16. The chosen token is the F16 argmax. This applies to greedy decoding only.
 
-### After the Benchmarks: Profile-Driven Kernels (Schema v6)
+Full sweeps: [`benchmark_report_llama32_1b_f16.pdf`](../benchmark_report_llama32_1b_f16.pdf) and [`benchmark_report_gemma3_1b_q8.pdf`](../benchmark_report_gemma3_1b_q8.pdf).
 
-The tables above were measured before the schema-v6 autotuner. Since then:
+### Profile-Driven Kernels (Schema v6)
+
+Since profile schema v6, which the results above include:
 - Tile sizes that were tuned by hand on this laptop (`mc = 48` / `MR = 6` for F16 prefill, `KB = 48 / 64` VNNI-4 K-tiles, `B_c` for Flash-GQA, the GPU GEMV→GEMM cutoff) are read from the probed profile. Without a profile the old hand-tuned values remain the defaults.
 - VNNI-4 batched rows are bit-identical to single rows: the Q8 `MR = 12` tile now uses the same `fmsub(i, d, d·sum128)` epilogue as the other tiles, and the symmetric Q4_0 GEMV / `MR = 8 / 4` tiles use the exact INT32 `i − sum8` cancellation. Measured on a 4-core AVX-512 Xeon: Q8_VNNI4 prefill 4–9 % faster, Q4_VNNI4 `M = 1..8` about 5–8 % faster, nothing slower beyond noise.
 
-Re-run `profile` + `bench_vs_llamacpp` after updating to measure the profile-driven build on your machine.
 ---
 
 ## 5. Reproducing the Benchmark & PDF Report on Any Machine
 
-Any user can reproduce the full end-to-end `dreX_AI` vs. `llama.cpp` comparison and generate a publication-grade LaTeX/Tectonic vector PDF report (`benchmark_report.pdf`, 2 pages for compact runs or 3 pages with `pgfplots` scaling curves for multi-length sweeps) + raw JSON (`benchmark_report.json`) with one command:
+Any user can reproduce the full end-to-end `dreX_AI` vs. `llama.cpp` comparison and generate a publication-grade LaTeX/Tectonic vector PDF report (`benchmark_report.pdf`, 2 to 4 pages, with `pgfplots` scaling curves for multi-length sweeps and a roofline table of the selected strategy) + raw JSON (`benchmark_report.json`) with one command:
 
 ```powershell
 # 1. Profile your silicon & rebuild optimized binaries
@@ -185,7 +196,7 @@ Any user can reproduce the full end-to-end `dreX_AI` vs. `llama.cpp` comparison 
 .\build_lib.bat
 
 # 2. Run end-to-end apples-to-apples benchmark vs. llama.cpp & generate benchmark_report.pdf
-.\bench_vs_llamacpp.bat --prompts "128,256,512,1024,2048,4096,8192" --gen 128
+.\bench_vs_llamacpp.bat --prompts "128,256,512,1024,2048,4096,8192" --gen 128 --deep
 ```
 
 Advanced options via [`scripts/bench_vs_llamacpp.py`](../scripts/bench_vs_llamacpp.py):
@@ -195,10 +206,14 @@ Advanced options via [`scripts/bench_vs_llamacpp.py`](../scripts/bench_vs_llamac
     --prompts 128,256,512,1024,2048,4096,8192 `
     --gen 128 `
     --reps 3 `
+    --warmups 2 `
     --cooldown 5.0 `
+    --deep `
     --modes cpu,gpu,all `
     --out benchmark_report.pdf `
     --json benchmark_report.json
 ```
+
+Every mode is tuned before the first measurement, so no tuning runs while either engine is timed. `--deep` searches without the startup budget; without it the normal startup tuning is repeated until the strategy settles. `--cooldown` and `--warmups` apply before every test of both engines, and warm-up runs are not counted.
 
 The script automatically caches the official `llama.cpp` release binary in `.cache/llama_cpp_bench/` and standalone Tectonic (`0.17.0`) in `.cache/tectonic/` (reused on subsequent runs), ensures bit-identical GGUF tensor parity, matches `llama-bench`'s `pp → tg → pg` isolation order, and emits `benchmark_report.tex` + `benchmark_report.pdf`.

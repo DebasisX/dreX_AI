@@ -33,6 +33,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -207,6 +208,9 @@ void print_help() {
               << "  --kv-dtype <fmt>     KV cache precision: bf16|int8|fp8|q4_0 (default: bf16)\n"
               << "  --hw <mask>          Device mask: all|cpu|gpu|npu|cpu+gpu|cuda|rocm (default: all)\n"
               << "  --no-hetero          Disable GPU/NPU offload (CPU-only)\n"
+              << "  --tune <mode>        Execution strategy: auto|quick|deep|verify|off (default: auto)\n"
+              << "  --tune-budget <s>    Startup time auto and quick tuning may use (default: 10)\n"
+              << "  --strategy-cache <d> Folder for stored strategies (default: per-user cache)\n"
               << "  --help               Show this help\n\n"
               << "Endpoints:\n"
               << "  GET  /health               Server & hardware readiness\n"
@@ -229,6 +233,8 @@ int main(int argc, char** argv) {
     std::string kv_dtype_str;
     std::string hw_spec = "all";
     bool no_hetero = false;
+    std::optional<drex::strategy::TuneMode> tune;
+    drex::strategy::TuneOptions tuning;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -247,6 +253,15 @@ int main(int argc, char** argv) {
         else if (a == "--kv-dtype") kv_dtype_str = next_val("--kv-dtype");
         else if (a == "--hw") hw_spec = next_val("--hw");
         else if (a == "--no-hetero") no_hetero = true;
+        else if (a == "--tune") {
+            tune = drex::strategy::parse_tune_mode(next_val("--tune"));
+            if (!tune) { std::cerr << "Invalid --tune (auto|quick|deep|verify|off)\n"; return 1; }
+        }
+        else if (a == "--tune-budget") {
+            tuning.startup_budget_s = std::atof(next_val("--tune-budget").c_str());
+            if (!(tuning.startup_budget_s > 0.0)) { std::cerr << "Invalid --tune-budget (seconds > 0)\n"; return 1; }
+        }
+        else if (a == "--strategy-cache") tuning.cache_dir = next_val("--strategy-cache");
         else {
             std::cerr << "Unknown option: " << a << "\n";
             return 1;
@@ -295,6 +310,10 @@ int main(int argc, char** argv) {
     if (!kv_dtype_str.empty()) opts.kv_dtype = drex::parse_kv_dtype(kv_dtype_str);
     opts.hw_mask        = no_hetero ? drex::hal::kMaskCPU : drex::hal::parse_hw_mask(hw_spec);
 
+    opts.tune           = tune;
+    opts.tuning         = tuning;
+    opts.tuning.server_batch = max_batch;
+
     drex::DrexRuntime runtime(opts);
     auto st = runtime.load_model(mp);
     if (!st) {
@@ -303,6 +322,26 @@ int main(int argc, char** argv) {
     }
 
     const std::string model_id = mp.filename().string();
+    // Fixed after loading, so the request threads read a finished text instead of live tuning state
+    const std::string strategy_metrics = [&] {
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(3);
+        const auto* s = runtime.strategy();
+        const auto* a = s ? s->active() : nullptr;
+        ss << "# TYPE drex_strategy_info gauge\ndrex_strategy_info{strategy=\"" << json_escape(runtime.strategy_summary()) << "\"} 1\n"
+           << "# TYPE drex_strategy_validated gauge\ndrex_strategy_validated "
+           << (a && a->status == drex::strategy::Validation::Validated ? 1 : 0) << "\n";
+        if (s) ss << "# TYPE drex_strategy_tuning_seconds gauge\ndrex_strategy_tuning_seconds " << s->report().seconds << "\n";
+        if (a) ss << "# TYPE drex_strategy_first_token_ms gauge\ndrex_strategy_first_token_ms " << a->measured.first_ms << "\n"
+                  << "# TYPE drex_strategy_inter_token_ms gauge\ndrex_strategy_inter_token_ms " << a->measured.step_ms << "\n"
+                  << "# TYPE drex_strategy_inter_token_p95_ms gauge\ndrex_strategy_inter_token_p95_ms " << a->measured.step_p95_ms << "\n";
+        if (const auto* b = s ? s->server_active() : nullptr)
+            ss << "# TYPE drex_server_strategy_validated gauge\ndrex_server_strategy_validated "
+               << (b->status == drex::strategy::Validation::Validated ? 1 : 0) << "\n"
+               << "# TYPE drex_server_strategy_first_token_ms gauge\ndrex_server_strategy_first_token_ms " << b->measured.first_ms << "\n"
+               << "# TYPE drex_server_strategy_inter_token_ms gauge\ndrex_server_strategy_inter_token_ms " << b->measured.step_ms << "\n";
+        return ss.str();
+    }();
     drex::ContinuousBatchScheduler scheduler(&runtime, &tokenizer, max_batch, max_seq, kv_blocks, 16);
     scheduler.start();
 
@@ -346,6 +385,7 @@ int main(int argc, char** argv) {
 
     std::cout << "[dreX_serve] Model     : " << model_id << "\n"
               << "[dreX_serve] Placement : " << runtime.placement_summary() << "\n"
+              << "[dreX_serve] Strategy  : " << runtime.strategy_summary() << "\n"
               << "[dreX_serve] Listening : http://" << bind_ip << ":" << port << "\n"
               << "[dreX_serve] Endpoints : /health, /v1/models, /v1/chat/completions, /v1/completions, /metrics\n";
 
@@ -431,7 +471,7 @@ int main(int argc, char** argv) {
                    << "# TYPE drex_hetero_total_ops_total counter\ndrex_hetero_total_ops_total " << m.last_total_ops << "\n"
                    << "# TYPE drex_hw_cpu_peak_gflops gauge\ndrex_hw_cpu_peak_gflops " << std::max(hw.peak_gflops, hw.vnni_peak_gflops) << "\n"
                    << "# TYPE drex_hw_cpu_bw_gbps gauge\ndrex_hw_cpu_bw_gbps " << hw.mem_bw_gbps << "\n"
-                   << "# TYPE drex_hw_accel_count gauge\ndrex_hw_accel_count " << hw.accelerators.size() << "\n";
+                   << "# TYPE drex_hw_accel_count gauge\ndrex_hw_accel_count " << hw.accelerators.size() << "\n" << strategy_metrics;
                 send_http_text(cli, 200, "OK", "text/plain; version=0.0.4", ss.str());
                 close_sock(cli);
                 return;

@@ -20,19 +20,19 @@ if defined CMAKE_GEN_ARGS if exist "%DREX_BUILD_DIR%\CMakeCache.txt" (
 
 echo [DREX Profile] Configuring CMake and building hardware probe...
 "%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --target drex_probe --parallel
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 set "GEN_HDR=%DREX_BUILD_DIR%\generated\drex_compiled_config.hpp"
 echo [DREX Profile] Running exhaustive CPU/GPU/NPU + per-dtype roofline probe...
 "%DREX_BUILD_DIR%\drex_probe.exe" %* --output "%ROOT_DIR%\drex_hw_profile.json" --emit-header "%GEN_HDR%"
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 echo [DREX Profile] Re-configuring CMake with Auto-ISA + generated compile-time headers...
 "%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%DREX_BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_ISA=%DREX_ISA%
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 echo.
 echo [DREX Profile] Complete!

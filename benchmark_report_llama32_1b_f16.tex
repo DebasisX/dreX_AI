@@ -74,7 +74,7 @@
     \textbf{\color{SlateInk}Silicon:} 11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz (4P/8L, \texttt{avx512\_vnni}) \\[2pt]
     \textbf{\color{SlateInk}GPU:} Intel(R) Iris(R) Xe Graphics \;\textbar\;
     \textbf{\color{SlateInk}Engines:} dreX\_AI (\texttt{dtype=auto}) vs.\ llama.cpp (\texttt{b13333}, \texttt{-t 4}) \;\textbar\;
-    \textbf{\color{SlateInk}Date:} 2026-12-19 01:37:53
+    \textbf{\color{SlateInk}Date:} 2026-12-19 14:41:30
   }
 \end{center}
 \vspace{2pt}
@@ -88,32 +88,32 @@
   \colorbox{WarmTint}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
     \vspace{2pt}
     {\scriptsize\bfseries\color{MutedGray}\MakeUppercase{Prefill (pp128)}}\\[4pt]
-    {\Large\bfseries\color{SlateInk}223.4} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
-    {\footnotesize \textcolor{DeepTeal}{\textbf{1.69$\times$ vs.\ llama CPU}}}
+    {\Large\bfseries\color{SlateInk}413.3} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
+    {\footnotesize \textcolor{DeepTeal}{\textbf{1.96$\times$ vs.\ llama CPU}}}
     \vspace{2pt}
   }}
 \end{minipage} & \begin{minipage}[t]{\linewidth}
   \colorbox{WarmTint}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
     \vspace{2pt}
     {\scriptsize\bfseries\color{MutedGray}\MakeUppercase{Long Prefill (pp8192)}}\\[4pt]
-    {\Large\bfseries\color{SlateInk}233.6} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
-    {\footnotesize \textcolor{DeepTeal}{\textbf{1.93$\times$ vs.\ llama CPU}}}
+    {\Large\bfseries\color{SlateInk}256.5} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
+    {\footnotesize \textcolor{DeepTeal}{\textbf{1.69$\times$ vs.\ llama CPU}}}
     \vspace{2pt}
   }}
 \end{minipage} & \begin{minipage}[t]{\linewidth}
   \colorbox{WarmTint}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
     \vspace{2pt}
     {\scriptsize\bfseries\color{MutedGray}\MakeUppercase{Decode (tg128)}}\\[4pt]
-    {\Large\bfseries\color{SlateInk}11.9} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
-    {\footnotesize \textcolor{DeepTeal}{\textbf{1.01$\times$ vs.\ llama CPU}}}
+    {\Large\bfseries\color{SlateInk}16.4} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
+    {\footnotesize \textcolor{DeepTeal}{\textbf{1.13$\times$ vs.\ llama CPU}}}
     \vspace{2pt}
   }}
 \end{minipage} & \begin{minipage}[t]{\linewidth}
   \colorbox{WarmTint}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
     \vspace{2pt}
     {\scriptsize\bfseries\color{MutedGray}\MakeUppercase{End-to-End (pg8192,128)}}\\[4pt]
-    {\Large\bfseries\color{SlateInk}165.1} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
-    {\footnotesize \textcolor{DeepTeal}{\textbf{1.65$\times$ vs.\ llama CPU}}}
+    {\Large\bfseries\color{SlateInk}194.4} {\scriptsize\color{MutedGray}tok/s}\\[3pt]
+    {\footnotesize \textcolor{DeepTeal}{\textbf{1.57$\times$ vs.\ llama CPU}}}
     \vspace{2pt}
   }}
 \end{minipage} \\
@@ -130,23 +130,23 @@
   \toprule
   \textbf{Workload (tok/s)} & \textbf{dreX\_AI (\texttt{all})} & \textbf{dreX\_AI (\texttt{cpu})} & \textbf{llama.cpp CPU} & \textbf{all vs.\ CPU} \\
   \midrule
-    Prefill (\texttt{pp128}) & \textbf{223.42} \textcolor{MutedGray}{\scriptsize$\pm$ 8.92} & 124.70 \textcolor{MutedGray}{\scriptsize$\pm$ 29.15} & 132.51 \textcolor{MutedGray}{\scriptsize$\pm$ 1.88} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.69$\times$)}} \\
-    Prefill (\texttt{pp256}) & \textbf{263.07} \textcolor{MutedGray}{\scriptsize$\pm$ 32.87} & 73.93 \textcolor{MutedGray}{\scriptsize$\pm$ 0.86} & 168.43 \textcolor{MutedGray}{\scriptsize$\pm$ 9.61} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.56$\times$)}} \\
-    Prefill (\texttt{pp512}) & \textbf{272.97} \textcolor{MutedGray}{\scriptsize$\pm$ 11.69} & 71.53 \textcolor{MutedGray}{\scriptsize$\pm$ 1.16} & 180.95 \textcolor{MutedGray}{\scriptsize$\pm$ 6.43} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.51$\times$)}} \\
-    Prefill (\texttt{pp1024}) & \textbf{314.29} \textcolor{MutedGray}{\scriptsize$\pm$ 14.38} & 71.20 \textcolor{MutedGray}{\scriptsize$\pm$ 2.20} & 190.73 \textcolor{MutedGray}{\scriptsize$\pm$ 8.99} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.65$\times$)}} \\
-    Prefill (\texttt{pp2048}) & \textbf{317.02} \textcolor{MutedGray}{\scriptsize$\pm$ 3.91} & 70.15 \textcolor{MutedGray}{\scriptsize$\pm$ 0.20} & 132.64 \textcolor{MutedGray}{\scriptsize$\pm$ 30.11} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.39$\times$)}} \\
-    Prefill (\texttt{pp4096}) & \textbf{281.04} \textcolor{MutedGray}{\scriptsize$\pm$ 3.50} & 65.85 \textcolor{MutedGray}{\scriptsize$\pm$ 0.14} & 158.49 \textcolor{MutedGray}{\scriptsize$\pm$ 3.15} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.77$\times$)}} \\
-    Prefill (\texttt{pp8192}) & \textbf{233.61} \textcolor{MutedGray}{\scriptsize$\pm$ 2.33} & 58.39 \textcolor{MutedGray}{\scriptsize$\pm$ 0.10} & 121.16 \textcolor{MutedGray}{\scriptsize$\pm$ 1.20} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.93$\times$)}} \\
+    Prefill (\texttt{pp128}) & \textbf{413.25} \textcolor{MutedGray}{\scriptsize$\pm$ 2.30} & 144.74 \textcolor{MutedGray}{\scriptsize$\pm$ 1.99} & 210.48 \textcolor{MutedGray}{\scriptsize$\pm$ 3.29} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.96$\times$)}} \\
+    Prefill (\texttt{pp256}) & \textbf{417.47} \textcolor{MutedGray}{\scriptsize$\pm$ 4.53} & 89.09 \textcolor{MutedGray}{\scriptsize$\pm$ 17.70} & 206.03 \textcolor{MutedGray}{\scriptsize$\pm$ 35.75} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.03$\times$)}} \\
+    Prefill (\texttt{pp512}) & \textbf{426.25} \textcolor{MutedGray}{\scriptsize$\pm$ 10.12} & 75.30 \textcolor{MutedGray}{\scriptsize$\pm$ 0.42} & 183.34 \textcolor{MutedGray}{\scriptsize$\pm$ 37.58} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.32$\times$)}} \\
+    Prefill (\texttt{pp1024}) & \textbf{412.39} \textcolor{MutedGray}{\scriptsize$\pm$ 3.94} & 74.20 \textcolor{MutedGray}{\scriptsize$\pm$ 0.16} & 203.15 \textcolor{MutedGray}{\scriptsize$\pm$ 13.50} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.03$\times$)}} \\
+    Prefill (\texttt{pp2048}) & \textbf{357.79} \textcolor{MutedGray}{\scriptsize$\pm$ 23.98} & 71.71 \textcolor{MutedGray}{\scriptsize$\pm$ 0.13} & 235.15 \textcolor{MutedGray}{\scriptsize$\pm$ 1.01} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.52$\times$)}} \\
+    Prefill (\texttt{pp4096}) & \textbf{316.03} \textcolor{MutedGray}{\scriptsize$\pm$ 1.73} & 66.62 \textcolor{MutedGray}{\scriptsize$\pm$ 0.47} & 201.56 \textcolor{MutedGray}{\scriptsize$\pm$ 0.39} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.57$\times$)}} \\
+    Prefill (\texttt{pp8192}) & \textbf{256.49} \textcolor{MutedGray}{\scriptsize$\pm$ 1.51} & 58.50 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & 151.65 \textcolor{MutedGray}{\scriptsize$\pm$ 0.24} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.69$\times$)}} \\
   \midrule
-    Decode (\texttt{tg128}, past=0) & 11.95 \textcolor{MutedGray}{\scriptsize$\pm$ 0.15} & \textbf{12.26} \textcolor{MutedGray}{\scriptsize$\pm$ 0.35} & 11.81 \textcolor{MutedGray}{\scriptsize$\pm$ 0.07} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.01$\times$)}} \\
+    Decode (\texttt{tg128}, past=0) & \textbf{16.43} \textcolor{MutedGray}{\scriptsize$\pm$ 0.12} & 16.24 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & 14.58 \textcolor{MutedGray}{\scriptsize$\pm$ 0.12} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.13$\times$)}} \\
   \midrule
-    Combined (\texttt{pg128,128}) & 21.46 \textcolor{MutedGray}{\scriptsize$\pm$ 1.31} & 21.56 \textcolor{MutedGray}{\scriptsize$\pm$ 0.86} & \textbf{21.85} \textcolor{MutedGray}{\scriptsize$\pm$ 0.52} & \textcolor{BrickRed}{llama.cpp (1.02$\times$)} \\
-    Combined (\texttt{pg256,128}) & \textbf{34.26} \textcolor{MutedGray}{\scriptsize$\pm$ 0.31} & 27.95 \textcolor{MutedGray}{\scriptsize$\pm$ 0.30} & 30.80 \textcolor{MutedGray}{\scriptsize$\pm$ 0.63} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.11$\times$)}} \\
-    Combined (\texttt{pg512,128}) & \textbf{52.00} \textcolor{MutedGray}{\scriptsize$\pm$ 2.63} & 36.59 \textcolor{MutedGray}{\scriptsize$\pm$ 0.55} & 47.12 \textcolor{MutedGray}{\scriptsize$\pm$ 0.48} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.10$\times$)}} \\
-    Combined (\texttt{pg1024,128}) & \textbf{83.45} \textcolor{MutedGray}{\scriptsize$\pm$ 1.96} & 46.58 \textcolor{MutedGray}{\scriptsize$\pm$ 0.57} & 68.81 \textcolor{MutedGray}{\scriptsize$\pm$ 1.27} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.21$\times$)}} \\
-    Combined (\texttt{pg2048,128}) & \textbf{124.97} \textcolor{MutedGray}{\scriptsize$\pm$ 2.33} & 54.13 \textcolor{MutedGray}{\scriptsize$\pm$ 0.33} & 94.37 \textcolor{MutedGray}{\scriptsize$\pm$ 1.04} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.32$\times$)}} \\
-    Combined (\texttt{pg4096,128}) & \textbf{152.79} \textcolor{MutedGray}{\scriptsize$\pm$ 6.83} & 57.09 \textcolor{MutedGray}{\scriptsize$\pm$ 0.42} & 105.36 \textcolor{MutedGray}{\scriptsize$\pm$ 6.44} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.45$\times$)}} \\
-    Combined (\texttt{pg8192,128}) & \textbf{165.08} \textcolor{MutedGray}{\scriptsize$\pm$ 1.00} & 53.87 \textcolor{MutedGray}{\scriptsize$\pm$ 0.11} & 100.16 \textcolor{MutedGray}{\scriptsize$\pm$ 0.32} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.65$\times$)}} \\
+    Combined (\texttt{pg128,128}) & \textbf{30.71} \textcolor{MutedGray}{\scriptsize$\pm$ 1.25} & 27.89 \textcolor{MutedGray}{\scriptsize$\pm$ 0.04} & 26.64 \textcolor{MutedGray}{\scriptsize$\pm$ 0.60} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.15$\times$)}} \\
+    Combined (\texttt{pg256,128}) & \textbf{45.50} \textcolor{MutedGray}{\scriptsize$\pm$ 0.02} & 34.11 \textcolor{MutedGray}{\scriptsize$\pm$ 0.27} & 38.26 \textcolor{MutedGray}{\scriptsize$\pm$ 0.17} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.19$\times$)}} \\
+    Combined (\texttt{pg512,128}) & \textbf{69.36} \textcolor{MutedGray}{\scriptsize$\pm$ 0.41} & 42.93 \textcolor{MutedGray}{\scriptsize$\pm$ 0.36} & 57.75 \textcolor{MutedGray}{\scriptsize$\pm$ 0.69} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.20$\times$)}} \\
+    Combined (\texttt{pg1024,128}) & \textbf{105.39} \textcolor{MutedGray}{\scriptsize$\pm$ 0.39} & 52.23 \textcolor{MutedGray}{\scriptsize$\pm$ 0.24} & 86.67 \textcolor{MutedGray}{\scriptsize$\pm$ 0.34} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.22$\times$)}} \\
+    Combined (\texttt{pg2048,128}) & \textbf{154.10} \textcolor{MutedGray}{\scriptsize$\pm$ 0.47} & 58.01 \textcolor{MutedGray}{\scriptsize$\pm$ 0.70} & 116.65 \textcolor{MutedGray}{\scriptsize$\pm$ 0.41} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.32$\times$)}} \\
+    Combined (\texttt{pg4096,128}) & \textbf{191.79} \textcolor{MutedGray}{\scriptsize$\pm$ 0.35} & 59.31 \textcolor{MutedGray}{\scriptsize$\pm$ 0.14} & 134.07 \textcolor{MutedGray}{\scriptsize$\pm$ 0.87} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.43$\times$)}} \\
+    Combined (\texttt{pg8192,128}) & \textbf{194.38} \textcolor{MutedGray}{\scriptsize$\pm$ 0.96} & 55.18 \textcolor{MutedGray}{\scriptsize$\pm$ 0.07} & 123.53 \textcolor{MutedGray}{\scriptsize$\pm$ 0.15} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.57$\times$)}} \\
   \bottomrule
 \end{tabularx}}
 
@@ -154,9 +154,11 @@
 
 \section{Results and Runtime Placement}
 \begin{itemize}[leftmargin=0.18in, itemsep=3.5pt, topsep=2pt, parsep=0pt]
-  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{Head-to-head results.} The \texttt{--hw all} run beat both llama.cpp backends on 14 of 15 workloads. Each table compares this mode with the named baseline. Bold values mark the highest mean across the three throughput columns.
-  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{Placement.} \texttt{--hw all} used \textit{Phase-Aware Hybrid (vulkan Prefill M>=1 + CPU Decode)}. The CPU and GPU runs used \textit{CPU-Only} and \textit{GPU-Resident Full (16/16 layers + LM Head)}, respectively.
-  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{F16 decode.} The probe selected a K unroll of 4. For strides that alias the L1 data cache, it selected NR=2 with T0 prefetch at 512 bytes. For other strides it selected NR=2 with software prefetch off.
+  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{Head-to-head results.} The \texttt{--hw all} run beat both llama.cpp backends on 15 of 15 workloads. Each table compares this mode with the named baseline. Bold values mark the highest mean across the three throughput columns.
+  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{CPU only.} Without the GPU (\texttt{--hw cpu}), dreX\_AI is slower than llama.cpp CPU on 13 of 15 workloads: \texttt{pp128}; \texttt{pp256}; \texttt{pp512}; \texttt{pp1024}; \texttt{pp2048}; \texttt{pp4096}; \texttt{pp8192}; \texttt{pg256,128}; \texttt{pg512,128}; \texttt{pg1024,128}; \texttt{pg2048,128}; \texttt{pg4096,128}; \texttt{pg8192,128}.
+  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{Placement.} \texttt{--hw all} used \textit{Phase-Aware Hybrid (vulkan Prefill M>=1 + CPU Decode)}. The CPU and GPU runs used \textit{CPU-Only (strategy)} and \textit{GPU-Resident Full (16/16 layers + LM Head)}, respectively.
+  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{Strategy.} \texttt{--hw all} ran \textit{gpu\_prefill\_cpu\_decode on vulkan:0, 5 tuned kernel shapes, screened LM head [validated, 6 pairs, 8\% gain]}, found by the engine's own tuning in 1 start with an explicit deep search, 37 s in total, before any measurement.
+  \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{LM head.} For greedy decoding dreX\_AI first rules out vocabulary rows with an 8-bit copy of the LM head and a proven error bound, then evaluates every remaining row with the original F16 weights. The token is the F16 argmax, but fewer bytes are read. llama.cpp evaluates all rows in F16, as dreX\_AI does when it samples or applies penalties.
   \item[\textcolor{BrickRed}{$\bullet$}] \small \textbf{Reading the results.} Each entry shows mean throughput $\pm$ standard deviation over 3 timed repetitions. Higher throughput is better.
 \end{itemize}
 
@@ -174,23 +176,23 @@
   \toprule
   \textbf{Workload (tok/s)} & \textbf{dreX\_AI (\texttt{all})} & \textbf{dreX\_AI (\texttt{gpu})} & \textbf{llama.cpp Vulkan} & \textbf{all vs.\ Vulkan} \\
   \midrule
-    Prefill (\texttt{pp128}) & 223.42 \textcolor{MutedGray}{\scriptsize$\pm$ 8.92} & \textbf{356.70} \textcolor{MutedGray}{\scriptsize$\pm$ 0.69} & 115.20 \textcolor{MutedGray}{\scriptsize$\pm$ 2.45} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.94$\times$)}} \\
-    Prefill (\texttt{pp256}) & 263.07 \textcolor{MutedGray}{\scriptsize$\pm$ 32.87} & \textbf{365.85} \textcolor{MutedGray}{\scriptsize$\pm$ 24.56} & 116.25 \textcolor{MutedGray}{\scriptsize$\pm$ 2.20} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.26$\times$)}} \\
-    Prefill (\texttt{pp512}) & 272.97 \textcolor{MutedGray}{\scriptsize$\pm$ 11.69} & \textbf{341.11} \textcolor{MutedGray}{\scriptsize$\pm$ 11.11} & 114.24 \textcolor{MutedGray}{\scriptsize$\pm$ 2.60} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.39$\times$)}} \\
-    Prefill (\texttt{pp1024}) & 314.29 \textcolor{MutedGray}{\scriptsize$\pm$ 14.38} & \textbf{352.67} \textcolor{MutedGray}{\scriptsize$\pm$ 4.35} & 115.40 \textcolor{MutedGray}{\scriptsize$\pm$ 0.52} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.72$\times$)}} \\
-    Prefill (\texttt{pp2048}) & 317.02 \textcolor{MutedGray}{\scriptsize$\pm$ 3.91} & \textbf{330.65} \textcolor{MutedGray}{\scriptsize$\pm$ 5.11} & 107.57 \textcolor{MutedGray}{\scriptsize$\pm$ 4.43} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.95$\times$)}} \\
-    Prefill (\texttt{pp4096}) & 281.04 \textcolor{MutedGray}{\scriptsize$\pm$ 3.50} & \textbf{285.41} \textcolor{MutedGray}{\scriptsize$\pm$ 15.73} & 102.54 \textcolor{MutedGray}{\scriptsize$\pm$ 0.29} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.74$\times$)}} \\
-    Prefill (\texttt{pp8192}) & \textbf{233.61} \textcolor{MutedGray}{\scriptsize$\pm$ 2.33} & 231.90 \textcolor{MutedGray}{\scriptsize$\pm$ 3.58} & 97.49 \textcolor{MutedGray}{\scriptsize$\pm$ 1.71} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.40$\times$)}} \\
+    Prefill (\texttt{pp128}) & \textbf{413.25} \textcolor{MutedGray}{\scriptsize$\pm$ 2.30} & 396.53 \textcolor{MutedGray}{\scriptsize$\pm$ 7.43} & 129.96 \textcolor{MutedGray}{\scriptsize$\pm$ 0.16} & \textcolor{DeepTeal}{\textbf{dreX\_AI (3.18$\times$)}} \\
+    Prefill (\texttt{pp256}) & \textbf{417.47} \textcolor{MutedGray}{\scriptsize$\pm$ 4.53} & 399.80 \textcolor{MutedGray}{\scriptsize$\pm$ 4.74} & 125.20 \textcolor{MutedGray}{\scriptsize$\pm$ 1.05} & \textcolor{DeepTeal}{\textbf{dreX\_AI (3.33$\times$)}} \\
+    Prefill (\texttt{pp512}) & \textbf{426.25} \textcolor{MutedGray}{\scriptsize$\pm$ 10.12} & 410.56 \textcolor{MutedGray}{\scriptsize$\pm$ 5.90} & 124.80 \textcolor{MutedGray}{\scriptsize$\pm$ 1.26} & \textcolor{DeepTeal}{\textbf{dreX\_AI (3.42$\times$)}} \\
+    Prefill (\texttt{pp1024}) & \textbf{412.39} \textcolor{MutedGray}{\scriptsize$\pm$ 3.94} & 401.13 \textcolor{MutedGray}{\scriptsize$\pm$ 1.98} & 124.59 \textcolor{MutedGray}{\scriptsize$\pm$ 2.30} & \textcolor{DeepTeal}{\textbf{dreX\_AI (3.31$\times$)}} \\
+    Prefill (\texttt{pp2048}) & 357.79 \textcolor{MutedGray}{\scriptsize$\pm$ 23.98} & \textbf{365.66} \textcolor{MutedGray}{\scriptsize$\pm$ 16.78} & 120.47 \textcolor{MutedGray}{\scriptsize$\pm$ 0.82} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.97$\times$)}} \\
+    Prefill (\texttt{pp4096}) & 316.03 \textcolor{MutedGray}{\scriptsize$\pm$ 1.73} & \textbf{316.26} \textcolor{MutedGray}{\scriptsize$\pm$ 0.65} & 114.63 \textcolor{MutedGray}{\scriptsize$\pm$ 0.14} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.76$\times$)}} \\
+    Prefill (\texttt{pp8192}) & \textbf{256.49} \textcolor{MutedGray}{\scriptsize$\pm$ 1.51} & 256.14 \textcolor{MutedGray}{\scriptsize$\pm$ 0.94} & 104.27 \textcolor{MutedGray}{\scriptsize$\pm$ 0.07} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.46$\times$)}} \\
   \midrule
-    Decode (\texttt{tg128}, past=0) & \textbf{11.95} \textcolor{MutedGray}{\scriptsize$\pm$ 0.15} & 4.88 \textcolor{MutedGray}{\scriptsize$\pm$ 0.03} & 6.24 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.92$\times$)}} \\
+    Decode (\texttt{tg128}, past=0) & \textbf{16.43} \textcolor{MutedGray}{\scriptsize$\pm$ 0.12} & 5.04 \textcolor{MutedGray}{\scriptsize$\pm$ 0.02} & 6.35 \textcolor{MutedGray}{\scriptsize$\pm$ 0.02} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.59$\times$)}} \\
   \midrule
-    Combined (\texttt{pg128,128}) & \textbf{21.46} \textcolor{MutedGray}{\scriptsize$\pm$ 1.31} & 9.78 \textcolor{MutedGray}{\scriptsize$\pm$ 0.04} & 11.99 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.79$\times$)}} \\
-    Combined (\texttt{pg256,128}) & \textbf{34.26} \textcolor{MutedGray}{\scriptsize$\pm$ 0.31} & 14.46 \textcolor{MutedGray}{\scriptsize$\pm$ 0.04} & 17.12 \textcolor{MutedGray}{\scriptsize$\pm$ 0.10} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.00$\times$)}} \\
-    Combined (\texttt{pg512,128}) & \textbf{52.00} \textcolor{MutedGray}{\scriptsize$\pm$ 2.63} & 23.32 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & 26.18 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & \textcolor{DeepTeal}{\textbf{dreX\_AI (1.99$\times$)}} \\
-    Combined (\texttt{pg1024,128}) & \textbf{83.45} \textcolor{MutedGray}{\scriptsize$\pm$ 1.96} & 39.68 \textcolor{MutedGray}{\scriptsize$\pm$ 0.16} & 39.88 \textcolor{MutedGray}{\scriptsize$\pm$ 0.17} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.09$\times$)}} \\
-    Combined (\texttt{pg2048,128}) & \textbf{124.97} \textcolor{MutedGray}{\scriptsize$\pm$ 2.33} & 67.30 \textcolor{MutedGray}{\scriptsize$\pm$ 0.29} & 57.39 \textcolor{MutedGray}{\scriptsize$\pm$ 0.23} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.18$\times$)}} \\
-    Combined (\texttt{pg4096,128}) & \textbf{152.79} \textcolor{MutedGray}{\scriptsize$\pm$ 6.83} & 104.43 \textcolor{MutedGray}{\scriptsize$\pm$ 0.57} & 72.91 \textcolor{MutedGray}{\scriptsize$\pm$ 0.43} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.10$\times$)}} \\
-    Combined (\texttt{pg8192,128}) & \textbf{165.08} \textcolor{MutedGray}{\scriptsize$\pm$ 1.00} & 132.43 \textcolor{MutedGray}{\scriptsize$\pm$ 0.53} & 80.39 \textcolor{MutedGray}{\scriptsize$\pm$ 1.87} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.05$\times$)}} \\
+    Combined (\texttt{pg128,128}) & \textbf{30.71} \textcolor{MutedGray}{\scriptsize$\pm$ 1.25} & 9.97 \textcolor{MutedGray}{\scriptsize$\pm$ 0.08} & 12.06 \textcolor{MutedGray}{\scriptsize$\pm$ 0.04} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.55$\times$)}} \\
+    Combined (\texttt{pg256,128}) & \textbf{45.50} \textcolor{MutedGray}{\scriptsize$\pm$ 0.02} & 14.80 \textcolor{MutedGray}{\scriptsize$\pm$ 0.07} & 17.24 \textcolor{MutedGray}{\scriptsize$\pm$ 0.10} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.64$\times$)}} \\
+    Combined (\texttt{pg512,128}) & \textbf{69.36} \textcolor{MutedGray}{\scriptsize$\pm$ 0.41} & 25.79 \textcolor{MutedGray}{\scriptsize$\pm$ 1.59} & 26.12 \textcolor{MutedGray}{\scriptsize$\pm$ 0.06} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.66$\times$)}} \\
+    Combined (\texttt{pg1024,128}) & \textbf{105.39} \textcolor{MutedGray}{\scriptsize$\pm$ 0.39} & 40.92 \textcolor{MutedGray}{\scriptsize$\pm$ 0.17} & 41.19 \textcolor{MutedGray}{\scriptsize$\pm$ 0.28} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.56$\times$)}} \\
+    Combined (\texttt{pg2048,128}) & \textbf{154.10} \textcolor{MutedGray}{\scriptsize$\pm$ 0.47} & 70.14 \textcolor{MutedGray}{\scriptsize$\pm$ 0.24} & 58.89 \textcolor{MutedGray}{\scriptsize$\pm$ 0.22} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.62$\times$)}} \\
+    Combined (\texttt{pg4096,128}) & \textbf{191.79} \textcolor{MutedGray}{\scriptsize$\pm$ 0.35} & 109.98 \textcolor{MutedGray}{\scriptsize$\pm$ 0.64} & 75.10 \textcolor{MutedGray}{\scriptsize$\pm$ 0.57} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.55$\times$)}} \\
+    Combined (\texttt{pg8192,128}) & \textbf{194.38} \textcolor{MutedGray}{\scriptsize$\pm$ 0.96} & 141.41 \textcolor{MutedGray}{\scriptsize$\pm$ 0.79} & 83.56 \textcolor{MutedGray}{\scriptsize$\pm$ 0.27} & \textcolor{DeepTeal}{\textbf{dreX\_AI (2.33$\times$)}} \\
   \bottomrule
 \end{tabularx}}
 
@@ -209,9 +211,9 @@
   \textbf{CPU Roofline} & FP/BF16 Peak: 271.7 GF/s \textbar\ VNNI-4 Peak: 729.8 GOPS \textbar\ Cold DRAM BW: 31.3 GB/s \\
   \textbf{Accelerators} & \small openvino:Intel(R) Iris(R) Xe Graphics (iGPU), opencl:Intel(R) Iris(R) Xe Graphics, vulkan:Intel(R) Iris(R) Xe Graphics, directml:Intel(R) Iris(R) Xe Graphics [DirectML FP16] \\
   \textbf{Model Weights} & \small\nolinkurl{C:/Users/debas/Desktop/infer-faster/Llama-3.2-1B-Instruct/Llama-3.2-1B-Instruct-f16.gguf} \\
-  \textbf{llama.cpp Flags} & \small\texttt{-t 4 -p 128,256,512,1024,2048,4096,8192 -n 128 -r 3} (CPU: \texttt{-ngl 0 -fa 0}; Vulkan: \texttt{-ngl 99 -fa 1}) \\
-  \textbf{dreX\_AI Config} & \small\texttt{dtype=auto}, profile=\texttt{drex\_hw\_profile.json}, modes=\texttt{all,cpu,gpu} \\
-  \textbf{Test Protocol} & \small Warm-up excluded, 3 timed repetitions per phase, greedy (\texttt{temp=0.0}), EOS ignored, isolated \texttt{pp}$\rightarrow$\texttt{tg}$\rightarrow$\texttt{pg} ordering. \\
+  \textbf{llama.cpp Flags} & \small\texttt{-t 4 -p 128,256,512,1024,2048,4096,8192 -n 128 -r 5 --no-warmup --delay 5} (CPU: \texttt{-ngl 0 -fa 0}; Vulkan: \texttt{-ngl 99 -fa 1}) \\
+  \textbf{dreX\_AI Config} & \small\texttt{dtype=auto}, profile=\texttt{drex\_hw\_profile.json}, modes=\texttt{cpu,gpu,all} \\
+  \textbf{Test Protocol} & \small Before every test of both engines: 5 s cooldown, then 2 untimed warm-up runs of that test. Then 3 timed repetitions, greedy (\texttt{temp=0.0}), EOS ignored, isolated \texttt{pp}$\rightarrow$\texttt{tg}$\rightarrow$\texttt{pg} ordering. \\
   \bottomrule
 \end{tabularx}
 
@@ -246,11 +248,11 @@
   tick style={RuleGray},
   legend style={at={(0.5,1.06)}, anchor=south, legend columns=3, draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={column sep=12pt}},
 ]
-  \addplot[color=BrickRed, ultra thick, mark=*, mark size=2.4pt] coordinates {(128,223.4) (256,263.1) (512,273.0) (1024,314.3) (2048,317.0) (4096,281.0) (8192,233.6)};
-  \addplot[color=AccentBlue, thick, dashed, mark=triangle*, mark size=2.6pt, mark options={solid}] coordinates {(128,356.7) (256,365.8) (512,341.1) (1024,352.7) (2048,330.6) (4096,285.4) (8192,231.9)};
-  \addplot[color=DeepTeal, thick, mark=square*, mark size=2.1pt] coordinates {(128,124.7) (256,73.9) (512,71.5) (1024,71.2) (2048,70.2) (4096,65.8) (8192,58.4)};
-  \addplot[color=AmberGold, thick, mark=diamond*, mark size=2.6pt] coordinates {(128,115.2) (256,116.2) (512,114.2) (1024,115.4) (2048,107.6) (4096,102.5) (8192,97.5)};
-  \addplot[color=MutedGray, thick, dotted, mark=o, mark size=2.3pt, mark options={solid}] coordinates {(128,132.5) (256,168.4) (512,181.0) (1024,190.7) (2048,132.6) (4096,158.5) (8192,121.2)};
+  \addplot[color=BrickRed, ultra thick, mark=*, mark size=2.4pt] coordinates {(128,413.3) (256,417.5) (512,426.2) (1024,412.4) (2048,357.8) (4096,316.0) (8192,256.5)};
+  \addplot[color=AccentBlue, thick, dashed, mark=triangle*, mark size=2.6pt, mark options={solid}] coordinates {(128,396.5) (256,399.8) (512,410.6) (1024,401.1) (2048,365.7) (4096,316.3) (8192,256.1)};
+  \addplot[color=DeepTeal, thick, mark=square*, mark size=2.1pt] coordinates {(128,144.7) (256,89.1) (512,75.3) (1024,74.2) (2048,71.7) (4096,66.6) (8192,58.5)};
+  \addplot[color=AmberGold, thick, mark=diamond*, mark size=2.6pt] coordinates {(128,130.0) (256,125.2) (512,124.8) (1024,124.6) (2048,120.5) (4096,114.6) (8192,104.3)};
+  \addplot[color=MutedGray, thick, dotted, mark=o, mark size=2.3pt, mark options={solid}] coordinates {(128,210.5) (256,206.0) (512,183.3) (1024,203.1) (2048,235.2) (4096,201.6) (8192,151.7)};
   \legend{dreX\_AI (\texttt{all}), dreX\_AI (\texttt{gpu}), dreX\_AI (\texttt{cpu}), llama.cpp Vulkan, llama.cpp CPU}
 \end{axis}
 \end{tikzpicture}
@@ -285,16 +287,33 @@
   tick style={RuleGray},
   legend style={at={(0.5,1.06)}, anchor=south, legend columns=3, draw=none, fill=none, font=\footnotesize, /tikz/every even column/.append style={column sep=12pt}},
 ]
-  \addplot[color=BrickRed, ultra thick, mark=*, mark size=2.4pt] coordinates {(128,21.5) (256,34.3) (512,52.0) (1024,83.4) (2048,125.0) (4096,152.8) (8192,165.1)};
-  \addplot[color=AccentBlue, thick, dashed, mark=triangle*, mark size=2.6pt, mark options={solid}] coordinates {(128,9.8) (256,14.5) (512,23.3) (1024,39.7) (2048,67.3) (4096,104.4) (8192,132.4)};
-  \addplot[color=DeepTeal, thick, mark=square*, mark size=2.1pt] coordinates {(128,21.6) (256,27.9) (512,36.6) (1024,46.6) (2048,54.1) (4096,57.1) (8192,53.9)};
-  \addplot[color=AmberGold, thick, mark=diamond*, mark size=2.6pt] coordinates {(128,12.0) (256,17.1) (512,26.2) (1024,39.9) (2048,57.4) (4096,72.9) (8192,80.4)};
-  \addplot[color=MutedGray, thick, dotted, mark=o, mark size=2.3pt, mark options={solid}] coordinates {(128,21.8) (256,30.8) (512,47.1) (1024,68.8) (2048,94.4) (4096,105.4) (8192,100.2)};
+  \addplot[color=BrickRed, ultra thick, mark=*, mark size=2.4pt] coordinates {(128,30.7) (256,45.5) (512,69.4) (1024,105.4) (2048,154.1) (4096,191.8) (8192,194.4)};
+  \addplot[color=AccentBlue, thick, dashed, mark=triangle*, mark size=2.6pt, mark options={solid}] coordinates {(128,10.0) (256,14.8) (512,25.8) (1024,40.9) (2048,70.1) (4096,110.0) (8192,141.4)};
+  \addplot[color=DeepTeal, thick, mark=square*, mark size=2.1pt] coordinates {(128,27.9) (256,34.1) (512,42.9) (1024,52.2) (2048,58.0) (4096,59.3) (8192,55.2)};
+  \addplot[color=AmberGold, thick, mark=diamond*, mark size=2.6pt] coordinates {(128,12.1) (256,17.2) (512,26.1) (1024,41.2) (2048,58.9) (4096,75.1) (8192,83.6)};
+  \addplot[color=MutedGray, thick, dotted, mark=o, mark size=2.3pt, mark options={solid}] coordinates {(128,26.6) (256,38.3) (512,57.7) (1024,86.7) (2048,116.7) (4096,134.1) (8192,123.5)};
   \legend{dreX\_AI (\texttt{all}), dreX\_AI (\texttt{gpu}), dreX\_AI (\texttt{cpu}), llama.cpp Vulkan, llama.cpp CPU}
 \end{axis}
 \end{tikzpicture}
 \end{center}
 \vspace{2pt}
-\noindent\colorbox{WarmTint}{\parbox{\dimexpr\textwidth-2\fboxsep\relax}{\footnotesize\color{SlateInk} Pure Decode (\texttt{tg128}, past=0): dreX\_AI (\texttt{all}) = \textbf{11.9}, dreX\_AI (\texttt{cpu}) = \textbf{12.3}, dreX\_AI (\texttt{gpu}) = 4.9, llama CPU = 11.8, llama Vulkan = 6.2 tok/s.}}
+\noindent\colorbox{WarmTint}{\parbox{\dimexpr\textwidth-2\fboxsep\relax}{\footnotesize\color{SlateInk} Pure Decode (\texttt{tg128}, past=0): dreX\_AI (\texttt{all}) = \textbf{16.4}, dreX\_AI (\texttt{cpu}) = \textbf{16.2}, dreX\_AI (\texttt{gpu}) = 5.0, llama CPU = 14.6, llama Vulkan = 6.4 tok/s.}}
+
+\newpage
+\section{Roofline Analysis of the Selected Strategy}
+\noindent
+{\footnotesize
+\begin{tabularx}{\textwidth}{@{}L r r l r r r r@{}}
+  \toprule
+  \textbf{Phase} & \textbf{Peak GF/s / GB/s} & \textbf{F/B} & \textbf{Bound} & \textbf{Ceiling (ms)} & \textbf{Predicted (ms)} & \textbf{Achieved (ms)} & \textbf{Efficiency} \\
+  \midrule
+  Prefill (vulkan + cpu) & 758 / 17.4 & 101.0 & compute & 344.3 & 465.1 & 372.7 & 92\% \\
+  Decode (cpu) & 730 / 33.3 & 1.0 & bandwidth & 74.4 & 74.4 & 74.4 & 100\% \\
+  \bottomrule
+\end{tabularx}}
+
+\vspace{4pt}
+{\footnotesize Selected: \textit{gpu\_prefill\_cpu\_decode on vulkan:0, 5 tuned kernel shapes, screened LM head [validated, 6 pairs, 8\% gain]}. prefill: 92.4 ms faster than predicted, 0.14 ms launch overhead; decode: 0.1 ms slower than predicted, 0.00 ms launch overhead; the decode ceiling counts all weight bytes, although the screened LM head reads fewer. Ceiling and prediction come from the hardware profile; achieved times were measured while tuning.}
+
 
 \end{document}

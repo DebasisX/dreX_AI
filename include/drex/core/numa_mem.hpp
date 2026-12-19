@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -24,6 +25,31 @@
 #    include <numaif.h>
 #  endif
 #endif
+
+namespace drex {
+
+// Physical memory that can be used without swapping (0 = unknown)
+inline std::size_t available_ram_bytes() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    // The second limit is memory that can still be committed
+    return GlobalMemoryStatusEx(&ms) ? static_cast<std::size_t>(std::min(ms.ullAvailPhys, ms.ullAvailPageFile)) : 0;
+#elif defined(__linux__)
+    std::size_t kb = 0;
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (std::fgets(line, sizeof(line), f))
+            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+        std::fclose(f);
+    }
+    return kb * 1024;
+#else
+    return 0;
+#endif
+}
+
+} // namespace drex
 
 namespace drex::numa {
 

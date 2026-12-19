@@ -348,6 +348,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     if (peak_mode && !profile_path_str.empty() && fs::exists(profile_path_str)) {
         opts.hw_profile_path = profile_path_str;
     }
+    // App-private storage: there is no per-user cache directory on Android
+    if (const fs::path dir = fs::path(profile_path_str).parent_path(); !dir.empty()) opts.tuning.cache_dir = dir / "drex_strategies";
 
     LOGI("Loading model: %s (peak=%d, max_seq=%zu)", model_path_str.c_str(), peak_mode ? 1 : 0, max_seq);
     auto rt = std::make_unique<drex::DrexRuntime>(opts);
@@ -362,6 +364,8 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
     const auto& cfg = rt->model()->config();
     const bool eff_pack_b = rt->options().pack_b;
     const std::string placement = rt->placement_summary();
+    const std::string strategy = rt->strategy_summary();
+    LOGI("Strategy: %s", strategy.c_str());
     engine().runtime = std::move(rt);
     engine().loaded_model_path = model_path_str;
     engine().peak_mode = peak_mode;
@@ -379,6 +383,7 @@ Java_com_drex_ai_engine_DrexNativeEngine_nativeLoadModel(
        << "\"packB\":" << (eff_pack_b ? "true" : "false") << ","
        << "\"peakMode\":" << (peak_mode ? "true" : "false") << ","
        << "\"placement\":\"" << json_escape(placement) << "\","
+       << "\"strategy\":\"" << json_escape(strategy) << "\","
        << "\"chatTemplate\":\"" << engine().tokenizer.chat_template_name() << "\","
        << "\"maxSeqLen\":" << max_seq << ",";
     // The checkpoint's own recommended sampling (generation_config.json / GGUF general.sampling.*), if any.

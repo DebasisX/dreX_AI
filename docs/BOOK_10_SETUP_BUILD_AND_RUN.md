@@ -121,6 +121,8 @@ The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspber
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --target drex_probe drex_cli test_drex_core test_drex_hetero drex_lib
 ```
+> **If a build fails:** `build_lib.bat`, `build.bat`, `profile.bat`, `bench.bat` and `build-android.bat` stop with exit code 1. `LNK1104: cannot open file 'libircmt.lib'` means the Intel oneAPI library paths were not loaded; build through these scripts, which set them up in `scripts\win_env.bat`.
+
 > **Note:** `CMakeLists.txt` outputs the shared library to the single canonical `lib/` folder (`lib\drex_lib.dll` on Windows — alongside staged `nvrtc64_120_0.dll` / `nvrtc-builtins64_129.dll` for NVIDIA CUDA NVRTC — or `lib/libdrex_lib.so` / `lib/libdrex_lib.dylib` on Linux/macOS). Executables (`drex_probe.exe`, `drex_cli.exe`, `test_*.exe`) are placed directly in `build\`.
 
 ### 2.3 Profile, Test & Run
@@ -130,7 +132,7 @@ cmake --build build --config Release --target drex_probe drex_cli test_drex_core
 #    --verify-only checks an existing profile (exit 0 ok, 2 stale, 3 a tuned policy no longer wins)
 .\build\drex_probe.exe --output drex_hw_profile.json --emit-header build\generated\drex_compiled_config.hpp
 
-# 2. Run all 7 CTest programs (drex_test_kernels/tokenizer/models/hardware/v6_profile + test_drex_core + test_drex_hetero) + Python shared-lib checks
+# 2. Run all 10 C++ CTest programs (drex_test_kernels/strategy/tuner/manager/tokenizer/models/hardware/v6_profile + test_drex_core + test_drex_hetero) + Python shared-lib checks
 ctest --test-dir build --output-on-failure -V
 ctest --test-dir build -L core --output-on-failure            # layered suites by label: core / models / hardware (tests\README.md)
 
@@ -278,7 +280,7 @@ adb install -r dreX_AI.apk
 | `DREX_REPROFILE=1` | `0` | Forces `build.sh` / `build.bat` to re-run `drex_probe` and regenerate `drex_hw_profile.json` + compiled headers. |
 | `DREX_QUICK_PROBE=1` | `0` | Runs a faster probe sweep during CI or rapid iteration. |
 | `DREX_PACK_B=1` | Profile-driven | Enables/disables load-time `Pack-B` panel reordering (`NR`-wide contiguous strips). |
-| `DREX_NO_SLEEP=1/0` | `1` (server) / `0` (Android) | `1` keeps CPU workers spinning for sub-µs wakeup; `0` spins `40000` iters then parks at 0% CPU (always forced to `0` on Android for thermal safety). |
+| `DREX_NO_SLEEP=1/0` | `1` (server) / `0` (Android) | `1` keeps CPU workers spinning for sub-µs wakeup and parks them after 200 ms without work; `0` spins `40000` iters then parks at 0% CPU (always forced to `0` on Android for thermal safety). |
 | `DREX_DTYPE` | Model native | Selects/converts weight storage precision (`bf16`, `f16`, `fp8`, `q8_0`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, etc.). |
 | `DREX_KV_DTYPE` / `--kv-dtype` | `bf16` | Compresses runtime KV cache storage & FlashGQA (`bf16`, `int8`, `fp8`, `q4_0`) on both CPU and `CudaResidentTransformer`. |
 | `DREX_QNN_ACT` | `fp16` | Sets Qualcomm Hexagon HTP activation precision (`fp16` = `FLOAT_16`, `u16` = `UFIXED_POINT_16`, `fp32` = `FLOAT_32`). |

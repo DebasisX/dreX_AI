@@ -10,11 +10,13 @@
 #include "drex/hal/dispatcher.hpp"
 #include "drex/hal/hetero_planner.hpp"
 #include "drex/models/model_base.hpp"
+#include "drex/runtime/strategy_manager.hpp"
 
 #include <cstddef>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -30,6 +32,8 @@ struct RuntimeOptions {
     bool pack_b                = cfg::kPackB; // Optional NR-interleaved Pack-B weights
     bool enable_hetero         = true;        // Enable dynamic CPU + GPU + NPU co-execution when profiled
     std::uint8_t hw_mask       = hal::kMaskAll; // Composable device mask (kMaskCPU | kMaskGPU | kMaskNPU)
+    std::optional<strategy::TuneMode> tune;   // empty -> DREX_TUNE (auto|quick|deep|verify|off), else auto
+    strategy::TuneOptions tuning;             // startup budget, cache directory, workload hints
 };
 
 struct SpeculativeParams {
@@ -156,6 +160,20 @@ public:
     void set_hw_mask(std::uint8_t mask) noexcept;
     std::uint8_t hw_mask() const noexcept { return opts_.hw_mask; }
     std::string placement_summary() const;
+
+    // ---- Execution strategy (see strategy_manager.hpp) ----
+    // Tune or verify now. Drops the current sequence; call between requests.
+    Status tune(strategy::TuneMode mode);
+    // Takes effect at the next load_model()
+    void set_tuning(std::optional<strategy::TuneMode> mode, strategy::TuneOptions opts) {
+        opts_.tune = mode;
+        opts_.tuning = std::move(opts);
+    }
+    // Stop a running tune() from another thread after the current trial; its progress is kept
+    void cancel_tuning() noexcept { if (strategy_) strategy_->cancel(); }
+    const strategy::StrategyManager* strategy() const noexcept { return strategy_.get(); }
+    std::string strategy_summary() const { return strategy_ ? strategy_->summary() : "no model loaded"; }
+    std::string strategy_report() const; // JSON text
     // Closed-loop OnlineCalibrator state (per-device compute / bandwidth / phase corrections)
     std::string calibration_summary() const;
     // Non-empty when the loaded drex_hw_profile.json was probed on different hardware / drivers
@@ -167,6 +185,12 @@ private:
     void check_profile_staleness(const hal::IComputeBackend* primary_gpu);
     Result<std::unique_ptr<IModel>> load_model_impl(const std::filesystem::path& model_path);
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
+
+    Status start_strategy();
+    void   begin_request(std::size_t prompt_tokens); // selects the plan of this prompt length
+    void   note_prefill(std::size_t tokens, double ms) noexcept;
+    void   note_decode(double ms) noexcept;
+    void   check_drift();
 
     struct HeteroHookCtx {
         hal::HeterogeneousPlanner* planner = nullptr;
@@ -181,7 +205,9 @@ private:
     HeteroHookCtx                              hetero_ctx_;
     std::unique_ptr<IModel>                    model_;
     std::unique_ptr<IModel>                    draft_model_;
-    bool                                       profile_from_json_ = false;
+    std::unique_ptr<strategy::StrategyManager> strategy_;     // refers to model_, planner_, pool_: declared after them
+    bool                                       drift_reported_ = false;
+    bool                                      profile_from_json_ = false;
     bool                                       stale_warned_      = false;
     std::string                                profile_stale_reason_;
 };

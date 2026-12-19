@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drex/core/compiled_config.hpp"
+#include "drex/core/profile_records.hpp"
 #include "drex/core/status.hpp"
 #include "drex/core/weight_format.hpp"
 #include "drex/hal/device.hpp"
@@ -73,9 +74,10 @@ inline IsaLevel parse_isa_name(const std::string& s) noexcept {
 
 
 // ============================================================================
-// DREX v5 / Profile Schema v6 — Universal Profile-Guided Kernel Policies
+// Profile schema: v6 = per-dtype kernel policies, v7 = plus physical devices and measured ceilings.
+// Older files still load; what they lack stays empty (= unknown).
 // ============================================================================
-inline constexpr std::uint32_t kProfileSchemaVersion = 6;
+inline constexpr std::uint32_t kProfileSchemaVersion = 7;
 
 // Software prefetch locality hint used by streaming GEMV microkernels
 enum class PrefetchHint : std::uint8_t {
@@ -118,6 +120,12 @@ struct CpuDtypeKernelPolicy {
     std::size_t  vnni_pack_min_m     = 0;     // 0 = never pack, 1 = always, N = pack when M >= N
     bool         swiglu_contiguous   = true;  // fused SwiGLU: stream all gate rows then all up rows (vs interleaved)
     bool         direct_bf16_act     = false; // consume BF16 activations directly (skip FP32 widening)
+    std::size_t  gemv_k_unroll_aliased = 0;   // K unroll on L1d-aliased strides (0 = same as gemv_k_unroll)
+
+    std::size_t k_unroll_for(bool aliased) const noexcept {
+        return aliased && gemv_k_unroll_aliased > 0 ? gemv_k_unroll_aliased : gemv_k_unroll;
+    }
+    bool operator==(const CpuDtypeKernelPolicy&) const = default;
 };
 
 
@@ -285,6 +293,11 @@ struct HardwareProfile {
     std::size_t ridge_batch_q8   = 8; // Min M / batch_size to saturate compute in Q8 (1B/wt)
     MachineTier machine_tier     = MachineTier::MidRange;
     std::size_t optimal_gemv_threads = 0; // 0 = auto (all physical cores)
+    std::size_t user_thread_limit    = 0; // DREX_THREADS (0 = not set). Binds tuned strategies too; never saved.
+    std::size_t max_tuned_threads() const noexcept {
+        const std::size_t cores = physical_cores > 0 ? physical_cores : 1;
+        return user_thread_limit > 0 && user_thread_limit < cores ? user_thread_limit : cores;
+    }
     std::size_t optimal_gemm_threads = 0;
 
     std::vector<CoreInfo> cores;
@@ -328,6 +341,17 @@ struct HardwareProfile {
     std::vector<hal::ContentionEntry>    contention_matrix;
     std::vector<DtypeRooflineEntry>      dtype_rooflines;
     std::vector<SubsetRooflineEntry>     subset_rooflines;
+    std::vector<PhysicalDevice>          physical_devices; // schema v7
+    std::vector<CeilingRecord>           ceilings;         // schema v7
+
+    // Best sequential read rate any recorded sample reached (0 = not recorded)
+    double best_read_gbps(const std::string& backend, const std::string& level) const noexcept {
+        double best = 0.0;
+        for (const auto& c : ceilings)
+            if (c.supported && c.backend == backend && c.kind == "memory" && c.level == level && c.pattern == "sequential")
+                best = std::max(best, c.value.burst);
+        return best;
+    }
 
     // Lookup helpers (nullptr when the dtype was never profiled)
     const DtypeRooflineEntry* find_dtype(const std::string& key) const noexcept {

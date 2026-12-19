@@ -24,6 +24,9 @@ tests/
                                   on-load conversion/packing, RoPE vs HF (incl. transformers 5 rope_parameters),
                                   RMSNorm, FlashGQA, GEMM, sampling, every probe-selectable kernel variant
                                   (F16 GEMV NR/unroll/prefetch, VNNI-4 kb_blocks, FlashGQA B_c) vs FP64
+    test_strategy.cpp             strategy records and storage, promotion rules, roofline report
+    test_tuner.cpp                joint kernel search, screened LM head == F16 argmax
+    test_manager.cpp              full tuning cycle on a simulated model
     test_tokenizer.cpp            llama.cpp reference vocabs, pre-tokenizer fuzz vs Python regex, chat templates,
                                   stop tokens, streaming UTF-8
     gen_kernel_vectors.py         -> fixtures/kernel_vectors.gguf (needs gguf, numpy, torch, transformers 4.x or 5.x;
@@ -78,7 +81,7 @@ python3 tests/run_all.py --profiles laptop-avx2,server-x86-amx --no-fixtures
 ```
 
 ```bash
-ctest --test-dir build --output-on-failure      # all 7 programs: drex_test_{kernels,tokenizer,models,hardware,v6_profile}, test_drex_core, test_drex_hetero
+ctest --test-dir build --output-on-failure      # all 10 C++ programs: drex_test_{kernels,strategy,tuner,manager,tokenizer,models,hardware,v6_profile}, test_drex_core, test_drex_hetero
 ctest --test-dir build -L core --output-on-failure
 ```
 

@@ -10,7 +10,7 @@ call "%ROOT_DIR%\scripts\win_env.bat" --check-only
 if not exist "%ROOT_DIR%\lib\drex_lib.dll" (
     echo [DREX Bench] lib\drex_lib.dll not found; running build_lib.bat first...
     call "%ROOT_DIR%\build_lib.bat"
-    if errorlevel 1 exit /b !errorlevel!
+    if !errorlevel! neq 0 exit /b 1
 )
 
 set "PY_EXE="

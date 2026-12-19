@@ -2,6 +2,7 @@
 #include "drex/core/kernels.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/hal/backend.hpp"
+#include "drex/hal/backend_select.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -12,7 +13,9 @@ namespace drex {
 namespace {
 
 // Live GPU-prefill crossover: the placement's M* re-solved with the OnlineCalibrator's phase scales
-std::size_t live_prefill_min_seq(const RuntimePlanner& planner, const hal::ModelPlacementPlan& pl) noexcept {
+// (a fixed strategy keeps its validated boundary instead).
+std::size_t live_prefill_min_seq(const RuntimePlanner& planner, const hal::ModelPlacementPlan& pl, bool fixed) noexcept {
+    if (fixed) return pl.prefill_gpu_min_seq;
     const auto* hp = static_cast<const hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
     return hp ? hp->adapted_prefill_min_seq(pl) : pl.prefill_gpu_min_seq;
 }
@@ -1199,14 +1202,182 @@ std::span<const std::size_t> Qwen2Model::generated_recent(std::size_t slot) cons
     return std::span<const std::size_t>(v.data() + g, v.size() - g);
 }
 
-bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
-    if (resident_attempted_) return resident_ != nullptr;
-    resident_attempted_ = true;
+void Qwen2Model::make_cpu_planner(const RuntimePlanner& planner) {
+    cpu_decode_planner_ = std::make_unique<RuntimePlanner>(planner);
+    cpu_decode_planner_->clear_accelerator_hooks();
+}
 
+strategy::StrategyPlan Qwen2Model::resolve_plan(const RuntimePlanner& planner) {
+    if (strategy_) return *strategy_;
+    strategy::StrategyPlan p;
+    auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+    if (!hp || !planner.hetero_fn()) return p;
+    if (ensure_resident_ready(planner) && resident_key_) {
+        p.backend        = hal::backend_kind_name(resident_key_->kind);
+        p.device_index   = resident_key_->index;
+        p.gpu_layers     = placement_.gpu_layers;
+        p.lm_head_on_gpu = placement_.lm_head_on_gpu;
+        switch (placement_.mode) {
+            case hal::PlacementMode::GpuPrefillCpuDecode:
+                p.placement           = strategy::Placement::GpuPrefillCpuDecode;
+                p.gpu_prefill_min_seq = std::max<std::size_t>(1, placement_.prefill_gpu_min_seq);
+                break;
+            case hal::PlacementMode::GpuResidentFull: p.placement = strategy::Placement::GpuResident; break;
+            default: p.placement = strategy::Placement::Tiered; break;
+        }
+        return p;
+    }
+    if (!hp->gpu_allowed() && !hp->npu_allowed()) return p;
+    const auto& caps = hp->gpu_allowed() ? hp->gpu_profile().caps : hp->npu_profile().caps;
+    p.placement    = strategy::Placement::PerOperator;
+    p.backend      = hal::backend_kind_name(caps.backend);
+    p.device_index = caps.device_index;
+    return p;
+}
+
+const RuntimePlanner& Qwen2Model::route(const RuntimePlanner& planner) {
+    if (!strategy_ || strategy_->placement != strategy::Placement::CpuOnly || !planner.hetero_fn()) return planner;
+    if (!cpu_decode_planner_) make_cpu_planner(planner);
+    return *cpu_decode_planner_;
+}
+
+void Qwen2Model::set_strategy(const strategy::StrategyPlan* plan) {
+    reset();
+    if (plan) strategy_ = *plan;
+    else      strategy_.reset();
+    // resident_ stays cached: activate_resident() reuses it when it fits the new plan
+    cpu_decode_planner_.reset();
+    resident_attempted_ = false;
+    resident_active_    = false;
+    gpu_paged_kv_ready_ = false;
+    placement_ = hal::ModelPlacementPlan{};
+    fallback_reason_.clear();
+    executed_ = strategy::Placement::CpuOnly;
+}
+
+strategy::ModelWorkload Qwen2Model::describe_workload() const {
+    strategy::ModelWorkload w;
+    w.architecture       = cfg_.model_type;
+    w.kv_dtype           = kv_dtype_name(kv_cache_.dtype());
+    w.layers             = layers_.size();
+    w.hidden             = cfg_.hidden_size;
+    w.heads              = cfg_.num_attention_heads;
+    w.kv_heads           = cfg_.num_key_value_heads;
+    w.head_dim           = cfg_.head_dim;
+    w.vocab              = cfg_.vocab_size;
+    w.max_seq_len        = kv_cache_.max_seq_len();
+    const std::size_t kv_elem = kv_cache_.dtype() == KvCacheDtype::BF16 ? sizeof(bf16) : 1u;
+    w.kv_bytes_per_token = 2 * layers_.size() * cfg_.num_key_value_heads * cfg_.head_dim * kv_elem;
+    w.tied_embeddings    = cfg_.tie_word_embeddings;
+    w.multimodal         = vision_.valid();
+
+    // One entry per kernel call, with the same (N, K, stride) the kernel gives to the planner
+    const auto linear = [&](const char* role, const QuantLinearWeight& m) {
+        w.add({role, m.format, m.rows, m.cols, m.row_bytes(), 0, 1, false});
+    };
+    for (const auto& lay : layers_) {
+        if (lay.attn_type != LayerAttnType::FullAttention || lay.is_moe) continue;
+        const auto& g = lay.full_attn.weights();
+        const auto& f = lay.dense_ffn.weights();
+        w.sliding_window = std::max(w.sliding_window, g.sliding_window);
+        w.add({"qkv", g.wq.format, g.wq.rows + g.wk.rows + g.wv.rows, g.wq.cols,
+               (g.wq.row_bytes() + g.wk.row_bytes() + g.wv.row_bytes()) / 3, 0, 1, false});
+        linear("attn_out", g.wo);
+        w.add({"ffn_gate_up", f.w_gate.format, f.w_gate.rows, f.w_gate.cols, f.w_gate.row_bytes(),
+               f.w_gate.row_bytes() + f.w_up.row_bytes(), 1, false});
+        linear("ffn_down", f.w_down);
+    }
+    const auto& lm = lm_head_.weight();
+    w.add({"lm_head", lm.format, lm.rows, lm.cols, lm.row_bytes(), 0, 1, true});
+    return w;
+}
+
+double Qwen2Model::time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
+                                 const RuntimePlanner& planner, ThreadPool& pool) {
+    struct Call { int kind; std::size_t layer; }; // 0 qkv, 1 attn_out, 2 gate+up, 3 down, 4 lm_head
+    std::vector<Call> calls;
+    const auto is = [&](const QuantLinearWeight& m, std::size_t n, bool last) {
+        return m.format == op.fmt && n == op.N && m.cols == op.K && last == op.last_token_only;
+    };
+    for (std::size_t l = 0; l < layers_.size(); ++l) {
+        const auto& lay = layers_[l];
+        if (lay.attn_type != LayerAttnType::FullAttention || lay.is_moe) continue;
+        const auto& g = lay.full_attn.weights();
+        const auto& f = lay.dense_ffn.weights();
+        const bool fused_stride = op.stream_row_bytes > op.row_bytes;
+        if (!fused_stride && is(g.wq, g.wq.rows + g.wk.rows + g.wv.rows, false)) calls.push_back({0, l});
+        if (!fused_stride && is(g.wo, g.wo.rows, false))                         calls.push_back({1, l});
+        if (fused_stride && is(f.w_gate, f.w_gate.rows, false))                  calls.push_back({2, l});
+        if (!fused_stride && is(f.w_down, f.w_down.rows, false))                 calls.push_back({3, l});
+    }
+    if (is(lm_head_.weight(), lm_head_.weight().rows, true)) calls.push_back({4, 0});
+    if (calls.empty() || instances == 0) return 0.0;
+
+    aligned_vector<bf16> x(op.K), y(std::max<std::size_t>(op.N, 1));
+    for (std::size_t i = 0; i < op.K; ++i) x[i] = bf16::from_float(0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));
+    const mdspan2d<const bf16> in(x.data(), 1, op.K);
+    std::size_t sink = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < std::min(instances, calls.size()); ++i) {
+        const Call c = calls[(first + i) % calls.size()];
+        if (c.kind == 4) { sink += lm_head_.forward_argmax(std::span<const bf16>(x.data(), op.K), planner, pool); continue; }
+        const auto& g = layers_[c.layer].full_attn.weights();
+        const auto& f = layers_[c.layer].dense_ffn.weights();
+        const mdspan2d<bf16> out(y.data(), 1, op.N);
+        switch (c.kind) {
+            case 0:
+                ops::fused_qkv_quant_bf16_out(
+                    mdspan2d<bf16>(y.data(), 1, g.wq.rows), mdspan2d<bf16>(y.data() + g.wq.rows, 1, g.wk.rows),
+                    mdspan2d<bf16>(y.data() + g.wq.rows + g.wk.rows, 1, g.wv.rows), in,
+                    g.wq, g.bq, g.wk, g.bk, g.wv, g.bv, planner, pool);
+                break;
+            case 1: ops::linear_quant_bf16_out(out, in, g.wo, nullptr, planner, pool); break;
+            case 2: ops::fused_gate_up_swiglu_quant_bf16(out, in, f.w_gate, f.w_up, planner, pool, f.use_geglu); break;
+            default: ops::linear_quant_bf16_out(out, in, f.w_down, nullptr, planner, pool); break;
+        }
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    static volatile std::size_t keep = 0;
+    keep = sink;
+    return s;
+}
+
+Status Qwen2Model::check_kv() const {
+    if (kv_lost_) return fail(ErrorCode::DeviceLost, "Accelerator failed and its KV cache could not be recovered; reset the sequence");
+    return {};
+}
+
+bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
+    if (resident_attempted_) return resident_active_;
+    resident_attempted_ = true;
+    resident_active_    = activate_resident(planner);
+    const bool no_resident = strategy_ && (strategy_->placement == strategy::Placement::CpuOnly ||
+                                           strategy_->placement == strategy::Placement::PerOperator);
+    if (!resident_active_ && !no_resident) {
+        resident_.reset();
+        resident_key_.reset();
+        if (strategy_ && fallback_reason_.empty()) fallback_reason_ = "accelerator plan could not be set up";
+    }
+    return resident_active_;
+}
+
+bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
+    if (strategy_ && strategy_->placement == strategy::Placement::CpuOnly) return false;
     if (!planner.hetero_fn() || !planner.hetero_planner_ptr() || layers_.empty()) return false;
     auto* hp  = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
-    if ((hp->allowed_mask() & hal::kMaskGPU) == 0) return false;
-    {
+    const bool npu_plan = strategy_ && strategy_->placement == strategy::Placement::NpuResident;
+    if ((hp->allowed_mask() & (npu_plan ? hal::kMaskNPU : hal::kMaskGPU)) == 0) {
+        fallback_reason_ = "device excluded by the hardware mask";
+        return false;
+    }
+    hal::IComputeBackend* gpu = nullptr;
+    if (strategy_) {
+        const hal::BackendKind kind = hal::parse_backend_kind(strategy_->backend);
+        gpu = hal::BackendRegistry::instance().get(kind, strategy_->device_index);
+        if (!gpu) { fallback_reason_ = "backend " + strategy_->backend + " is not available"; return false; }
+        if (!npu_plan) hp->pin_gpu(kind, strategy_->device_index);
+        if (strategy_->placement == strategy::Placement::PerOperator) return false;
+    } else {
         // Workload-specific GPU API for THIS model (weight format + head_dim): the probe's
         // per-dtype winner or the measured end-to-end score. Chosen once per model so the
         // resident engine never alternates between two APIs on the same GPU.
@@ -1221,45 +1392,22 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         auto registered = [](const hal::AcceleratorProfile& ap, void* vreg) -> bool {
             return static_cast<hal::BackendRegistry*>(vreg)->get(ap.caps.backend) != nullptr;
         };
-        const hal::BackendKind k = hp->select_gpu_for_workload(model_fmt, cfg_.head_dim, registered, &reg);
-        if (k != hal::BackendKind::CPU) reg.set_preferred_backend(hal::DeviceClass::GPU, k);
+        (void)hp->select_gpu_for_workload(model_fmt, cfg_.head_dim, registered, &reg);
+        gpu = hal::selected_backend(*hp, hal::DeviceClass::GPU);
     }
-    auto* gpu = hal::BackendRegistry::instance().best_for_class(hal::DeviceClass::GPU);
     if (!gpu || !gpu->is_available()) return false;
 
-    auto gpus = hal::BackendRegistry::instance().all_for_class(hal::DeviceClass::GPU);
+    auto gpus = hal::same_api_gpus(*gpu);
     if (gpus.empty()) gpus.push_back(gpu);
     const hal::BackendKind gpu_kind = gpu->kind();
-    const bool is_cuda_or_rocm = (gpu_kind == hal::BackendKind::CUDA || gpu_kind == hal::BackendKind::ROCm);
     const bool can_try_tp = (gpus.size() >= 2 && gpu_kind == hal::BackendKind::CUDA &&
                              (cfg_.num_attention_heads % gpus.size()) == 0 &&
                              (cfg_.num_key_value_heads % gpus.size()) == 0 &&
                              (cfg_.intermediate_size % gpus.size()) == 0);
 
-    auto gpu_supports_wt = [is_cuda_or_rocm](const QuantLinearWeight& W) noexcept {
-        if (!W.ptr || W.rows == 0 || W.cols == 0) return false;
-        if (W.format == WeightFormat::BF16 || W.format == WeightFormat::F16 ||
-            W.format == WeightFormat::GGUF_Q8_0 || W.format == WeightFormat::GGUF_Q4_0 ||
-            W.format == WeightFormat::GGUF_Q5_0) {
-            return W.row_scales == nullptr;
-        }
-        if (is_cuda_or_rocm && (W.format == WeightFormat::GGUF_Q4_1 || W.format == WeightFormat::GGUF_Q5_1 ||
-                                W.format == WeightFormat::GGUF_IQ4_NL)) {
-            return W.row_scales == nullptr;
-        }
-        if ((W.format == WeightFormat::FP8_E4M3 || W.format == WeightFormat::INT8_SCALED) &&
-            W.row_scales == nullptr) {
-            return true;
-        }
-        if ((W.format == WeightFormat::GGUF_Q4_K || W.format == WeightFormat::GGUF_Q5_K ||
-             W.format == WeightFormat::GGUF_Q6_K) && (W.cols % 256) == 0) {
-            return true;
-        }
-        if (is_cuda_or_rocm && (W.format == WeightFormat::GGUF_Q2_K || W.format == WeightFormat::GGUF_Q3_K ||
-                                W.format == WeightFormat::GGUF_IQ4_XS) && (W.cols % 256) == 0) {
-            return true;
-        }
-        return false;
+    auto gpu_supports_wt = [gpu_kind](const QuantLinearWeight& W) noexcept {
+        return W.ptr && W.rows > 0 && W.cols > 0 && W.row_scales == nullptr &&
+               hal::resident_format_supported(gpu_kind, W.format, W.cols);
     };
 
     hal::ModelMemoryFootprint fp;
@@ -1317,6 +1465,31 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
     }
 
     placement_ = hp->plan_model_placement(fp, avail_vram);
+    if (strategy_) {
+        // The plan decides; the solver's cost terms are kept only for predicted-vs-actual telemetry
+        const auto& s = *strategy_;
+        const std::size_t L = layers_.size();
+        if (s.placement != strategy::Placement::Tiered && !full_model_resident) {
+            fallback_reason_ = "not every layer can run on " + s.backend;
+            return false;
+        }
+        placement_.num_layers     = L;
+        placement_.gpu_backend    = gpu_kind;
+        placement_.npu_layers     = 0;
+        placement_.lm_head_on_gpu = s.lm_head_on_gpu && fp.lm_head_gpu_supported;
+        placement_.gpu_layers     = s.placement == strategy::Placement::Tiered ? std::min({s.gpu_layers, prefix_len, L}) : L;
+        placement_.cpu_layers     = L - placement_.gpu_layers;
+        if (s.placement == strategy::Placement::GpuPrefillCpuDecode) {
+            placement_.mode                = hal::PlacementMode::GpuPrefillCpuDecode;
+            placement_.prefill_gpu_min_seq = std::max<std::size_t>(1, s.gpu_prefill_min_seq);
+            placement_.lm_head_on_gpu      = false;
+            placement_.cpu_layers          = L;
+        } else {
+            placement_.mode = placement_.lm_head_on_gpu && placement_.gpu_layers == L
+                ? hal::PlacementMode::GpuResidentFull : hal::PlacementMode::TieredGpuNpuCpu;
+            if (placement_.mode != hal::PlacementMode::GpuResidentFull) placement_.lm_head_on_gpu = false;
+        }
+    }
     if (placement_.gpu_layers == 0) return false;
     if (!full_model_resident) {
         placement_.mode          = hal::PlacementMode::TieredGpuNpuCpu;
@@ -1379,12 +1552,17 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
         return desc;
     };
 
+    const ResidentKey key{gpu_kind, gpu->caps().device_index, placement_.gpu_layers, placement_.lm_head_on_gpu};
+    if (resident_ && (!resident_key_ || !resident_key_->serves(key))) {
+        resident_.reset(); // free its device memory before building the next one
+        resident_key_.reset();
+    }
     auto desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
-    if (allow_tp_now) {
+    if (allow_tp_now && !resident_) {
         auto tp_res = hal::create_multi_gpu_resident_transformer(gpus, desc);
         if (tp_res && (placement_.mode != hal::PlacementMode::GpuPrefillCpuDecode || (*tp_res)->supports_kv_sync())) {
             resident_ = std::move(*tp_res);
-        } else {
+        } else if (!strategy_) {
             placement_ = hp->plan_model_placement(fp, gpu->free_memory_bytes());
             if (placement_.gpu_layers == 0) return false;
             desc = build_desc(placement_.gpu_layers, placement_.lm_head_on_gpu);
@@ -1393,19 +1571,19 @@ bool Qwen2Model::ensure_resident_ready(const RuntimePlanner& planner) {
     if (!resident_) {
         auto res = gpu->create_resident_transformer(desc);
         if (!res || (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode && !(*res)->supports_kv_sync())) {
+            fallback_reason_ = res ? "backend cannot export its KV cache" : res.error().message;
             placement_ = hal::ModelPlacementPlan{};
             return false;
         }
         resident_ = std::move(*res);
     }
+    if (!resident_key_) resident_key_ = key;
     if (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode) {
         // Keep the measured CPU kernels and VNNI cache. Per-op accelerator hooks
         // would split decode again and upload extra copies of resident weights.
-        cpu_decode_planner_ = std::make_unique<RuntimePlanner>(planner);
-        cpu_decode_planner_->set_hetero_hook(nullptr, nullptr);
-        cpu_decode_planner_->set_flash_gqa_hook(nullptr, nullptr);
-        cpu_decode_planner_->set_hetero_planner_ptr(nullptr);
-        cpu_decode_planner_->set_prefer_fused_cpu_hook(nullptr, nullptr);
+        // A shared-decode strategy measured the opposite and keeps the hooks.
+        if (strategy_ && strategy_->shared_decode) return true;
+        make_cpu_planner(planner);
 
         // Count logical projections once, including the vocabulary projection.
         cpu_decode_rows_ = lmw.rows;
@@ -1430,7 +1608,8 @@ void Qwen2Model::sync_gpu_kv_to_cpu(std::size_t batch_idx) {
 }
 
 std::string Qwen2Model::placement_summary(const RuntimePlanner* planner) const {
-    if (!resident_) {
+    if (strategy_ && strategy_->placement == strategy::Placement::CpuOnly) return "CPU-Only (strategy)";
+    if (!resident_ || !resident_active_) {
         if (planner && planner->hetero_planner_ptr() && planner->hetero_fn()) {
             auto* hp = static_cast<const hal::HeterogeneousPlanner*>(planner->hetero_planner_ptr());
             std::uint8_t m = hp->allowed_mask();
@@ -1473,7 +1652,7 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
     }
 
     std::size_t start_layer = 0;
-    if (pos3d.empty() && ensure_resident_ready(planner) &&
+    if (pos3d.empty() && !cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
         placement_.mode != hal::PlacementMode::GpuPrefillCpuDecode &&
         resident_ && resident_->num_resident_layers() > 0 &&
         resident_->ensure_batch_capacity(B)) {
@@ -1485,10 +1664,21 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
                 hp->record_resident_forward(ops, rows);
             }
             start_layer = resident_->num_resident_layers();
+            executed_ = start_layer >= layers_.size() ? strategy::Placement::GpuResident : strategy::Placement::Tiered;
             if (start_layer >= layers_.size()) {
                 for (std::size_t b = 0; b < B; ++b) kv_cache_.advance(seq_lens[b], b);
                 return;
             }
+        } else {
+            // The CPU can take over only if it holds the past: either there is none, or it is exported
+            bool recovered = true;
+            for (std::size_t b = 0; b < B; ++b)
+                recovered = recovered && (past_lens[b] == 0 ||
+                    (resident_->supports_kv_sync() && resident_->num_resident_layers() == layers_.size() &&
+                     resident_->export_kv_to_host(kv_cache_, 0, past_lens[b], b)));
+            fallback_reason_ = "accelerator forward failed, continued on the CPU";
+            cpu_kv_only_seq_ = true;
+            if (!recovered) { kv_lost_ = true; return; }
         }
     }
 
@@ -1574,13 +1764,15 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
 Result<std::size_t> Qwen2Model::prefill(
     std::span<const std::size_t> tokens,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
     if (tokens.empty()) return fail(ErrorCode::InvalidArgument, "Empty prompt tokens");
     if (kv_cache_.seq_len() + tokens.size() > kv_cache_.max_seq_len()) {
         return fail(ErrorCode::InvalidDimension, "Prompt exceeds KV cache capacity");
     }
+    const RuntimePlanner& planner = route(planner_in);
+    executed_ = strategy::Placement::CpuOnly;
 
     const std::size_t seq = tokens.size();
     const std::size_t H   = cfg_.hidden_size;
@@ -1608,6 +1800,7 @@ Result<std::size_t> Qwen2Model::prefill(
             }
             if (r) {
                 kv_cache_.advance(seq);
+                executed_ = strategy::Placement::GpuResident;
                 if (hp) hp->record_resident_forward(ops, rows);
                 rng_.seed(sampling.seed);
                 record_recent_token(0, *r);
@@ -1624,6 +1817,7 @@ Result<std::size_t> Qwen2Model::prefill(
             }
             if (st) {
                 kv_cache_.advance(seq);
+                executed_ = strategy::Placement::GpuResident;
                 if (hp) hp->record_resident_forward(ops, rows);
                 rng_.seed(sampling.seed);
                 std::size_t tok = lm_head_.sample_from_logits(
@@ -1636,7 +1830,7 @@ Result<std::size_t> Qwen2Model::prefill(
 
     bool ran_layers = false;
     if (res_ready && placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode &&
-        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= live_prefill_min_seq(planner, placement_)) {
+        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= live_prefill_min_seq(planner, placement_, strategy_.has_value())) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
         const std::size_t past = kv_cache_.seq_len();
@@ -1665,6 +1859,12 @@ Result<std::size_t> Qwen2Model::prefill(
                                      hp->predict_prefill_us(placement_, hal::DeviceClass::GPU, seq, past, false));
                 }
                 ran_layers = true;
+                executed_ = strategy::Placement::GpuPrefillCpuDecode;
+            } else {
+                // A failed forward may have overwritten the embeddings: rebuild them for the CPU path
+                fallback_reason_ = "GPU prefill failed, ran on the CPU: " + st.error().message;
+                embedding_.lookup(tokens, hidden);
+                maybe_scale_embeddings(seq);
             }
         }
     }
@@ -1691,13 +1891,16 @@ Result<std::size_t> Qwen2Model::prefill(
         } else {
             run_layers(seq, planner, pool);
         }
+        if (auto st = check_kv(); !st) return std::unexpected(st.error());
         cpu_kv_len_ = kv_cache_.seq_len();
         record_cpu_prefill_phase(planner, placement_, seq, cpu_past0, t_cpu0);
     }
 
+    // One row, like a decode step: same planner, so a CPU-decode plan does not split it across devices
+    const RuntimePlanner& last_planner = cpu_decode_planner_ ? *cpu_decode_planner_ : planner;
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (last_chunk_len - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
-    final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
+    final_norm_.forward(last_in_2d, last_out_2d, last_planner, pool);
 
     rng_.seed(sampling.seed);
     std::size_t tok = 0;
@@ -1706,13 +1909,13 @@ Result<std::size_t> Qwen2Model::prefill(
         const std::size_t V = cfg_.vocab_size;
         if (logits_scratch_.size() < V) logits_scratch_.resize(V);
         lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
-                                std::span<float>(logits_scratch_.data(), V), planner, pool);
+                                std::span<float>(logits_scratch_.data(), V), last_planner, pool);
         apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
         tok = lm_head_.sample_from_logits(
             std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
     } else {
         tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
+                              sampling, rng_, logits_scratch_, last_planner, pool, recent_tokens_[0], generated_recent(0));
     }
     record_recent_token(0, tok);
     return tok;
@@ -1721,9 +1924,10 @@ Result<std::size_t> Qwen2Model::prefill(
 Result<std::vector<std::size_t>> Qwen2Model::prefill_batch(
     std::span<const std::span<const std::size_t>> sequences,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
     const std::size_t B = sequences.size();
     if (B == 0) return std::vector<std::size_t>{};
     if (B == 1) {
@@ -1833,9 +2037,10 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
     mdspan2d<const bf16> image_patches,
     std::array<std::size_t, 3> grid_thw,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
     if (!vision_.valid() || image_patches.empty()) {
         return prefill(tokens, sampling, planner, pool);
     }
@@ -1890,9 +2095,11 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
 
     run_layers(seq, planner, pool, pos3d);
 
+    // One row, like a decode step: same planner, so a CPU-decode plan does not split it across devices
+    const RuntimePlanner& last_planner = cpu_decode_planner_ ? *cpu_decode_planner_ : planner;
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (seq - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
-    final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
+    final_norm_.forward(last_in_2d, last_out_2d, last_planner, pool);
 
     rng_.seed(sampling.seed);
     std::size_t tok = 0;
@@ -1901,13 +2108,13 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
         const std::size_t V = cfg_.vocab_size;
         if (logits_scratch_.size() < V) logits_scratch_.resize(V);
         lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
-                                std::span<float>(logits_scratch_.data(), V), planner, pool);
+                                std::span<float>(logits_scratch_.data(), V), last_planner, pool);
         apply_final_softcap(std::span<float>(logits_scratch_.data(), V));
         tok = lm_head_.sample_from_logits(
             std::span<const float>(logits_scratch_.data(), V), sampling, rng_, recent_tokens_[0], generated_recent(0));
     } else {
         tok = lm_head_.sample(std::span<const bf16>(norm_buf_.data(), H),
-                              sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
+                              sampling, rng_, logits_scratch_, last_planner, pool, recent_tokens_[0], generated_recent(0));
     }
     record_recent_token(0, tok);
     return tok;
@@ -1916,9 +2123,10 @@ Result<std::size_t> Qwen2Model::prefill_multimodal(
 Result<std::size_t> Qwen2Model::decode_next(
     std::size_t token_id,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
     if (kv_cache_.seq_len() + 1 > kv_cache_.max_seq_len()) {
         return fail(ErrorCode::InvalidDimension, "KV cache full");
     }
@@ -1974,6 +2182,7 @@ Result<std::size_t> Qwen2Model::decode_next(
     sync_gpu_kv_to_cpu(0);
     const auto& decode_planner = cpu_decode_planner_ ? *cpu_decode_planner_ : planner;
     run_layers(1, decode_planner, pool);
+    if (auto st = check_kv(); !st) return std::unexpected(st.error());
     cpu_kv_len_ = kv_cache_.seq_len();
 
     mdspan2d<const bf16> last_in_2d(hidden_.data(), 1, H);
@@ -2005,9 +2214,10 @@ Result<std::size_t> Qwen2Model::decode_next(
 Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
     std::span<const std::size_t> tokens,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
     const std::size_t B = tokens.size();
     if (B == 0) return std::vector<std::size_t>{};
     if (B == 1) {
@@ -2070,6 +2280,7 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
     }
 
     run_layers_batch(ones, planner, pool);
+    if (auto st = check_kv(); !st) return std::unexpected(st.error());
 
     final_norm_.forward(mdspan2d<const bf16>(hidden_.data(), B, H),
                         mdspan2d<bf16>(norm_buf_.data(), B, H), planner, pool);
@@ -2097,9 +2308,10 @@ Result<std::vector<std::size_t>> Qwen2Model::decode_batch(
 Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
     std::span<const std::size_t> batch_tokens,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
     if (batch_tokens.empty()) return fail(ErrorCode::InvalidArgument, "Empty verify batch");
     if (kv_cache_.seq_len() + batch_tokens.size() > kv_cache_.max_seq_len()) {
         return fail(ErrorCode::InvalidDimension, "Verify batch exceeds KV cache capacity");
@@ -2125,6 +2337,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
     }
     sync_gpu_kv_to_cpu(0);
     run_layers(M, planner, pool);
+    if (auto st = check_kv(); !st) return std::unexpected(st.error());
     cpu_kv_len_ = kv_cache_.seq_len();
 
     final_norm_.forward(mdspan2d<const bf16>(hidden_.data(), M, H),
@@ -2152,9 +2365,10 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
 
 Result<aligned_vector<float>> Qwen2Model::forward_logits(
     std::span<const std::size_t> tokens,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
     if (tokens.empty()) return fail(ErrorCode::InvalidArgument, "Empty tokens");
     if (kv_cache_.seq_len() + tokens.size() > kv_cache_.max_seq_len()) {
         return fail(ErrorCode::InvalidDimension, "Sequence exceeds KV cache capacity");
@@ -2182,7 +2396,7 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
     }
     bool ran_layers = false;
     if (res_ready && placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode &&
-        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= live_prefill_min_seq(planner, placement_)) {
+        kv_cache_.dtype() == KvCacheDtype::BF16 && seq >= live_prefill_min_seq(planner, placement_, strategy_.has_value())) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
         const std::size_t past = kv_cache_.seq_len();
@@ -2240,14 +2454,16 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
         record_cpu_prefill_phase(planner, placement_, seq, cpu_past0, t_cpu0);
     }
 
+    // One row, like a decode step: same planner, so a CPU-decode plan does not split it across devices
+    const RuntimePlanner& last_planner = cpu_decode_planner_ ? *cpu_decode_planner_ : planner;
     mdspan2d<const bf16> last_in_2d(hidden_.data() + (last_chunk_len - 1) * H, 1, H);
     mdspan2d<bf16>       last_out_2d(norm_buf_.data(), 1, H);
-    final_norm_.forward(last_in_2d, last_out_2d, planner, pool);
+    final_norm_.forward(last_in_2d, last_out_2d, last_planner, pool);
 
     aligned_vector<float> logits(cfg_.vocab_size);
     lm_head_.forward_logits(std::span<const bf16>(norm_buf_.data(), H),
                             std::span<float>(logits.data(), logits.size()),
-                            planner, pool);
+                            last_planner, pool);
     apply_final_softcap(std::span<float>(logits.data(), logits.size()));
     return logits;
 }
@@ -2317,6 +2533,7 @@ void Qwen2Model::reset() noexcept {
     paged_recent_tokens_.clear();
     cpu_kv_only_seq_ = false;
     paged_kv_on_gpu_ = false;
+    kv_lost_         = false;
     gpu_kv_len_      = 0;
     cpu_kv_len_      = 0;
 }
@@ -2329,9 +2546,11 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     std::size_t max_blocks_per_seq,
     PagedKVCache& paged_kv,
     const SamplingParams& sampling,
-    const RuntimePlanner& planner,
+    const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
+    const RuntimePlanner& planner = route(planner_in);
+    executed_ = strategy::Placement::CpuOnly;
     if (!dn_states_.empty() || num_mla_layers_ > 0) {
         return fail(ErrorCode::UnsupportedModel, "Hybrid DeltaNet / MLA models do not support PagedAttention");
     }
@@ -2405,6 +2624,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
                 hidden_.data(), seq_lens, past_lens, block_tables, max_blocks_per_seq, ops, rows);
             if (r) {
                 paged_kv_on_gpu_ = true;
+                executed_ = strategy::Placement::GpuResident;
                 if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr())) {
                     hp->record_resident_forward(ops, rows);
                 }

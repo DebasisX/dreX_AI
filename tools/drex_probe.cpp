@@ -21,7 +21,7 @@ void print_usage() {
         "  -o, --output <path>      Profile JSON to write (default: drex_hw_profile.json)\n"
         "      --emit-header <path> Also emit drex_compiled_config.hpp (+ drex_compiled_accel_config.hpp beside it)\n"
         "      --quick              Fast probe (~10-15 s): coarse sweeps, no thermal window\n"
-        "      --exhaustive         Wide sweeps (~90-120 s): 512 MB cold buffers, 5 s thermal window\n"
+        "      --deep, --exhaustive Wide sweeps: 512 MB cold buffers, 5 s thermal window (several minutes)\n"
         "      --dtypes <csv>       Only tune these dtypes' kernel policies (e.g. f16,q4_0,q8_0)\n"
         "      --no-thermal         Skip the sustained accelerator thermal-derate window\n"
         "      --verify-only        Load the existing profile, check its fingerprint and re-validate\n"
@@ -114,7 +114,7 @@ int main(int argc, char** argv) {
             header_path = argv[++i];
         } else if (std::strcmp(argv[i], "--quick") == 0) {
             quick = true;
-        } else if (std::strcmp(argv[i], "--exhaustive") == 0) {
+        } else if (std::strcmp(argv[i], "--exhaustive") == 0 || std::strcmp(argv[i], "--deep") == 0) {
             exhaustive = true;
         } else if (std::strcmp(argv[i], "--dtypes") == 0 && i + 1 < argc) {
             dtypes = split_csv(argv[++i]);

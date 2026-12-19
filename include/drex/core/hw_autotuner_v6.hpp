@@ -25,6 +25,7 @@
 
 #include "drex/core/gemm.hpp"
 #include "drex/core/hw_profile.hpp"
+#include "drex/core/joint_tuner.hpp"
 #include "drex/core/kernels.hpp"
 #include "drex/core/parallel.hpp"
 #include "drex/core/planner.hpp"
@@ -388,7 +389,7 @@ inline RuntimePlanner planner_with(const HardwareProfile& hw, WeightFormat f, co
     return pl;
 }
 
-// Dual-stride GEMV sweep for F16 (NR x unroll x hint x distance x direct-BF16) and BF16 (NR x distance)
+// Dual-stride joint GEMV search for F16 (NR x unroll x hint x distance x direct-BF16 x threads) and BF16 (NR x distance)
 inline void sweep_dense_gemv(HardwareProfile& hw, ThreadPool& pool, const V6Options& o,
                              WeightFormat fmt, CpuDtypeKernelPolicy& pol, CpuPolicyTable& tab) {
     const std::size_t way = std::max<std::size_t>(1024, hw.l1d_way_bytes);
@@ -409,91 +410,69 @@ inline void sweep_dense_gemv(HardwareProfile& hw, ThreadPool& pool, const V6Opti
         return gemv_gbps_cold(planner_with(hw, fmt, p), pool, slabs, reps);
     };
 
-    std::vector<std::size_t> nrs = (fmt == WeightFormat::F16)
-        ? std::vector<std::size_t>{1, 2, 4, 8}
-        : std::vector<std::size_t>{1, 4, 8};
-    std::vector<std::size_t> unrolls = (fmt == WeightFormat::F16) ? std::vector<std::size_t>{4, 8} : std::vector<std::size_t>{pol.gemv_k_unroll};
+    const bool f16 = fmt == WeightFormat::F16;
+    strategy::GemvSearchSpace space;
+    space.nr = f16 ? std::vector<std::size_t>{1, 2, 4, 8} : std::vector<std::size_t>{1, 4, 8};
+    if (!f16) space.unroll = {pol.gemv_k_unroll};
+    space.hints = f16 ? std::vector<PrefetchHint>{PrefetchHint::T0, PrefetchHint::NTA} : std::vector<PrefetchHint>{PrefetchHint::T0};
+    space.distances = o.exhaustive ? std::vector<std::size_t>{128, 256, 512, 1024}
+                                   : (o.quick ? std::vector<std::size_t>{256} : std::vector<std::size_t>{256, 512});
+    space.direct_bf16 = f16;
+    strategy::JointSearchOptions search;
+    search.min_gain = kWinMargin - 1.0;
+    search.final_pairs = o.quick ? 3 : 5;
+    // All parameters are judged together: rows, unroll, prefetch and threads interact
+    const auto run = [&](std::vector<strategy::KernelCandidate>& cands, double& gbps) {
+        const auto t0 = Clock::now();
+        const double limit_s = o.exhaustive ? 60.0 : (o.quick ? 4.0 : 15.0);
+        const auto r = strategy::joint_search(
+            cands, [&](std::size_t i) { const double g = score(cands[i].policy); return g > 0.0 ? 1.0 / g : 0.0; },
+            [&] { return limit_s - seconds_since(t0); }, search);
+        const std::size_t win = r.completed ? r.winner : 0;
+        gbps = r.median_s[win] > 0.0 ? 1.0 / r.median_s[win] : 0.0;
+        if (o.verbose) std::cout << "    joint GEMV search: " << cands[win].label << ", " << cands.size() << " candidates, " << r.trials
+                                 << " trials, gain " << r.gain * 100.0 << "%" << (r.completed ? "\n" : " (out of time, unchanged)\n");
+        return cands[win].policy;
+    };
 
     // Start from hardware prefetch even when the probe was built with a previous profile.
     pol.gemv_threads = 0;
     pol.gemv_prefetch_hint = PrefetchHint::None;
     pol.gemv_prefetch_bytes = 0;
-    double best = score(pol);
-    for (std::size_t nr : nrs) {
-        for (std::size_t u : unrolls) {
-            CpuDtypeKernelPolicy c = pol;
-            c.gemv_nr = nr;
-            c.gemv_k_unroll = u;
-            if (c.gemv_nr == pol.gemv_nr && c.gemv_k_unroll == pol.gemv_k_unroll) continue;
-            const double g = score(c);
-            if (g > best * kWinMargin) { best = g; pol = c; }
-        }
+    {
+        auto cands = strategy::gemv_candidates(pol, space);
+        const CpuDtypeKernelPolicy w = run(cands, tab.dec_gbps[static_cast<std::size_t>(fmt)]);
+        pol.gemv_nr = w.gemv_nr;
+        pol.gemv_k_unroll = w.gemv_k_unroll;
+        pol.gemv_prefetch_hint = w.gemv_prefetch_hint;
+        pol.gemv_prefetch_bytes = w.gemv_prefetch_bytes;
+        pol.direct_bf16_act = w.direct_bf16_act;
     }
-    // Sweep prefetch on the winning NR / unroll for the active stride.
-    auto sweep_prefetch = [&](bool aliased, double& incumbent) {
-        std::vector<std::size_t> dists = o.exhaustive ? std::vector<std::size_t>{128, 256, 512, 1024}
-                                       : (o.quick ? std::vector<std::size_t>{256} : std::vector<std::size_t>{256, 512});
-        std::vector<PrefetchHint> hints = (fmt == WeightFormat::F16)
-            ? std::vector<PrefetchHint>{PrefetchHint::T0, PrefetchHint::NTA}
-            : std::vector<PrefetchHint>{PrefetchHint::T0};
-        const CpuDtypeKernelPolicy base = pol;
-        for (PrefetchHint h : hints) {
-            for (std::size_t d : dists) {
-                CpuDtypeKernelPolicy c = base;
-                if (aliased) {
-                    c.gemv_prefetch_hint_aliased = h;
-                    c.gemv_prefetch_bytes_aliased = d;
-                } else {
-                    c.gemv_prefetch_hint = h;
-                    c.gemv_prefetch_bytes = d;
-                }
-                const double g = score(c);
-                if (g > incumbent * kWinMargin) { incumbent = g; pol = c; }
-            }
-        }
-    };
-    sweep_prefetch(false, best);
-    // (3) F16: consume BF16 activations directly (skip the FP32 widen pass)
-    if (fmt == WeightFormat::F16) {
-        CpuDtypeKernelPolicy c = pol;
-        c.direct_bf16_act = !pol.direct_bf16_act;
-        const double g = score(c);
-        if (g > best * kWinMargin) { best = g; pol = c; }
-    }
-    tab.dec_gbps[static_cast<std::size_t>(fmt)] = best;
 
-    // (4) Aliased stride: measure NR with hardware prefetch alone, then tune software prefetch
+    // Aliased stride: its own rows, unroll and prefetch, plus the team size
     {
         slabs = make_slabs(K_alias);
         pol.gemv_nr_aliased = 1;
         pol.gemv_prefetch_hint_aliased = PrefetchHint::None;
         pol.gemv_prefetch_bytes_aliased = 0;
-        double best_a = score(pol);
-        if (fmt == WeightFormat::F16) {
+        if (f16) {
             const auto nt = pool.num_workers();
-            std::vector<std::size_t> teams = {nt, nt / 2};
-            if (hw.p_core_count && hw.p_core_count < nt) teams.push_back(hw.p_core_count);
-            if (o.exhaustive) teams.push_back(nt * 3 / 4);
-            for (auto threads : teams) {
-                if (threads == 0) continue;
-                auto candidate = pol;
-                candidate.gemv_threads = threads;
-                const double g = score(candidate);
-                if (g > best_a * kWinMargin) { best_a = g; pol = candidate; }
-            }
+            if (nt / 2 > 0) space.threads.push_back(nt / 2);
+            space.threads.push_back(nt);
+            if (hw.p_core_count && hw.p_core_count < nt) space.threads.push_back(hw.p_core_count);
+            if (o.exhaustive && nt * 3 / 4 > 0) space.threads.push_back(nt * 3 / 4);
         }
-        for (std::size_t nr : nrs) {
-            if (nr == 1) continue;
-            CpuDtypeKernelPolicy c = pol;
-            c.gemv_nr_aliased = nr;
-            const double g = score(c);
-            if (g > best_a * kWinMargin) { best_a = g; pol.gemv_nr_aliased = nr; }
-        }
-        sweep_prefetch(true, best_a);
-        tab.dec_gbps_aliased[static_cast<std::size_t>(fmt)] = best_a;
+        space.direct_bf16 = false;
+        auto cands = strategy::gemv_candidates(pol, space);
+        for (auto& c : cands) c.policy.direct_bf16_act = pol.direct_bf16_act; // one activation format for both strides
+        const CpuDtypeKernelPolicy w = run(cands, tab.dec_gbps_aliased[static_cast<std::size_t>(fmt)]);
+        pol.gemv_nr_aliased = w.gemv_nr_aliased;
+        pol.gemv_k_unroll_aliased = w.gemv_k_unroll_aliased;
+        pol.gemv_prefetch_hint_aliased = w.gemv_prefetch_hint_aliased;
+        pol.gemv_prefetch_bytes_aliased = w.gemv_prefetch_bytes_aliased;
+        pol.gemv_threads = w.gemv_threads;
         arena.clear();
     }
-
     // (5) F16 SwiGLU stream order (contiguous gate-then-up vs interleaved chunks)
     if (fmt == WeightFormat::F16 && !o.quick) {
         const std::size_t N = round_up(cb / 2 / (K_unalias * 2), 64);

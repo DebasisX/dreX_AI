@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace drex {
 
@@ -37,6 +38,8 @@ struct OpPlan {
     std::size_t  split_kv_min_len    = 256;
     std::size_t  split_kv_max_splits = 16;
 };
+
+class HeadScreen;
 
 // ============================================================================
 // Dynamic Runtime Planner
@@ -74,6 +77,61 @@ public:
     }
 
     // ------------------------------------------------------------------------
+    // Per-shape policies installed from a validated strategy. They take precedence over the
+    // per-format policy for exactly (fmt, N, K, single-token or batched). Install them only
+    // between requests; lookups are O(1), allocation free, and skipped when none exist.
+    // N and K are the values passed to plan_linear_for_format (fused QKV: summed N).
+    // ------------------------------------------------------------------------
+    static constexpr std::size_t kMaxShapePolicies = 48;
+
+    // Returns false when the table is full (the per-format policy then stays in effect)
+    bool set_shape_policy(WeightFormat fmt, std::size_t N, std::size_t K, bool single_token,
+                          const CpuDtypeKernelPolicy& pol) noexcept {
+        for (std::size_t probe = 0, i = shape_slot(fmt, N, K, single_token); probe < kShapeSlots;
+             ++probe, i = (i + 1) % kShapeSlots) {
+            ShapePolicy& s = shapes_[i];
+            if (s.used && !s.matches(fmt, N, K, single_token)) continue;
+            if (!s.used) {
+                if (shape_count_ >= kMaxShapePolicies) return false;
+                ++shape_count_;
+            }
+            s = ShapePolicy{true, single_token, fmt, N, K, pol};
+            return true;
+        }
+        return false;
+    }
+    // Keep CPU kernels and packing, but never hand an operator to an accelerator
+    void clear_accelerator_hooks() noexcept {
+        set_hetero_hook(nullptr, nullptr);
+        set_flash_gqa_hook(nullptr, nullptr);
+        set_hetero_planner_ptr(nullptr);
+        set_prefer_fused_cpu_hook(nullptr, nullptr);
+    }
+
+    void clear_shape_policies() noexcept { shapes_.fill({}); shape_count_ = 0; }
+    std::size_t shape_policy_count() const noexcept { return shape_count_; }
+
+    // Effective policy for one operator shape
+    const CpuDtypeKernelPolicy& policy_for(WeightFormat fmt, std::size_t M, std::size_t N, std::size_t K) const noexcept {
+        const CpuDtypeKernelPolicy* exact = shape_policy(fmt, M, N, K);
+        return exact ? *exact : policy(fmt);
+    }
+
+    // The policy installed for exactly this shape, or nullptr
+    const CpuDtypeKernelPolicy* shape_policy(WeightFormat fmt, std::size_t M, std::size_t N, std::size_t K) const noexcept {
+        if (shape_count_ > 0) {
+            const bool single = M <= 1;
+            for (std::size_t probe = 0, i = shape_slot(fmt, N, K, single); probe < kShapeSlots;
+                 ++probe, i = (i + 1) % kShapeSlots) {
+                const ShapePolicy& s = shapes_[i];
+                if (!s.used) break;
+                if (s.matches(fmt, N, K, single)) return &s.policy;
+            }
+        }
+        return nullptr;
+    }
+
+    // ------------------------------------------------------------------------
     // Profile-driven linear planner: applies the measured per-dtype policy for `fmt`
     // (alias-aware GEMV NR, K-unroll, prefetch distance & hint, GEMM MR/NR/MC/KB,
     // fused-SwiGLU layout, BF16 direct activations) and picks the thread count from the
@@ -84,7 +142,8 @@ public:
     OpPlan plan_linear_for_format(std::size_t M, std::size_t N, std::size_t K,
                                   WeightFormat fmt, std::size_t row_bytes,
                                   std::size_t stream_row_bytes = 0) const noexcept {
-        const CpuDtypeKernelPolicy& pol = policy(fmt);
+        const CpuDtypeKernelPolicy* exact = shape_policy(fmt, M, N, K);
+        const CpuDtypeKernelPolicy& pol = exact ? *exact : policy(fmt);
         if (stream_row_bytes == 0) stream_row_bytes = row_bytes;
         OpPlan p = (M <= 1) ? plan_gemv_bytes(N, K, stream_row_bytes) : plan_gemm(M, N, K);
         p.fmt               = fmt;
@@ -96,7 +155,7 @@ public:
             // tuned policies and F16 (dedicated variant kernels) use the per-dtype policy.
             if (pol.tuned || fmt == WeightFormat::F16) {
                 p.nr             = std::max<std::size_t>(1, p.l1d_aliased ? pol.gemv_nr_aliased : pol.gemv_nr);
-                p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
+                p.k_unroll       = std::max<std::size_t>(1, pol.k_unroll_for(p.l1d_aliased));
                 const auto hint = p.l1d_aliased ? pol.gemv_prefetch_hint_aliased : pol.gemv_prefetch_hint;
                 const auto bytes = p.l1d_aliased ? pol.gemv_prefetch_bytes_aliased : pol.gemv_prefetch_bytes;
                 p.prefetch_bytes = hint == PrefetchHint::None ? 0 : bytes;
@@ -105,7 +164,10 @@ public:
                 p.k_unroll       = std::max<std::size_t>(1, pol.gemv_k_unroll);
                 p.prefetch_hint  = p.prefetch_bytes == 0 ? PrefetchHint::None : PrefetchHint::T0;
             }
-            if (pol.gemv_threads > 0) {
+            if (exact && pol.gemv_threads > 0) {
+                // Measured on this very operator: overrides the bandwidth model in both directions
+                p.num_threads = std::clamp<std::size_t>(std::min(N / 16, pol.gemv_threads), 1, hw_.max_tuned_threads());
+            } else if (pol.gemv_threads > 0) {
                 // A cold F16 sweep measures the team directly. The streaming model can
                 // underestimate it when a single core cannot sustain its burst bandwidth.
                 if (fmt == WeightFormat::F16 && p.l1d_aliased && N * stream_row_bytes > hw_.l3_bytes) {
@@ -411,6 +473,10 @@ public:
         return cpu_vnni_fn_ ? cpu_vnni_fn_(cpu_vnni_ctx_, weight, M, *this, pool) : weight;
     }
 
+    // Greedy LM-head shortcut with an exact result (see HeadScreen); nullptr = evaluate every logit
+    void        set_head_screen(HeadScreen* s) noexcept { head_screen_ = s; }
+    HeadScreen* head_screen() const noexcept { return head_screen_; }
+
     // Returns true when an op should execute via fused CPU kernels (QKV / Gate+Up+SwiGLU)
     // instead of splitting into separate multi-device dispatches.
     using PreferFusedCpuFn = bool (*)(void* ctx, std::size_t M, std::size_t N, std::size_t K, std::uint8_t fmt);
@@ -424,13 +490,35 @@ public:
     }
 
 private:
+    struct ShapePolicy {
+        bool         used         = false;
+        bool         single_token = false;
+        WeightFormat fmt          = WeightFormat::Empty;
+        std::size_t  N            = 0;
+        std::size_t  K            = 0;
+        CpuDtypeKernelPolicy policy{};
+        bool matches(WeightFormat f, std::size_t n, std::size_t k, bool single) const noexcept {
+            return N == n && K == k && fmt == f && single_token == single;
+        }
+    };
+    static constexpr std::size_t kShapeSlots = 64; // > kMaxShapePolicies, so every probe ends at a free slot
+    static std::size_t shape_slot(WeightFormat fmt, std::size_t N, std::size_t K, bool single) noexcept {
+        std::uint64_t h = static_cast<std::uint64_t>(N) * 0x9E3779B97F4A7C15ull;
+        h ^= (static_cast<std::uint64_t>(K) + 0x7F4A7C15ull) * 0xBF58476D1CE4E5B9ull;
+        h ^= (static_cast<std::uint64_t>(fmt) * 2 + (single ? 1 : 0)) * 0x94D049BB133111EBull;
+        return static_cast<std::size_t>((h ^ (h >> 29)) >> 7) % kShapeSlots;
+    }
+
     HardwareProfile hw_;
     std::array<CpuDtypeKernelPolicy, kNumWeightFormats> policy_{};
+    std::array<ShapePolicy, kShapeSlots> shapes_{};
+    std::size_t shape_count_ = 0;
     void* hetero_ctx_ = nullptr;
     void (*hetero_fn_)(void*, void*, void*, const void*, const float*, const RuntimePlanner&, void*) = nullptr;
     void*          flash_gqa_ctx_ = nullptr;
     FlashGqaHookFn flash_gqa_fn_  = nullptr;
     void*          hetero_planner_ptr_ = nullptr;
+    HeadScreen*      head_screen_ = nullptr;
     void*            cpu_vnni_ctx_ = nullptr;
     CpuVnniResolveFn cpu_vnni_fn_  = nullptr;
     void*            prefer_fused_cpu_ctx_ = nullptr;

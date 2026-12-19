@@ -26,6 +26,7 @@ struct CompiledCpuDtypePolicy {
     std::size_t gemv_prefetch_bytes_aliased = gemv_prefetch_bytes;
     int         gemv_prefetch_hint_aliased  = gemv_prefetch_hint;
     std::size_t gemv_threads = 0;
+    std::size_t gemv_k_unroll_aliased = 0; // 0 = same as gemv_k_unroll
 };
 } // namespace drex::cfg
 

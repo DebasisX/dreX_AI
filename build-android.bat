@@ -19,7 +19,7 @@ if /I "%ACTION%"=="apk" (
     )
     echo [DREX Android] Building release APK via Gradle wrapper...
     call "%ROOT_DIR%\android\gradlew.bat" -p "%ROOT_DIR%\android" assembleRelease --no-daemon
-    if errorlevel 1 exit /b !errorlevel!
+    if !errorlevel! neq 0 exit /b 1
     copy /Y "%ROOT_DIR%\android\app\build\outputs\apk\release\app-release.apk" "%ROOT_DIR%\dreX_AI.apk" >nul
     echo [DREX Android] APK ready: "%ROOT_DIR%\dreX_AI.apk"
     exit /b 0
@@ -56,14 +56,14 @@ echo [DREX Android] NDK: "%NDK_HOME%" ^| ABI: %ANDROID_ABI% ^| API: %ANDROID_PLA
     -DDREX_NATIVE_ARCH=OFF ^
     -DDREX_LIB_DIR="%DREX_BUILD_DIR%\lib" ^
     -DDREX_ISA=%DREX_ISA%
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 if /I "%ACTION%"=="shared" (
     "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --target drex_lib --parallel
 ) else (
     "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --parallel
 )
-if errorlevel 1 exit /b !errorlevel!
+if !errorlevel! neq 0 exit /b 1
 
 echo [DREX Android] Complete! Outputs in "%DREX_BUILD_DIR%"
 exit /b 0

@@ -2,7 +2,7 @@
 
 #include "drex/core/gemm.hpp"
 #include "drex/core/hw_profile.hpp"
-#include "drex/core/hw_autotuner_v6.hpp"
+#include "drex/core/hw_autotuner_v7.hpp"
 #include "drex/core/microkernels.hpp"
 #include "drex/core/pack_b.hpp"
 #include "drex/core/parallel.hpp"
@@ -1002,6 +1002,9 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
             hw.subset_rooflines.push_back(std::move(se));
         }
     }
+
+    emit(97, "Recording rooflines per physical device...");
+    autotune_v7::run_rooflines(hw, reg.available_backends(), v6o);
 
     // Schema v6 fingerprint (CPU + OS kernel + primary GPU driver) for stale-profile detection
     hw.profile_schema_version = kProfileSchemaVersion;

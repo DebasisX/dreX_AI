@@ -14,6 +14,7 @@
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -237,7 +238,15 @@ void print_usage() {
         "  --frequency-penalty <F>  Subtract F x times-generated from each token (default: 0.0 = off)\n"
         "  --hw-cpu / --hw-gpu / --hw-npu / --hw-all  Composable hardware mask flags\n"
         "  --hw <cpu|gpu|npu|cpu+gpu|all>             Explicit hardware combination\n"
-        "  --no-hetero              Alias for --hw-cpu (CPU-only execution)\n";
+        "  --no-hetero              Alias for --hw-cpu (CPU-only execution)\n\n"
+        "Execution Strategy (measured on this machine, stored per user, reused on later starts):\n"
+        "  --tune <mode>            auto: stored strategy, else up to 10 s of tuning at load (default)\n"
+        "                           quick: tune again within 10 s; deep: full search, resumable\n"
+        "                           verify: stored strategy against the default; off: no strategy\n"
+        "  --tune-budget <s>        Startup time auto and quick tuning may use (default: 10)\n"
+        "  --strategy-cache <dir>   Folder for stored strategies (default: per-user cache)\n"
+        "  --show-strategy          Print the selected strategy after loading\n"
+        "  --strategy-report <file> Write all candidates, measurements and rejections as JSON\n";
 }
 
 // ============================================================================
@@ -431,6 +440,7 @@ void print_chat_help() {
         "  /bench [N]       Run pre-warmed TTFT + ITL benchmark (default N=64 tokens)\n"
         "  /peak            Show Peak Mode silicon, GPU/NPU accelerators & profile\n"
         "  /tune            Run drex_probe Auto-Tune and reload Peak Mode profile\n"
+        "  /tune <mode>     Tune this model's execution strategy: auto, quick, deep, verify, off\n"
         "  /models          List all local GGUF models in this workspace\n"
         "  /load <#|path>   Switch to another model by index (from /models) or path\n"
         "  /hw <spec>       Select hardware: cpu, gpu, npu, cpu+gpu, all\n"
@@ -507,6 +517,10 @@ int main(int argc, char** argv) {
     std::size_t draft_k      = 4;
     std::string quant_str;
     std::string kv_dtype_str;
+    std::optional<drex::strategy::TuneMode> tune_cli;
+    drex::strategy::TuneOptions tuning;
+    bool show_strategy       = false;
+    std::string strategy_report_path;
 
 #if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
@@ -620,6 +634,18 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(a, "--hw") == 0 && i + 1 < argc) {
             hw_flag_seen = true;
             hw_mask_cli |= drex::hal::parse_hw_mask(argv[++i]);
+        } else if (std::strcmp(a, "--tune") == 0 && i + 1 < argc) {
+            tune_cli = drex::strategy::parse_tune_mode(argv[++i]);
+            if (!tune_cli) { std::cerr << "Invalid --tune (auto|quick|deep|verify|off)\n"; return 1; }
+        } else if (std::strcmp(a, "--tune-budget") == 0 && i + 1 < argc) {
+            tuning.startup_budget_s = std::atof(argv[++i]);
+            if (!(tuning.startup_budget_s > 0.0)) { std::cerr << "Invalid --tune-budget (seconds > 0)\n"; return 1; }
+        } else if (std::strcmp(a, "--strategy-cache") == 0 && i + 1 < argc) {
+            tuning.cache_dir = argv[++i];
+        } else if (std::strcmp(a, "--show-strategy") == 0) {
+            show_strategy = true;
+        } else if (std::strcmp(a, "--strategy-report") == 0 && i + 1 < argc) {
+            strategy_report_path = argv[++i];
         } else if (std::strcmp(a, "--no-hetero") == 0) {
             hw_flag_seen = true;
             hw_mask_cli = drex::hal::kMaskCPU;
@@ -667,6 +693,23 @@ int main(int argc, char** argv) {
     opts.max_batch_size  = batch_size;
     opts.hw_mask         = eff_hw_mask;
     opts.enable_hetero   = (eff_hw_mask != drex::hal::kMaskCPU);
+    opts.tune            = tune_cli;
+    opts.tuning          = tuning;
+    // After a model is loaded: what was chosen, and optionally the full evidence as JSON
+    const auto report_strategy = [&](const drex::DrexRuntime& rt) {
+        if (show_strategy || tune_cli) std::cout << "[Strategy] " << rt.strategy_summary() << "\n";
+        if (const auto* s = rt.strategy(); s && (show_strategy || tune_cli)) {
+            std::cout << "[Strategy] " << s->report().note;
+            if (s->report().measured) std::cout << " (" << std::fixed << std::setprecision(1) << s->report().seconds << " s)";
+            std::cout << "\n";
+        }
+        if (strategy_report_path.empty()) return true;
+        std::ofstream f(strategy_report_path, std::ios::binary);
+        f << rt.strategy_report() << "\n";
+        f.flush();
+        if (!f) std::cerr << "Cannot write " << strategy_report_path << "\n";
+        return static_cast<bool>(f);
+    };
     if (!kv_dtype_str.empty()) opts.kv_dtype = drex::parse_kv_dtype(kv_dtype_str);
     if (pack_b_cli >= 0) opts.pack_b = (pack_b_cli != 0);
     if (!quant_str.empty()) {
@@ -839,6 +882,7 @@ int main(int argc, char** argv) {
                 std::cout << "[DREX v4.0] Warning: native tokenizer not found; will fall back to raw/Python mode.\n";
             }
             model_dir = path;
+            (void)report_strategy(*rt);
             return true;
         };
 
@@ -903,6 +947,16 @@ int main(int argc, char** argv) {
                     try { n_tok = std::max<std::size_t>(8, std::stoull(line.substr(7))); } catch (...) {}
                 }
                 run_benchmark_suite(*rt, tok, n_tok, sp_cli);
+                continue;
+            }
+            if (line.rfind("/tune ", 0) == 0) {
+                const auto m = drex::strategy::parse_tune_mode(line.substr(6));
+                if (!m) { std::cout << "[Usage: /tune, or /tune auto|quick|deep|verify|off]\n"; continue; }
+                std::cout << "[Tuning the execution strategy of this model...]\n" << std::flush;
+                history.clear(); // the KV cache is dropped
+                if (auto st = rt->tune(*m); !st) std::cerr << "[TUNE] " << st.error().message << "\n";
+                std::cout << "[Strategy] " << rt->strategy_summary() << "\n";
+                if (const auto* s = rt->strategy()) std::cout << "[Strategy] " << s->report().note << "\n";
                 continue;
             }
             if (line == "/tune") {
@@ -1059,6 +1113,7 @@ int main(int argc, char** argv) {
         std::cerr << "[DREX v3] Load failed: " << st.error().message << "\n";
         return 1;
     }
+    if (!report_strategy(rt)) return 1;
 
     if (!draft_model_path.empty()) {
         auto dst = rt.load_draft_model(draft_model_path);

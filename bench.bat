@@ -9,11 +9,11 @@ set "DREX_DLL=%ROOT_DIR%\lib\drex_lib.dll"
 if not exist "%DREX_DLL%" (
     echo [DREX Bench] Building drex_lib.dll first...
     call "%ROOT_DIR%\build_lib.bat"
-    if errorlevel 1 exit /b !errorlevel!
+    if !errorlevel! neq 0 exit /b 1
 )
 if "%DREX_REBUILD%"=="1" (
     call "%ROOT_DIR%\build_lib.bat"
-    if errorlevel 1 exit /b !errorlevel!
+    if !errorlevel! neq 0 exit /b 1
 )
 
 set "PY_EXE=python"
