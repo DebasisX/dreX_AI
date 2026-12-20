@@ -42,6 +42,8 @@ struct PromotionRules {
     std::size_t min_windows          = 2;
     std::size_t bootstrap_samples    = 2000;
     double      confidence           = 0.95;
+    // Zero preserves the balanced objective for serving and non-text workloads.
+    std::size_t decode_steps         = 0;
 };
 
 enum class PromotionVerdict : std::uint8_t {
@@ -98,7 +100,13 @@ inline double median_of(std::vector<double> v) noexcept {
 }
 
 // G = 0.5 (1 - first_C / first_I) + 0.5 (1 - step_C / step_I)
-inline double combined_gain(const TrialMetrics& incumbent, const TrialMetrics& challenger) noexcept {
+inline double request_ms(const TrialMetrics& m, std::size_t steps) noexcept {
+    return m.first_ms + static_cast<double>(steps) * m.step_ms;
+}
+
+inline double combined_gain(const TrialMetrics& incumbent, const TrialMetrics& challenger,
+                            std::size_t steps = 0) noexcept {
+    if (steps) return 1.0 - request_ms(challenger, steps) / request_ms(incumbent, steps);
     return 0.5 * (1.0 - challenger.first_ms / incumbent.first_ms) +
            0.5 * (1.0 - challenger.step_ms / incumbent.step_ms);
 }
@@ -117,12 +125,15 @@ inline PromotionDecision decide_promotion(std::span<const PairedTrial> trials, c
             d.verdict = PromotionVerdict::InvalidSamples;
             return d;
         }
-        const double g = combined_gain(t.incumbent, t.challenger);
+        const double g = combined_gain(t.incumbent, t.challenger, rules.decode_steps);
         gains.push_back(g);
         first.push_back(t.challenger.first_ms / t.incumbent.first_ms - 1.0);
         step.push_back(t.challenger.step_ms / t.incumbent.step_ms - 1.0);
         if (t.incumbent.step_p95_ms > 0.0 && t.challenger.step_p95_ms > 0.0)
-            p95.push_back(t.challenger.step_p95_ms / t.incumbent.step_p95_ms - 1.0);
+            p95.push_back(rules.decode_steps ?
+                (t.challenger.first_ms + rules.decode_steps * t.challenger.step_p95_ms) /
+                (t.incumbent.first_ms + rules.decode_steps * t.incumbent.step_p95_ms) - 1.0 :
+                t.challenger.step_p95_ms / t.incumbent.step_p95_ms - 1.0);
         challenger_first += t.challenger_first ? 1 : 0;
         auto w = std::find_if(windows.begin(), windows.end(), [&](const Window& x) { return x.id == t.window; });
         if (w == windows.end()) { windows.push_back({t.window, {}}); w = windows.end() - 1; }

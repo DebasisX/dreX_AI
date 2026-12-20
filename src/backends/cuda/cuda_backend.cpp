@@ -189,17 +189,9 @@ __device__ __forceinline__ unsigned short f32_to_bf16(float v) {
 }
 
 __device__ __forceinline__ float fp16_to_f32(unsigned short h) {
-    unsigned int sign = ((unsigned int)(h & 0x8000u)) << 16;
-    int exp  = (h >> 10) & 0x1F;
-    int mant = h & 0x03FF;
-    if (exp == 0) {
-        if (mant == 0) return __uint_as_float(sign);
-        while ((mant & 0x0400) == 0) { mant <<= 1; --exp; }
-        ++exp; mant &= ~0x0400;
-    } else if (exp == 31) {
-        return __uint_as_float(sign | 0x7F800000u | ((unsigned int)mant << 13));
-    }
-    return __uint_as_float(sign | ((unsigned int)(exp + 112) << 23) | ((unsigned int)mant << 13));
+    float result;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(h));
+    return result;
 }
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -2537,6 +2529,165 @@ __global__ void drex_rope_kv_scatter_bf16(
     }
 }
 
+)CU"
+R"CU(
+// A warp computes sixteen causal rows at once. Both contractions use BF16
+// tensor cores. Keep the running row maxima, sums and output in FP32.
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void drex_attn_mma(float *c, const unsigned *a, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+} // extern "C"
+template<int D>
+__device__ __forceinline__ void drex_attn_tile(
+    const unsigned short* Q, const unsigned short* K, const unsigned short* V,
+    unsigned short* O, unsigned past, unsigned nh, unsigned nk, unsigned capacity,
+    unsigned layer, float scale, unsigned window)
+{
+    const unsigned h=blockIdx.x, t=blockIdx.y*16, g=threadIdx.x/4, pair=2*(threadIdx.x%4);
+    const unsigned long long base=((unsigned long long)layer*nk+h/(nh/nk))*capacity*D;
+    const unsigned long long row=((unsigned long long)(t+g)*nh+h)*D;
+    K+=base;
+    V+=base;
+    unsigned q[D/16][4];
+    float acc[D/8][4]={};
+    #pragma unroll
+    for (int i=0;i<D/16;i++) {
+        #pragma unroll
+        for (int r=0;r<4;r++)
+            q[i][r]=*(const unsigned*)(Q+row+(r%2)*8*nh*D+i*16+(r/2)*8+pair);
+    }
+    float mx[2]={-3.402823466e38f,-3.402823466e38f}, sum[2]={};
+    const unsigned first=past+t;
+    const unsigned start=window && first>window ? ((first-window)/16)*16 : 0;
+    for (unsigned j=start;j<first+16;j+=16) {
+        float score[2][4]={};
+        #pragma unroll
+        for (int i=0;i<D/16;i++) {
+            #pragma unroll
+            for (int b=0;b<2;b++) {
+                const unsigned short* k=K+(j+g+8*b)*D+16*i+pair;
+                drex_attn_mma(score[b],q[i],*(const unsigned*)k,*(const unsigned*)(k+8));
+            }
+        }
+        unsigned prob[4];
+        #pragma unroll
+        for (int r=0;r<2;r++) {
+            const unsigned pos=first+g+8*r;
+            float m=mx[r];
+            #pragma unroll
+            for (int c=0;c<4;c++) {
+                const unsigned key=j+pair+8*(c/2)+c%2;
+                float &x=score[c/2][2*r+c%2];
+                x=key<=pos && (!window || pos-key<window) ? x*scale : -3.402823466e38f;
+                m=fmaxf(m,x);
+            }
+            m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,1));
+            m=fmaxf(m,__shfl_xor_sync(0xffffffffu,m,2));
+            const float rescale=__expf(mx[r]-m);
+            mx[r]=m;
+            float delta=0;
+            #pragma unroll
+            for (int b=0;b<2;b++) {
+                float x=score[b][2*r],y=score[b][2*r+1];
+                x=x==-3.402823466e38f?0:__expf(x-m);
+                y=y==-3.402823466e38f?0:__expf(y-m);
+                delta+=x+y;
+                prob[b*2+r]=(unsigned)f32_to_bf16(x) | ((unsigned)f32_to_bf16(y)<<16);
+            }
+            delta+=__shfl_xor_sync(0xffffffffu,delta,1);
+            delta+=__shfl_xor_sync(0xffffffffu,delta,2);
+            sum[r]=sum[r]*rescale+delta;
+            #pragma unroll
+            for (int b=0;b<D/8;b++) {
+                acc[b][2*r]*=rescale;
+                acc[b][2*r+1]*=rescale;
+            }
+        }
+        #pragma unroll
+        for (int b=0;b<D/8;b++) {
+            const unsigned short *v=V+(j+pair)*D+g+8*b;
+            const unsigned valid=first+16-j;
+            drex_attn_mma(acc[b],prob, (pair<valid ? (unsigned)v[0]:0u) |
+                         (pair+1<valid ? (unsigned)v[D]<<16:0u),
+                         (pair+8<valid ? (unsigned)v[8*D]:0u) |
+                         (pair+9<valid ? (unsigned)v[9*D]<<16:0u));
+        }
+    }
+    #pragma unroll
+    for(int b=0;b<D/8;b++) {
+        #pragma unroll
+        for(int r=0;r<4;r++)
+            O[row+(r/2)*8*nh*D+8*b+pair+r%2]=f32_to_bf16(acc[b][r]/sum[r/2]);
+    }
+}
+extern "C" {
+__global__ void drex_tensor_attention(const unsigned short* Q, const unsigned short* K,
+    const unsigned short* V, unsigned short* O, const unsigned* past, unsigned nh, unsigned nk,
+    unsigned hd, unsigned capacity, unsigned layer, float scale, unsigned window) {
+    if (hd==64) drex_attn_tile<64>(Q,K,V,O,past[0],nh,nk,capacity,layer,scale,window);
+    if (hd==128) drex_attn_tile<128>(Q,K,V,O,past[0],nh,nk,capacity,layer,scale,window);
+    if (hd==256) drex_attn_tile<256>(Q,K,V,O,past[0],nh,nk,capacity,layer,scale,window);
+}
+#endif
+)CU"
+R"CU(
+// One warp per query. The online softmax keeps its numerator and denominator
+// in registers, with no CTA barriers or intermediate score matrix.
+__global__ void drex_warp_attention(
+    const unsigned short* Q, const unsigned short* K, const unsigned short* V,
+    unsigned short* out, const unsigned int* past, unsigned int rows,
+    unsigned int nh, unsigned int nk, unsigned int hd, unsigned int capacity,
+    unsigned int layer, float scale, unsigned int window, float cap)
+{
+    const unsigned h = blockIdx.x, t = blockIdx.y * 4 + threadIdx.x / 32;
+    if (t >= rows) return;
+    const unsigned lane = threadIdx.x % 32;
+    const unsigned end = min(capacity, past[0] + t + 1);
+    const unsigned start = window && end > window ? end - window : 0;
+    const unsigned long long base = ((unsigned long long)layer * nk + h / (nh / nk)) * capacity * hd;
+    const unsigned long long row = ((unsigned long long)t * nh + h) * hd;
+    float q[8], acc[8] = {};
+    #pragma unroll
+    for (int r=0; r<8; ++r) {
+        const unsigned d = lane + 32*r;
+        q[r] = d < hd ? bf16_to_f32(Q[row+d]) : 0.f;
+    }
+    float mx = -3.402823466e38f, sum = 0.f;
+    for (unsigned j=start; j<end; ++j) {
+        const unsigned long long offset = base + (unsigned long long)j * hd;
+        float score = 0.f;
+        #pragma unroll
+        for (int r=0; r<8; ++r) {
+            const unsigned d = lane + 32*r;
+            if (d < hd) score = fmaf(q[r], bf16_to_f32(K[offset+d]), score);
+        }
+        #pragma unroll
+        for (int delta=16; delta; delta >>= 1)
+            score += __shfl_xor_sync(0xffffffffu, score, delta);
+        score *= scale;
+        if (cap > 0.f) score = cap * tanhf(score / cap);
+        const float m = fmaxf(mx, score);
+        const float old = __expf(mx-m), w = __expf(score-m);
+        sum = fmaf(sum, old, w);
+        mx = m;
+        #pragma unroll
+        for (int r=0; r<8; ++r) {
+            const unsigned d = lane + 32*r;
+            if (d < hd) acc[r] = fmaf(w, bf16_to_f32(V[offset+d]), acc[r]*old);
+        }
+    }
+    #pragma unroll
+    for (int r=0; r<8; ++r) {
+        const unsigned d = lane + 32*r;
+        if (d < hd) out[row+d] = f32_to_bf16(acc[r]/sum);
+    }
+}
+
 __global__ void drex_flash_gqa_resident_bf16(
     const unsigned short* __restrict__ Q,
     const unsigned short* __restrict__ K_cache,
@@ -2779,6 +2930,38 @@ __device__ __constant__ signed char c_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
+// One warp owns each row. The two-row variant reuses activation loads,
+// and independent accumulators hide the latency of the fp16 conversions.
+__global__ void drex_gemv_f16_rows(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned N, unsigned K, int has_bias, unsigned rows)
+{
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned n = (blockIdx.x * 4u + (threadIdx.x >> 5)) * rows;
+    if (n >= N) return;
+    const bool second = rows == 2 && n + 1 < N;
+    float a[4] = {}, b[4] = {};
+    for (unsigned k = lane * 8; k < K; k += 256) {
+        const auto* row = W + (unsigned long long)n * K + k;
+        const uint4 x = *(const uint4*)(X + k);
+        const uint4 u = *(const uint4*)row;
+        const uint4 v = second ? *(const uint4*)(row + K) : u;
+        #pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            const float t = bf16_to_f32(((const unsigned short*)&x)[i]);
+            a[i & 3] = fmaf(t, fp16_to_f32(((const unsigned short*)&u)[i]), a[i & 3]);
+            if (second) b[i & 3] = fmaf(t, fp16_to_f32(((const unsigned short*)&v)[i]), b[i & 3]);
+        }
+    }
+    const float first = warp_reduce_sum((a[0] + a[1]) + (a[2] + a[3]));
+    if (!lane) Y[n] = f32_to_bf16(first + (has_bias ? bias[n] : 0.f));
+    if (second) {
+        const float next = warp_reduce_sum((b[0] + b[1]) + (b[2] + b[3]));
+        if (!lane) Y[n + 1] = f32_to_bf16(next + (has_bias ? bias[n + 1] : 0.f));
+    }
+}
+
 __global__ void drex_gemm_f16(
     const unsigned short* __restrict__ X,
     const unsigned short* __restrict__ W,
@@ -2793,6 +2976,20 @@ __global__ void drex_gemm_f16(
     if (n >= N_slice || m0 >= M) return;
     const unsigned int m_cnt = (M - m0 < 4u) ? (M - m0) : 4u;
     const unsigned short* w_row = W + (unsigned long long)n * K;
+    if (M == 1 && K % 8 == 0) {
+        float sum = 0.f;
+        for (unsigned k = lane * 8; k < K; k += 256) {
+            const uint4 w = *(const uint4*)(w_row+k);
+            const uint4 x = *(const uint4*)(X+k);
+            #pragma unroll
+            for (int r=0;r<8;r++)
+                sum = fmaf(fp16_to_f32(((const unsigned short*)&w)[r]),
+                           bf16_to_f32(((const unsigned short*)&x)[r]),sum);
+        }
+        sum = warp_reduce_sum(sum);
+        if (!lane) Y[n]=f32_to_bf16(sum+(has_bias?bias[row_begin+n]:0.f));
+        return;
+    }
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (unsigned int k = lane; k < K; k += 32u) {
         float wv = fp16_to_f32(w_row[k]);
@@ -4053,6 +4250,51 @@ __global__ void drex_flash_decoding_split_kv(
     }
 
     unsigned long long q_off = ((unsigned long long)gt * nh + h) * hd;
+    // Process eight keys concurrently. Merge online softmax states once per split.
+    if (!is_paged && !kv_mode && hd == 64 && total_tok == 1) {
+        const unsigned lane = lid & 7, group = lid >> 3;
+        const unsigned long long base = ((unsigned long long)layer_idx*nkv+kvh)*max_seq_or_bsize;
+        const unsigned short* keys = (const unsigned short*)K_ptr + base*64;
+        const unsigned short* vals = (const unsigned short*)V_ptr + base*64;
+        float q[8], a[8]={}, m=-3.402823466e38f, l=0;
+        #pragma unroll
+        for (int d=0;d<8;++d) q[d]=bf16_to_f32(Q[q_off+lane*8+d]);
+        const unsigned mask=0xffu << ((group&3)*8);
+        for (unsigned j=t_beg+group;j<t_end;j+=8) {
+            const unsigned long long off=(unsigned long long)j*64+lane*8;
+            const uint4 k=*(const uint4*)(keys+off);
+            const uint4 v=*(const uint4*)(vals+off);
+            float dot=0;
+            #pragma unroll
+            for (int d=0;d<8;++d) dot=fmaf(q[d],bf16_to_f32(((const unsigned short*)&k)[d]),dot);
+            #pragma unroll
+            for (int delta=4;delta;delta>>=1) dot+=__shfl_xor_sync(mask,dot,delta,8);
+            dot*=scale;
+            if (logit_softcap>0) dot=logit_softcap*tanhf(dot/logit_softcap);
+            float next=fmaxf(m,dot), alpha=__expf(m-next), p=__expf(dot-next);
+            l=l*alpha+p;
+            m=next;
+            #pragma unroll
+            for (int d=0;d<8;++d) a[d]=a[d]*alpha+p*bf16_to_f32(((const unsigned short*)&v)[d]);
+        }
+        __shared__ float maxima[8], sums[8], partial[8][64];
+        if (!lane) { maxima[group]=m; sums[group]=l; }
+        #pragma unroll
+        for (int d=0;d<8;++d) partial[group][lane*8+d]=a[d];
+        __syncthreads();
+        float peak=maxima[0], norm=0, out=0;
+        #pragma unroll
+        for (int i=1;i<8;++i) peak=fmaxf(peak,maxima[i]);
+        #pragma unroll
+        for (int i=0;i<8;++i) {
+            const float factor=__expf(maxima[i]-peak);
+            norm+=sums[i]*factor;
+            out+=partial[i][lid]*factor;
+        }
+        if (!lid) { M_part[part_off]=peak; L_part[part_off]=norm; }
+        O_part[part_off*64+lid]=out;
+        return;
+    }
     float q_reg[4], acc_reg[4];
     for (unsigned int r = 0u; r < 4u; ++r) {
         unsigned int d = lid + r * 64u;
@@ -4550,6 +4792,7 @@ public:
         cuModuleGetFunction_(&f_dequant_q5_k_, mod_, "drex_dequant_q5_k_to_bf16");
         cuModuleGetFunction_(&f_dequant_q6_k_, mod_, "drex_dequant_q6_k_to_bf16");
         cuModuleGetFunction_(&f_f16_, mod_, "drex_gemm_f16");
+        cuModuleGetFunction_(&f_f16_rows_, mod_, "drex_gemv_f16_rows");
         cuModuleGetFunction_(&f_fp8_, mod_, "drex_gemm_fp8_e4m3");
         cuModuleGetFunction_(&f_int8_, mod_, "drex_gemm_int8_scaled");
         cuModuleGetFunction_(&f_q4_1_, mod_, "drex_gemm_q4_1");
@@ -4573,6 +4816,8 @@ public:
         cuModuleGetFunction_(&f_fused_res_norm_, mod_, "drex_fused_res_rmsnorm_bf16");
         cuModuleGetFunction_(&f_res_add_, mod_, "drex_residual_add_bf16");
         cuModuleGetFunction_(&f_rope_kv_, mod_, "drex_rope_kv_scatter_bf16");
+        cuModuleGetFunction_(&f_tensor_attention_, mod_, "drex_tensor_attention");
+        cuModuleGetFunction_(&f_warp_attention_, mod_, "drex_warp_attention");
         cuModuleGetFunction_(&f_flash_gqa_res_, mod_, "drex_flash_gqa_resident_bf16");
         cuModuleGetFunction_(&f_swiglu_, mod_, "drex_swiglu_inplace_bf16");
         cuModuleGetFunction_(&f_gather_last_, mod_, "drex_gather_last_rows_bf16");
@@ -5855,6 +6100,7 @@ private:
     CUfunction f_q8_dp4a_ = nullptr, f_q4_dp4a_ = nullptr, f_q5_0_dp4a_ = nullptr, f_q4_k_dp4a_ = nullptr, f_q5_k_dp4a_ = nullptr, f_q6_k_dp4a_ = nullptr;
     CUfunction f_tc_bf16_ = nullptr, f_tc_q8_ = nullptr, f_tc_q4_ = nullptr, f_tc_q5_0_ = nullptr, f_tc_q4_k_ = nullptr, f_tc_q5_k_ = nullptr, f_tc_q6_k_ = nullptr;
     CUfunction f_dequant_q8_ = nullptr, f_dequant_q4_ = nullptr, f_dequant_q5_0_ = nullptr, f_dequant_q4_k_ = nullptr, f_dequant_q5_k_ = nullptr, f_dequant_q6_k_ = nullptr;
+    CUfunction f_f16_rows_ = nullptr;
     CUfunction f_f16_ = nullptr, f_fp8_ = nullptr, f_int8_ = nullptr, f_q4_1_ = nullptr, f_q5_1_ = nullptr;
     CUfunction f_q2_k_ = nullptr, f_q3_k_ = nullptr, f_iq4_nl_ = nullptr, f_iq4_xs_ = nullptr;
     CUfunction f_dequant_f16_ = nullptr, f_dequant_fp8_ = nullptr, f_dequant_int8_ = nullptr;
@@ -5862,7 +6108,7 @@ private:
     CUfunction f_dequant_q3_k_ = nullptr, f_dequant_iq4_nl_ = nullptr, f_dequant_iq4_xs_ = nullptr;
     CUfunction f_add_bias_bf16_ = nullptr;
     CUfunction f_rmsnorm_ = nullptr, f_fused_res_norm_ = nullptr, f_res_add_ = nullptr;
-    CUfunction f_rope_kv_ = nullptr, f_flash_gqa_res_ = nullptr, f_swiglu_ = nullptr;
+    CUfunction f_tensor_attention_ = nullptr, f_warp_attention_ = nullptr, f_rope_kv_ = nullptr, f_flash_gqa_res_ = nullptr, f_swiglu_ = nullptr;
     CUfunction f_gather_last_ = nullptr, f_argmax_s1_ = nullptr, f_argmax_s2_ = nullptr, f_bf16_to_f32_ = nullptr;
     CUfunction f_fused_qkv_bf16_ = nullptr, f_fused_qkv_q8_ = nullptr, f_fused_qkv_q4_ = nullptr;
     CUfunction f_fused_qkv_q4_k_ = nullptr, f_fused_qkv_q5_k_ = nullptr, f_fused_qkv_q6_k_ = nullptr;
@@ -5962,6 +6208,7 @@ private:
 };
 
 struct CudaDeviceWeight {
+    CUdeviceptr packed = 0;
     CUdeviceptr  dW = 0;
     CUdeviceptr  dB = 0;
     CUdeviceptr  dW_qs = 0;   // Q8_0 aligned int8[N,K] or Q6_K aligned ql[N, nb*128]
@@ -6232,6 +6479,12 @@ public:
             return fail(ErrorCode::OutOfDeviceMemory, "CUDA RoPE table upload failed");
         }
 
+        if (desc.cos_table_local && desc.sin_table_local &&
+            (!alloc_and_copy(desc.cos_table_local, table_bytes, d_cos_local_) ||
+             !alloc_and_copy(desc.sin_table_local, table_bytes, d_sin_local_))) {
+            destroy_locked();
+            return fail(ErrorCode::OutOfDeviceMemory, "CUDA local RoPE upload failed");
+        }
         layers_.resize(desc.layers.size());
         any_output_gate_ = false;
         for (std::size_t i = 0; i < desc.layers.size(); ++i) {
@@ -6346,7 +6599,11 @@ public:
         }
 
         parent_.cuStreamSynchronize_(parent_.stream_);
+        search_ = desc.kernel_search ? desc.kernel_search : std::make_shared<strategy::KernelSearch>();
+        prefix_ = "cuda." + std::to_string(parent_.caps_.device_index) + "." +
+                  std::to_string(layers_.size()) + ".";
         autotune_decode_locked();
+        cache_prefill_weights();
         return {};
     }
 
@@ -6948,6 +7205,7 @@ private:
         TcD128_64x64,
         TcD128_128x64_4w,
         TcD64_64x64,
+        Tensor16, Warp,
     };
 
     static std::size_t m_bucket_of(std::size_t M) noexcept {
@@ -6991,6 +7249,8 @@ private:
             case Fa2Kind::TcD128_64x32:    return "fa2_tc_d128_64x32";
             case Fa2Kind::TcD128_64x64:    return "fa2_tc_d128_64x64";
             case Fa2Kind::TcD128_128x64_4w:return "fa2_tc_d128_128x64_4w";
+            case Fa2Kind::Tensor16: return "tensor16";
+            case Fa2Kind::Warp: return "warp";
             case Fa2Kind::TcD64_64x64:     return "fa2_tc_d64_64x64";
             default:                       return "legacy_gqa";
         }
@@ -7050,6 +7310,8 @@ private:
 
     template <typename Fn>
     double measure_gpu_us_locked(Fn&& fn, int warmups = 2, int reps = 5) noexcept {
+        if (!search_->allowed()) { search_->interrupted = true; return 1e12; }
+        ++search_->trials;
         if (!ev_start_ || !ev_stop_ || !parent_.cuEventRecord_ || !parent_.cuEventElapsedTime_ || !parent_.cuEventSynchronize_) {
             return 1e12;
         }
@@ -7291,6 +7553,20 @@ private:
         int hb = W.has_bias ? 1 : 0;
         CUdeviceptr dB = W.dB;
 
+        if (W.fmt == WeightFormat::F16 && W.K % 8 == 0 && W.tensor_scale == 1.0f) {
+            CUdeviceptr dW = W.dW;
+            if (kind == GemvKind::Vec4R1 && parent_.f_f16_) {
+                unsigned m = 1, offset = 0;
+                void* args[] = {&dX, &dW, &dB, &dY, &m, &uN, &uK, &offset, &hb};
+                return parent_.cuLaunchKernel_(parent_.f_f16_, (uN + 3) / 4, 1, 1, 128, 1, 1, 0,
+                                                parent_.stream_, args, nullptr) == CUDA_SUCCESS;
+            }
+            if (!parent_.f_f16_rows_ || (kind != GemvKind::Vec4R2 && kind != GemvKind::Vec4R4)) return false;
+            unsigned rows = kind == GemvKind::Vec4R2 ? 1 : 2;
+            void* args[] = {&dX, &dW, &dB, &dY, &uN, &uK, &hb, &rows};
+            return parent_.cuLaunchKernel_(parent_.f_f16_rows_, (uN + 4 * rows - 1) / (4 * rows), 1, 1,
+                                            128, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
+        }
         if (W.fmt == WeightFormat::BF16 && (W.K % 8) == 0 && W.tensor_scale == 1.0f) {
             CUdeviceptr dW = W.dW;
             void* args[] = {&dX, &dW, &dB, &dY, &uN, &uK, &hb};
@@ -7356,11 +7632,59 @@ private:
         return false;
     }
 
+    // Reserve activation growth before caching immutable conversions. The
+    // allocations belong to this resident model, never to a captured graph.
+    void cache_prefill_weights() {
+        if (!parent_.cuMemGetInfo_ || !parent_.cublas_ready_ || parent_.cc_major_ < 8) return;
+        std::size_t free = 0, total = 0;
+        if (parent_.cuMemGetInfo_(&free, &total) != CUDA_SUCCESS) return;
+        const auto growth = max_seq_ * sizeof(bf16) * (4*H_ + 4*q_dim_ + 4*kv_dim_ + 6*I_);
+        const auto reserve = growth + total/8 + (128ULL << 20);
+        if (free <= reserve) return;
+        std::size_t budget = free - reserve;
+        auto pack = [&](CudaDeviceWeight& w) {
+            const bool aligned_q8 = w.fmt == WeightFormat::GGUF_Q8_0 && w.aligned_repack && w.dW_qs && w.dW_sc;
+            if ((!aligned_q8 && (!w.dW || w.aligned_repack)) || w.K % 32 || !w.N || !w.K || w.tensor_scale != 1.0f) return;
+            auto kernel = aligned_q8 ? parent_.f_dequant_q8a_ : w.fmt == WeightFormat::F16 ? parent_.f_dequant_f16_
+                        : w.fmt == WeightFormat::GGUF_Q4_0 ? parent_.f_dequant_q4_ : nullptr;
+            if (!kernel || w.N > budget / sizeof(bf16) / w.K) return;
+            const std::size_t size = w.N * w.K * sizeof(bf16);
+            CUdeviceptr buffer = 0;
+            if (parent_.cuMemAlloc_(&buffer, size) != CUDA_SUCCESS) return;
+            unsigned n = static_cast<unsigned>(w.N), k = static_cast<unsigned>(w.K);
+            void* args[] = {&w.dW, &buffer, &n, &k};
+            void* aligned_args[] = {&w.dW_qs, &w.dW_sc, &buffer, &n, &k};
+            const auto threads = w.N * w.K / (aligned_q8 ? 8 : 4);
+            if (parent_.cuLaunchKernel_(kernel, static_cast<unsigned>((threads + 255) / 256),
+                                         1, 1, 256, 1, 1, 0, parent_.stream_, aligned_q8 ? aligned_args : args, nullptr) != CUDA_SUCCESS) {
+                parent_.cuMemFree_(buffer);
+                return;
+            }
+            w.packed = buffer;
+            allocated_.push_back(buffer);
+            budget -= size;
+        };
+        for (auto& l : layers_) {
+            if (l.has_fused_qkv) pack(l.w_qkv);
+            else { pack(l.wq); pack(l.wk); pack(l.wv); }
+            pack(l.wo);
+            if (l.has_fused_gu) pack(l.w_gu);
+            else { pack(l.w_gate); pack(l.w_up); }
+            pack(l.w_down);
+        }
+    }
+
     bool launch_dequant_cublas(CUdeviceptr dX, const CudaDeviceWeight& W, CUdeviceptr dY,
                                std::size_t M, int cublas_algo, bool skip_bias = false,
                                const DrexCublasLtAlgo* lt_algo = nullptr) noexcept
     {
         if ((!parent_.cublas_ready_ && !parent_.cublaslt_ready_) || (W.K % 32) != 0) return false;
+        if (W.packed) {
+            const bool bias = !skip_bias && W.has_bias;
+            if (lt_algo && parent_.cublaslt_ready_)
+                return parent_.run_cublaslt_bf16_gemm(dX, W.packed, W.dB, dY, M, W.N, W.N, W.K, 0, bias, *lt_algo);
+            return parent_.run_cublas_bf16_gemm(dX, W.packed, W.dB, dY, M, W.N, W.N, W.K, 0, bias, cublas_algo);
+        }
         const std::size_t max_bytes = 128ULL * 1024ULL * 1024ULL;
         const std::size_t row_bf16  = W.K * sizeof(bf16);
         const std::size_t max_chunk = std::min<std::size_t>(W.N, std::max<std::size_t>(2048u, max_bytes / row_bf16));
@@ -7465,6 +7789,23 @@ private:
         unsigned int u_nk = static_cast<unsigned int>(num_kv_heads_);
         unsigned int u_ms = static_cast<unsigned int>(max_seq_);
         unsigned int u_nl = static_cast<unsigned int>(layers_.size());
+        unsigned int hd = static_cast<unsigned int>(head_dim_);
+        unsigned int rows = static_cast<unsigned int>(total_tok);
+        if (kind == Fa2Kind::Tensor16) {
+            if (B != 1 || rows % 16 || u_ms % 16 || logit_softcap != 0 ||
+                (hd != 64 && hd != 128 && hd != 256) || !parent_.f_tensor_attention_) return false;
+            void* p[] = {&d_q_, &d_kv_k_, &d_kv_v_, &d_attn_out_, &d_pos_arr_, &u_nh, &u_nk,
+                         &hd, &u_ms, &layer_idx, &eff_scale, &sliding_window};
+            return parent_.cuLaunchKernel_(parent_.f_tensor_attention_, u_nh, rows/16, 1, 32, 1, 1,
+                                           0, parent_.stream_, p, nullptr) == CUDA_SUCCESS;
+        }
+        if (kind == Fa2Kind::Warp) {
+            if (B != 1 || hd > 256 || !parent_.f_warp_attention_) return false;
+            void* p[] = {&d_q_, &d_kv_k_, &d_kv_v_, &d_attn_out_, &d_pos_arr_, &rows, &u_nh, &u_nk,
+                         &hd, &u_ms, &layer_idx, &eff_scale, &sliding_window, &logit_softcap};
+            return parent_.cuLaunchKernel_(parent_.f_warp_attention_, u_nh, (rows+3)/4, 1, 128, 1, 1,
+                                           0, parent_.stream_, p, nullptr) == CUDA_SUCCESS;
+        }
         unsigned int max_sq = static_cast<unsigned int>(B == 1 ? total_tok : ((total_tok + B - 1) / B));
         if (B > 1 && !h_lens_tmp_.empty()) {
             max_sq = 0u;
@@ -7553,6 +7894,11 @@ private:
     }
 
     // Dynamic per-shape decode (M=1) + Split-KV autotuner run once on model load (~50-120 ms)
+    std::string shape_key(const CudaDeviceWeight& w, std::size_t m) const {
+        return prefix_ + std::to_string(m) + "." + std::to_string(static_cast<int>(w.fmt)) + "." +
+               std::to_string(w.N) + "." + std::to_string(w.K);
+    }
+
     void autotune_decode_locked() noexcept {
         if (layers_.empty() || !ev_start_ || !ev_stop_) return;
         const bool verbose = (std::getenv("DREX_CUDA_TUNE_LOG") != nullptr);
@@ -7560,8 +7906,17 @@ private:
         auto tune_gemv_shape = [&](const CudaDeviceWeight& W, CUdeviceptr dX, CUdeviceptr dY, const char* tag) {
             auto key = std::make_tuple(static_cast<int>(W.fmt), W.N, W.K);
             if (gemv_cache_.count(key)) return;
+            const auto id = shape_key(W, 1);
+            const int stored = search_->lookup(id);
+            if (stored > 0 && stored <= static_cast<int>(GemvKind::SplitK4)) {
+                gemv_cache_[key] = static_cast<GemvKind>(stored);
+                return;
+            }
+            if (!search_->allowed()) return;
             std::vector<GemvKind> cands;
-            if (W.fmt == WeightFormat::BF16 && (W.K % 8) == 0 && W.tensor_scale == 1.0f) {
+            if (W.fmt == WeightFormat::F16 && W.K % 8 == 0 && W.tensor_scale == 1.0f) {
+                cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4};
+            } else if (W.fmt == WeightFormat::BF16 && (W.K % 8) == 0 && W.tensor_scale == 1.0f) {
                 cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4, GemvKind::SplitK2, GemvKind::SplitK4};
             } else if (W.fmt == WeightFormat::GGUF_Q8_0 && W.aligned_repack && (W.K % 32) == 0) {
                 cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4, GemvKind::SplitK2, GemvKind::SplitK4};
@@ -7572,7 +7927,7 @@ private:
             } else {
                 return;
             }
-            const bool need_q8 = (W.fmt != WeightFormat::BF16);
+            const bool need_q8 = W.fmt != WeightFormat::BF16 && W.fmt != WeightFormat::F16;
             if (need_q8) enqueue_quant_x(dX, 1, W.K);
             GemvKind best_k = cands[0];
             double best_us = 1e12;
@@ -7582,6 +7937,8 @@ private:
                 }, 2, 6);
                 if (us < best_us) { best_us = us; best_k = k; }
             }
+            if (best_us >= 1e12) return;
+            search_->choices[id] = static_cast<int>(best_k);
             gemv_cache_[key] = best_k;
             if (verbose) {
                 std::fprintf(stderr, "[DREX CUDA Tune] M=1 %-8s (%zux%zu fmt=%d) -> %s (%.1f us)\n",
@@ -7618,7 +7975,10 @@ private:
         }
 
         // Tune M=1 fused Gate+Up+SwiGLU vs best_gemv(w_gu) + swiglu_packed
-        if (l0.has_fused_gu && !l0.use_geglu && (H_ % 32) == 0 && (I_ % 8) == 0) {
+        const auto fusion = prefix_ + "gate";
+        const int fused = search_->lookup(fusion);
+        if (fused == 0 || fused == 1) decode_use_fused_gu_ = fused != 0;
+        else if (search_->allowed() && l0.has_fused_gu && !l0.use_geglu && (H_ % 32) == 0 && (I_ % 8) == 0) {
             auto run_fused_gu = [&]() -> bool {
                 unsigned int uI = static_cast<unsigned int>(I_), uK = static_cast<unsigned int>(H_);
                 if (l0.w_gate.fmt == WeightFormat::BF16 && parent_.f_fused_gu_bf16_v4_) {
@@ -7649,7 +8009,8 @@ private:
             if (l0.w_gate.fmt != WeightFormat::BF16) enqueue_quant_x(d_normed_, 1, H_);
             double us_fused = measure_gpu_us_locked(run_fused_gu, 2, 6);
             double us_split = measure_gpu_us_locked(run_split_gu, 2, 6);
-            decode_use_fused_gu_ = (us_fused <= us_split);
+            decode_use_fused_gu_ = (us_fused < 1e12 && us_fused <= us_split);
+            search_->choices[fusion] = decode_use_fused_gu_ ? 1 : 0;
             if (verbose) {
                 std::fprintf(stderr, "[DREX CUDA Tune] M=1 gate_up_act -> %s (fused=%.1f us vs split=%.1f us)\n",
                              decode_use_fused_gu_ ? "fused_gu_swiglu" : "gemv_gu+swiglu_packed", us_fused, us_split);
@@ -7663,6 +8024,13 @@ private:
             const std::size_t sp_cands[]   = {1, 2, 4, 8, 16, 32, 64, 128, 256};
             for (std::size_t kb : kv_buckets) {
                 if (kb > max_seq_) continue;
+                const auto id = prefix_ + "kv." + std::to_string(kb);
+                const int stored = search_->lookup(id);
+                if (stored > 0 && stored <= int(kMaxKvSplits) && (stored & (stored-1)) == 0) {
+                    split_kv_cache_[kb] = static_cast<std::size_t>(stored);
+                    continue;
+                }
+                if (!search_->allowed()) continue;
                 unsigned int u_past = static_cast<unsigned int>(kb - 1);
                 parent_.cuMemcpyHtoDAsync_(d_pos_arr_, &u_past, sizeof(unsigned int), parent_.stream_);
                 std::size_t best_sp = 1;
@@ -7674,6 +8042,8 @@ private:
                     }, 1, 4);
                     if (us < best_us) { best_us = us; best_sp = sp; }
                 }
+                if (best_us >= 1e12) continue;
+                search_->choices[id] = static_cast<int>(best_sp);
                 split_kv_cache_[kb] = best_sp;
                 if (verbose) {
                     std::fprintf(stderr, "[DREX CUDA Tune] Decode Split-KV (kv=%zu) -> splits=%zu (%.1f us)\n", kb, best_sp, best_us);
@@ -7687,40 +8057,70 @@ private:
         if (seq_len <= 1 || layers_.empty() || !ev_start_ || !ev_stop_) return;
         const std::size_t mb = m_bucket_of(seq_len);
         if (tuned_seq_buckets_.count(mb)) return;
+        // A missed deadline must not produce a record that looks prepared.
         tuned_seq_buckets_.insert(mb);
         const bool verbose = (std::getenv("DREX_CUDA_TUNE_LOG") != nullptr);
 
         // 1. Tune FlashAttention-2 TC tile variant for this seq_len bucket
-        if (kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8) {
+        const auto attn_id = prefix_ + "attn." + std::to_string(mb);
+        const int cached = search_->lookup(attn_id);
+        if (cached > 0 && cached <= static_cast<int>(Fa2Kind::Warp) &&
+            ((head_dim_ == 128 && cached <= static_cast<int>(Fa2Kind::TcD128_128x64_4w)) ||
+             (head_dim_ == 64 && cached == static_cast<int>(Fa2Kind::TcD64_64x64)) ||
+             cached >= static_cast<int>(Fa2Kind::Tensor16))) {
+            fa2_cache_[mb] = static_cast<Fa2Kind>(cached);
+        } else if (search_->allowed() && kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8) {
             unsigned int u_past = 0u, u_off = 0u, u_len = static_cast<unsigned int>(seq_len);
             parent_.cuMemcpyHtoDAsync_(d_pos_arr_,  &u_past, sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_offs_, &u_off,  sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_lens_, &u_len,  sizeof(unsigned int), parent_.stream_);
             const float scale = (layers_[0].attn_scale_over > 0.0f) ? layers_[0].attn_scale_over
                                                                    : (1.0f / std::sqrt(static_cast<float>(head_dim_)));
-            if (head_dim_ == 128) {
-                const Fa2Kind cands[] = {Fa2Kind::TcD128_32x32, Fa2Kind::TcD128_64x32, Fa2Kind::TcD128_64x64, Fa2Kind::TcD128_128x64_4w};
-                Fa2Kind best_f = Fa2Kind::TcD128_64x32;
-                double best_us = 1e12;
-                for (Fa2Kind fk : cands) {
-                    double us = measure_gpu_us_locked([&]() {
-                        return launch_fa2_variant(fk, seq_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
-                    }, 1, 3);
-                    if (us < best_us) { best_us = us; best_f = fk; }
-                }
-                fa2_cache_[mb] = best_f;
-                if (verbose) {
-                    std::fprintf(stderr, "[DREX CUDA Tune] M=%zu FA2 -> %s (%.1f us/layer)\n", seq_len, fa2_kind_name(best_f), best_us);
-                }
-            } else if (head_dim_ == 64 && parent_.f_fa2_d64_64x64_) {
-                fa2_cache_[mb] = Fa2Kind::TcD64_64x64;
+            std::vector<Fa2Kind> cands;
+            if (head_dim_ == 128)
+                cands = {Fa2Kind::TcD128_32x32, Fa2Kind::TcD128_64x32, Fa2Kind::TcD128_64x64,
+                         Fa2Kind::TcD128_128x64_4w};
+            if (head_dim_ == 64) cands.push_back(Fa2Kind::TcD64_64x64);
+            if (seq_len % 16 == 0 && max_seq_ % 16 == 0) cands.push_back(Fa2Kind::Tensor16);
+            if (seq_len <= 64 || (head_dim_ == 256 && seq_len % 16)) cands.push_back(Fa2Kind::Warp);
+            double best_us = 1e12;
+            for (auto fk : cands) {
+                const double us = measure_gpu_us_locked([&]() {
+                    return launch_fa2_variant(fk, seq_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
+                }, 1, 3);
+                if (us < best_us) { best_us = us; fa2_cache_[mb] = fk; }
             }
+            if (best_us < 1e12) search_->choices[attn_id] = static_cast<int>(fa2_cache_[mb]);
+            if (verbose && best_us < 1e12)
+                std::fprintf(stderr, "[DREX CUDA Tune] M=%zu attention %s (%.1f us/layer)\n",
+                             seq_len, fa2_kind_name(fa2_cache_[mb]), best_us);
         }
 
         // 2. Tune GEMM backend & cuBLASLt / cuBLAS Tensor Core algorithm per unique (fmt, M_bucket, N, K)
         auto tune_gemm_shape = [&](const CudaDeviceWeight& W, CUdeviceptr dX, CUdeviceptr dY, const char* tag, bool skip_bias = false) {
             auto key = std::make_tuple(static_cast<int>(W.fmt), mb, W.N, W.K);
             if (gemm_cache_.count(key)) return;
+            const auto id = shape_key(W, mb) + (W.packed ? ".cached" : ".stream");
+            const int stored = search_->lookup(id);
+            if (stored >= 0) {
+                GemmPlan restored{};
+                const int kind = stored >> 8, algo = stored & 255;
+                const bool bf = W.fmt == WeightFormat::BF16;
+                if (kind == (bf ? GemmPlan::CuBlasLtDirect : GemmPlan::DequantCuBlasLt) &&
+                    parent_.cublaslt_ready_ && W.N && W.K) {
+                    const auto variants = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, bf ? 32 : 10);
+                    if (static_cast<std::size_t>(algo) < variants.size()) {
+                        restored.mode = static_cast<GemmPlan::Mode>(kind);
+                        restored.lt_algo = variants[algo];
+                    }
+                } else if (kind == (bf ? GemmPlan::CuBlasDirect : GemmPlan::DequantCuBlas) &&
+                           algo >= 99 && algo <= 123 && parent_.cublas_ready_) {
+                    restored.mode = static_cast<GemmPlan::Mode>(kind);
+                    restored.cublas_algo = algo;
+                } else if (kind == GemmPlan::TcMma) restored.mode = GemmPlan::TcMma;
+                if (restored.mode != GemmPlan::Default) { gemm_cache_[key] = restored; return; }
+            }
+            if (!search_->allowed()) return;
             GemmPlan best{};
             double best_us = 1e12;
             int best_lt_idx = -1;
@@ -7771,7 +8171,7 @@ private:
             } else if ((parent_.cublas_ready_ || parent_.cublaslt_ready_) && (W.K % 32) == 0) {
                 if (parent_.cublaslt_ready_) {
                     const std::size_t max_chunk = std::min<std::size_t>(W.N, std::max<std::size_t>(2048u, (128ULL * 1024ULL * 1024ULL) / (W.K * sizeof(bf16))));
-                    if (max_chunk == W.N) {
+                    if (W.packed || max_chunk == W.N) {
                         auto lt_algos = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, 10);
                         for (int li = 0; li < static_cast<int>(lt_algos.size()); ++li) {
                             double us = measure_gpu_us_locked([&]() {
@@ -7791,6 +8191,7 @@ private:
                         CUBLAS_GEMM_DEFAULT_TENSOR_OP, 100, 102, 105, 107, 110, 114
                     };
                     for (int algo : q_algos) {
+                        if (algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP && best_us < 1e12 && seq_len > 512) break;
                         double us = measure_gpu_us_locked([&]() {
                             return launch_dequant_cublas(dX, W, dY, seq_len, algo, skip_bias);
                         }, 1, 3);
@@ -7802,7 +8203,7 @@ private:
                         }
                     }
                 }
-                if (!W.aligned_repack && seq_len <= 128 && parent_.cc_major_ >= 8) {
+                if (!W.aligned_repack && !W.packed && seq_len <= 128 && parent_.cc_major_ >= 8) {
                     CUfunction tcfn = nullptr;
                     if (W.fmt == WeightFormat::GGUF_Q4_K && (W.K % 256) == 0) tcfn = parent_.f_tc_q4_k_;
                     else if (W.fmt == WeightFormat::GGUF_Q4_0) tcfn = parent_.f_tc_q4_;
@@ -7822,6 +8223,8 @@ private:
             }
             if (best.mode != GemmPlan::Default) {
                 gemm_cache_[key] = best;
+                search_->choices[id] = (static_cast<int>(best.mode) << 8) |
+                    (best_lt_idx >= 0 ? best_lt_idx : best.cublas_algo);
                 if (verbose) {
                     const char* mname = (best.mode == GemmPlan::CuBlasLtDirect) ? "cublasLt"
                                       : (best.mode == GemmPlan::CuBlasDirect) ? "cublas"
@@ -7891,7 +8294,7 @@ private:
                         return true;
                 }
             }
-            if (W.aligned_repack) {
+            if (W.aligned_repack || W.packed) {
                 return launch_dequant_cublas(dX, W, dY, M, CUBLAS_GEMM_DEFAULT_TENSOR_OP, skip_bias);
             }
         }
@@ -7966,7 +8369,7 @@ private:
         }
 
         return parent_.dispatch_gemm_locked(dX_arg, W.fmt, W.dW, W.dB, dY,
-                                            M, W.N, W.K, 0, W.has_bias, fn, use_tc, use_dp4a, W.tensor_scale);
+                                            M, W.N, W.K, 0, W.has_bias && !skip_bias, fn, use_tc, use_dp4a, W.tensor_scale);
     }
 
     bool enqueue_layers_only(std::size_t total_tok, std::size_t B, bool fuse_tail_final_norm,
@@ -8000,6 +8403,9 @@ private:
         for (std::size_t l = 0; l < L; ++l) {
             const auto& lay = layers_[l];
             const int kv_mode = static_cast<int>(kv_dtype_);
+            const bool local = lay.sliding_window && d_cos_local_ && d_sin_local_;
+            CUdeviceptr cos_table = local ? d_cos_local_ : d_cos_tbl_;
+            CUdeviceptr sin_table = local ? d_sin_local_ : d_sin_tbl_;
             const bool use_packed_qkv = lay.has_fused_qkv && !use_paged && kv_mode == 0 && parent_.f_rope_kv_packed_ != nullptr;
 
             if (use_packed_qkv) {
@@ -8014,13 +8420,13 @@ private:
                 int zc = lay.zero_centered, hqn = lay.has_qn, hkn = lay.has_kn, hb = fuse_qkv_bias ? 1 : 0;
                 if (!hqn && !hkn && !rope_interleaved_ && u_rd == u_hd && (u_hd & 15u) == 0u && u_hd <= 256u &&
                     parent_.f_rope_kv_packed_fast_) {
-                    void* fargs[] = {&d_qkv_, &qb, &d_q_, &d_kv_k_, &d_kv_v_, &d_cos_tbl_, &d_sin_tbl_,
+                    void* fargs[] = {&d_qkv_, &qb, &d_q_, &d_kv_k_, &d_kv_v_, &cos_table, &sin_table,
                                      &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &uB, &uM, &u_nh, &u_nk, &u_hd,
                                      &u_ms, &u_li, &u_nl, &hb};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_packed_fast_, uM, 1, 1, 128, 1, 1, 0,
                                                 parent_.stream_, fargs, nullptr) != CUDA_SUCCESS) return false;
                 } else {
-                    void* rargs[] = {&d_qkv_, &qb, &d_q_, &d_kv_k_, &d_kv_v_, &qn, &kn, &d_cos_tbl_, &d_sin_tbl_,
+                    void* rargs[] = {&d_qkv_, &qb, &d_q_, &d_kv_k_, &d_kv_v_, &qn, &kn, &cos_table, &sin_table,
                                      &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &uB, &uM, &u_nh, &u_nk, &u_hd,
                                      &u_rd, &u_ms, &u_li, &u_nl, &eps, &zc, &hqn, &hkn, &rope_interleaved_, &hb};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_packed_, u_nh, uM, 1, 64, 1, 1, 0,
@@ -8052,7 +8458,7 @@ private:
                     unsigned int u_mb = static_cast<unsigned int>(max_blocks_per_seq);
                     unsigned int u_bs = static_cast<unsigned int>(paged_block_size_);
                     void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_paged_k_pool_, &d_paged_v_pool_, &qn, &kn,
-                                     &d_cos_tbl_, &d_sin_tbl_, &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &d_block_tables_,
+                                     &cos_table, &sin_table, &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &d_block_tables_,
                                      &uB, &uM, &u_nh, &u_nk, &u_hd, &u_rd, &u_mb, &u_bs,
                                      &u_li, &u_nl, &eps, &zc, &hqn, &hkn, &rope_interleaved_};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_paged_, u_nh, uM, 1, 64, 1, 1, 0,
@@ -8060,13 +8466,13 @@ private:
                 } else if (kv_mode != 0 && parent_.f_rope_kv_qkv_) {
                     int m_kv = kv_mode;
                     void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_kv_k_, &d_kv_v_, &d_kv_k_scales_, &d_kv_v_scales_,
-                                     &qn, &kn, &d_cos_tbl_, &d_sin_tbl_, &d_pos_arr_, &d_seq_offs_, &d_seq_lens_,
+                                     &qn, &kn, &cos_table, &sin_table, &d_pos_arr_, &d_seq_offs_, &d_seq_lens_,
                                      &uB, &uM, &u_nh, &u_nk, &u_hd, &u_rd, &u_ms, &u_li, &u_nl,
                                      &eps, &zc, &hqn, &hkn, &m_kv, &rope_interleaved_};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_qkv_, u_nh, uM, 1, 64, 1, 1, 0,
                                                 parent_.stream_, rargs, nullptr) != CUDA_SUCCESS) return false;
                 } else {
-                    void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_kv_k_, &d_kv_v_, &qn, &kn, &d_cos_tbl_, &d_sin_tbl_,
+                    void* rargs[] = {&d_q_, &d_k_, &d_v_, &d_kv_k_, &d_kv_v_, &qn, &kn, &cos_table, &sin_table,
                                      &d_pos_arr_, &d_seq_offs_, &d_seq_lens_, &uB, &uM, &u_nh, &u_nk, &u_hd,
                                      &u_rd, &u_ms, &u_li, &u_nl, &eps, &zc, &hqn, &hkn, &rope_interleaved_};
                     if (parent_.cuLaunchKernel_(parent_.f_rope_kv_, u_nh, uM, 1, 64, 1, 1, 0,
@@ -8082,11 +8488,20 @@ private:
 
                 // Fast path A: Ampere Tensor Core FlashAttention-2 Prefill (dynamically selected tile)
                 if (!use_paged && eff_kv_mode == 0 && total_tok > 4 && parent_.cc_major_ >= 8 &&
-                    (head_dim_ == 128 || head_dim_ == 64)) {
+                    (head_dim_ == 128 || head_dim_ == 64 || head_dim_ == 256)) {
                     Fa2Kind fk = (head_dim_ == 64) ? Fa2Kind::TcD64_64x64 : Fa2Kind::TcD128_64x32;
-                    auto it = fa2_cache_.find(m_bucket_of(total_tok));
+                    if (head_dim_ == 256) fk = Fa2Kind::Tensor16;
+                    const auto it = fa2_cache_.find(m_bucket_of(total_tok));
                     if (it != fa2_cache_.end()) fk = it->second;
                     attn_done = launch_fa2_variant(fk, total_tok, B, u_li, eff_scale, lay.sliding_window, lay.attn_softcap);
+                }
+
+                if (!attn_done && !use_paged && !eff_kv_mode && B == 1 && total_tok > 4 && head_dim_ <= 256) {
+                    if (head_dim_ == 64 || head_dim_ == 128)
+                        attn_done = launch_fa2_variant(head_dim_ == 64 ? Fa2Kind::TcD64_64x64 : Fa2Kind::TcD128_64x32,
+                                                       total_tok, B, u_li, eff_scale, lay.sliding_window, lay.attn_softcap);
+                    if (!attn_done) attn_done = launch_fa2_variant(Fa2Kind::Warp, total_tok, B, u_li,
+                                                                   eff_scale, lay.sliding_window, lay.attn_softcap);
                 }
 
                 // Fast path B: GQA-grouped Vectorized Split-KV FlashDecoding for decode (total_tok <= 4)
@@ -8303,6 +8718,7 @@ private:
             if (p) parent_.cuMemFree_(p);
         }
         allocated_.clear();
+        d_cos_local_ = d_sin_local_ = 0;
         free_p(d_dummy_buf_);
         free_p(d_kv_k_);
         free_p(d_kv_v_);
@@ -8357,6 +8773,8 @@ private:
         destroy_locked();
     }
 
+    std::shared_ptr<strategy::KernelSearch> search_;
+    std::string prefix_;
     CudaBackend& parent_;
     std::size_t H_ = 0, I_ = 0, V_ = 0;
     std::size_t num_heads_ = 0, num_kv_heads_ = 0, head_dim_ = 0, rotary_dim_ = 0;
@@ -8372,6 +8790,7 @@ private:
 
     std::vector<CudaResidentLayer> layers_;
     CudaDeviceWeight lm_head_;
+    CUdeviceptr d_cos_local_ = 0, d_sin_local_ = 0;
     CUdeviceptr d_cos_tbl_ = 0, d_sin_tbl_ = 0, d_final_norm_ = 0;
     CUdeviceptr d_dummy_buf_ = 0;
     std::vector<CUdeviceptr> allocated_;

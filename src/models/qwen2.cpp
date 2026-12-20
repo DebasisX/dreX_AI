@@ -1271,6 +1271,7 @@ strategy::ModelWorkload Qwen2Model::describe_workload() const {
     w.tied_embeddings    = cfg_.tie_word_embeddings;
     w.multimodal         = vision_.valid();
 
+    w.attention_windows.resize(layers_.size());
     // One entry per kernel call, with the same (N, K, stride) the kernel gives to the planner
     const auto linear = [&](const char* role, const QuantLinearWeight& m) {
         w.add({role, m.format, m.rows, m.cols, m.row_bytes(), 0, 1, false});
@@ -1280,6 +1281,7 @@ strategy::ModelWorkload Qwen2Model::describe_workload() const {
         const auto& g = lay.full_attn.weights();
         const auto& f = lay.dense_ffn.weights();
         w.sliding_window = std::max(w.sliding_window, g.sliding_window);
+        w.attention_windows[static_cast<std::size_t>(&lay - layers_.data())] = g.sliding_window;
         w.add({"qkv", g.wq.format, g.wq.rows + g.wk.rows + g.wv.rows, g.wq.cols,
                (g.wq.row_bytes() + g.wk.row_bytes() + g.wv.row_bytes()) / 3, 0, 1, false});
         linear("attn_out", g.wo);
@@ -1500,6 +1502,7 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
 
     auto build_desc = [&](std::size_t n_layers, bool lm_head_flag) {
         hal::ResidentModelDesc desc;
+        desc.kernel_search = kernel_search;
         desc.hidden_size       = cfg_.hidden_size;
         desc.intermediate_size = cfg_.intermediate_size;
         desc.vocab_size        = cfg_.vocab_size;

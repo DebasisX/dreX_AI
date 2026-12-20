@@ -1,3 +1,5 @@
+#include <charconv>
+#include <sstream>
 #include "drex/loader/image_io.hpp"
 #include "drex/hal/backend.hpp"
 #include "drex/loader/bpe_tokenizer.hpp"
@@ -242,7 +244,9 @@ void print_usage() {
         "Execution Strategy (measured on this machine, stored per user, reused on later starts):\n"
         "  --tune <mode>            auto: stored strategy, else up to 10 s of tuning at load (default)\n"
         "                           quick: tune again within 10 s; deep: full search, resumable\n"
-        "                           verify: stored strategy against the default; off: no strategy\n"
+        "                           verify: check the default, offline: prepared routes, off: no strategy\n"
+        "  --prepare-only          Save verified offline choices, then exit (deep mode)\n"
+        "  --prepare-lengths <csv> Prompt lengths for preparation, e.g. 1,128,1024\n"
         "  --tune-budget <s>        Startup time auto and quick tuning may use (default: 10)\n"
         "  --strategy-cache <dir>   Folder for stored strategies (default: per-user cache)\n"
         "  --show-strategy          Print the selected strategy after loading\n"
@@ -440,7 +444,7 @@ void print_chat_help() {
         "  /bench [N]       Run pre-warmed TTFT + ITL benchmark (default N=64 tokens)\n"
         "  /peak            Show Peak Mode silicon, GPU/NPU accelerators & profile\n"
         "  /tune            Run drex_probe Auto-Tune and reload Peak Mode profile\n"
-        "  /tune <mode>     Tune this model's execution strategy: auto, quick, deep, verify, off\n"
+        "  /tune <mode>     Tune this model's execution strategy: auto, quick, deep, offline, verify, off\n"
         "  /models          List all local GGUF models in this workspace\n"
         "  /load <#|path>   Switch to another model by index (from /models) or path\n"
         "  /hw <spec>       Select hardware: cpu, gpu, npu, cpu+gpu, all\n"
@@ -519,6 +523,7 @@ int main(int argc, char** argv) {
     std::string kv_dtype_str;
     std::optional<drex::strategy::TuneMode> tune_cli;
     drex::strategy::TuneOptions tuning;
+    bool prepare_only = false;
     bool show_strategy       = false;
     std::string strategy_report_path;
 
@@ -636,7 +641,21 @@ int main(int argc, char** argv) {
             hw_mask_cli |= drex::hal::parse_hw_mask(argv[++i]);
         } else if (std::strcmp(a, "--tune") == 0 && i + 1 < argc) {
             tune_cli = drex::strategy::parse_tune_mode(argv[++i]);
-            if (!tune_cli) { std::cerr << "Invalid --tune (auto|quick|deep|verify|off)\n"; return 1; }
+            if (!tune_cli) { std::cerr << "Invalid --tune (auto|quick|deep|verify|off|offline)\n"; return 1; }
+        } else if (std::strcmp(a, "--prepare-only") == 0) {
+            prepare_only = true;
+        } else if (std::strcmp(a, "--prepare-lengths") == 0 && i + 1 < argc) {
+            std::istringstream list(argv[++i]);
+            std::string field;
+            while (std::getline(list, field, ',')) {
+                std::size_t n = 0;
+                const auto parsed = std::from_chars(field.data(), field.data()+field.size(), n);
+                if (parsed.ec != std::errc{} || parsed.ptr != field.data()+field.size() || !n) {
+                    std::cerr << "Invalid preparation length\n"; return 1;
+                }
+                tuning.prepare_lengths.push_back(n);
+            }
+            prepare_only = true;
         } else if (std::strcmp(a, "--tune-budget") == 0 && i + 1 < argc) {
             tuning.startup_budget_s = std::atof(argv[++i]);
             if (!(tuning.startup_budget_s > 0.0)) { std::cerr << "Invalid --tune-budget (seconds > 0)\n"; return 1; }
@@ -693,6 +712,13 @@ int main(int argc, char** argv) {
     opts.max_batch_size  = batch_size;
     opts.hw_mask         = eff_hw_mask;
     opts.enable_hetero   = (eff_hw_mask != drex::hal::kMaskCPU);
+    if (prepare_only) {
+        if (tune_cli && *tune_cli != drex::strategy::TuneMode::Deep) {
+            std::cerr << "Preparation requires deep tuning\n"; return 1;
+        }
+        tune_cli = drex::strategy::TuneMode::Deep;
+        if (tuning.prepare_lengths.empty()) tuning.prepare_lengths.push_back(tuning.prompt_tokens);
+    }
     opts.tune            = tune_cli;
     opts.tuning          = tuning;
     // After a model is loaded: what was chosen, and optionally the full evidence as JSON
@@ -951,7 +977,7 @@ int main(int argc, char** argv) {
             }
             if (line.rfind("/tune ", 0) == 0) {
                 const auto m = drex::strategy::parse_tune_mode(line.substr(6));
-                if (!m) { std::cout << "[Usage: /tune, or /tune auto|quick|deep|verify|off]\n"; continue; }
+                if (!m) { std::cout << "[Usage: /tune, or /tune auto|quick|deep|verify|off|offline]\n"; continue; }
                 std::cout << "[Tuning the execution strategy of this model...]\n" << std::flush;
                 history.clear(); // the KV cache is dropped
                 if (auto st = rt->tune(*m); !st) std::cerr << "[TUNE] " << st.error().message << "\n";
@@ -1114,6 +1140,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (!report_strategy(rt)) return 1;
+    if (prepare_only) return 0;
 
     if (!draft_model_path.empty()) {
         auto dst = rt.load_draft_model(draft_model_path);

@@ -187,7 +187,7 @@ private:
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
 
     Status start_strategy();
-    void   begin_request(std::size_t prompt_tokens); // selects the plan of this prompt length
+    Status begin_request(std::size_t prompt_tokens, std::size_t outputs = 0); // selects the plan of this prompt length
     void   note_prefill(std::size_t tokens, double ms) noexcept;
     void   note_decode(double ms) noexcept;
     void   check_drift();

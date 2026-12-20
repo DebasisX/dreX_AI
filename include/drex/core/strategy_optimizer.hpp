@@ -164,9 +164,9 @@ inline PairedTrial comparable_pair(const StrategyPlan& a, const StrategyPlan& b,
     if (same_prefill(a, b)) p.incumbent.first_ms = p.challenger.first_ms = 0.5 * (p.incumbent.first_ms + p.challenger.first_ms);
     return p;
 }
-inline double screening_gain(const StrategyPlan& a, const TrialMetrics& ma, const StrategyPlan& b, const TrialMetrics& mb) noexcept {
+inline double screening_gain(const StrategyPlan& a, const TrialMetrics& ma, const StrategyPlan& b, const TrialMetrics& mb, std::size_t steps = 0) noexcept {
     const PairedTrial p = comparable_pair(a, b, {0, false, ma, mb});
-    return combined_gain(p.incumbent, p.challenger);
+    return combined_gain(p.incumbent, p.challenger, steps);
 }
 
 // cands[0] is the incumbent or, with an empty cache, the default reference.
@@ -227,7 +227,7 @@ ValidationResult validate_candidates(const std::vector<StrategyCandidate>& cands
         const TrialMetrics& p = cands[i].predicted;
         const int group = i == 0 ? 0 : (cands[i].pinned ? 1 : (p.valid() ? 2 : 3));
         const bool comparable = group == 2 && cands[0].predicted.valid();
-        return std::pair<int, double>(group, comparable ? -combined_gain(cands[0].predicted, p) : 0.0);
+        return std::pair<int, double>(group, comparable ? -combined_gain(cands[0].predicted, p, rules.decode_steps) : 0.0);
     };
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return rank(a) < rank(b); });
     const auto led_by_challenger = [](const std::vector<PairedTrial>& p) {
@@ -273,7 +273,7 @@ ValidationResult validate_candidates(const std::vector<StrategyCandidate>& cands
     } else {
         for (std::size_t i = 0; i < cands.size(); ++i) {
             if (i == reference || !usable(i)) continue;
-            const double g = screening_gain(cands[reference].plan, r.screening[reference], cands[i].plan, r.screening[i]);
+            const double g = screening_gain(cands[reference].plan, r.screening[reference], cands[i].plan, r.screening[i], rules.decode_steps);
             if (g > best_gain) { best_gain = g; best = i; }
         }
     }

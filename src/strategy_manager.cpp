@@ -1,3 +1,4 @@
+#include <charconv>
 #include "drex/runtime/strategy_manager.hpp"
 
 #include "drex/core/joint_tuner.hpp"
@@ -100,13 +101,14 @@ const char* tune_mode_name(TuneMode m) noexcept {
         case TuneMode::Quick:  return "quick";
         case TuneMode::Deep:   return "deep";
         case TuneMode::Verify: return "verify";
+        case TuneMode::Offline: return "offline";
         case TuneMode::Off:    return "off";
     }
     return "unknown";
 }
 
 std::optional<TuneMode> parse_tune_mode(std::string_view s) noexcept {
-    for (const TuneMode m : {TuneMode::Auto, TuneMode::Quick, TuneMode::Deep, TuneMode::Verify, TuneMode::Off})
+    for (const TuneMode m : {TuneMode::Auto, TuneMode::Quick, TuneMode::Deep, TuneMode::Verify, TuneMode::Off, TuneMode::Offline})
         if (s == tune_mode_name(m)) return m;
     return std::nullopt;
 }
@@ -128,6 +130,13 @@ double StrategyManager::now_s() const noexcept {
 void StrategyManager::identify() {
     workload_ = model_.describe_workload();
     model_fp_ = workload_fingerprint(workload_);
+    if (!opts_.validation_tokens.empty()) {
+        Fingerprint example;
+        example.add(model_fp_).add(opts_.validation_tokens.size());
+        for (const auto token : opts_.validation_tokens) example.add(token);
+        for (const auto x : opts_.validation_logits) example.add(std::bit_cast<std::uint32_t>(x));
+        model_fp_ = example.hex();
+    }
     for (const OperatorShape& o : workload_.ops) {
         const std::string key = weight_format_profile_key(o.fmt);
         if (("+" + weight_dtype_ + "+").find("+" + key + "+") == std::string::npos)
@@ -149,9 +158,11 @@ void StrategyManager::identify() {
     hardware_fp_  = hardware_key_ + "-" + versions.hex();
 }
 
-std::string StrategyManager::key_for(std::size_t prompt_tokens) const {
+std::string StrategyManager::key_for(std::size_t prompt_tokens, std::optional<std::size_t> steps) const {
     return strategy_key(hardware_key_, model_fp_, serving_ ? WorkloadClass::Server : WorkloadClass::Text, prompt_tokens,
-                        serving_ ? opts_.server_batch : 1, mask_);
+                        serving_ ? opts_.server_batch : 1, mask_) +
+           (serving_ ? std::string{} : "-d" + std::to_string(steps.value_or(opts_.expected_decode_steps))) +
+           (opts_.benchmark_pin.empty() ? "" : "-pin" + Fingerprint{}.add(opts_.benchmark_pin).hex());
 }
 
 std::string StrategyManager::plan_label(const StrategyPlan& p) const {
@@ -195,6 +206,8 @@ void StrategyManager::apply_default() {
     pool_.set_steal_subchunks(profile_stealing_);
     model_.set_strategy(nullptr);
     applied_.reset();
+    request_plan_.reset();
+    offline_prompt_ = 0;
     applied_bucket_ = -1;
     server_applied_ = false;
 }
@@ -226,6 +239,14 @@ void StrategyManager::load_table() {
         if (!rec) { report_.warnings.push_back("ignored a stored strategy: " + rec.error().message); continue; }
         const std::string stale = stale_reason(*rec, hardware_fp_, model_fp_, weight_dtype_, workload_.kv_dtype, mask_);
         if (!stale.empty()) { report_.warnings.push_back("stored strategy needs revalidation: " + stale); continue; }
+        if (report_.mode == TuneMode::Auto && rec->status == Validation::Validated &&
+            b == bucket_index(opts_.prompt_tokens) && prepared_.empty()) {
+            const auto* kernels = s.active->get("backend_choices");
+            if (kernels && kernels->is_object())
+                for (const auto& [name, choice] : kernels->as_object())
+                    if (choice.is_int() && choice.as_int() >= 0 && choice.as_int() <= 65535)
+                        model_.kernel_search->choices[name] = static_cast<int>(choice.as_int());
+        }
         table_[b] = std::move(*rec);
     }
     refresh_nearest();
@@ -255,12 +276,27 @@ void StrategyManager::on_server_batch() {
 }
 
 void StrategyManager::load_only(std::uint8_t device_mask) {
+    short_cpu_.reset();
+    horizons_.clear();
+    prepared_.clear();
+    model_.kernel_search->choices.clear();
+    if (report_.mode == TuneMode::Offline) {
+        apply_default();
+        mask_ = device_mask;
+        for (auto& t : table_) t.reset();
+        applied_bucket_ = -1;
+        refresh_nearest();
+        if (auto st = restore_prepared(true); !st) report_.note = st.error().message;
+        return;
+    }
     mask_ = device_mask;
     report_ = {};
     report_.mode = TuneMode::Auto;
     report_.key  = key_for(opts_.prompt_tokens);
     monitor_.reset();
+    (void)restore_prepared(false);
     load_table();
+    (void)check_short_route(false);
     apply_default();
     on_request(opts_.prompt_tokens);
     expect_measured();
@@ -277,6 +313,17 @@ void StrategyManager::load_only(std::uint8_t device_mask) {
 }
 
 void StrategyManager::on_request(std::size_t prompt_tokens) {
+    if (request_plan_) {
+        request_plan_.reset();
+        applied_bucket_ = -1;
+    }
+    if (short_cpu_ && prompt_tokens == kLogitsTokens) {
+        request_plan_ = *short_cpu_;
+        apply(request_plan_->plan);
+        applied_bucket_ = static_cast<int>(bucket_index(prompt_tokens));
+        server_applied_ = false;
+        return;
+    }
     const int b = nearest_[bucket_index(prompt_tokens)];
     if (b < 0 || (b == applied_bucket_ && !server_applied_)) return;
     apply(table_[static_cast<std::size_t>(b)]->plan);
@@ -285,6 +332,7 @@ void StrategyManager::on_request(std::size_t prompt_tokens) {
 }
 
 const StrategyRecord* StrategyManager::active() const noexcept {
+    if (request_plan_) return &*request_plan_;
     return applied_bucket_ >= 0 && table_[static_cast<std::size_t>(applied_bucket_)]
         ? &*table_[static_cast<std::size_t>(applied_bucket_)] : nullptr;
 }
@@ -315,7 +363,30 @@ TrialOutcome StrategyManager::trial(const StrategyPlan& plan, std::uint32_t wind
     if (changed || is_reference) {
         // One-off work (device upload, pipeline creation, weight packing) is not part of a request
         model_.reset();
-        auto w = model_.prefill(std::span(prompt_).first(warm), greedy, planner_, pool_);
+        // Before a full warm-up, bound the cost of a new placement with a
+        // short, warm decode. Do not charge pipeline creation or uploads.
+        const bool probe = window == 0 && !is_reference && best_request_ms_ > 0;
+        const auto prefix = probe ? std::min<std::size_t>(8, warm) : warm;
+        auto w = model_.prefill(std::span(prompt_).first(prefix), greedy, planner_, pool_);
+        if (probe && w) {
+            if (late()) { model_.reset(); out.out_of_time = true; return out; }
+            w = model_.decode_next(*w, greedy, planner_, pool_);
+            if (!w) { out.error = w.error().message; return out; }
+            double decode_ms = std::numeric_limits<double>::infinity();
+            for (int i = 0; i < 2; ++i) {
+                const double start = wall_s();
+                w = model_.decode_next(*w, greedy, planner_, pool_);
+                if (!w) { out.error = w.error().message; return out; }
+                decode_ms = std::min(decode_ms, (wall_s()-start)*1e3);
+            }
+            if (decode_ms * text_rules().decode_steps > 2.0 * best_request_ms_) {
+                model_.reset();
+                out.error = "pruned: warm decode alone exceeds twice the best measured request";
+                return out;
+            }
+            model_.reset();
+            w = model_.prefill(std::span(prompt_).first(warm), greedy, planner_, pool_);
+        }
         if (w) w = model_.decode_next(*w, greedy, planner_, pool_);
         if (!w) { out.error = w.error().message; return out; }
         if (late()) { model_.reset(); out.out_of_time = true; return out; }
@@ -364,12 +435,24 @@ TrialOutcome StrategyManager::trial(const StrategyPlan& plan, std::uint32_t wind
     }
 
     out.correct = static_cast<double>(agree) >= kMinTokenAgreement * static_cast<double>(steps.size() + 1);
-    if (window == 0 && out.correct) {
+    if (!window && out.correct && !opts_.validation_tokens.empty()) {
         model_.reset();
-        auto logits = model_.forward_logits(std::span(prompt_).first(std::min(kLogitsTokens, prompt_.size())), planner_, pool_);
+        auto logits = model_.forward_logits(opts_.validation_tokens, planner_, pool_);
         if (!logits) { out.error = logits.error().message; return out; }
-        if (reference_.logits.empty()) reference_.logits = std::move(*logits);
-        else out.correct = cosine(reference_.logits, *logits) >= kMinLogitsCosine;
+        out.correct = cosine(opts_.validation_logits, *logits) >= kMinLogitsCosine;
+        if (!out.correct) out.error = "trusted reference logits differ";
+    }
+    if (window == 0 && out.correct) {
+        const auto checks = plan.uses_accelerator() && !cpu_logits_.empty() ? cpu_logits_.size() : 1;
+        for (std::size_t i = 0; i < checks && out.correct; ++i) {
+            if (late()) { model_.reset(); out.out_of_time = true; return out; }
+            model_.reset();
+            auto logits = model_.forward_logits(validation_prompts_[i], planner_, pool_);
+            if (!logits) { out.error = logits.error().message; return out; }
+            if (!cpu_logits_.empty()) out.correct = cosine(cpu_logits_[i], *logits) >= kMinLogitsCosine;
+            else if (reference_.logits.empty()) reference_.logits = std::move(*logits);
+            else out.correct = cosine(reference_.logits, *logits) >= kMinLogitsCosine;
+        }
     }
     model_.reset();
     return out;
@@ -626,6 +709,52 @@ bool StrategyManager::tune_head(const std::vector<ShapeKernel>& kernels, bool de
 // ----------------------------------------------------------------------------
 // Placement candidates
 // ----------------------------------------------------------------------------
+// Project a sequence of kernels independently. Using the first tensor's dtype
+// for the whole graph loses mixed output heads and quantized projections.
+static RooflineEstimate project_phase(const ModelWorkload& w, const HardwareProfile& hw,
+                                      const hal::AcceleratorProfile* acc, bool hybrid,
+                                      std::size_t tokens, bool decode, double measured = 0) {
+    std::vector<std::pair<PhaseWork, DeviceRates>> parts;
+    const auto rates = [&](const OperatorShape* op, bool device) {
+        const auto* dtype = op ? hw.find_dtype(weight_format_profile_key(op->fmt)) : nullptr;
+        DeviceRates r;
+        if (!device) {
+            r.peak_gflops = std::max(hw.peak_gflops, hw.vnni_peak_gflops);
+            r.peak_gbps = std::max(hw.mem_bw_gbps, hw.best_read_gbps("cpu", "dram"));
+            r.sustained_gflops = dtype && dtype->cpu_prefill_gflops > 0 ? dtype->cpu_prefill_gflops : hw.peak_gflops;
+            r.sustained_gbps = dtype && decode && dtype->cpu_decode_gbps > 0 ? dtype->cpu_decode_gbps : hw.mem_bw_gbps;
+        } else {
+            const auto& ap = *acc;
+            const bool here = dtype && dtype->gpu.tuned && hal::backend_name_matches(dtype->gpu.best_backend, ap.caps.backend);
+            r.peak_gflops = std::max({ap.peak_fp16_gflops, ap.peak_fp32_gflops, ap.peak_bf16_gflops});
+            r.peak_gbps = ap.mem_bw_gbps;
+            r.sustained_gflops = here && dtype->gpu_prefill_gflops > 0 ? dtype->gpu_prefill_gflops : r.peak_gflops;
+            r.sustained_gbps = here && decode && dtype->gpu_decode_gbps > 0 ? dtype->gpu_decode_gbps : r.peak_gbps;
+        }
+        r.peak_gflops = std::max(r.peak_gflops, r.sustained_gflops);
+        r.peak_gbps = std::max(r.peak_gbps, r.sustained_gbps);
+        return r;
+    };
+    const bool on_device = acc && !(hybrid && decode);
+    const std::string device = on_device ? hal::backend_kind_name(acc->caps.backend) : "cpu";
+    double overhead = on_device ? (acc->launch_latency_us + acc->sync_latency_us) / 1e3 : 0;
+    const double kv_write = static_cast<double>(w.kv_bytes_per_token) * (decode ? 1 : tokens);
+    if (hybrid && on_device) {
+        const auto bw = acc->kv_export_bw_gbps > 0 ? acc->kv_export_bw_gbps : acc->d2h_bw_gbps;
+        if (bw > 0) overhead += kv_write / bw / 1e6 + acc->kv_export_fixed_us / 1e3;
+    }
+    parts.push_back({{device, w.attention_flops(tokens, decode),
+                      kv_write + (decode ? w.kv_read_bytes(tokens) : 0), overhead}, rates(nullptr, on_device)});
+    for (const auto& op : w.ops) {
+        const bool gpu = on_device && !(hybrid && op.last_token_only);
+        parts.push_back({{gpu ? device : "cpu", op.flops_per_forward(decode ? 1 : tokens),
+                          op.bytes_per_forward(), 0}, rates(&op, gpu)});
+    }
+    auto e = estimate_sequential(decode ? "decode" : "prefill", parts, measured);
+    e.device = device + (hybrid && on_device ? " + cpu" : "");
+    return e;
+}
+
 PlanningInput StrategyManager::planning_input(bool deep, const StrategyPlan& reference) const {
     PlanningInput in;
     const HardwareProfile& hw = planner_.hw();
@@ -634,28 +763,20 @@ PlanningInput StrategyManager::planning_input(bool deep, const StrategyPlan& ref
     in.layers          = workload_.layers;
     in.kv_bytes        = workload_.kv_bytes_per_token * workload_.max_seq_len;
     in.workspace_bytes = std::size_t{64} << 20;
-    double layer_bytes = 0.0, flops = 0.0;
+    double layer_bytes = 0.0;
     for (const OperatorShape& o : workload_.ops) {
         if (o.last_token_only) in.lm_head_bytes += static_cast<std::size_t>(o.bytes_per_forward());
         else layer_bytes += o.bytes_per_forward();
-        flops += o.flops_per_forward(prompt_.size());
     }
     in.layer_bytes = workload_.layers ? static_cast<std::size_t>(layer_bytes) / workload_.layers : 0;
 
-    // T = max(F / P, D / BW), from measured sustained numbers when the profile has them
-    const double bytes = workload_.decode_bytes();
-    const auto predict = [&](double prefill_gf, double prefill_gbps, double decode_gbps) {
+    const auto predict = [&](const hal::AcceleratorProfile* ap, bool hybrid) {
         TrialMetrics m;
-        if (prefill_gf <= 0.0 || decode_gbps <= 0.0) return m;
-        m.first_ms = std::max(flops / prefill_gf, bytes / std::max(1.0, prefill_gbps)) / 1e6;
-        m.step_ms  = bytes / decode_gbps / 1e6;
+        m.first_ms = project_phase(workload_, hw, ap, hybrid, prompt_.size(), false).predicted_ms;
+        m.step_ms = project_phase(workload_, hw, ap, hybrid, prompt_.size(), true).predicted_ms;
         return m;
     };
-    const WeightFormat fmt = workload_.ops.empty() ? WeightFormat::BF16 : workload_.ops.front().fmt;
-    const auto* dr = hw.find_dtype(weight_format_profile_key(fmt));
-    const double cpu_gf = dr && dr->cpu_prefill_gflops > 0.0 ? dr->cpu_prefill_gflops : hw.peak_gflops;
-    const double cpu_bw = dr && dr->cpu_decode_gbps > 0.0 ? dr->cpu_decode_gbps : hw.mem_bw_gbps;
-    in.predicted_cpu = predict(cpu_gf, cpu_bw, cpu_bw);
+    in.predicted_cpu = predict(nullptr, false);
 
     if (!hetero_) return in;
     const auto backends = hal::BackendRegistry::instance().available_backends();
@@ -683,14 +804,18 @@ PlanningInput StrategyManager::planning_input(bool deep, const StrategyPlan& ref
         d.supports_kv_export = hal::resident_exports_kv(b->kind());
         // Moving the weights to a second API of a device costs an upload nobody can interrupt
         d.bounded_trials = d.backend == reference.backend && d.device_index == reference.device_index;
+        // A resolved full placement already owns its allocations. A second
+        // free-memory sample cannot be used to reject that same allocation.
+        if (d.bounded_trials && reference.placement == Placement::GpuResident &&
+            reference.gpu_layers == in.layers && d.free_bytes) {
+            const auto live = in.layers * in.layer_bytes + in.kv_bytes + in.workspace_bytes
+                            + (reference.lm_head_on_gpu ? in.lm_head_bytes : 0);
+            d.free_bytes = std::max(d.free_bytes, live);
+        }
         for (const auto& ap : hw.accelerators) {
             if (ap.caps.backend != b->kind() || ap.caps.device_index != caps.device_index) continue;
-            const bool measured_here = dr && dr->gpu.tuned && hal::backend_name_matches(dr->gpu.best_backend, b->kind());
-            const double gf = measured_here && dr->gpu_prefill_gflops > 0.0
-                ? dr->gpu_prefill_gflops : std::max({ap.peak_fp16_gflops, ap.peak_fp32_gflops, ap.peak_bf16_gflops});
-            const double bw = measured_here && dr->gpu_decode_gbps > 0.0 ? dr->gpu_decode_gbps : ap.mem_bw_gbps;
-            d.predicted_resident = predict(gf, ap.mem_bw_gbps, bw);
-            d.predicted_hybrid   = predict(gf, ap.mem_bw_gbps, cpu_bw);
+            d.predicted_resident = predict(&ap, false);
+            d.predicted_hybrid = predict(&ap, true);
         }
         in.accelerators.push_back(std::move(d));
     }
@@ -769,10 +894,164 @@ Status StrategyManager::save(StrategyRecord& rec, bool new_plan) {
     rec.kernel_revision = kKernelRevision;
     if (new_plan || rec.created_utc.empty()) rec.created_utc = utc_now();
     if (store_.root().empty()) return {};
-    const json::Value v = record_to_json(rec);
+    auto v = record_to_json(rec);
+    const auto& search = *model_.kernel_search;
+    if (!serving_ && rec.status == Validation::Validated && !search.interrupted && !search.choices.empty()) {
+        json::Object choices;
+        for (const auto& [key, choice] : search.choices) choices[key] = json::Value(choice);
+        std::get<json::Object>(v.data)["backend_choices"] = json::Value(std::move(choices));
+    }
     auto st = new_plan ? store_.promote(report_.key, v, revision_) : store_.update(report_.key, v, revision_);
     if (st) ++revision_;
     return st;
+}
+
+// Prepared snapshots have their own revision history. A partial search or a
+// cancelled preparation never overwrites the last complete manifest.
+std::string StrategyManager::prepared_key() const {
+    return "prepared-" + Fingerprint{}.add(key_for(1)).add(workload_.max_seq_len)
+        .add(opts_.server_batch).hex();
+}
+
+Status StrategyManager::restore_prepared(bool required) {
+    const auto miss = [&](std::string reason) -> Status {
+        if (!required) return {};
+        return fail(ErrorCode::InvalidArgument, "Offline preparation required: " + reason);
+    };
+    const auto stored = store_.load(prepared_key());
+    if (!stored.active) return miss("no compatible snapshot for this model and device mask");
+    const auto* rows = stored.active->get("routes");
+    const auto* settings = stored.active->get("kernels");
+    if (!rows || !rows->is_object() || !settings || !settings->is_object()) return miss("invalid manifest");
+    std::map<std::size_t, StrategyRecord> routes;
+    for (const auto& [key, value] : rows->as_object()) {
+        std::size_t n = 0;
+        const auto parsed = std::from_chars(key.data(), key.data() + key.size(), n);
+        if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size() ||
+            !n || n > workload_.max_seq_len) return miss("invalid prompt coverage");
+        auto rec = record_from_json(value);
+        if (!rec || rec->status != Validation::Validated ||
+            !stale_reason(*rec, hardware_fp_, model_fp_, weight_dtype_, workload_.kv_dtype, mask_).empty())
+            return miss("stale or unverified route");
+        routes.emplace(n, std::move(*rec));
+    }
+    if (routes.empty()) return miss("empty snapshot");
+    KernelSearch::Choices choices;
+    for (const auto& [name, value] : settings->as_object()) {
+        if (!value.is_int() || value.as_int() < 0 || value.as_int() > 65535)
+            return miss("invalid kernel choice");
+        choices[name] = static_cast<int>(value.as_int());
+    }
+    model_.kernel_search->choices = std::move(choices);
+    prepared_ = std::move(routes);
+    if (required) {
+        const auto& [n, rec] = *prepared_.begin();
+        install(bucket_index(n), rec);
+        on_request(n);
+        report_.note = "using prepared routes without kernel search";
+        report_.from_cache = true;
+    }
+    return {};
+}
+
+Status StrategyManager::prepare() {
+    if (store_.root().empty()) return fail(ErrorCode::IoError, "No strategy cache directory");
+    const auto key = prepared_key();
+    const auto rev = store_.load(key).revision;
+    json::Object rows, settings, snapshot;
+    std::map<std::size_t, StrategyRecord> ready;
+    for (const auto n : opts_.prepare_lengths) {
+        if (!n || n >= workload_.max_seq_len || cancel_.load() || !model_.kernel_search->allowed())
+            return fail(ErrorCode::InvalidArgument, "Incomplete preparation at prompt " + std::to_string(n));
+        on_request(n);
+        const auto* rec = active();
+        if (!rec || rec->status != Validation::Validated || !rec->measured.valid())
+            return fail(ErrorCode::InvalidArgument, "Preparation needs a validated strategy for " + std::to_string(n));
+        std::vector<std::size_t> ids(n);
+        const auto vocab = std::max<std::size_t>(1, workload_.vocab);
+        for (std::size_t i = 0; i < n; ++i) ids[i] = (i * 7919 + 1013) % vocab;
+        model_.reset();
+        auto token = model_.prefill(ids, SamplingParams{}, planner_, pool_);
+        const auto ran = model_.executed_placement();
+        const auto intended = rec->plan.placement;
+        if (token) token = model_.decode_next(*token, SamplingParams{}, planner_, pool_);
+        const auto fallback = model_.fallback_reason();
+        model_.reset();
+        if (!token) return std::unexpected(token.error());
+        if (ran != intended && intended != Placement::PerOperator && intended != Placement::NpuResident &&
+            n >= rec->plan.gpu_prefill_min_seq)
+            return fail(ErrorCode::BackendUnavailable, "Unexpected execution during preparation");
+        if (!fallback.empty() || model_.kernel_search->interrupted || cancel_.load())
+            return fail(ErrorCode::BackendUnavailable, "Preparation failed or interrupted: " + std::string(fallback));
+        rows[std::to_string(n)] = record_to_json(*rec);
+        ready.emplace(n, *rec);
+    }
+    for (const auto& [name, choice] : model_.kernel_search->choices) settings[name] = json::Value(choice);
+    snapshot["kernels"] = json::Value(std::move(settings));
+    snapshot["routes"] = json::Value(std::move(rows));
+    auto st = store_.promote(key, json::Value(std::move(snapshot)), rev);
+    if (st) prepared_ = std::move(ready);
+    return st;
+}
+
+Status StrategyManager::select_request(std::size_t tokens, std::size_t outputs) {
+    if (!opts_.validation_tokens.empty() && report_.mode != TuneMode::Offline) {
+        const int b = nearest_[bucket_index(tokens)];
+        if (b < 0 || table_[static_cast<std::size_t>(b)]->status != Validation::Validated)
+            return fail(ErrorCode::BackendUnavailable, "No validated route for the trusted example");
+    }
+    if (report_.mode == TuneMode::Offline) {
+        auto it = prepared_.find(tokens);
+        if (it == prepared_.end() || (outputs && outputs - 1 > opts_.expected_decode_steps))
+            return fail(ErrorCode::InvalidArgument, "Offline preparation required for prompt length " +
+                        std::to_string(tokens) + " and requested output length");
+        offline_prompt_ = tokens;
+        install(bucket_index(tokens), it->second);
+        applied_bucket_ = -1;
+        on_request(tokens);
+        return {};
+    }
+    // Previously prepared lengths can fill a gap in a sparse table. Never
+    // replace a newer validated record with an older prepared snapshot.
+    const auto bucket = bucket_index(tokens);
+    if (auto it = prepared_.find(tokens); it != prepared_.end() && !table_[bucket]) {
+        install(bucket, it->second);
+        applied_bucket_ = -1;
+    }
+    // If another run measured this exact output horizon, compare validated
+    // plans for the same prompt bucket. Never swap a live KV sequence.
+    if (!(short_cpu_ && tokens == kLogitsTokens) && outputs && outputs - 1 != opts_.expected_decode_steps && table_[bucket] &&
+        report_.mode != TuneMode::Off && report_.mode != TuneMode::Verify) {
+        const auto steps = outputs - 1;
+        const auto key = key_for(tokens, steps);
+        if (horizons_.size() >= 64) horizons_.clear();
+        auto [it, fresh] = horizons_.try_emplace(key);
+        if (fresh) {
+            const auto stored = store_.load(key);
+            if (stored.active) {
+                auto alt = record_from_json(*stored.active);
+                if (alt && alt->status == Validation::Validated && alt->measured.valid() &&
+                    stale_reason(*alt, hardware_fp_, model_fp_, weight_dtype_, workload_.kv_dtype, mask_).empty())
+                    it->second = std::move(*alt);
+            }
+        }
+        const auto& alt = it->second;
+        if (alt && request_ms(alt->measured, steps) < request_ms(table_[bucket]->measured, steps)) {
+            request_plan_ = *alt;
+            apply(alt->plan);
+            applied_bucket_ = static_cast<int>(bucket);
+            server_applied_ = false;
+            return {};
+        }
+    }
+    on_request(tokens);
+    return {};
+}
+
+bool StrategyManager::allow_decode() const noexcept {
+    if (report_.mode != TuneMode::Offline) return true;
+    const auto n = model_.kv_seq_len();
+    return offline_prompt_ && n >= offline_prompt_ && n - offline_prompt_ < opts_.expected_decode_steps;
 }
 
 Status StrategyManager::start(TuneMode mode) {
@@ -780,12 +1059,33 @@ Status StrategyManager::start(TuneMode mode) {
     cancel_.store(false, std::memory_order_relaxed);
     report_ = {};
     report_.mode = mode;
+    short_cpu_.reset();
+    horizons_.clear();
+    prepared_.clear();
+    auto& search = *model_.kernel_search;
+    search = KernelSearch{};
+    search.offline = mode == TuneMode::Offline;
+    if (mode != TuneMode::Off) search.limit(mode == TuneMode::Deep ? opts_.deep_budget_s : opts_.startup_budget_s);
     report_.key  = key_for(opts_.prompt_tokens);
     monitor_.reset();
     for (auto& t : table_) t.reset();
     refresh_nearest();
     apply_default();
+    if (!opts_.validation_tokens.empty() || !opts_.validation_logits.empty()) {
+        if (opts_.validation_tokens.empty() || opts_.validation_tokens.size() > workload_.max_seq_len ||
+            opts_.validation_logits.size() != workload_.vocab ||
+            std::any_of(opts_.validation_tokens.begin(), opts_.validation_tokens.end(),
+                        [&](auto id) { return id >= workload_.vocab; }) ||
+            !(cosine(opts_.validation_logits, opts_.validation_logits) >= kMinLogitsCosine))
+            return fail(ErrorCode::InvalidArgument, "Invalid trusted validation example");
+        if (mode == TuneMode::Off || serves_batches())
+            return fail(ErrorCode::InvalidArgument, "Trusted validation requires single-request strategy tuning");
+    }
+    if (mode == TuneMode::Offline) return restore_prepared(true);
+    if (mode == TuneMode::Auto) (void)restore_prepared(false);
     if (mode == TuneMode::Off) { report_.note = "tuning is off: automatic placement and profile kernels"; return {}; }
+    if (workload_.ops.empty() && !opts_.validation_tokens.empty())
+        return fail(ErrorCode::InvalidArgument, "Model cannot validate a trusted example");
     if (workload_.ops.empty()) { report_.note = "this model type cannot be planned yet, using the default"; return {}; }
 
     load_table();
@@ -806,8 +1106,12 @@ Status StrategyManager::start(TuneMode mode) {
         st = mode == TuneMode::Verify ? verify() : tune(mode, drifted);
         if (st && drifted && mode != TuneMode::Verify) store_.remove_document("models", drift_key);
     }
+    if (st && mode == TuneMode::Deep && !serves_batches())
+        calibrate_long_prompt(t0 + opts_.deep_budget_s);
     report_.cancelled = cancel_.load(std::memory_order_relaxed);
     reference_ = {};
+    cpu_logits_ = {};
+    validation_prompts_.clear();
     applied_bucket_ = -1;
     if (nearest_[bucket_index(opts_.prompt_tokens)] >= 0) on_request(opts_.prompt_tokens);
     else apply_default();
@@ -821,8 +1125,148 @@ Status StrategyManager::start(TuneMode mode) {
     model_.reset();
     expect_measured();
     on_server_batch();
+    if (st && !opts_.validation_tokens.empty() &&
+        (!active() || active()->status != Validation::Validated))
+        st = fail(ErrorCode::BackendUnavailable, "No validated route for the trusted example: " + report_.note);
+    if (st && !serves_batches()) {
+        st = check_short_route(report_.measured && mode != TuneMode::Verify);
+        applied_bucket_ = -1;
+        on_request(opts_.prompt_tokens);
+        model_.reset();
+    }
+    if (st && mode == TuneMode::Deep && !opts_.prepare_lengths.empty()) {
+        st = prepare();
+        on_request(opts_.prompt_tokens);
+    }
+    search.deadline = KernelSearch::Clock::now();
     report_.seconds = wall_s() - t0 - report_.setup_s;
     return st;
+}
+
+// A short GEMM can have different numerical behavior from both the GEMV
+// and the long-prompt kernels. Validate a second contiguous vocabulary block
+// independently. A failure restricts only the tested length, never its neighbors.
+Status StrategyManager::check_short_route(bool measure) {
+    constexpr auto n = kLogitsTokens;
+    if (!(mask_ & kCpuBit) || !opts_.benchmark_pin.empty() || workload_.max_seq_len <= n ||
+        workload_.vocab < 2 * n || serves_batches()) return {};
+    const int b = nearest_[bucket_index(n)];
+    if (b < 0) return {};
+    const auto& route = *table_[static_cast<std::size_t>(b)];
+    if (!route.plan.uses_accelerator() || route.status != Validation::Validated) return {};
+    const auto key = key_for(n) + "-short-cpu";
+    if (auto value = store_.load_document("models", key)) {
+        auto prior = record_from_json(*value);
+        if (prior && prior->status == Validation::Validated && prior->plan.placement == Placement::CpuOnly &&
+            prior->measured.valid() && stale_reason(*prior, hardware_fp_, model_fp_, weight_dtype_,
+                                                   workload_.kv_dtype, mask_).empty())
+            short_cpu_ = *prior;
+    }
+    if (!measure || !model_.kernel_search->allowed() || cancel_.load()) return {};
+    std::vector<std::size_t> ids(n);
+    for (std::size_t i = 0; i < n; ++i) ids[i] = n + i;
+    apply(route.plan);
+    model_.reset();
+    auto candidate = model_.forward_logits(ids, planner_, pool_);
+    const bool fallback = !model_.fallback_reason().empty();
+    apply(StrategyPlan{});
+    model_.reset();
+    auto cpu = model_.forward_logits(ids, planner_, pool_);
+    model_.reset();
+    if (!cpu || !(cosine(*cpu, *cpu) >= kMinLogitsCosine))
+        return fail(ErrorCode::BackendUnavailable, "Short prompt CPU reference unavailable");
+    if (candidate && !fallback && cosine(*cpu, *candidate) >= kMinLogitsCosine) {
+        short_cpu_.reset();
+        store_.remove_document("models", key);
+        return {};
+    }
+    if (!opts_.validation_tokens.empty()) {
+        auto trusted = model_.forward_logits(opts_.validation_tokens, planner_, pool_);
+        model_.reset();
+        if (!trusted || !(cosine(*trusted, opts_.validation_logits) >= kMinLogitsCosine))
+            return fail(ErrorCode::BackendUnavailable, "Short prompt fallback failed trusted validation");
+    }
+    StrategyRecord rec;
+    rec.hardware_fp = hardware_fp_; rec.model_fp = model_fp_;
+    rec.weight_dtype = weight_dtype_; rec.kv_dtype = workload_.kv_dtype; rec.device_mask = mask_;
+    const double start = wall_s();
+    auto tok = model_.prefill(ids, SamplingParams{}, planner_, pool_);
+    const double first = wall_s();
+    if (tok) tok = model_.decode_next(*tok, SamplingParams{}, planner_, pool_);
+    rec.measured = {(first - start) * 1e3, (wall_s() - first) * 1e3, 0};
+    model_.reset();
+    if (!tok || !rec.measured.valid() || !model_.fallback_reason().empty())
+        return fail(ErrorCode::BackendUnavailable, "Short CPU fallback failed");
+    rec.status = Validation::Validated;
+    rec.created_utc = utc_now();
+    short_cpu_ = rec;
+    report_.warnings.push_back("Short prompt numerical check failed, using CPU for " + std::to_string(n) + " tokens");
+    if (!store_.root().empty()) return store_.save_document("models", key, record_to_json(rec));
+    return {};
+}
+
+// Recheck competitive placements at a longer length in the same tuning
+// budget. Never extrapolate a measured speedup to a different KV layout.
+void StrategyManager::calibrate_long_prompt(double deadline) {
+    const auto& primary = table_[bucket_index(opts_.prompt_tokens)];
+    if (!primary || primary->status != Validation::Validated || !primary->explored || !primary->measured.valid() ||
+        workload_.max_seq_len <= kMaxTrialSteps + 2 || now_s() >= deadline) return;
+    const auto base = length_bucket(opts_.prompt_tokens);
+    const auto limit = std::bit_floor(workload_.max_seq_len - kMaxTrialSteps - 2);
+    if (!base || base > limit / 4) return;
+    const auto length = base * std::min<std::size_t>(limit / base, 8);
+    const auto bucket = bucket_index(length);
+    std::vector<StrategyCandidate> candidates{{primary->plan, plan_label(primary->plan), true, {}}};
+    for (const auto& row : report_.candidates) {
+        if (row.state != CandidateState::Measured || !row.measured.valid()) continue;
+        if (row.measured.first_ms > 4 * primary->measured.first_ms &&
+            row.measured.step_ms > 2 * primary->measured.step_ms) continue;
+        if (std::none_of(candidates.begin(), candidates.end(), [&](const auto& c){return c.plan == row.plan;}))
+            candidates.push_back({row.plan, row.label, true, {}});
+    }
+    if (candidates.size() < 2) return;
+    if (table_[bucket] && table_[bucket]->status == Validation::Validated) {
+        const auto& incumbent = table_[bucket]->plan;
+        std::erase_if(candidates, [&](const auto& c) { return c.plan == incumbent; });
+        candidates.insert(candidates.begin(), {incumbent, plan_label(incumbent), true, {}});
+    }
+    const auto hint = opts_.prompt_tokens;
+    const auto key = report_.key;
+    const auto revision = revision_;
+    const auto decision = report_.decision;
+    opts_.prompt_tokens = length;
+    report_.key = key_for(length);
+    revision_ = store_.load(report_.key).revision;
+    make_prompt();
+    // The first candidate is the already validated primary or an incumbent
+    // for this bucket. Require a fresh screen here before retaining it.
+    const auto result = measure(candidates, true, deadline, {});
+    if (result.status == Validation::Validated && result.state[result.selected] == CandidateState::Measured &&
+        (result.selected == result.reference || result.decision.promote())) {
+        StrategyRecord rec;
+        rec.plan = candidates[result.selected].plan;
+        rec.measured = result.screening[result.selected];
+        rec.explored = std::none_of(result.state.begin(), result.state.end(),
+            [](auto state){ return state == CandidateState::NoTimeLeft; });
+        rec.status = result.status;
+        rec.starts = 1;
+        if (result.decision.promote()) {
+            rec.gain = result.decision.median_gain;
+            rec.ci_low = result.decision.ci_low;
+            rec.pairs = result.pairs.size();
+            rec.windows = result.decision.windows;
+        }
+        if (!table_[bucket] || table_[bucket]->status != Validation::Validated ||
+            rec.status == Validation::Validated) {
+            if (auto st = save(rec, true); !st) report_.warnings.push_back(st.error().message);
+            report_.note += ", prompt " + std::to_string(length) + ": " + plan_label(rec.plan);
+            install(bucket, std::move(rec));
+        }
+    }
+    opts_.prompt_tokens = hint;
+    report_.key = key;
+    revision_ = revision;
+    report_.decision = decision;
 }
 
 bool StrategyManager::make_prompt() {
@@ -831,8 +1275,34 @@ bool StrategyManager::make_prompt() {
     const std::size_t span = std::max<std::size_t>(1, std::min<std::size_t>(workload_.vocab, 20000));
     for (std::size_t i = 0; i < prompt_.size(); ++i) prompt_[i] = (i * 7919 + 1013) % span;
     reference_ = {};
+    best_request_ms_ = 0;
+    cpu_logits_.clear();
+    const auto n = std::min(kLogitsTokens, prompt_.size());
+    validation_prompts_.clear();
+    validation_prompts_.emplace_back(prompt_.begin(), prompt_.begin() + n);
+    // Consecutive IDs cover different distributions from the scattered trial.
+    // Use the same checks when auto mode resumes a deep search.
+    for (std::size_t start : {std::size_t{0}, span / 2}) {
+        auto& seq = validation_prompts_.emplace_back(n);
+        for (std::size_t i = 0; i < n; ++i) seq[i] = (start + i) % span;
+        if (span <= n) break;
+    }
+    // Low entropy prompts can amplify numerical drift hidden by scattered IDs.
+    if (n > 1 && span > 1) validation_prompts_.emplace_back(n, 1);
     trial_cost_s_ = 0.0;
     return true;
+}
+
+PromotionRules StrategyManager::text_rules() const noexcept {
+    PromotionRules rules;
+    if (!serving_ && opts_.expected_decode_steps) {
+        // Allow first-token vs decode tradeoffs, retaining the tail guard on
+        // the estimated duration of the entire request.
+        rules.decode_steps = opts_.expected_decode_steps;
+        rules.max_first_regression = rules.max_step_regression =
+            std::numeric_limits<double>::infinity();
+    }
+    return rules;
 }
 
 // Measure `cands`; cands[0] also defines the expected output when nothing has run yet
@@ -840,17 +1310,42 @@ ValidationResult StrategyManager::measure(const std::vector<StrategyCandidate>& 
                                           double deadline_s, std::vector<PairedTrial> prior, bool resume) {
     report_.measured = true;
     trial_deadline_s_ = deadline_s;
+    if (!serving_ && (mask_ & kCpuBit) && cpu_logits_.empty() &&
+        std::any_of(cands.begin(), cands.end(), [](const auto& c){ return c.plan.uses_accelerator(); })) {
+        apply(StrategyPlan{});
+        for (const auto& ids : validation_prompts_) {
+            if (now_s() >= deadline_s) break;
+            model_.reset();
+            auto oracle = model_.forward_logits(ids, planner_, pool_);
+            model_.reset();
+            if (!oracle) {
+                report_.warnings.push_back("CPU reference unavailable: " + oracle.error().message);
+                break;
+            }
+            cpu_logits_.push_back(std::move(*oracle));
+        }
+        if (cpu_logits_.size() != validation_prompts_.size()) cpu_logits_.clear();
+    }
     pair_window_  = 0;
     short_trials_ = resume && cands.size() == 2 && same_prefill(cands[0].plan, cands[1].plan);
     const auto run = [&](std::size_t i, std::uint32_t window) {
+        if (!serving_ && (mask_ & kCpuBit) && cands[i].plan.uses_accelerator() && cpu_logits_.empty()) {
+            TrialOutcome unverified;
+            unverified.error = "missing independent CPU reference";
+            return unverified;
+        }
         const bool defines_reference = reference_.tokens.empty();
         const double t0 = wall_s();
         TrialOutcome o = trial(cands[i].plan, window);
+        if (!serving_ && !window && o.correct && o.error.empty() && o.metrics.valid()) {
+            const double cost = request_ms(o.metrics, text_rules().decode_steps);
+            if (!best_request_ms_ || cost < best_request_ms_) best_request_ms_ = cost;
+        }
         trial_cost_s_ = std::max(trial_cost_s_, wall_s() - t0);
         if (defines_reference && (o.out_of_time || !o.error.empty() || !o.correct)) reference_ = {};
         return o;
     };
-    ValidationResult v = validate_candidates(cands, has_incumbent, deadline_s, run, [&] { return now_s(); }, {}, std::move(prior), resume,
+    ValidationResult v = validate_candidates(cands, has_incumbent, deadline_s, run, [&] { return now_s(); }, text_rules(), std::move(prior), resume,
         [&](std::size_t ref, std::size_t challenger, PairedTrial& p) { return interleaved_pair(cands[ref].plan, cands[challenger].plan, p); });
     for (std::size_t i = 0; i < cands.size(); ++i) {
         CandidateReport c{cands[i].label, cands[i].plan, v.state[i], v.screening[i], v.error[i]};
@@ -913,9 +1408,24 @@ Status StrategyManager::tune(TuneMode mode, bool reopen) {
 
     const double setup = wall_s();
     // Resolving the text default uploads what the first request would upload anyway
-    const StrategyPlan fallback = !serving_ ? model_.resolve_plan(planner_)
+    StrategyPlan fallback = !serving_ ? model_.resolve_plan(planner_)
                                 : (mask_ & kCpuBit) ? StrategyPlan{} // nothing to upload, so it always gets measured
                                 : server_reference();
+    if (!serving_ && !opts_.benchmark_pin.empty()) {
+        auto set = generate_candidates(planning_input(true, fallback));
+        const auto match = [&](const auto& c) {
+            const auto& p = c.plan;
+            return p.backend + ":" + std::to_string(p.device_index) + ":" + std::string(placement_name(p.placement))
+                + (p.shared_decode ? ":shared" : "") == opts_.benchmark_pin;
+        };
+        auto found = std::find_if(set.feasible.begin(), set.feasible.end(), match);
+        if (found == set.feasible.end()) return fail(ErrorCode::BackendUnavailable, "Unavailable placement " + opts_.benchmark_pin);
+        fallback = found->plan;
+        if (fallback.placement == Placement::GpuResident && !fallback.lm_head_on_gpu)
+            return fail(ErrorCode::BackendUnavailable, "Pinned resident placement needs a device LM head");
+        fallback.gpu_prefill_min_seq = 1;
+        earlier.reset();
+    }
     const double begin    = wall_s();
     report_.setup_s += begin - setup;
     // A running step is only stopped when it ends, and the result still has to be stored
@@ -980,13 +1490,17 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
             cands.push_back({std::move(p), std::move(label), pinned, predicted});
             keys.push_back(std::move(key));
         };
-        add(has_incumbent ? rec->plan : fallback, placement_key(has_incumbent ? rec->plan : fallback), true, {});
+        // A rejected default cannot define subsequent screening rounds.
+        // The surviving measured plan still needs the normal promotion checks.
+        const bool resume_survivor = rec && rec->measured.valid() && screened(placement_key(fallback));
+        const auto& first = has_incumbent || resume_survivor ? rec->plan : fallback;
+        add(first, placement_key(first), true, {});
 
         // Kernel search first: every placement that decodes on the CPU then uses its result
         StrategyPlan tuned = cands[0].plan;
         if (!serving_ && (mask_ & kCpuBit) && decodes_on_cpu(tuned) && !kernels_searched) {
             const double limit = begin + (deadline - begin) * (deep ? 0.5 : 0.35);
-            apply(fallback);
+            apply(first);
             tuned.kernels = tune_kernels(deep, limit);
             tuned.steal_subchunks = deep || tuned.kernels.empty() ? tune_stealing(tuned.kernels, limit) : 0;
             tuned.screened_head = tune_head(tuned.kernels, deep, begin + (deadline - begin) * 0.6);
@@ -1000,6 +1514,7 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
         if (earlier) add(*earlier, placement_key(*earlier) + "/earlier", true, {});
         CandidateSet set = generate_candidates(planning_input(deep, fallback));
         if (serving_) set = server_candidates(std::move(set), server_reference(), deep);
+        else if (!opts_.benchmark_pin.empty()) set.feasible.clear();
         for (StrategyCandidate& c : set.feasible) {
             const std::string key = placement_key(c.plan);
             if (decodes_on_cpu(c.plan)) {
@@ -1026,6 +1541,10 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
     if (cands.size() == 1) { // nothing left to compare with
         const bool is_new = !rec;
         if (!rec) { rec.emplace(); rec->starts = 1; rec->plan = cands[0].plan; }
+        if (!(rec->plan == cands.front().plan)) {
+            rec->plan = cands.front().plan;
+            rec->measured = {};
+        }
         if (!rec->measured.valid()) {
             const ValidationResult v = measure(cands, false, deadline, {});
             if (v.state[0] != CandidateState::Measured) { rec.reset(); report_.note = "the default could not be measured: " + v.error[0]; done = true; return {}; }
@@ -1046,7 +1565,7 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
         return {};
     }
 
-    const PromotionRules rules;
+    const PromotionRules rules = text_rules();
     const bool met     = v.challenger != v.reference;
     const bool decided = met && (v.decision.promote() || !needs_more_pairs(v.decision, rules) ||
                                  (!v.pairs.empty() && v.decision.median_gain <= -kClearLoss) ||
@@ -1087,7 +1606,7 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
             !cancel_.load(std::memory_order_relaxed)) { rule_out(keys[i]); continue; }
         if (v.state[i] == CandidateState::NoTimeLeft || v.state[i] == CandidateState::NotTried) continue;
         const bool lost_to_reference = measured(i) && screening_gain(cands[v.reference].plan, v.screening[v.reference],
-                                                                     cands[i].plan, v.screening[i]) <= -kClearLoss;
+                                                                     cands[i].plan, v.screening[i], rules.decode_steps) <= -kClearLoss;
         if (!measured(i) || lost_to_reference || i == v.reference || i == v.challenger) rule_out(keys[i]);
     }
     if (kernels_searched || keys[v.selected] == kKernelKey) rule_out(kKernelKey);
@@ -1126,58 +1645,18 @@ std::vector<RooflineEstimate> StrategyManager::roofline() const {
     if (!a || workload_.ops.empty() || !a->measured.valid()) return {};
     const StrategyPlan& plan = a->plan;
     const HardwareProfile& hw = planner_.hw();
-    const WeightFormat fmt = workload_.ops.front().fmt;
-    const auto* dr = hw.find_dtype(weight_format_profile_key(fmt));
-    const auto pick = [](double sustained, double peak) { return sustained > 0.0 ? sustained : peak; };
-    // A ceiling can never be below a rate the same profile already measured
-    const auto lift = [](DeviceRates& r) {
-        r.peak_gflops = std::max(r.peak_gflops, r.sustained_gflops);
-        r.peak_gbps   = std::max(r.peak_gbps, r.sustained_gbps);
-    };
-    DeviceRates cpu{std::max(hw.peak_gflops, hw.vnni_peak_gflops), std::max(hw.mem_bw_gbps, hw.best_read_gbps("cpu", "dram")), 0.0, 0.0};
-    cpu.sustained_gflops = pick(dr ? dr->cpu_prefill_gflops : 0.0, cpu.peak_gflops);
-    cpu.sustained_gbps   = pick(dr ? dr->cpu_decode_gbps : 0.0, hw.mem_bw_gbps);
-    lift(cpu);
-    DeviceRates gpu;
-    double launch_ms = 0.0;
-    for (const auto& ap : hw.accelerators) {
-        if (hal::backend_kind_name(ap.caps.backend) != plan.backend || ap.caps.device_index != plan.device_index) continue;
-        const bool here = dr && dr->gpu.tuned && hal::backend_name_matches(dr->gpu.best_backend, ap.caps.backend);
-        gpu.peak_gflops = std::max({ap.peak_fp16_gflops, ap.peak_fp32_gflops, ap.peak_bf16_gflops, ap.peak_int8_gops, ap.peak_int4_gops});
-        gpu.peak_gbps   = ap.mem_bw_gbps;
-        gpu.sustained_gflops = pick(here ? dr->gpu_prefill_gflops : 0.0, gpu.peak_gflops);
-        gpu.sustained_gbps   = pick(here ? dr->gpu_decode_gbps : 0.0, gpu.peak_gbps);
-        lift(gpu);
-        launch_ms = (ap.launch_latency_us + ap.sync_latency_us) / 1e3;
+    const bool hybrid = plan.placement == Placement::GpuPrefillCpuDecode;
+    const hal::AcceleratorProfile* device = nullptr;
+    if (plan.placement != Placement::CpuOnly) {
+        if (!hybrid && (plan.placement != Placement::GpuResident || !plan.lm_head_on_gpu)) return {};
+        for (const auto& ap : hw.accelerators)
+            if (hal::backend_kind_name(ap.caps.backend) == plan.backend && ap.caps.device_index == plan.device_index)
+                device = &ap;
+        if (!device) return {};
     }
-    const std::size_t prompt = length_bucket(opts_.prompt_tokens);
-    double layer_flops = 0.0, head_flops = 0.0, head_bytes = 0.0, token_flops = 0.0;
-    for (const OperatorShape& o : workload_.ops) {
-        token_flops += o.flops_per_forward(1);
-        (o.last_token_only ? head_flops : layer_flops) += o.flops_per_forward(prompt);
-        if (o.last_token_only) head_bytes += o.bytes_per_forward();
-    }
-    const double bytes = workload_.decode_bytes();
-    const double kv    = static_cast<double>(workload_.kv_bytes_per_token) * static_cast<double>(prompt);
-
-    std::vector<std::pair<PhaseWork, DeviceRates>> prefill, decode;
-    switch (plan.placement) {
-        case Placement::CpuOnly:
-            prefill.push_back({{"cpu", layer_flops + head_flops, bytes, 0.0}, cpu});
-            decode.push_back({{"cpu", token_flops, bytes + kv, 0.0}, cpu});
-            break;
-        case Placement::GpuPrefillCpuDecode:
-            prefill.push_back({{plan.backend, layer_flops, bytes - head_bytes, launch_ms}, gpu});
-            prefill.push_back({{"cpu", head_flops, head_bytes, 0.0}, cpu});
-            decode.push_back({{"cpu", token_flops, bytes + kv, 0.0}, cpu});
-            break;
-        case Placement::GpuResident:
-            prefill.push_back({{plan.backend, layer_flops + head_flops, bytes, launch_ms}, gpu});
-            decode.push_back({{plan.backend, token_flops, bytes + kv, launch_ms}, gpu});
-            break;
-        default: return {}; // split placements have no single ceiling
-    }
-    return {estimate_sequential("prefill", prefill, a->measured.first_ms), estimate_sequential("decode", decode, a->measured.step_ms)};
+    const std::size_t prompt = std::size_t{1} << applied_bucket_;
+    return {project_phase(workload_, hw, device, hybrid, prompt, false, a->measured.first_ms),
+            project_phase(workload_, hw, device, hybrid, prompt, true, a->measured.step_ms)};
 }
 
 std::string StrategyManager::summary() const {
@@ -1202,6 +1681,11 @@ json::Value StrategyManager::report_json() const {
     o["cancelled"]     = json::Value(report_.cancelled);
     o["seconds"]       = json::Value(report_.seconds);
     o["setup_seconds"] = json::Value(report_.setup_s);
+    o["backend_trials"] = json::Value(static_cast<std::int64_t>(model_.kernel_search->trials));
+    o["backend_reused"] = json::Value(static_cast<std::int64_t>(model_.kernel_search->reused));
+    o["short_cpu_tokens"] = json::Value(static_cast<std::int64_t>(short_cpu_ ? kLogitsTokens : 0));
+    o["prepared_lengths"] = json::Value(static_cast<std::int64_t>(prepared_.size()));
+    o["expected_decode_steps"] = json::Value(static_cast<std::int64_t>(opts_.expected_decode_steps));
     o["kernel_trials"] = json::Value(static_cast<std::int64_t>(report_.kernel_trials));
     o["architecture"]  = json::Value(workload_.architecture);
     o["weight_dtype"]  = json::Value(weight_dtype_);

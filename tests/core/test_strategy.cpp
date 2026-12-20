@@ -1,3 +1,4 @@
+#include "drex/core/workload.hpp"
 // Adaptive strategy foundations: JSON writer, per-shape kernel policies and the promotion rules.
 // Everything here is synthetic and deterministic (no timing, no devices, no model files).
 #include "common/drex_test.hpp"
@@ -363,6 +364,25 @@ DREX_TEST(monitor_reports_the_latest_window, "core,strategy") {
     t.expect(std::abs(m.prefill_ms_per_token() - 0.5) < 1e-6, "prefill per token");
     m.reset();
     t.expect(m.decode_ms() == 0.0 && !m.drifted(), "reset forgets it");
+}
+
+DREX_TEST(request_cost_depends_on_decode_length, "core,strategy") {
+    const TrialMetrics fast_start{10, 5, 5}, fast_decode{40, 1, 1};
+    t.expect(combined_gain(fast_start, fast_decode, 1) < 0, "short generation prefers first-token latency");
+    t.expect(combined_gain(fast_start, fast_decode, 64) > 0, "long generation prefers decode throughput");
+    t.expect(combined_gain(fast_start, fast_decode) < 0, "default non-text objective preserved");
+}
+
+DREX_TEST(mixed_attention_cost, "strategy") {
+    drex::strategy::ModelWorkload w;
+    w.layers = 2; w.heads = 4; w.head_dim = 8; w.kv_bytes_per_token = 256;
+    w.attention_windows = {0, 2};
+    t.expect(w.attention_flops(4, false) == 128 * (10 + 7), "causal plus sliding pairs");
+    t.expect(w.attention_flops(4, true) == 128 * (4 + 2), "last row only");
+    t.expect(w.kv_read_bytes(4) == 128 * 6, "per-layer KV traffic");
+    const auto fp = workload_fingerprint(w);
+    w.attention_windows = {2, 0};
+    t.expect(fp != workload_fingerprint(w), "locality layout invalidates cached routes");
 }
 
 DREX_TEST_MAIN("strategy")
