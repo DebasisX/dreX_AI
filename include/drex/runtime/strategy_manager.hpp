@@ -102,7 +102,7 @@ public:
     void on_request(std::size_t prompt_tokens);
     Status select_request(std::size_t prompt_tokens, std::size_t outputs = 0);
     bool allow_decode() const noexcept;
-    Status prepare();
+    void complete_prefill(std::size_t tokens);
     Status restore_prepared(bool required);
     std::string prepared_key() const;
     // The same for a paged batch in which no sequence is in flight yet
@@ -124,6 +124,9 @@ public:
     const ModelWorkload&        workload() const noexcept { return workload_; }
 
 private:
+    using Routes = std::map<std::size_t, StrategyRecord>;
+    Status prepare(Routes& updates);
+    Status publish(Routes updates);
     struct Reference { // what a correct run of the trial prompt produces
         std::vector<std::size_t> tokens;
         aligned_vector<float>    logits;
@@ -145,7 +148,7 @@ private:
     void   install(std::size_t bucket, StrategyRecord rec);
     void   refresh_nearest() noexcept;
     bool   make_prompt();
-    Status check_short_route(bool measure);
+    Status check_short_route(bool measure, Routes* updates = nullptr);
     void calibrate_long_prompt(double deadline);
     Status verify();
     Status tune(TuneMode mode, bool reopen);
@@ -199,7 +202,10 @@ private:
     double                      pair_first_ms_ = 0.0;   // its TTFT
     std::size_t                 pair_token_   = 0;      // its latest token
     std::uint64_t               revision_     = 0;   // of the stored record this run builds on
-    std::map<std::size_t, StrategyRecord> prepared_;
+    Routes prepared_;
+    std::uint64_t prepared_revision_ = 0;
+    std::size_t saved_trials_ = 0, calibrated_long_ = 0;
+    bool learn_ = false, alternate_horizon_ = false;
     std::map<std::string, std::optional<StrategyRecord>> horizons_;
     std::optional<StrategyRecord> request_plan_, short_cpu_;
     std::size_t offline_prompt_ = 0;

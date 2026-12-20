@@ -234,12 +234,22 @@ void StrategyManager::load_table() {
         if (b > 0 && tokens / 2 >= std::max<std::size_t>(1, workload_.max_seq_len)) break;
         const StoredStrategy s = store_.load(key_for(tokens));
         if (!s.warning.empty()) report_.warnings.push_back(s.warning);
+        // Only independently measured placements seed the table. Exact
+        // requests learned on a neighboring plan and short CPU overrides
+        // remain scoped to their own prompt length.
+        if (auto it = prepared_.find(tokens); it != prepared_.end() && it->second.measured_prompt == tokens) {
+            table_[b] = it->second;
+            if (s.warning.empty()) continue;
+            table_[b]->explored = false;
+            table_[b]->measured = {};
+        }
         if (!s.active) continue;
         auto rec = record_from_json(*s.active);
         if (!rec) { report_.warnings.push_back("ignored a stored strategy: " + rec.error().message); continue; }
         const std::string stale = stale_reason(*rec, hardware_fp_, model_fp_, weight_dtype_, workload_.kv_dtype, mask_);
         if (!stale.empty()) { report_.warnings.push_back("stored strategy needs revalidation: " + stale); continue; }
-        if (report_.mode == TuneMode::Auto && rec->status == Validation::Validated &&
+        // One-way import of backend choices written by older Auto builds.
+        if ((report_.mode == TuneMode::Auto || report_.mode == TuneMode::Deep) && rec->status == Validation::Validated &&
             b == bucket_index(opts_.prompt_tokens) && prepared_.empty()) {
             const auto* kernels = s.active->get("backend_choices");
             if (kernels && kernels->is_object())
@@ -279,6 +289,8 @@ void StrategyManager::load_only(std::uint8_t device_mask) {
     short_cpu_.reset();
     horizons_.clear();
     prepared_.clear();
+    learn_ = report_.mode != TuneMode::Offline && !serves_batches();
+    saved_trials_ = model_.kernel_search->trials;
     model_.kernel_search->choices.clear();
     if (report_.mode == TuneMode::Offline) {
         apply_default();
@@ -886,6 +898,7 @@ Status StrategyManager::start_server(TuneMode mode) {
 // Decision
 // ----------------------------------------------------------------------------
 Status StrategyManager::save(StrategyRecord& rec, bool new_plan) {
+    rec.measured_prompt = prompt_.size();
     rec.hardware_fp     = hardware_fp_;
     rec.model_fp        = model_fp_;
     rec.weight_dtype    = weight_dtype_;
@@ -895,12 +908,8 @@ Status StrategyManager::save(StrategyRecord& rec, bool new_plan) {
     if (new_plan || rec.created_utc.empty()) rec.created_utc = utc_now();
     if (store_.root().empty()) return {};
     auto v = record_to_json(rec);
-    const auto& search = *model_.kernel_search;
-    if (!serving_ && rec.status == Validation::Validated && !search.interrupted && !search.choices.empty()) {
-        json::Object choices;
-        for (const auto& [key, choice] : search.choices) choices[key] = json::Value(choice);
-        std::get<json::Object>(v.data)["backend_choices"] = json::Value(std::move(choices));
-    }
+    // The bucket record is a resumable search journal. Only the committed
+    // snapshot contains both routes and backend choices.
     auto st = new_plan ? store_.promote(report_.key, v, revision_) : store_.update(report_.key, v, revision_);
     if (st) ++revision_;
     return st;
@@ -919,6 +928,8 @@ Status StrategyManager::restore_prepared(bool required) {
         return fail(ErrorCode::InvalidArgument, "Offline preparation required: " + reason);
     };
     const auto stored = store_.load(prepared_key());
+    prepared_revision_ = stored.revision;
+    if (!stored.warning.empty()) report_.warnings.push_back(stored.warning);
     if (!stored.active) return miss("no compatible snapshot for this model and device mask");
     const auto* rows = stored.active->get("routes");
     const auto* settings = stored.active->get("kernels");
@@ -930,7 +941,7 @@ Status StrategyManager::restore_prepared(bool required) {
         if (parsed.ec != std::errc{} || parsed.ptr != key.data() + key.size() ||
             !n || n > workload_.max_seq_len) return miss("invalid prompt coverage");
         auto rec = record_from_json(value);
-        if (!rec || rec->status != Validation::Validated ||
+        if (!rec || rec->status != Validation::Validated || !rec->measured.valid() ||
             !stale_reason(*rec, hardware_fp_, model_fp_, weight_dtype_, workload_.kv_dtype, mask_).empty())
             return miss("stale or unverified route");
         routes.emplace(n, std::move(*rec));
@@ -954,13 +965,22 @@ Status StrategyManager::restore_prepared(bool required) {
     return {};
 }
 
-Status StrategyManager::prepare() {
+Status StrategyManager::prepare(Routes& updates) {
     if (store_.root().empty()) return fail(ErrorCode::IoError, "No strategy cache directory");
-    const auto key = prepared_key();
-    const auto rev = store_.load(key).revision;
-    json::Object rows, settings, snapshot;
-    std::map<std::size_t, StrategyRecord> ready;
-    for (const auto n : opts_.prepare_lengths) {
+    auto lengths = opts_.prepare_lengths;
+    // Revisit learned CUDA shapes on Deep, including a previously unseen
+    // long prompt learned by Auto. One representative per bucket suffices.
+    // Explicit preparation always runs every exact length requested.
+    std::array<bool, kBuckets> seen{};
+    for (auto n : lengths) seen[bucket_index(n)] = true;
+    for (const auto& [n, rec] : updates) seen[bucket_index(n)] = true;
+    for (auto it = prepared_.rbegin(); it != prepared_.rend(); ++it) {
+        const auto& [n, rec] = *it;
+        if (rec.plan.backend != "cuda" || n >= workload_.max_seq_len || seen[bucket_index(n)]) continue;
+        lengths.push_back(n);
+        seen[bucket_index(n)] = true;
+    }
+    for (const auto n : lengths) {
         if (!n || n >= workload_.max_seq_len || cancel_.load() || !model_.kernel_search->allowed())
             return fail(ErrorCode::InvalidArgument, "Incomplete preparation at prompt " + std::to_string(n));
         on_request(n);
@@ -983,15 +1003,52 @@ Status StrategyManager::prepare() {
             return fail(ErrorCode::BackendUnavailable, "Unexpected execution during preparation");
         if (!fallback.empty() || model_.kernel_search->interrupted || cancel_.load())
             return fail(ErrorCode::BackendUnavailable, "Preparation failed or interrupted: " + std::string(fallback));
-        rows[std::to_string(n)] = record_to_json(*rec);
-        ready.emplace(n, *rec);
+        updates[n] = *rec;
     }
-    for (const auto& [name, choice] : model_.kernel_search->choices) settings[name] = json::Value(choice);
+    return {};
+}
+
+// Publish once per completed search or newly observed shape. The revision
+// comes from restore, never from a second read just before writing. A stale
+// runtime cannot replace a more recent deep result.
+Status StrategyManager::publish(Routes updates) {
+    auto& search = *model_.kernel_search;
+    if (updates.empty() || store_.root().empty() || search.interrupted || cancel_.load()) return {};
+    json::Object rows, settings, snapshot;
+    for (const auto& [n, rec] : prepared_)
+        if (!updates.contains(n)) rows[std::to_string(n)] = record_to_json(rec);
+    for (const auto& [n, rec] : updates) rows[std::to_string(n)] = record_to_json(rec);
+    for (const auto& [name, choice] : search.choices) settings[name] = json::Value(choice);
     snapshot["kernels"] = json::Value(std::move(settings));
     snapshot["routes"] = json::Value(std::move(rows));
-    auto st = store_.promote(key, json::Value(std::move(snapshot)), rev);
-    if (st) prepared_ = std::move(ready);
+    if (cancel_.load()) return fail(ErrorCode::InvalidArgument, "Publication cancelled");
+    auto st = store_.promote(prepared_key(), json::Value(std::move(snapshot)), prepared_revision_);
+    if (st) {
+        ++prepared_revision_;
+        saved_trials_ = search.trials;
+        for (auto& [n, rec] : updates) prepared_.insert_or_assign(n, std::move(rec));
+    } else {
+        learn_ = false;
+    }
     return st;
+}
+
+void StrategyManager::complete_prefill(std::size_t tokens) {
+    if (!learn_ || alternate_horizon_ || !tokens || tokens > workload_.max_seq_len ||
+        (model_.kernel_search->trials == saved_trials_ && prepared_.contains(tokens))) return;
+    const auto* rec = active();
+    if (!rec || rec->status != Validation::Validated || !rec->measured.valid() ||
+        !model_.fallback_reason().empty()) return;
+    const auto intended = rec->plan.placement;
+    if (model_.executed_placement() != intended && intended != Placement::PerOperator &&
+        intended != Placement::NpuResident && tokens >= rec->plan.gpu_prefill_min_seq) return;
+    try {
+        if (auto st = publish({{tokens, *rec}}); !st) report_.warnings.push_back(st.error().message);
+    } catch (const std::exception&) {
+        // A filesystem exception cannot invalidate an already completed prefill.
+        learn_ = false;
+        report_.warnings.push_back("Unable to save the new prompt length");
+    }
 }
 
 Status StrategyManager::select_request(std::size_t tokens, std::size_t outputs) {
@@ -1011,16 +1068,14 @@ Status StrategyManager::select_request(std::size_t tokens, std::size_t outputs) 
         on_request(tokens);
         return {};
     }
-    // Previously prepared lengths can fill a gap in a sparse table. Never
-    // replace a newer validated record with an older prepared snapshot.
+    alternate_horizon_ = false;
     const auto bucket = bucket_index(tokens);
-    if (auto it = prepared_.find(tokens); it != prepared_.end() && !table_[bucket]) {
-        install(bucket, it->second);
-        applied_bucket_ = -1;
-    }
+    const auto exact = prepared_.find(tokens);
+    const auto* baseline = exact != prepared_.end() ? &exact->second :
+                           table_[bucket] ? &*table_[bucket] : nullptr;
     // If another run measured this exact output horizon, compare validated
     // plans for the same prompt bucket. Never swap a live KV sequence.
-    if (!(short_cpu_ && tokens == kLogitsTokens) && outputs && outputs - 1 != opts_.expected_decode_steps && table_[bucket] &&
+    if (!(short_cpu_ && tokens == kLogitsTokens) && outputs && outputs - 1 != opts_.expected_decode_steps && baseline &&
         report_.mode != TuneMode::Off && report_.mode != TuneMode::Verify) {
         const auto steps = outputs - 1;
         const auto key = key_for(tokens, steps);
@@ -1036,7 +1091,8 @@ Status StrategyManager::select_request(std::size_t tokens, std::size_t outputs) 
             }
         }
         const auto& alt = it->second;
-        if (alt && request_ms(alt->measured, steps) < request_ms(table_[bucket]->measured, steps)) {
+        if (alt && request_ms(alt->measured, steps) < request_ms(baseline->measured, steps)) {
+            alternate_horizon_ = true;
             request_plan_ = *alt;
             apply(alt->plan);
             applied_bucket_ = static_cast<int>(bucket);
@@ -1044,7 +1100,16 @@ Status StrategyManager::select_request(std::size_t tokens, std::size_t outputs) 
             return {};
         }
     }
-    on_request(tokens);
+    // Exact coverage must never install a special-case route for a neighbor
+    // that merely rounds to the same bucket.
+    if (exact != prepared_.end() && !(short_cpu_ && tokens == kLogitsTokens) &&
+        (!table_[bucket] || table_[bucket]->status != Validation::Validated ||
+         !(table_[bucket]->plan == exact->second.plan))) {
+        request_plan_ = exact->second;
+        apply(request_plan_->plan);
+        applied_bucket_ = static_cast<int>(bucket);
+        server_applied_ = false;
+    } else on_request(tokens);
     return {};
 }
 
@@ -1062,6 +1127,12 @@ Status StrategyManager::start(TuneMode mode) {
     short_cpu_.reset();
     horizons_.clear();
     prepared_.clear();
+    prepared_revision_ = 0;
+    calibrated_long_ = saved_trials_ = 0;
+    learn_ = false;
+    // Resident plans own CUDA graphs and shape maps. A mode switch must
+    // rebuild these from the new search state, including on the same model.
+    model_.invalidate_placement();
     auto& search = *model_.kernel_search;
     search = KernelSearch{};
     search.offline = mode == TuneMode::Offline;
@@ -1082,13 +1153,15 @@ Status StrategyManager::start(TuneMode mode) {
             return fail(ErrorCode::InvalidArgument, "Trusted validation requires single-request strategy tuning");
     }
     if (mode == TuneMode::Offline) return restore_prepared(true);
-    if (mode == TuneMode::Auto) (void)restore_prepared(false);
+    const bool persistent = (mode == TuneMode::Auto || mode == TuneMode::Deep || mode == TuneMode::Quick) && !serves_batches();
+    if (persistent) (void)restore_prepared(false);
     if (mode == TuneMode::Off) { report_.note = "tuning is off: automatic placement and profile kernels"; return {}; }
     if (workload_.ops.empty() && !opts_.validation_tokens.empty())
         return fail(ErrorCode::InvalidArgument, "Model cannot validate a trusted example");
     if (workload_.ops.empty()) { report_.note = "this model type cannot be planned yet, using the default"; return {}; }
 
     load_table();
+    if (mode == TuneMode::Deep && persistent) search.incumbents.swap(search.choices);
     used_s_ = 0.0;
     server_.reset();
     if (serves_batches())
@@ -1106,7 +1179,11 @@ Status StrategyManager::start(TuneMode mode) {
         st = mode == TuneMode::Verify ? verify() : tune(mode, drifted);
         if (st && drifted && mode != TuneMode::Verify) store_.remove_document("models", drift_key);
     }
-    if (st && mode == TuneMode::Deep && !serves_batches())
+    const bool primary_verified = cur && cur->status == Validation::Validated && cur->measured.valid() &&
+        std::any_of(report_.candidates.begin(), report_.candidates.end(), [&](const auto& c) {
+            return c.state == CandidateState::Measured && c.plan == cur->plan;
+        });
+    if (st && mode == TuneMode::Deep && !serves_batches() && primary_verified)
         calibrate_long_prompt(t0 + opts_.deep_budget_s);
     report_.cancelled = cancel_.load(std::memory_order_relaxed);
     reference_ = {};
@@ -1128,17 +1205,61 @@ Status StrategyManager::start(TuneMode mode) {
     if (st && !opts_.validation_tokens.empty() &&
         (!active() || active()->status != Validation::Validated))
         st = fail(ErrorCode::BackendUnavailable, "No validated route for the trusted example: " + report_.note);
+    Routes updates;
     if (st && !serves_batches()) {
-        st = check_short_route(report_.measured && mode != TuneMode::Verify);
+        st = check_short_route(report_.measured && mode != TuneMode::Verify, &updates);
         applied_bucket_ = -1;
         on_request(opts_.prompt_tokens);
         model_.reset();
     }
-    if (st && mode == TuneMode::Deep && !opts_.prepare_lengths.empty()) {
-        st = prepare();
-        on_request(opts_.prompt_tokens);
+    const bool explicit_prep = mode == TuneMode::Deep && !opts_.prepare_lengths.empty();
+    if (st && persistent && !cancel_.load()) {
+        // Trials run at the rounded (and possibly context-clamped) size.
+        // A hint by itself is not proof of coverage at its exact length.
+        const bool migrate = report_.from_cache && prepared_.empty() && cur &&
+            cur->status == Validation::Validated && cur->measured.valid() &&
+            (cur->plan.placement == Placement::CpuOnly || !search.choices.empty());
+        if (primary_verified || migrate) {
+            const auto n = cur->measured_prompt ? cur->measured_prompt : length_bucket(opts_.prompt_tokens);
+            updates[n] = *cur;
+            if (calibrated_long_) updates[calibrated_long_] = *table_[bucket_index(calibrated_long_)];
+            if (short_cpu_) updates[kLogitsTokens] = *short_cpu_;
+        }
+        if (mode == TuneMode::Deep && !primary_verified && (explicit_prep || !prepared_.empty())) {
+            st = fail(ErrorCode::BackendUnavailable, "Deep tuning could not revalidate a placement");
+        } else if (explicit_prep || (mode == TuneMode::Deep && !search.incumbents.empty())) {
+            st = prepare(updates);
+            on_request(opts_.prompt_tokens);
+        }
     }
-    search.deadline = KernelSearch::Clock::now();
+    report_.cancelled = cancel_.load();
+    if (persistent && st && !search.interrupted && !report_.cancelled) {
+        search.choices.merge(search.incumbents);
+        search.incumbents.clear();
+        learn_ = !store_.root().empty();
+        if (auto saved = publish(std::move(updates)); !saved) {
+            if (mode == TuneMode::Deep) st = saved;
+            else report_.warnings.push_back(saved.error().message);
+        }
+    } else if (persistent) {
+        // Discard partial backend timings and the resident copies that used
+        // them. Reload only the last complete generation.
+        model_.invalidate_placement();
+        search.choices.clear();
+        search.incumbents.clear();
+        search.interrupted = false;
+        (void)restore_prepared(false);
+        if (st && (explicit_prep || (mode == TuneMode::Deep && !report_.cancelled)))
+            st = fail(ErrorCode::InvalidArgument, "Incomplete preparation");
+        if (st && !report_.cancelled) {
+            learn_ = !store_.root().empty();
+            report_.warnings.push_back("Incomplete backend search discarded, missing kernels will tune on demand");
+        }
+    }
+    // The startup budget bounds startup only. A new CUDA bucket gets its
+    // original one-time search on first use, even on a warm cache hit.
+    search.deadline = (persistent || mode == TuneMode::Auto || mode == TuneMode::Deep)
+        ? KernelSearch::Clock::time_point::max() : KernelSearch::Clock::now();
     report_.seconds = wall_s() - t0 - report_.setup_s;
     return st;
 }
@@ -1146,7 +1267,7 @@ Status StrategyManager::start(TuneMode mode) {
 // A short GEMM can have different numerical behavior from both the GEMV
 // and the long-prompt kernels. Validate a second contiguous vocabulary block
 // independently. A failure restricts only the tested length, never its neighbors.
-Status StrategyManager::check_short_route(bool measure) {
+Status StrategyManager::check_short_route(bool measure, Routes* updates) {
     constexpr auto n = kLogitsTokens;
     if (!(mask_ & kCpuBit) || !opts_.benchmark_pin.empty() || workload_.max_seq_len <= n ||
         workload_.vocab < 2 * n || serves_batches()) return {};
@@ -1176,6 +1297,7 @@ Status StrategyManager::check_short_route(bool measure) {
     if (!cpu || !(cosine(*cpu, *cpu) >= kMinLogitsCosine))
         return fail(ErrorCode::BackendUnavailable, "Short prompt CPU reference unavailable");
     if (candidate && !fallback && cosine(*cpu, *candidate) >= kMinLogitsCosine) {
+        if (updates && prepared_.contains(n)) (*updates)[n] = route;
         short_cpu_.reset();
         store_.remove_document("models", key);
         return {};
@@ -1260,6 +1382,7 @@ void StrategyManager::calibrate_long_prompt(double deadline) {
             rec.status == Validation::Validated) {
             if (auto st = save(rec, true); !st) report_.warnings.push_back(st.error().message);
             report_.note += ", prompt " + std::to_string(length) + ": " + plan_label(rec.plan);
+            calibrated_long_ = length;
             install(bucket, std::move(rec));
         }
     }
@@ -1400,8 +1523,8 @@ Status StrategyManager::tune(TuneMode mode, bool reopen) {
     if (!rec && stored.active)
         if (auto old = record_from_json(*stored.active); old && old->kv_dtype == workload_.kv_dtype && old->weight_dtype == weight_dtype_)
             earlier = old->plan;
-    // An explicit request starts over, except that an interrupted search continues
-    if (rec && (reopen || mode == TuneMode::Quick || (deep && rec->explored))) {
+    // Deep reopens validated incumbents even if Auto left candidates screened.
+    if (rec && (reopen || mode == TuneMode::Quick || (deep && (rec->explored || rec->status == Validation::Validated)))) {
         if (rec->status != Validation::Validated) { earlier = rec->plan; rec.reset(); }
         else { rec->screened.clear(); rec->evidence.clear(); rec->contested = rec->explored = false; rec->starts = 0; }
     }
@@ -1545,7 +1668,7 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
             rec->plan = cands.front().plan;
             rec->measured = {};
         }
-        if (!rec->measured.valid()) {
+        if (!rec->measured.valid() || (deep && !report_.measured)) {
             const ValidationResult v = measure(cands, false, deadline, {});
             if (v.state[0] != CandidateState::Measured) { rec.reset(); report_.note = "the default could not be measured: " + v.error[0]; done = true; return {}; }
             rec->measured = v.screening[0];
@@ -1684,6 +1807,7 @@ json::Value StrategyManager::report_json() const {
     o["backend_trials"] = json::Value(static_cast<std::int64_t>(model_.kernel_search->trials));
     o["backend_reused"] = json::Value(static_cast<std::int64_t>(model_.kernel_search->reused));
     o["short_cpu_tokens"] = json::Value(static_cast<std::int64_t>(short_cpu_ ? kLogitsTokens : 0));
+    o["snapshot_revision"] = json::Value(static_cast<std::int64_t>(prepared_revision_));
     o["prepared_lengths"] = json::Value(static_cast<std::int64_t>(prepared_.size()));
     o["expected_decode_steps"] = json::Value(static_cast<std::int64_t>(opts_.expected_decode_steps));
     o["kernel_trials"] = json::Value(static_cast<std::int64_t>(report_.kernel_trials));

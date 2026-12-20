@@ -1,5 +1,6 @@
 #include "drex/hal/backend.hpp"
 #include "cuda_fast_kernels.hpp"
+#include "cuda_tuning.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -116,7 +117,7 @@ inline constexpr int CUBLAS_OP_T                            = 1;
 inline constexpr int DREX_CUDA_R_32F                        = 0;
 inline constexpr int DREX_CUDA_R_16BF                       = 14;
 inline constexpr int CUBLAS_COMPUTE_32F                     = 68;
-inline constexpr int CUBLAS_GEMM_DEFAULT_TENSOR_OP          = 99;
+inline constexpr int CUBLAS_GEMM_DEFAULT_TENSOR_OP          = cuda_tuning::default_tensor_op;
 inline constexpr int CUBLAS_GEMM_ALGO0_TENSOR_OP            = 100;
 inline constexpr int CUBLAS_GEMM_ALGO15_TENSOR_OP           = 115;
 inline constexpr int CUBLAS_TENSOR_OP_MATH                  = 1;
@@ -7310,7 +7311,7 @@ private:
 
     template <typename Fn>
     double measure_gpu_us_locked(Fn&& fn, int warmups = 2, int reps = 5) noexcept {
-        if (!search_->allowed()) { search_->interrupted = true; return 1e12; }
+        if (!search_->can_tune()) { search_->interrupted = true; return 1e12; }
         ++search_->trials;
         if (!ev_start_ || !ev_stop_ || !parent_.cuEventRecord_ || !parent_.cuEventElapsedTime_ || !parent_.cuEventSynchronize_) {
             return 1e12;
@@ -7912,7 +7913,7 @@ private:
                 gemv_cache_[key] = static_cast<GemvKind>(stored);
                 return;
             }
-            if (!search_->allowed()) return;
+            if (!search_->can_tune()) return;
             std::vector<GemvKind> cands;
             if (W.fmt == WeightFormat::F16 && W.K % 8 == 0 && W.tensor_scale == 1.0f) {
                 cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4};
@@ -7929,13 +7930,14 @@ private:
             }
             const bool need_q8 = W.fmt != WeightFormat::BF16 && W.fmt != WeightFormat::F16;
             if (need_q8) enqueue_quant_x(dX, 1, W.K);
+            cuda_tuning::KernelRace race{search_->incumbent(id)};
             GemvKind best_k = cands[0];
             double best_us = 1e12;
             for (GemvKind k : cands) {
                 double us = measure_gpu_us_locked([&]() {
                     return launch_gemv_variant(dX, W, dY, k, need_q8);
                 }, 2, 6);
-                if (us < best_us) { best_us = us; best_k = k; }
+                if (race.leads(us, static_cast<int>(k))) { best_us = us; best_k = k; }
             }
             if (best_us >= 1e12) return;
             search_->choices[id] = static_cast<int>(best_k);
@@ -7978,7 +7980,7 @@ private:
         const auto fusion = prefix_ + "gate";
         const int fused = search_->lookup(fusion);
         if (fused == 0 || fused == 1) decode_use_fused_gu_ = fused != 0;
-        else if (search_->allowed() && l0.has_fused_gu && !l0.use_geglu && (H_ % 32) == 0 && (I_ % 8) == 0) {
+        else if (search_->can_tune() && l0.has_fused_gu && !l0.use_geglu && (H_ % 32) == 0 && (I_ % 8) == 0) {
             auto run_fused_gu = [&]() -> bool {
                 unsigned int uI = static_cast<unsigned int>(I_), uK = static_cast<unsigned int>(H_);
                 if (l0.w_gate.fmt == WeightFormat::BF16 && parent_.f_fused_gu_bf16_v4_) {
@@ -8009,7 +8011,9 @@ private:
             if (l0.w_gate.fmt != WeightFormat::BF16) enqueue_quant_x(d_normed_, 1, H_);
             double us_fused = measure_gpu_us_locked(run_fused_gu, 2, 6);
             double us_split = measure_gpu_us_locked(run_split_gu, 2, 6);
-            decode_use_fused_gu_ = (us_fused < 1e12 && us_fused <= us_split);
+            cuda_tuning::KernelRace race{search_->incumbent(fusion)};
+            const bool fused_ok = race.leads(us_fused, 1);
+            decode_use_fused_gu_ = !race.leads(us_split, 0) && fused_ok;
             search_->choices[fusion] = decode_use_fused_gu_ ? 1 : 0;
             if (verbose) {
                 std::fprintf(stderr, "[DREX CUDA Tune] M=1 gate_up_act -> %s (fused=%.1f us vs split=%.1f us)\n",
@@ -8030,9 +8034,10 @@ private:
                     split_kv_cache_[kb] = static_cast<std::size_t>(stored);
                     continue;
                 }
-                if (!search_->allowed()) continue;
+                if (!search_->can_tune()) continue;
                 unsigned int u_past = static_cast<unsigned int>(kb - 1);
                 parent_.cuMemcpyHtoDAsync_(d_pos_arr_, &u_past, sizeof(unsigned int), parent_.stream_);
+                cuda_tuning::KernelRace race{search_->incumbent(id)};
                 std::size_t best_sp = 1;
                 double best_us = 1e12;
                 for (std::size_t sp : sp_cands) {
@@ -8040,7 +8045,7 @@ private:
                     double us = measure_gpu_us_locked([&]() {
                         return launch_flash_decode_gqa(1, 1, sp, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
                     }, 1, 4);
-                    if (us < best_us) { best_us = us; best_sp = sp; }
+                    if (race.leads(us, static_cast<int>(sp))) { best_us = us; best_sp = sp; }
                 }
                 if (best_us >= 1e12) continue;
                 search_->choices[id] = static_cast<int>(best_sp);
@@ -8057,8 +8062,7 @@ private:
         if (seq_len <= 1 || layers_.empty() || !ev_start_ || !ev_stop_) return;
         const std::size_t mb = m_bucket_of(seq_len);
         if (tuned_seq_buckets_.count(mb)) return;
-        // A missed deadline must not produce a record that looks prepared.
-        tuned_seq_buckets_.insert(mb);
+
         const bool verbose = (std::getenv("DREX_CUDA_TUNE_LOG") != nullptr);
 
         // 1. Tune FlashAttention-2 TC tile variant for this seq_len bucket
@@ -8069,7 +8073,7 @@ private:
              (head_dim_ == 64 && cached == static_cast<int>(Fa2Kind::TcD64_64x64)) ||
              cached >= static_cast<int>(Fa2Kind::Tensor16))) {
             fa2_cache_[mb] = static_cast<Fa2Kind>(cached);
-        } else if (search_->allowed() && kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8) {
+        } else if (search_->can_tune() && kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8) {
             unsigned int u_past = 0u, u_off = 0u, u_len = static_cast<unsigned int>(seq_len);
             parent_.cuMemcpyHtoDAsync_(d_pos_arr_,  &u_past, sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_offs_, &u_off,  sizeof(unsigned int), parent_.stream_);
@@ -8084,15 +8088,16 @@ private:
             if (seq_len % 16 == 0 && max_seq_ % 16 == 0) cands.push_back(Fa2Kind::Tensor16);
             if (seq_len <= 64 || (head_dim_ == 256 && seq_len % 16)) cands.push_back(Fa2Kind::Warp);
             double best_us = 1e12;
+            cuda_tuning::KernelRace race{search_->incumbent(attn_id)};
             for (auto fk : cands) {
                 const double us = measure_gpu_us_locked([&]() {
                     return launch_fa2_variant(fk, seq_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
                 }, 1, 3);
-                if (us < best_us) { best_us = us; fa2_cache_[mb] = fk; }
+                if (race.leads(us, static_cast<int>(fk))) { best_us = us; fa2_cache_[mb] = fk; }
             }
             if (best_us < 1e12) search_->choices[attn_id] = static_cast<int>(fa2_cache_[mb]);
             if (verbose && best_us < 1e12)
-                std::fprintf(stderr, "[DREX CUDA Tune] M=%zu attention %s (%.1f us/layer)\n",
+                std::fprintf(stderr, "[DREX CUDA Tune] M=%zu FA2 -> %s (%.1f us/layer)\n",
                              seq_len, fa2_kind_name(fa2_cache_[mb]), best_us);
         }
 
@@ -8108,7 +8113,7 @@ private:
                 const bool bf = W.fmt == WeightFormat::BF16;
                 if (kind == (bf ? GemmPlan::CuBlasLtDirect : GemmPlan::DequantCuBlasLt) &&
                     parent_.cublaslt_ready_ && W.N && W.K) {
-                    const auto variants = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, bf ? 32 : 10);
+                    const auto variants = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, cuda_tuning::lt_limit(bf));
                     if (static_cast<std::size_t>(algo) < variants.size()) {
                         restored.mode = static_cast<GemmPlan::Mode>(kind);
                         restored.lt_algo = variants[algo];
@@ -8120,23 +8125,20 @@ private:
                 } else if (kind == GemmPlan::TcMma) restored.mode = GemmPlan::TcMma;
                 if (restored.mode != GemmPlan::Default) { gemm_cache_[key] = restored; return; }
             }
-            if (!search_->allowed()) return;
+            if (!search_->can_tune()) return;
+            cuda_tuning::KernelRace race{search_->incumbent(id)};
             GemmPlan best{};
             double best_us = 1e12;
             int best_lt_idx = -1;
             const bool eff_bias = W.has_bias && !skip_bias;
-            const int cublas_algos[] = {
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-                100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115
-            };
             if (W.fmt == WeightFormat::BF16 && (parent_.cublas_ready_ || parent_.cublaslt_ready_)) {
                 if (parent_.cublaslt_ready_) {
-                    auto lt_algos = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, 32);
+                    auto lt_algos = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, cuda_tuning::lt_limit(true));
                     for (int li = 0; li < static_cast<int>(lt_algos.size()); ++li) {
                         double us = measure_gpu_us_locked([&]() {
                             return parent_.run_cublaslt_bf16_gemm(dX, W.dW, W.dB, dY, seq_len, W.N, W.N, W.K, 0, eff_bias, lt_algos[li]);
                         }, 1, 3);
-                        if (us < best_us) {
+                        if (race.leads(us, (GemmPlan::CuBlasLtDirect << 8) | li)) {
                             best_us = us;
                             best.mode = GemmPlan::CuBlasLtDirect;
                             best.lt_algo = lt_algos[li];
@@ -8145,11 +8147,11 @@ private:
                     }
                 }
                 if (parent_.cublas_ready_) {
-                    for (int algo : cublas_algos) {
+                    for (int algo : cuda_tuning::algorithms(true)) {
                         double us = measure_gpu_us_locked([&]() {
                             return parent_.run_cublas_bf16_gemm(dX, W.dW, W.dB, dY, seq_len, W.N, W.N, W.K, 0, eff_bias, algo);
                         }, 1, 3);
-                        if (us < best_us) {
+                        if (race.leads(us, (GemmPlan::CuBlasDirect << 8) | algo)) {
                             best_us = us;
                             best.mode = GemmPlan::CuBlasDirect;
                             best.cublas_algo = algo;
@@ -8166,18 +8168,18 @@ private:
                         return parent_.cuLaunchKernel_(parent_.f_tc_bf16_, (uN + 63u) / 64u, (uM + 63u) / 64u, 1,
                             128, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
                     }, 1, 3);
-                    if (us < best_us) { best_us = us; best.mode = GemmPlan::TcMma; best.cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP; best_lt_idx = -1; }
+                    if (race.leads(us, (GemmPlan::TcMma << 8) | CUBLAS_GEMM_DEFAULT_TENSOR_OP)) { best_us = us; best.mode = GemmPlan::TcMma; best.cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP; best_lt_idx = -1; }
                 }
             } else if ((parent_.cublas_ready_ || parent_.cublaslt_ready_) && (W.K % 32) == 0) {
                 if (parent_.cublaslt_ready_) {
                     const std::size_t max_chunk = std::min<std::size_t>(W.N, std::max<std::size_t>(2048u, (128ULL * 1024ULL * 1024ULL) / (W.K * sizeof(bf16))));
                     if (W.packed || max_chunk == W.N) {
-                        auto lt_algos = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, 10);
+                        auto lt_algos = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, cuda_tuning::lt_limit(false));
                         for (int li = 0; li < static_cast<int>(lt_algos.size()); ++li) {
                             double us = measure_gpu_us_locked([&]() {
                                 return launch_dequant_cublas(dX, W, dY, seq_len, CUBLAS_GEMM_DEFAULT_TENSOR_OP, skip_bias, &lt_algos[li]);
                             }, 1, 3);
-                            if (us < best_us) {
+                            if (race.leads(us, (GemmPlan::DequantCuBlasLt << 8) | li)) {
                                 best_us = us;
                                 best.mode = GemmPlan::DequantCuBlasLt;
                                 best.lt_algo = lt_algos[li];
@@ -8187,15 +8189,11 @@ private:
                     }
                 }
                 if (parent_.cublas_ready_) {
-                    const int q_algos[] = {
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP, 100, 102, 105, 107, 110, 114
-                    };
-                    for (int algo : q_algos) {
-                        if (algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP && best_us < 1e12 && seq_len > 512) break;
+                    for (int algo : cuda_tuning::algorithms(false)) {
                         double us = measure_gpu_us_locked([&]() {
                             return launch_dequant_cublas(dX, W, dY, seq_len, algo, skip_bias);
                         }, 1, 3);
-                        if (us < best_us) {
+                        if (race.leads(us, (GemmPlan::DequantCuBlas << 8) | algo)) {
                             best_us = us;
                             best.mode = GemmPlan::DequantCuBlas;
                             best.cublas_algo = algo;
@@ -8217,7 +8215,7 @@ private:
                             return parent_.cuLaunchKernel_(tcfn, (uN + 63u) / 64u, (uM + 63u) / 64u, 1,
                                 128, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
                         }, 1, 3);
-                        if (us < best_us) { best_us = us; best.mode = GemmPlan::TcMma; best_lt_idx = -1; }
+                        if (race.leads(us, (GemmPlan::TcMma << 8) | CUBLAS_GEMM_DEFAULT_TENSOR_OP)) { best_us = us; best.mode = GemmPlan::TcMma; best_lt_idx = -1; }
                     }
                 }
             }
@@ -8261,6 +8259,7 @@ private:
             tune_gemm_shape(lay.wo, d_attn_out_, d_delta_, "wo");
             tune_gemm_shape(lay.w_down, d_gate_, d_delta_, "w_down");
         }
+        if (!search_->interrupted) tuned_seq_buckets_.insert(mb);
     }
 
     bool enqueue_linear(CUdeviceptr dX, const CudaDeviceWeight& W, CUdeviceptr dY,

@@ -2,6 +2,8 @@
 // Adaptive strategy foundations: JSON writer, per-shape kernel policies and the promotion rules.
 // Everything here is synthetic and deterministic (no timing, no devices, no model files).
 #include "common/drex_test.hpp"
+#include "drex/hal/backend_select.hpp"
+#include "../../src/backends/cuda/cuda_tuning.hpp"
 #include "drex/core/hw_profile.hpp"
 #include "drex/core/planner.hpp"
 #include "drex/core/promotion.hpp"
@@ -95,6 +97,80 @@ DREX_TEST(k_unroll_is_independent_for_aliased_rows, "core,strategy") {
     std::filesystem::remove(path);
     if (t.expect(static_cast<bool>(v6), "load v6"))
         t.expect(v6->cpu_policy("f16").k_unroll_for(true) == 2, "a v6 profile keeps its shared unroll");
+}
+
+DREX_TEST(archived_a100_gemm_choices_remain_candidates, "core,strategy") {
+    using namespace hal::cuda_tuning;
+    const auto root = std::filesystem::path(DREX_TESTS_SOURCE_DIR).parent_path();
+    std::ifstream input(root / "benchmark_report_vs_vllm.json", std::ios::binary);
+    const auto report = json::parse(std::string(std::istreambuf_iterator<char>(input), {}));
+    if (!t.expect(report && report->get("dynamic_kernel_selections"), "read archived CUDA results")) return;
+    std::size_t count = 0;
+    for (const auto& [model, rows] : report->get("dynamic_kernel_selections")->as_object()) {
+        for (const auto& [length, shapes] : rows.get("gemm")->as_object()) {
+            for (const auto& [op, entry] : shapes.as_object()) {
+                const auto& label = entry.get("kernel")->as_string();
+                const bool bf16 = !label.starts_with("dequant+");
+                const auto ids = algorithms(bf16);
+                bool found = false;
+                for (int id : ids)
+                    found |= label == std::string(bf16 ? "cublas" : "dequant+cublas") + "(id=" + std::to_string(id) + ")";
+                for (int id = 0; id < lt_limit(bf16); ++id)
+                    found |= label == std::string(bf16 ? "cublasLt" : "dequant+cublasLt") + "(id=" + std::to_string(id) + ")";
+                t.expect(found, model + " " + length + " " + op + " " + label);
+                ++count;
+            }
+        }
+    }
+    t.expect(count >= 91, "all three archived models and all prompt buckets checked");
+    KernelRace race{2};
+    t.expect(race.leads(10.0, 1) && race.leads(10.01, 2), "re-measured incumbent wins a near tie");
+    t.expect(!race.leads(1e12, 2) && race.leads(9.0, 3), "failed launch excluded and faster challenger wins");
+}
+
+DREX_TEST(archived_profiles_preserve_cpu_and_accelerator_paths, "core,strategy") {
+    const auto root = std::filesystem::path(DREX_TESTS_SOURCE_DIR).parent_path();
+    for (const bool cuda : {true, false}) {
+        const auto hw = HardwareProfile::load_json(root / (cuda ? "drex_A100_profile.json" : "drex_hw_profile.json"));
+        if (!t.expect(bool(hw), "load hardware profile")) return;
+        RuntimePlanner planner(*hw);
+        const auto formats = cuda ? std::vector{WeightFormat::BF16, WeightFormat::GGUF_Q8_0,
+                                               WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q6_K}
+                                  : std::vector{WeightFormat::F16, WeightFormat::GGUF_Q8_0, WeightFormat::GGUF_Q4_0};
+        for (auto fmt : formats) {
+            if (!cuda) {
+                const auto& policy = planner.policy_for(fmt, 1, 2048, 2048);
+                const auto& original = hw->cpu_policy(weight_format_profile_key(fmt));
+                t.expect(policy.tuned && policy.gemv_nr == original.gemv_nr &&
+                         policy.k_unroll_for(true) == original.k_unroll_for(true), "profile CPU policy survives");
+            }
+            PlanningInput in;
+            in.device_mask = cuda ? kGpuBit : kGpuBit | kCpuBit;
+            in.layers = 24;
+            in.allow_unbounded = true;
+            for (const auto& ap : hw->accelerators) {
+                const auto kind = ap.caps.backend;
+                if (!ap.caps.available || !hal::has_resident_engine(kind)) continue;
+                AcceleratorOption o;
+                o.backend = hal::backend_kind_name(kind);
+                o.supports_weights = o.supports_lm_head = hal::resident_format_supported(kind, fmt, 2048);
+                o.supports_kv_dtype = true;
+                o.supports_kv_export = hal::resident_exports_kv(kind);
+                o.bounded_trials = false;
+                in.accelerators.push_back(o);
+            }
+            const auto candidates = generate_candidates(in);
+            const auto has = [&](Placement p, std::string_view backend) {
+                return std::any_of(candidates.feasible.begin(), candidates.feasible.end(), [&](const auto& c) {
+                    return c.plan.placement == p && c.plan.backend == backend;
+                });
+            };
+            if (cuda) t.expect(has(Placement::GpuResident, "cuda"), "A100 resident path");
+            else t.expect(has(Placement::CpuOnly, "") && has(Placement::GpuResident, "opencl") &&
+                          has(Placement::GpuResident, "vulkan") && has(Placement::GpuPrefillCpuDecode, "vulkan"),
+                          "i7 and Xe CPU, resident and hybrid candidates");
+        }
+    }
 }
 
 DREX_TEST(measurements_report_median_and_spread, "core,strategy") {

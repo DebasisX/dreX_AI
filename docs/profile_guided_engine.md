@@ -40,25 +40,33 @@ Qwen and Llama each prepared 15 exact input lengths. The cached automatic sweep 
 
 ## Using the planner
 
+The campaign numbers above predate the unified snapshot. Auto, Deep and Offline now share a cache for single-request text inference. A separate search journal holds unfinished comparisons. It can resume across starts without publishing provisional routes to Offline.
+
 | Mode | Behavior |
 |---|---|
-| `auto` | Load compatible validated routes and backend choices. Use the startup budget to gather more evidence on a cold or unfinished search. |
-| `deep` | Explore the available placements, shape-specific CPU and CUDA kernels, attention implementations and longer prompts. Supply preparation lengths to publish a reusable snapshot. |
+| `auto` | Load compatible routes and automatically save validated startup results. The startup deadline ends with startup. On first use of an unseen CUDA shape, time the relevant kernels once and save successful prompt coverage. |
+| `deep` | Recheck the incumbent against eligible placements and kernel variants. Revisit previously learned CUDA buckets and publish the validated result automatically. Optional preparation lengths add exact prompts before the commit. |
 | `offline` | Require a matching prepared snapshot. Reject an uncovered initial prompt or requested generation horizon. Run no timing search. Driver setup, weight uploads and graph capture may still occur. |
+
+Inspect `strategy_report()` for `prepared_lengths`, `snapshot_revision`, `backend_trials`, `backend_reused` and warnings. A startup hint can round to a different trial size. Use Auto for a new exact prompt length or include it in a Deep preparation list before requesting Offline replay. A previously unseen length can share kernels with a covered length. It still needs its own coverage entry. An interrupted search or failed preparation keeps the last complete snapshot. A concurrent writer cannot overwrite a newer revision.
+
+Deep retimes eligible saved CUDA choices. Within a 0.5% timing margin it favors the incumbent. The placement comparison uses the existing paired promotion rules. Device-specific cuBLASLt heuristic lists can change. The cache stores indices and resolves them again on the live driver.
 
 The existing `quick`, `verify` and `off` modes remain available. Run quick or deep tuning between requests. An application can cancel an active search. An individual native call can still take time to finish. The campaign isolates each route in a worker to enforce a wall-clock limit.
 
-A Python application can prepare its own lengths and then reopen the cache. The hardware profile must come from this host. Use the same model, context capacity, mask, cache and decode hint on both opens.
+A Python application can first use Auto, then run Deep between requests, then reopen Offline. The hardware profile must come from this host. Use the same model, context capacity, mask, cache and decode hint on both opens.
 
 ```python
 from python.drex import DrexRuntime, SamplingParams
 
 options = dict(hw_profile_json=profile, lib_path=library, hw_mask=7,
                max_seq_len=8384, expected_decode_steps=128, cache_dir=cache)
-with DrexRuntime(**options, tune="deep", deep_budget_s=60,
-                 prepare_lengths=(1, 32, 128, 1024)) as rt:
+with DrexRuntime(**options, tune="auto", prepare_lengths=(1, 32, 128, 1024)) as rt:
     rt.load_model(model)
-    print(rt.strategy_report())
+    rt.prefill([100 + i % 50 for i in range(128)])
+    print(rt.strategy_report()["prepared_lengths"])
+    rt.reset()
+    print(rt.tune("deep"))  # Optional. Auto already saves validated results.
 
 with DrexRuntime(**options, tune="offline") as rt:
     rt.load_model(model)
@@ -79,6 +87,12 @@ The CLI accepts `--prepare-only --prepare-lengths 1,32,128,1024` for deep prepar
 * CUDA retains the upstream multi-shape engine and paged path. Compatible requests can also try warp or tensor attention, vector FP16 decode and reusable BF16 conversions of Q4_0, aligned Q8_0 and F16 weights. The original decode weights remain available. Conversions reserve space for activation growth. An already resident model counts toward the memory it can reuse on its own backend.
 * Local-attention layers use their own RoPE tables. CPU validation covers scattered, consecutive and repeated IDs. An additional short-shape test checks the next contiguous block of vocabulary IDs. If that check fails on an accelerator and CPU execution is allowed, a separately checked CPU route can cover that exact length. Fixed pins remain isolated from automatic selection.
 * Kernel records contain reconstructible choices rather than pointers. cuBLASLt algorithm indices are resolved against a fresh heuristic query. Device, driver, model layout, precision, mask, workload hint, optional reference and kernel revision constrain reuse. A snapshot is published after every requested length completes preparation. Preparation checks execution and fallback, while numerical probes cover a sample of inputs. The cache does not prove correctness for every possible sequence.
+
+To check a CUDA device with a local model, run the following from the repository root. The test uses a temporary cache and checks first-use timing, warm reuse, Deep publication, greedy output and Offline replay.
+
+```sh
+python tests/devices/test_cuda_cache.py --lib "$LIB" --profile "$PROFILE" --model "$MODEL"
+```
 
 ## Validation and measurement
 

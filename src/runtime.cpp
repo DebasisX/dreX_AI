@@ -465,7 +465,10 @@ Status DrexRuntime::begin_request(std::size_t prompt_tokens, std::size_t outputs
 }
 
 void DrexRuntime::note_prefill(std::size_t tokens, double ms) noexcept {
-    if (strategy_) strategy_->monitor().on_prefill(tokens, ms);
+    if (strategy_) {
+        strategy_->monitor().on_prefill(tokens, ms);
+        strategy_->complete_prefill(tokens);
+    }
 }
 
 void DrexRuntime::note_decode(double ms) noexcept {
@@ -516,7 +519,10 @@ Result<std::vector<std::size_t>> DrexRuntime::prefill_batch(
     if (!sequences.empty()) {
         if (auto st = begin_request(sequences[0].size()); !st) return std::unexpected(st.error());
     }
-    return model_->prefill_batch(sequences, sampling, *planner_, *pool_);
+    const bool single = sequences.size() == 1 && model_->kv_seq_len() == 0;
+    auto result = model_->prefill_batch(sequences, sampling, *planner_, *pool_);
+    if (result && single && strategy_) strategy_->complete_prefill(sequences.front().size());
+    return result;
 }
 
 Result<std::size_t> DrexRuntime::prefill_multimodal(std::span<const std::size_t> tokens,
@@ -735,6 +741,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     auto t0 = clock::now();
     auto first = model_->prefill(prompt_tokens, sampling, *planner_, *pool_);
     if (!first) return std::unexpected(first.error());
+    if (strategy_) strategy_->complete_prefill(prompt_tokens.size());
     if (use_draft_model) {
         auto df = draft_model_->prefill(prompt_tokens, greedy_sp, *planner_, *pool_);
         if (!df) return std::unexpected(df.error());
@@ -900,7 +907,10 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
 Result<aligned_vector<float>> DrexRuntime::forward_logits(std::span<const std::size_t> tokens) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     if (auto st = begin_request(tokens.size()); !st) return std::unexpected(st.error());
-    return model_->forward_logits(tokens, *planner_, *pool_);
+    const bool fresh = model_->kv_seq_len() == 0;
+    auto result = model_->forward_logits(tokens, *planner_, *pool_);
+    if (result && fresh && strategy_) strategy_->complete_prefill(tokens.size());
+    return result;
 }
 
 void DrexRuntime::reset() noexcept {
