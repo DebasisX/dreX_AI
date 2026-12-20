@@ -13,6 +13,8 @@ drex_AI/
 ├── build.bat / build.sh       Convenience wrapper (probe | shared | all incl. tests)
 ├── build-android.bat/.sh      NDK cross-build for arm64-v8a native tools
 ├── drex_hw_profile.json       Autotuned CPU + GPU/NPU + per-dtype roofline & kernel-policy profile (schema v7)
+├── drex_A100_profile.json     Reference NVIDIA A100-SXM4-80GB + Xeon AVX-512 VNNI hardware profile (schema v7)
+├── benchmark_report_vs_vllm.pdf / .json  4-page vector benchmark report vs. vLLM 0.19.1 (45/45 wins on A100)
 ├── lib/                       Canonical shared-library output (drex_lib.dll + NVRTC DLLs / libdrex_lib.so)
 ├── include/drex/
 │   ├── core/        Math engine: types, SIMD, microkernels, GEMM, pack-B, quant_weights, hw_autotuner, strategy search + promotion rules, planner, ThreadPool, NUMA, hw_profile
@@ -22,12 +24,12 @@ drex_AI/
 │   ├── models/      Full models wired from components: Qwen2Model (universal decoder registry), QwenImagePipeline
 │   └── runtime/     User-facing API: DrexRuntime, StrategyManager, StrategyStore, PerfMonitor, PagedKVCache, ContinuousBatchScheduler, c_api.h
 ├── src/
-│   ├── backends/    cuda, rocm, opencl, vulkan, metal, npu (directml, qnn_htp, openvino, hailo), backend_registry.cpp
+│   ├── backends/    cuda (cuda_backend.cpp + cuda_fast_kernels.hpp), rocm, opencl, vulkan, metal, npu (directml, qnn_htp, openvino, hailo), backend_registry.cpp
 │   ├── models/      qwen2.cpp (all 35+ LLM/VLM keys), qwen_image.cpp (DiT + VAE)
 │   └── ...          hw_profile.cpp, parallel.cpp, runtime.cpp, strategy_manager.cpp, strategy_store.cpp
 ├── tools/           drex_probe (autotuner), drex_cli (CLI + bench), drex_serve (OpenAI HTTP + SSE + /metrics server)
 ├── tests/           core/ (kernels, strategy, tuner, manager, tokenizer), models/ (HF-oracle end-to-end), hardware/ (backends), devices/ (profiles, serve), run_all.py; legacy test_drex_core, test_drex_hetero, test_python_shared
-├── scripts/         win_env.bat, install_qnn_libs.bat, drex_io_helper.py, synth_models.py, bench_models.py, hailo_export_linear_hef.py, quantize_to_gguf.py
+├── scripts/         win_env.bat, install_qnn_libs.bat, drex_io_helper.py, synth_models.py, bench_models.py, bench_vs_llamacpp.py, bench_vs_vllm.py, hailo_export_linear_hef.py, quantize_to_gguf.py
 ├── python/          drex.py ctypes SDK
 ├── android/         dreX_AI Android app (Kotlin + Jetpack Compose + JNI)
 └── docs/            This manual
@@ -123,7 +125,7 @@ After all layers: `final_norm` -> `LmHead` -> argmax/sample.
 
 | Component | Contract | Notes |
 |-----------|----------|-------|
-| `TokenEmbedding` | `lookup(tokens, out[seq,H])` | Works on quantized embedding tables via `dequantize_row_to_bf16` (row-level dequant, O(1) lookup) |
+| `TokenEmbedding` | `lookup(tokens, out[seq,H])` | Works on quantized embedding tables via `dequantize_row_to_bf16` (row-level dequant, O(1) lookup); on GPU-resident tied-weight models (`BF16`/`Q8_0`/`Q6_K`), `forward_tokens_greedy` bypasses CPU lookup and runs zero-copy `drex_embed_lookup_*` directly on GPU `lm_head_` weights |
 | `RMSNorm` | `forward(x,out)`, `forward_fused_residual(residual, delta, norm_out)`, `apply_in_place(span)` | `zero_centered` mode = `(1+w)*x` used by Qwen3.5/3.6 |
 | `RotaryEmbedding` | `apply_head(span, pos)`, `apply_head_3d(span, {t,h,w})` | 3-D M-RoPE for vision-language models |
 | `GqaAttention` | `forward`, `forward_batch`, `forward_paged` | Fused QKV; QK-norm, output gate, biases, sliding-window & logit soft-capping; Split-KV `flash_gqa` & PagedAttention |

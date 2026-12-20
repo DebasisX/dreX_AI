@@ -283,6 +283,7 @@ adb install -r dreX_AI.apk
 | `DREX_NO_SLEEP=1/0` | `1` (server) / `0` (Android) | `1` keeps CPU workers spinning for sub-µs wakeup and parks them after 200 ms without work; `0` spins `40000` iters then parks at 0% CPU (always forced to `0` on Android for thermal safety). |
 | `DREX_DTYPE` | Model native | Selects/converts weight storage precision (`bf16`, `f16`, `fp8`, `q8_0`, `q4_0`, `q4_k`, `q5_k`, `q6_k`, etc.). |
 | `DREX_KV_DTYPE` / `--kv-dtype` | `bf16` | Compresses runtime KV cache storage & FlashGQA (`bf16`, `int8`, `fp8`, `q4_0`) on both CPU and `CudaResidentTransformer`. |
+| `DREX_CUDA_TUNE_LOG` | `0` | Set to `1` to log live per-shape and per-input-size CUDA kernel autotuner selections (`M=1` GEMVs, fused SwiGLU, Split-KV split counts, `cuBLAS` vs. `cuBLASLt` algorithm IDs, and FlashAttention-2 tile geometries with measured µs/layer). |
 | `DREX_QNN_ACT` | `fp16` | Sets Qualcomm Hexagon HTP activation precision (`fp16` = `FLOAT_16`, `u16` = `UFIXED_POINT_16`, `fp32` = `FLOAT_32`). |
 | `DREX_NPU_CACHE_DIR` | `<temp>/drex_npu_cache` | Directory persisting compiled Hexagon HTP `.qnnbin` contexts (`NpuBinaryCache`) and OpenVINO `"CACHE_DIR"` NPU/iGPU artifacts for instant warm startup. |
 | `DREX_HAILO_HEF_DIR` | `./hailo_hefs` | Directory containing compiled Hailo `.hef` linear tiles (`linear_<N>x<K>.hef`). |

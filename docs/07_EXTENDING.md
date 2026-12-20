@@ -66,8 +66,21 @@ Make sure the engine supports the architecture (7.1) and a RAM check (`ramMb`) p
 3. Mirror in `python/drex.py` (`argtypes/restype`).
 4. Add to `tests/test_python_shared.py`.
 
-## 7.10 Open Roadmap (Good Next Issues)
-All core v4.1 items (Llama/Gemma/Mistral/DeepSeek MLA, SentencePiece, NEON K-quants, sliding-window + YaRN RoPE scaling, prefix COW PagedKVCache, Vulkan/Hexagon/ROCm/OpenVINO/CUDA backends, thermal Peak Mode, and `drex_serve` continuous-batching server) are already shipped. Open improvements ready to pick up:
+## 7.10 Add & Autotune a CUDA NVRTC Kernel (`cuda_fast_kernels.hpp`)
+
+DREX loads `libcuda`, `libnvrtc`, `libcublas`, and `libcublasLt` dynamically via `dlopen` (zero compile-time CUDA SDK headers). When adding a new CUDA kernel or FA2/GEMV/dequant variant:
+
+1. **Place the kernel in `src/backends/cuda/cuda_fast_kernels.hpp`** inside one of the `R"CU(...)CU"` raw string literals — **every raw string literal MUST stay strictly under 16,380 bytes** (`MSVC C2026`). Split into a new `static const char*` literal and append it to the NVRTC source list in `cuda_backend.cpp` if it grows past ~15,500 bytes.
+2. **Load & configure the `CUfunction` in `cuda_backend.cpp`**: resolve with `cuModuleGetFunction_`, and for shared-memory heavy kernels (>48 KB smem) set `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` and `CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 100`.
+3. **Register it as an autotuner candidate** instead of hardcoding a threshold: add it to `autotune_decode_locked()` (for `M=1` GEMV / Split-KV) or `ensure_tuned_for_seq_locked(seq_len)` (for `M > 1` GEMM / FA2) so DREX empirically picks it only on the shapes & GPUs where it wins. Inspect live picks with `DREX_CUDA_TUNE_LOG=1`.
+4. **Verify correctness & real TDP performance**:
+   - Never benchmark Tensor Core kernels on zero-filled (`0x00`) buffers (fake boost clocks); fill inputs with non-zero finite values (`0x3C`).
+   - Profile end-to-end with `nsys profile --stats=true` to verify the expected kernel actually runs and check CUDA Graph capture.
+   - Verify exact GPU-vs-CPU greedy parity on real prompts (short + `seq_len=256` + `4K`) and pass `./build/test_drex_hetero`.
+   - See [Book 15](BOOK_15_DYNAMIC_CUDA_ENGINE_VS_VLLM.md) for detailed FA2 register-spill and `asm volatile` rules.
+
+## 7.11 Open Roadmap (Good Next Issues)
+All core v4.1 items (Llama/Gemma/Mistral/DeepSeek MLA, SentencePiece, NEON K-quants, sliding-window + YaRN RoPE scaling, prefix COW PagedKVCache, dynamic per-input-size CUDA engine beating vLLM 45/45 on A100, Vulkan/Hexagon/ROCm/OpenVINO/CUDA backends, thermal Peak Mode, and `drex_serve` continuous-batching server) are already shipped. Open improvements ready to pick up:
 
 | Idea | Where | Difficulty |
 |------|-------|-----------|
@@ -77,14 +90,17 @@ All core v4.1 items (Llama/Gemma/Mistral/DeepSeek MLA, SentencePiece, NEON K-qua
 | Grammar / JSON-schema constrained decoding | `lm_head.hpp`, `drex_serve.cpp` | Medium |
 | OpenAI tool / function calling in `drex_serve` | `tools/drex_serve.cpp` | Medium |
 | Runtime LoRA adapter loading & hot-swapping | `quant_weights.hpp`, `runtime.hpp` | Medium |
+| Fused Marlin-style W4A16/W8A16 TC GEMM (`M=8..128`) | `cuda_fast_kernels.hpp`, `cuda_backend.cpp` | Hard |
+| Hopper (`sm_90`) WGMMA/TMA FA3 & FP8 `cuBLASLt` candidates | `cuda_fast_kernels.hpp`, `cuda_backend.cpp` | Hard |
 | New ISA kernels (RISC-V RVV, Apple SME) | `microkernels.hpp`, `quant_weights.hpp` | Hard |
 
-## 7.11 Code review checklist
+## 7.12 Code review checklist
 - [ ] Scalar path exists and is tested
 - [ ] `K % block` and `N % NR` tails handled
 - [ ] New `#if` branch ordering doesn't shadow older ISAs
 - [ ] No per-call heap allocation in hot paths
 - [ ] `thread_local` scratch used correctly; no pool call from inside a pool task
-- [ ] Probe/bench shows it wins (or it's correctness-only)
+- [ ] Every raw string literal in `cuda_fast_kernels.hpp` / `cuda_backend.cpp` is `< 16,380` bytes (MSVC `C2026`)
+- [ ] Probe/bench (`DREX_CUDA_TUNE_LOG=1` / `nsys`) shows it wins (or it's correctness-only) and GPU-vs-CPU parity passes
 - [ ] Android build still compiles (NDK Clang is stricter: sizeless SVE types, narrowing)
 - [ ] Docs updated

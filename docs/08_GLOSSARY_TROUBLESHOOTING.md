@@ -70,6 +70,7 @@
 | `dxcore.h: No such file or directory` / `PrefetchVirtualMemory was not declared` on MinGW-w64 | MinGW-w64 lacks DirectML Windows SDK headers and needs `_WIN32_WINNT=0x0A00`. Run `.\machine_setup.bat` (auto-guarded in `CMakeLists.txt` & `directml_backend.cpp`; pass `--msvc` to install VS Build Tools + WinSDK for DirectML NPU/GPU) |
 | `SIGILL` / `0xC000001D` on Windows/Linux (`drex_probe` or tests crash immediately) | A tracked `drex_hw_profile.json` from another CPU (e.g., AVX-512) caused Auto-ISA to emit unsupported instructions. Run `.\machine_setup.bat` / `./machine_setup.sh` or `.\chat_win.bat --tune`; `CMakeLists.txt` now ignores `drex_hw_profile.json` until `generated/drex_compiled_config.hpp` exists locally |
 | `SIGILL` on phone | Built for an ISA the CPU lacks (e.g. `sve2` on Snapdragon 8 Elite). Rebuild `neon_i8mm`/`neon_dotprod` |
+| `error C2026: string too big` on MSVC in `cuda_fast_kernels.hpp` | MSVC caps string literals at 16,380 bytes. Split large `R"CU(...)CU"` blocks into separate literals `< 16,000` bytes and append to the NVRTC source list |
 | JVM abort on emoji | Used `NewStringUTF` with 4-byte UTF-8; use UTF-16 conversion |
 
 ### Wrong / bad output
@@ -86,6 +87,10 @@
 2. Compare decode tok/s to `bandwidth / model_bytes`; if far below, check threads (`optimal_gemv_threads`), E-core weights, prefetch.
 3. On phones: check thermals; run twice; test with fewer threads (`DREX_THREADS`).
 4. Profile with `perf` (Linux/Android `simpleperf`) — look for page-fault storms (cold mmap), barriers (many tiny parallel regions), or scalar fallbacks (unsupported format).
+5. **CUDA dynamic engine runs slow or falls back to CPU:**
+   - Pass `hw_profile_json="drex_A100_profile.json"` (or your local `drex_hw_profile.json`) when constructing `DrexRuntime(hw_mask="cuda")` if no compiled profile header is baked in; otherwise placement can fall back to CPU-only.
+   - Run with `DREX_CUDA_TUNE_LOG=1` to confirm `cuBLASLt` loaded cleanly, `fa2_tc_d128_128x64_4w` / `64x64` is selected at long prompts, and Split-KV scales up to `128–256` splits.
+   - Profile with `nsys profile --stats=true` to verify causal fast-path kernels (`_causal`) and CUDA Graph launches (`cuGraphLaunch`) are active.
 
 ### Android logs
 `adb logcat -s dreX_AI` shows native load/error lines. `adb shell run-as com.drex.ai ls files/models` to inspect storage (debug builds).
@@ -100,6 +105,10 @@
 7. **Auto-scroll UX**: user drag must override auto-scroll; re-enable only at bottom or on send.
 8. **Gradle/NDK versions** must be pinned consistently (`ndkVersion`, CMake 3.22.1, AGP 8.7.2).
 9. **Batch invariance needs the same reduction order everywhere**: `-ffast-math` lets the compiler reorder sums, so the GEMV, GEMM, fused and packed paths must share one microkernel/accumulator scheme, and shared scalar fallbacks must be `noinline, noipa` (GCC IPA-CP otherwise clones them with different rounding). Otherwise BF16 models pick a different token when two candidates are nearly tied.
+10. **CUDA FA2 register discipline (`cuda_fast_kernels.hpp`)**: Keep `asm volatile` on `ldmatrix`/`mma.sync`, precompute `pf[2][4][4]` before `cp_async_wait_0()` so `S` dies early, and never pin `Q` in registers in `64x64` — violating any of these increases local-memory spills and regresses `S=8192` FA2 by 200–320 µs/layer (see [Book 15](BOOK_15_DYNAMIC_CUDA_ENGINE_VS_VLLM.md) §6).
+11. **Non-zero TDP microbenchmarking on GPUs**: Never benchmark CUDA Tensor Core kernels on `cudaMemset(..., 0x00)` buffers — zero multiplies keep boost clocks artificially high and mask real TDP throttling. Fill with non-zero finite values (`0x3C`).
+12. **`sliding_window` in HuggingFace configs**: Models like `Qwen2.5-1.5B-Instruct` set `"sliding_window": 32768` even when `"use_sliding_window": false`. Always check `(sliding_window == 0u || sliding_window >= max_seq)` so causal FA2 fast paths stay enabled.
+13. **Inside `R"CU(...)CU"` macros for NVRTC**: Use `_Pragma("unroll")` instead of `#pragma unroll` inside `#define` macros (NVRTC rejects `#pragma` inside macro expansions).
 
 ## 8.5 Where to read the code first (suggested order)
 1. `core/types.hpp` → `core/status.hpp`

@@ -5,7 +5,7 @@
 
 ---
 
-## The 14-Book Master Series (DREX v4.1)
+## The 15-Book Master Series (DREX v4.1)
 
 | Book | File | Topics Covered |
 |---:|---|---|
@@ -23,6 +23,7 @@
 | **12** | [BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md](BOOK_12_PACKING_AND_MEMORY_LAYOUTS.md) | Per-device weight packing (`Pack-B`, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4`, OpenCL `image2d_t`, DirectML `FP16`, QNN W4A16/W8A16, Hailo `.hef`), `DeviceBuffer` UMA zero-copy, and load-time `WeightShardCache` / NPU `.qnnbin` caching |
 | **13** | [BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md](BOOK_13_MODELS_DTYPES_AND_HARDWARE_MATRIX.md) | **Complete Reference Matrix:** All supported models, 22+ weight / 4 KV-cache / NPU activation dtypes, and exact execution paths on Android Mobiles, Laptops, Servers, and Raspberry Pi / Edge |
 | **14** | [BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md](BOOK_14_ROOFLINE_OPTIMIZATION_VS_LLAMACPP.md) | **End-to-End Roofline Case Study & `llama.cpp` Benchmark:** Intel Tiger Lake AVX-512 VNNI roofline analysis, `MR=12` VNNI-4 + INT32 zero-point cancellation, L1d/L2 blocking, multi-head Flash-GQA, Vulkan `Q8_1` DP4A + FA2, `--hw all` ahead in 15 of 15 workloads each on Qwen2.5-0.5B Q4_0, Llama-3.2-1B F16 & Gemma-3-1B Q8_0 with strategies the engine found itself, & `bench_vs_llamacpp.bat` PDF generator |
+| **15** | [BOOK_15_DYNAMIC_CUDA_ENGINE_VS_VLLM.md](BOOK_15_DYNAMIC_CUDA_ENGINE_VS_VLLM.md) | **Dynamic Per-Input-Size CUDA Engine vs. vLLM 0.19.1 (NVIDIA A100 Case Study):** Zero-SDK `dlopen` `cuBLASLt` heuristic autotuner (`270.7 TFLOP/s`), `162.4 TFLOP/s` NVRTC Ampere BF16 FlashAttention-2 (`mma.sync` + XOR swizzle + `cp.async` + lazy softmax rescale), zero-spill 128-bit Split-KV FlashDecoding (`16→256` splits), GPU-aligned `Q8_0`/`Q4_K`/`Q6_K`, 1-block-per-token fused Bias+RoPE+KV-scatter, zero-copy GPU embeddings, prefill+decode CUDA Graphs, **45/45 wins vs. vLLM 0.19.1** (`benchmark_report_vs_vllm.pdf`), `drex_A100_profile.json`, & CUDA kernel postmortems |
 
 ---
 
@@ -43,4 +44,4 @@
 
 ## One-Paragraph Summary
 
-**DREX v4.1 (`dreX_AI`)** is a zero-dependency, C++23 **heterogeneous CPU + GPU + NPU AI inference engine** that runs across Windows laptops/Copilot+ PCs, macOS Apple Silicon, Android flagships (Snapdragon 8 Elite S25 Ultra, Mali, Xclipse), Raspberry Pi 4/5 + Hailo-8/8L/10H AI HAT+, and Linux/Windows servers. Via a lean 5-step workflow (`machine_setup` → `profile` → `build_lib` → `bench` → `chat`), it memory-maps and converts GGUF/SafeTensors weights across precisions on load, benchmarks every supported dtype against its hardware roofline, automatically compiles with the optimal ISA (`DREX_ISA=auto`) and accelerator config into `lib/drex_lib.dll`/`.so`, honors composable `--hw-cpu` / `--hw-gpu` / `--hw-npu` / `--hw-all` device selection everywhere, executes full VRAM-resident forward passes (`GpuResidentFull` with CUDA Graph `M=1` replay, `mma.sync` Tensor Core prefill, and `dp4a` decode) or cascades overflow layers `GPU -> NPU -> CPU` (`TieredGpuNpuCpu`), and exposes batching, streaming, speculative decoding, raw logits, and full sampling (`temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`) over both C ABI and `python/drex.py`.
+**DREX v4.1 (`dreX_AI`)** is a zero-dependency, C++23 **heterogeneous CPU + GPU + NPU AI inference engine** that runs across Windows laptops/Copilot+ PCs, macOS Apple Silicon, Android flagships (Snapdragon 8 Elite S25 Ultra, Mali, Xclipse), Raspberry Pi 4/5 + Hailo-8/8L/10H AI HAT+, and Linux/Windows servers (including NVIDIA A100 data-center GPUs). Via a lean 5-step workflow (`machine_setup` → `profile` → `build_lib` → `bench` → `chat`), it memory-maps and converts GGUF/SafeTensors weights across precisions on load, benchmarks every supported dtype against its hardware roofline, automatically compiles with the optimal ISA (`DREX_ISA=auto`) and accelerator config into `lib/drex_lib.dll`/`.so`, honors composable `--hw-cpu` / `--hw-gpu` / `--hw-npu` / `--hw-all` device selection everywhere, executes full VRAM-resident forward passes (`GpuResidentFull` with live per-input-size CUDA kernel autotuning, `cuBLASLt` heuristic search, `162.4 TFLOP/s` NVRTC Ampere FlashAttention-2, zero-spill Split-KV FlashDecoding, zero-copy GPU embeddings, and prefill+decode CUDA Graph replay) or cascades overflow layers `GPU -> NPU -> CPU` (`TieredGpuNpuCpu`), and exposes batching, streaming, speculative decoding, raw logits, and full sampling (`temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`) over both C ABI and `python/drex.py`.
