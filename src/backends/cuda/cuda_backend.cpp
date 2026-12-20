@@ -4594,6 +4594,7 @@ inline std::string build_cuda_kernel_source() {
     src += kCudaFastGemmaFusionsSrc;
     src += kCudaFastImmaWideQ8Src;
     src += kCudaFastImmaWideQ4Src;
+        src += kCudaFastFp32ResSrc;
     return src;
 }
 
@@ -5041,6 +5042,14 @@ public:
             }
         }
         cuModuleGetFunction_(&f_fused_nrn_v4_,        mod_, "drex_fused_norm_res_norm_bf16_vec4");
+        cuModuleGetFunction_(&f_bf16_to_f32_v4_,      mod_, "drex_bf16_to_f32_vec4");
+        cuModuleGetFunction_(&f_f32_to_bf16_v4_,      mod_, "drex_f32_to_bf16_vec4");
+        cuModuleGetFunction_(&f_embed_q8a_f32_,       mod_, "drex_embed_lookup_q8a_f32");
+        cuModuleGetFunction_(&f_rmsnorm_f32_v4_,      mod_, "drex_rmsnorm_f32_to_bf16_v4");
+        cuModuleGetFunction_(&f_fused_rn_f32_v4_,     mod_, "drex_fused_res_rmsnorm_f32_v4");
+        cuModuleGetFunction_(&f_fused_nrn_f32_v4_,    mod_, "drex_fused_norm_res_norm_f32_v4");
+        cuModuleGetFunction_(&f_res_add_f32_bf16_,    mod_, "drex_residual_add_f32_bf16");
+        cuModuleGetFunction_(&f_gather_last_f32_rn_,  mod_, "drex_gather_last_f32_rmsnorm_bf16");
         cuModuleGetFunction_(&f_rope_kv_packed_qknorm_, mod_, "drex_rope_kv_scatter_packed_qknorm_fast");
 
         if (!f_nop_ || !f_bw_ || !f_bf16_ || !f_bf16_tiled_ || !f_q8_ || !f_q4_ || !f_q5_0_ || !f_q4_k_ || !f_q6_k_) {
@@ -6549,6 +6558,9 @@ private:
     CUfunction f_imma_q8a_64x128_8w_ = nullptr, f_imma_q8a_128x128_8w_ = nullptr;
     CUfunction f_imma_q4a_64x128_8w_ = nullptr, f_imma_q4a_128x128_8w_ = nullptr;
     CUfunction f_fused_nrn_v4_ = nullptr, f_rope_kv_packed_qknorm_ = nullptr;
+    CUfunction f_bf16_to_f32_v4_ = nullptr, f_f32_to_bf16_v4_ = nullptr, f_embed_q8a_f32_ = nullptr;
+    CUfunction f_rmsnorm_f32_v4_ = nullptr, f_fused_rn_f32_v4_ = nullptr, f_fused_nrn_f32_v4_ = nullptr;
+    CUfunction f_res_add_f32_bf16_ = nullptr, f_gather_last_f32_rn_ = nullptr;
     CUdeviceptr scratch_x_ = 0, scratch_x_q8_ = 0, scratch_b_ = 0, scratch_y_ = 0, scratch_w_bf16_ = 0;
     std::size_t scratch_x_cap_ = 0, scratch_x_q8_cap_ = 0, scratch_b_cap_ = 0, scratch_y_cap_ = 0, scratch_w_bf16_cap_ = 0;
     void* pinned_x_ = nullptr;
@@ -6937,6 +6949,7 @@ public:
         layers_.resize(desc.layers.size());
         any_output_gate_ = false;
         any_4norm_ = false;
+        any_large_qkv_bias_ = false;
         for (std::size_t i = 0; i < desc.layers.size(); ++i) {
             const auto& src = desc.layers[i];
             auto& dst       = layers_[i];
@@ -6952,6 +6965,15 @@ public:
             dst.attn_scale_over = src.attn_scale_override;
             if (dst.has_output_gate) any_output_gate_ = true;
             if (dst.has_4norm) any_4norm_ = true;
+            auto check_large_bias = [&](const float* b, std::size_t n) {
+                if (!b || any_large_qkv_bias_) return;
+                for (std::size_t bi = 0; bi < n; ++bi) {
+                    if (std::fabs(b[bi]) > 4.0f) { any_large_qkv_bias_ = true; return; }
+                }
+            };
+            check_large_bias(src.bq, q_dim_);
+            check_large_bias(src.bk, kv_dim_);
+            check_large_bias(src.bv, kv_dim_);
 
             if (!alloc_and_copy(src.in_norm_w, H_ * sizeof(bf16), dst.d_in_norm) ||
                 !alloc_and_copy(src.post_norm_w, H_ * sizeof(bf16), dst.d_post_norm)) {
@@ -7032,6 +7054,11 @@ public:
         embed_tied_with_lm_head_ = desc.embed_tied_with_lm_head;
         embed_scale_ = desc.embed_scale;
         final_logit_softcap_ = desc.final_logit_softcap;
+        use_f32_residual_ = (any_4norm_ || embed_scale_ > 2.0f || final_logit_softcap_ > 0.0f) &&
+                            (H_ % 8) == 0 && parent_.f_bf16_to_f32_v4_ != nullptr &&
+                            parent_.f_f32_to_bf16_v4_ != nullptr && parent_.f_rmsnorm_f32_v4_ != nullptr &&
+                            parent_.f_fused_rn_f32_v4_ != nullptr && parent_.f_fused_nrn_f32_v4_ != nullptr &&
+                            parent_.f_res_add_f32_bf16_ != nullptr && parent_.f_gather_last_f32_rn_ != nullptr;
         if (has_lm_head_) {
             final_norm_eps_           = desc.final_norm_eps;
             final_norm_zero_centered_ = desc.final_norm_zero_centered ? 1 : 0;
@@ -7376,10 +7403,17 @@ public:
             if (!enqueue_layers_only(seq_len, 1, false, 1u)) return false;
             unsigned int uM = static_cast<unsigned int>(seq_len);
             unsigned int uH = static_cast<unsigned int>(H_);
-            void* nargs[] = {&d_hidden_, &d_final_norm_, &d_normed_, &uM, &uH,
-                             &final_norm_eps_, &final_norm_zero_centered_};
-            if (parent_.cuLaunchKernel_(parent_.f_rmsnorm_, uM, 1, 1, 256, 1, 1, 0,
-                                        parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) return false;
+            if (use_f32_residual_ && d_hidden_f32_) {
+                void* nargs[] = {&d_hidden_f32_, &d_final_norm_, &d_normed_, &uM, &uH,
+                                 &final_norm_eps_, &final_norm_zero_centered_};
+                if (parent_.cuLaunchKernel_(parent_.f_rmsnorm_f32_v4_, uM, 1, 1, 256, 1, 1, 0,
+                                            parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) return false;
+            } else {
+                void* nargs[] = {&d_hidden_, &d_final_norm_, &d_normed_, &uM, &uH,
+                                 &final_norm_eps_, &final_norm_zero_centered_};
+                if (parent_.cuLaunchKernel_(parent_.f_rmsnorm_, uM, 1, 1, 256, 1, 1, 0,
+                                            parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) return false;
+            }
             if (!enqueue_linear(d_normed_, lm_head_, d_logits_, seq_len, false)) return false;
             unsigned int uB = static_cast<unsigned int>(seq_len);
             unsigned int uV = static_cast<unsigned int>(V_);
@@ -7496,6 +7530,13 @@ public:
         if (!enqueue_layers_only(total_tok, B, false, 1u)) {
             return fail(ErrorCode::DeviceLost, "CUDA resident forward_layers failed");
         }
+        if (use_f32_residual_ && d_hidden_f32_) {
+            unsigned int n_tot = static_cast<unsigned int>(total_tok * H_);
+            void* cargs[] = {&d_hidden_f32_, &d_hidden_, &n_tot};
+            if (parent_.cuLaunchKernel_(parent_.f_f32_to_bf16_v4_, ((n_tot + 7u) / 8u + 255u) / 256u, 1, 1, 256, 1, 1, 0,
+                                        parent_.stream_, cargs, nullptr) != CUDA_SUCCESS)
+                return fail(ErrorCode::DeviceLost, "CUDA f32->bf16 hidden convert failed");
+        }
         parent_.cuMemcpyDtoHAsync_(hidden_out, d_hidden_, total_tok * H_ * sizeof(bf16), parent_.stream_);
         if (parent_.cuStreamSynchronize_(parent_.stream_) != CUDA_SUCCESS) {
             return fail(ErrorCode::DeviceLost, "CUDA forward_layers sync failed");
@@ -7596,12 +7637,20 @@ public:
         }
         if (!fused_tail) {
             unsigned int uB = static_cast<unsigned int>(B), uH = static_cast<unsigned int>(H_);
-            void* gargs[] = {&d_hidden_, &d_delta_, &d_last_idx_, &uB, &uH};
-            void* nargs[] = {&d_delta_, &d_final_norm_, &d_normed_, &uB, &uH,
-                             &final_norm_eps_, &final_norm_zero_centered_};
-            if (parent_.cuLaunchKernel_(parent_.f_gather_last_, (uH + 255u) / 256u, uB, 1, 256, 1, 1, 0, parent_.stream_, gargs, nullptr) != CUDA_SUCCESS ||
-                parent_.cuLaunchKernel_(parent_.f_rmsnorm_, uB, 1, 1, 256, 1, 1, 0, parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) {
-                return fail(ErrorCode::DeviceLost, "CUDA paged final norm failed");
+            if (use_f32_residual_ && d_hidden_f32_) {
+                void* gnargs[] = {&d_hidden_f32_, &d_last_idx_, &d_final_norm_, &d_normed_, &uB, &uH,
+                                  &final_norm_eps_, &final_norm_zero_centered_};
+                if (parent_.cuLaunchKernel_(parent_.f_gather_last_f32_rn_, uB, 1, 1, 256, 1, 1, 0, parent_.stream_, gnargs, nullptr) != CUDA_SUCCESS) {
+                    return fail(ErrorCode::DeviceLost, "CUDA paged final norm f32 failed");
+                }
+            } else {
+                void* gargs[] = {&d_hidden_, &d_delta_, &d_last_idx_, &uB, &uH};
+                void* nargs[] = {&d_delta_, &d_final_norm_, &d_normed_, &uB, &uH,
+                                 &final_norm_eps_, &final_norm_zero_centered_};
+                if (parent_.cuLaunchKernel_(parent_.f_gather_last_, (uH + 255u) / 256u, uB, 1, 256, 1, 1, 0, parent_.stream_, gargs, nullptr) != CUDA_SUCCESS ||
+                    parent_.cuLaunchKernel_(parent_.f_rmsnorm_, uB, 1, 1, 256, 1, 1, 0, parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) {
+                    return fail(ErrorCode::DeviceLost, "CUDA paged final norm failed");
+                }
             }
         }
         if (!enqueue_linear(d_normed_, lm_head_, d_logits_, B, false)) {
@@ -7630,57 +7679,60 @@ private:
     static constexpr std::size_t kMaxKvSplits = 256;
 
     enum class GemvKind : std::uint8_t {
-        Default = 0,
-        Vec4R1,
-        Vec4R2,
-        Vec4R4,
-        SplitK2,
-        SplitK4,
-        CsR1,
-        CsR2,
-        CsR4,
-        CsK64,
+        Default  = 0,
+        Vec4R1   = 1,
+        Vec4R2   = 2,
+        Vec4R4   = 3,
+        SplitK2  = 4,
+        SplitK4  = 5,
+        CsR1     = 6,
+        CsR2     = 7,
+        CsR4     = 8,
+        CsK64    = 9,
+        F16Rows1 = 10,
+        F16Rows2 = 11,
     };
 
     struct GemmPlan {
         enum Mode : std::uint8_t {
-            Default = 0,
-            CuBlasDirect,
-            CuBlasLtDirect,
-            DequantCuBlas,
-            DequantCuBlasLt,
-            F16CuBlas16F,
-            F16CuBlas32F,
-            F16CuBlasLt16F,
-            F16CuBlasLt32F,
-            DequantF16CuBlas16F,
-            DequantF16CuBlasLt16F,
-            Imma32x64,
-            Imma64x64,
-            Imma64x128,
-            Imma128x64,
-            Imma64x128_8w,
-            Imma128x128_8w,
-            TcMma,
-            Dp4a,
+            Default               = 0,
+            CuBlasDirect          = 1,
+            CuBlasLtDirect        = 2,
+            DequantCuBlas         = 3,
+            DequantCuBlasLt       = 4,
+            F16CuBlas16F          = 5,
+            F16CuBlas32F          = 6,
+            F16CuBlasLt16F        = 7,
+            F16CuBlasLt32F        = 8,
+            DequantF16CuBlas16F   = 9,
+            DequantF16CuBlasLt16F = 10,
+            Imma32x64             = 11,
+            Imma64x64             = 12,
+            Imma64x128            = 13,
+            Imma128x64            = 14,
+            Imma64x128_8w         = 15,
+            Imma128x128_8w        = 16,
+            TcMma                 = 17,
+            Dp4a                  = 18,
         } mode = Default;
         int cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
         DrexCublasLtAlgo lt_algo{};
     };
 
     enum class Fa2Kind : std::uint8_t {
-        Legacy = 0,
-        TcD128_32x32,
-        TcD128_64x32,
-        TcD128_64x64,
-        TcD128_128x64_4w,
-        TcD64_64x32,
-        TcD64_64x64,
-        TcD64_128x64,
-        TcD256_32x32,
-        TcD256_64x32,
-        TcD256_64x64,
-        Tensor16, Warp,
+        Legacy           = 0,
+        TcD128_32x32     = 1,
+        TcD128_64x32     = 2,
+        TcD128_64x64     = 3,
+        TcD128_128x64_4w = 4,
+        TcD64_64x32      = 5,
+        TcD64_64x64      = 6,
+        TcD64_128x64     = 7,
+        TcD256_32x32     = 8,
+        TcD256_64x32     = 9,
+        TcD256_64x64     = 10,
+        Tensor16         = 11,
+        Warp             = 12,
     };
 
     static std::size_t m_bucket_of(std::size_t M) noexcept {
@@ -7718,8 +7770,10 @@ private:
             case GemvKind::CsR1:    return "cs_r1";
             case GemvKind::CsR2:    return "cs_r2";
             case GemvKind::CsR4:    return "cs_r4";
-            case GemvKind::CsK64:   return "cs_k64";
-            default:                return "default";
+            case GemvKind::CsK64:    return "cs_k64";
+            case GemvKind::F16Rows1: return "f16_rows1";
+            case GemvKind::F16Rows2: return "f16_rows2";
+            default:                 return "default";
         }
     }
 
@@ -7780,6 +7834,13 @@ private:
         }
         if (lm_head_.fmt == WeightFormat::GGUF_Q8_0 && lm_head_.aligned_repack && parent_.f_embed_q8a_) {
             CUdeviceptr dQs = lm_head_.dW_qs, dSc = lm_head_.dW_sc;
+            if (use_f32_residual_ && d_hidden_f32_ && parent_.f_embed_q8a_f32_) {
+                void* args[] = {&d_tok_ids_, &dQs, &dSc, &d_hidden_f32_, &uM, &uH, &uV, &sc};
+                bool ok = parent_.cuLaunchKernel_(parent_.f_embed_q8a_f32_, gx, uM, 1, 256, 1, 1, 0,
+                                                  parent_.stream_, args, nullptr) == CUDA_SUCCESS;
+                if (ok) hidden_f32_ready_ = true;
+                return ok;
+            }
             void* args[] = {&d_tok_ids_, &dQs, &dSc, &d_hidden_, &uM, &uH, &uV, &sc};
             return parent_.cuLaunchKernel_(parent_.f_embed_q8a_, gx, uM, 1, 256, 1, 1, 0,
                                            parent_.stream_, args, nullptr) == CUDA_SUCCESS;
@@ -7960,7 +8021,8 @@ private:
     bool ensure_tok_capacity_locked(std::size_t tok_need) noexcept {
         if (tok_need <= tok_cap_) return true;
         invalidate_graph_locked();
-        if (d_hidden_)   { parent_.cuMemFree_(d_hidden_);   d_hidden_ = 0; }
+        if (d_hidden_)     { parent_.cuMemFree_(d_hidden_);     d_hidden_ = 0; }
+        if (d_hidden_f32_) { parent_.cuMemFree_(d_hidden_f32_); d_hidden_f32_ = 0; }
         if (d_normed_)   { parent_.cuMemFree_(d_normed_);   d_normed_ = 0; }
         if (d_delta_)    { parent_.cuMemFree_(d_delta_);    d_delta_ = 0; }
         if (d_q_)         { parent_.cuMemFree_(d_q_);         d_q_ = 0; }
@@ -7987,7 +8049,8 @@ private:
         const std::size_t split_slots = (kv_dtype_ == KvCacheDtype::BF16)
             ? std::max<std::size_t>(tok_need, std::max<std::size_t>(max_batch_, 4u) * kMaxKvSplits)
             : (tok_need * kMaxKvSplits);
-        if (parent_.cuMemAlloc_(&d_hidden_,   tok_need * H_ * sizeof(bf16)) != CUDA_SUCCESS ||
+        if ((use_f32_residual_ && parent_.cuMemAlloc_(&d_hidden_f32_, tok_need * H_ * sizeof(float)) != CUDA_SUCCESS) ||
+            parent_.cuMemAlloc_(&d_hidden_,   tok_need * H_ * sizeof(bf16)) != CUDA_SUCCESS ||
             parent_.cuMemAlloc_(&d_normed_,   tok_need * H_ * sizeof(bf16)) != CUDA_SUCCESS ||
             parent_.cuMemAlloc_(&d_delta_,    tok_need * H_ * sizeof(bf16)) != CUDA_SUCCESS ||
             parent_.cuMemAlloc_(&d_q_,        tok_need * q_dim_ * sizeof(bf16)) != CUDA_SUCCESS ||
@@ -8058,20 +8121,6 @@ private:
         int hb = W.has_bias ? 1 : 0;
         CUdeviceptr dB = W.dB;
 
-        if (W.fmt == WeightFormat::F16 && W.K % 8 == 0 && W.tensor_scale == 1.0f) {
-            CUdeviceptr dW = W.dW;
-            if (kind == GemvKind::Vec4R1 && parent_.f_f16_) {
-                unsigned m = 1, offset = 0;
-                void* args[] = {&dX, &dW, &dB, &dY, &m, &uN, &uK, &offset, &hb};
-                return parent_.cuLaunchKernel_(parent_.f_f16_, (uN + 3) / 4, 1, 1, 128, 1, 1, 0,
-                                                parent_.stream_, args, nullptr) == CUDA_SUCCESS;
-            }
-            if (!parent_.f_f16_rows_ || (kind != GemvKind::Vec4R2 && kind != GemvKind::Vec4R4)) return false;
-            unsigned rows = kind == GemvKind::Vec4R2 ? 1 : 2;
-            void* args[] = {&dX, &dW, &dB, &dY, &uN, &uK, &hb, &rows};
-            return parent_.cuLaunchKernel_(parent_.f_f16_rows_, (uN + 4 * rows - 1) / (4 * rows), 1, 1,
-                                            128, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
-        }
         if (W.fmt == WeightFormat::BF16 && (W.K % 8) == 0 && W.tensor_scale == 1.0f) {
             CUdeviceptr dW = W.dW;
             void* args[] = {&dX, &dW, &dB, &dY, &uN, &uK, &hb};
@@ -8117,6 +8166,11 @@ private:
                 return parent_.cuLaunchKernel_(parent_.f_f16_cs_r4_, (uN + 31u) / 32u, 1, 1, 256, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
             if (kind == GemvKind::CsK64 && parent_.f_f16_cs_k64_)
                 return parent_.cuLaunchKernel_(parent_.f_f16_cs_k64_, (uN + 3u) / 4u, 1, 1, 256, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
+            if ((kind == GemvKind::F16Rows1 || kind == GemvKind::F16Rows2) && parent_.f_f16_rows_) {
+                unsigned int rows = (kind == GemvKind::F16Rows1) ? 1u : 2u;
+                void* rargs[] = {&dX, &dW, &dB, &dY, &uN, &uK, &hb, &rows};
+                return parent_.cuLaunchKernel_(parent_.f_f16_rows_, (uN + 4u * rows - 1u) / (4u * rows), 1, 1, 128, 1, 1, 0, parent_.stream_, rargs, nullptr) == CUDA_SUCCESS;
+            }
             return false;
         }
 
@@ -8209,9 +8263,13 @@ private:
         if (free <= reserve) return;
         std::size_t budget = free - reserve;
         auto pack = [&](CudaDeviceWeight& w) {
+            if (w.fmt == WeightFormat::F16) return;
             const bool aligned_q8 = w.fmt == WeightFormat::GGUF_Q8_0 && w.aligned_repack && w.dW_qs && w.dW_sc;
-            if ((!aligned_q8 && (!w.dW || w.aligned_repack)) || w.K % 32 || !w.N || !w.K || w.tensor_scale != 1.0f) return;
-            auto kernel = aligned_q8 ? parent_.f_dequant_q8a_ : w.fmt == WeightFormat::F16 ? parent_.f_dequant_f16_
+            const bool aligned_q4 = w.fmt == WeightFormat::GGUF_Q4_0 && w.aligned_repack && w.dW_qs && w.dW_sc;
+            const bool is_aligned = aligned_q8 || aligned_q4;
+            if ((!is_aligned && (!w.dW || w.aligned_repack)) || w.K % 32 || !w.N || !w.K || w.tensor_scale != 1.0f) return;
+            auto kernel = aligned_q8 ? parent_.f_dequant_q8a_
+                        : aligned_q4 ? parent_.f_dequant_q4a_
                         : w.fmt == WeightFormat::GGUF_Q4_0 ? parent_.f_dequant_q4_ : nullptr;
             if (!kernel || w.N > budget / sizeof(bf16) / w.K) return;
             const std::size_t size = w.N * w.K * sizeof(bf16);
@@ -8220,9 +8278,9 @@ private:
             unsigned n = static_cast<unsigned>(w.N), k = static_cast<unsigned>(w.K);
             void* args[] = {&w.dW, &buffer, &n, &k};
             void* aligned_args[] = {&w.dW_qs, &w.dW_sc, &buffer, &n, &k};
-            const auto threads = w.N * w.K / (aligned_q8 ? 8 : 4);
+            const auto threads = w.N * w.K / (is_aligned ? 8 : 4);
             if (parent_.cuLaunchKernel_(kernel, static_cast<unsigned>((threads + 255) / 256),
-                                         1, 1, 256, 1, 1, 0, parent_.stream_, aligned_q8 ? aligned_args : args, nullptr) != CUDA_SUCCESS) {
+                                         1, 1, 256, 1, 1, 0, parent_.stream_, is_aligned ? aligned_args : args, nullptr) != CUDA_SUCCESS) {
                 parent_.cuMemFree_(buffer);
                 return;
             }
@@ -8672,18 +8730,11 @@ private:
         auto tune_gemv_shape = [&](const CudaDeviceWeight& W, CUdeviceptr dX, CUdeviceptr dY, const char* tag) {
             auto key = std::make_tuple(static_cast<int>(W.fmt), W.N, W.K);
             if (gemv_cache_.count(key)) return;
-            const auto id = shape_key(W, 1);
-            const int stored = search_->lookup(id);
-            if (stored > 0 && stored <= static_cast<int>(GemvKind::SplitK4)) {
-                gemv_cache_[key] = static_cast<GemvKind>(stored);
-                return;
-            }
-            if (!search_->can_tune()) return;
             std::vector<GemvKind> cands;
             if (W.fmt == WeightFormat::BF16 && (W.K % 8) == 0 && W.tensor_scale == 1.0f) {
                 cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4, GemvKind::SplitK2, GemvKind::SplitK4, GemvKind::CsR1, GemvKind::CsR2, GemvKind::CsR4, GemvKind::CsK64};
             } else if (W.fmt == WeightFormat::F16 && (W.K % 8) == 0 && W.tensor_scale == 1.0f) {
-                cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4, GemvKind::SplitK2, GemvKind::SplitK4, GemvKind::CsR1, GemvKind::CsR2, GemvKind::CsR4, GemvKind::CsK64};
+                cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4, GemvKind::SplitK2, GemvKind::SplitK4, GemvKind::CsR1, GemvKind::CsR2, GemvKind::CsR4, GemvKind::CsK64, GemvKind::F16Rows1, GemvKind::F16Rows2};
             } else if (W.fmt == WeightFormat::GGUF_Q8_0 && W.aligned_repack && (W.K % 32) == 0) {
                 cands = {GemvKind::Vec4R1, GemvKind::Vec4R2, GemvKind::Vec4R4, GemvKind::SplitK2, GemvKind::SplitK4, GemvKind::CsR2, GemvKind::CsR4, GemvKind::CsK64};
             } else if (W.fmt == WeightFormat::GGUF_Q4_0 && W.aligned_repack && (W.K % 32) == 0) {
@@ -8695,6 +8746,16 @@ private:
             } else {
                 return;
             }
+            const auto id = shape_key(W, 1);
+            const int stored = search_->lookup(id);
+            if (stored > 0) {
+                const auto sk = static_cast<GemvKind>(stored);
+                if (std::find(cands.begin(), cands.end(), sk) != cands.end()) {
+                    gemv_cache_[key] = sk;
+                    return;
+                }
+            }
+            if (!search_->can_tune()) return;
             auto pool = collect_same_shape(W);
             const bool need_q8 = (W.fmt != WeightFormat::BF16 && W.fmt != WeightFormat::F16);
             if (need_q8) enqueue_quant_x(dX, 1, W.K);
@@ -8806,36 +8867,47 @@ private:
 
         // Tune M=1 Exact GPU Screened LM Head vs Full LM Head + Argmax (dynamic, realistic vector)
         if (screen_lm_ready_) {
-            std::vector<bf16> hx(H_);
-            for (std::size_t k = 0; k < H_; ++k) {
-                hx[k] = bf16::from_float(std::sin(static_cast<float>(k) * 0.137f + 0.42f) * 2.5f);
-            }
-            parent_.cuMemcpyHtoDAsync_(d_normed_, hx.data(), H_ * sizeof(bf16), parent_.stream_);
-            parent_.cuStreamSynchronize_(parent_.stream_);
+            const auto screen_id = prefix_ + "lm_screen";
+            const int stored_scr = search_->lookup(screen_id);
+            if (stored_scr == 0 || stored_scr == 1) {
+                decode_use_screened_lm_head_ = (stored_scr != 0);
+            } else if (search_->can_tune()) {
+                std::vector<bf16> hx(H_);
+                for (std::size_t k = 0; k < H_; ++k) {
+                    hx[k] = bf16::from_float(std::sin(static_cast<float>(k) * 0.137f + 0.42f) * 2.5f);
+                }
+                parent_.cuMemcpyHtoDAsync_(d_normed_, hx.data(), H_ * sizeof(bf16), parent_.stream_);
+                parent_.cuStreamSynchronize_(parent_.stream_);
 
-            auto run_full_lm = [&]() -> bool {
-                if (!enqueue_linear(d_normed_, lm_head_, d_logits_, 1, false)) return false;
-                unsigned int uB = 1u, uV = static_cast<unsigned int>(V_);
-                unsigned int uG = static_cast<unsigned int>(std::min<std::size_t>(256, (V_ + 1023) / 1024));
-                void* a1[] = {&d_logits_, &d_argmax_vals_, &d_argmax_ids_, &uB, &uV};
-                if (parent_.cuLaunchKernel_(parent_.f_argmax_s1_, uG, 1, 1, 256, 1, 1, 0, parent_.stream_, a1, nullptr) != CUDA_SUCCESS) return false;
-                void* a2[] = {&d_argmax_vals_, &d_argmax_ids_, &d_argmax_out_, &uB, &uG};
-                return parent_.cuLaunchKernel_(parent_.f_argmax_s2_, 1, 1, 1, 256, 1, 1, 0, parent_.stream_, a2, nullptr) == CUDA_SUCCESS;
-            };
-            double us_full = measure_gpu_us_locked(run_full_lm, 2, 5);
-            unsigned int tok_full = 0u, tok_scr = 0u;
-            parent_.cuMemcpyDtoHAsync_(&tok_full, d_argmax_out_, sizeof(unsigned int), parent_.stream_);
-            parent_.cuStreamSynchronize_(parent_.stream_);
+                auto run_full_lm = [&]() -> bool {
+                    if (!enqueue_linear(d_normed_, lm_head_, d_logits_, 1, false)) return false;
+                    unsigned int uB = 1u, uV = static_cast<unsigned int>(V_);
+                    unsigned int uG = static_cast<unsigned int>(std::min<std::size_t>(256, (V_ + 1023) / 1024));
+                    void* a1[] = {&d_logits_, &d_argmax_vals_, &d_argmax_ids_, &uB, &uV};
+                    if (parent_.cuLaunchKernel_(parent_.f_argmax_s1_, uG, 1, 1, 256, 1, 1, 0, parent_.stream_, a1, nullptr) != CUDA_SUCCESS) return false;
+                    void* a2[] = {&d_argmax_vals_, &d_argmax_ids_, &d_argmax_out_, &uB, &uG};
+                    return parent_.cuLaunchKernel_(parent_.f_argmax_s2_, 1, 1, 1, 256, 1, 1, 0, parent_.stream_, a2, nullptr) == CUDA_SUCCESS;
+                };
+                double us_full = measure_gpu_us_locked(run_full_lm, 2, 5);
+                unsigned int tok_full = 0u, tok_scr = 0u;
+                parent_.cuMemcpyDtoHAsync_(&tok_full, d_argmax_out_, sizeof(unsigned int), parent_.stream_);
+                parent_.cuStreamSynchronize_(parent_.stream_);
 
-            double us_scr = measure_gpu_us_locked([&]() { return enqueue_screened_lm_head_greedy(); }, 2, 5);
-            parent_.cuMemcpyDtoHAsync_(&tok_scr, d_argmax_out_, sizeof(unsigned int), parent_.stream_);
-            parent_.cuStreamSynchronize_(parent_.stream_);
+                double us_scr = measure_gpu_us_locked([&]() { return enqueue_screened_lm_head_greedy(); }, 2, 5);
+                parent_.cuMemcpyDtoHAsync_(&tok_scr, d_argmax_out_, sizeof(unsigned int), parent_.stream_);
+                parent_.cuStreamSynchronize_(parent_.stream_);
 
-            decode_use_screened_lm_head_ = (tok_full == tok_scr && us_scr < us_full * 0.95);
-            if (verbose) {
-                const char* sname = decode_use_screened_lm_head_ ? (screen_is_q8_ ? "exact_screened_q8a" : "exact_screened_q4a") : "full_gemv";
-                std::fprintf(stderr, "[DREX CUDA Tune] M=1 lm_head_greedy -> %s (screened=%.1f us [tok=%u] vs full=%.1f us [tok=%u])\n",
-                             sname, us_scr, tok_scr, us_full, tok_full);
+                if (us_full < 1e12 && us_scr < 1e12) {
+                    cuda_tuning::KernelRace race{search_->incumbent(screen_id)};
+                    race.leads(us_full * 0.95, 0);
+                    decode_use_screened_lm_head_ = (tok_full == tok_scr) && race.leads(us_scr, 1);
+                    search_->choices[screen_id] = decode_use_screened_lm_head_ ? 1 : 0;
+                    if (verbose) {
+                        const char* sname = decode_use_screened_lm_head_ ? (screen_is_q8_ ? "exact_screened_q8a" : "exact_screened_q4a") : "full_gemv";
+                        std::fprintf(stderr, "[DREX CUDA Tune] M=1 lm_head_greedy -> %s (screened=%.1f us [tok=%u] vs full=%.1f us [tok=%u])\n",
+                                     sname, us_scr, tok_scr, us_full, tok_full);
+                    }
+                }
             }
         }
 
@@ -8884,30 +8956,38 @@ private:
         const bool verbose = (std::getenv("DREX_CUDA_TUNE_LOG") != nullptr);
 
         // 1. Tune FlashAttention-2 TC tile variant for this seq_len bucket
+        std::vector<Fa2Kind> fa2_cands;
+        if (seq_len <= 32 && head_dim_ <= 256 && parent_.f_warp_attention_) {
+            // Tiny prompts (<=32) are memory/launch bound; FP32 warp attention avoids BF16 softmax truncation at ~5 us/layer.
+            fa2_cands = {Fa2Kind::Warp};
+        } else {
+            if (head_dim_ == 128)
+                fa2_cands = {Fa2Kind::TcD128_32x32, Fa2Kind::TcD128_64x32, Fa2Kind::TcD128_64x64,
+                             Fa2Kind::TcD128_128x64_4w};
+            else if (head_dim_ == 64)
+                fa2_cands = {Fa2Kind::TcD64_64x32, Fa2Kind::TcD64_64x64, Fa2Kind::TcD64_128x64};
+            else if (head_dim_ == 256)
+                fa2_cands = {Fa2Kind::TcD256_32x32, Fa2Kind::TcD256_64x32, Fa2Kind::TcD256_64x64};
+            if (seq_len % 16 == 0 && max_seq_ % 16 == 0 && layers_[0].attn_softcap == 0.0f)
+                fa2_cands.push_back(Fa2Kind::Tensor16);
+            if (seq_len <= 64 || (head_dim_ == 256 && seq_len % 16))
+                fa2_cands.push_back(Fa2Kind::Warp);
+        }
+
         const auto attn_id = prefix_ + "attn." + std::to_string(mb);
         const int cached = search_->lookup(attn_id);
-        if (cached > 0 && cached <= static_cast<int>(Fa2Kind::Warp) &&
-            ((head_dim_ == 128 && cached <= static_cast<int>(Fa2Kind::TcD128_128x64_4w)) ||
-             (head_dim_ == 64 && cached == static_cast<int>(Fa2Kind::TcD64_64x64)) ||
-             cached >= static_cast<int>(Fa2Kind::Tensor16))) {
+        const bool cached_ok = cached > 0 &&
+            std::find(fa2_cands.begin(), fa2_cands.end(), static_cast<Fa2Kind>(cached)) != fa2_cands.end();
+        if (cached_ok) {
             fa2_cache_[mb] = static_cast<Fa2Kind>(cached);
-        } else if (search_->can_tune() && kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8) {
+        } else if (search_->can_tune() && kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8 && !fa2_cands.empty()) {
             unsigned int u_past = 0u, u_off = 0u, u_len = static_cast<unsigned int>(seq_len);
             parent_.cuMemcpyHtoDAsync_(d_pos_arr_,  &u_past, sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_offs_, &u_off,  sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_lens_, &u_len,  sizeof(unsigned int), parent_.stream_);
             const float scale = (layers_[0].attn_scale_over > 0.0f) ? layers_[0].attn_scale_over
                                                                    : (1.0f / std::sqrt(static_cast<float>(head_dim_)));
-            std::vector<Fa2Kind> cands;
-            if (head_dim_ == 128)
-                cands = {Fa2Kind::TcD128_32x32, Fa2Kind::TcD128_64x32, Fa2Kind::TcD128_64x64,
-                         Fa2Kind::TcD128_128x64_4w};
-            else if (head_dim_ == 64)
-                cands = {Fa2Kind::TcD64_64x32, Fa2Kind::TcD64_64x64, Fa2Kind::TcD64_128x64};
-            else if (head_dim_ == 256)
-                cands = {Fa2Kind::TcD256_32x32, Fa2Kind::TcD256_64x32, Fa2Kind::TcD256_64x64};
-            if (seq_len % 16 == 0 && max_seq_ % 16 == 0) cands.push_back(Fa2Kind::Tensor16);
-            if (seq_len <= 64 || (head_dim_ == 256 && seq_len % 16)) cands.push_back(Fa2Kind::Warp);
+            const auto& cands = fa2_cands;
             double best_us = 1e12;
             cuda_tuning::KernelRace race{search_->incumbent(attn_id)};
             for (auto fk : cands) {
@@ -8923,27 +9003,68 @@ private:
         }
 
         // 2. Tune GEMM backend & cuBLASLt / cuBLAS Tensor Core algorithm per unique (fmt, M_bucket, N, K)
-        auto tune_gemm_shape = [&](const CudaDeviceWeight& W, CUdeviceptr dX, CUdeviceptr dY, const char* tag, bool skip_bias = false, bool imma_preq = false) {
+        auto tune_gemm_shape = [&](const CudaDeviceWeight& W, CUdeviceptr dX, CUdeviceptr dY, const char* tag, bool skip_bias = false, bool imma_preq = false, bool require_f32_bias = false) {
             auto key = std::make_tuple(static_cast<int>(W.fmt), mb, W.N, W.K);
             if (gemm_cache_.count(key)) return;
             const auto id = shape_key(W, mb) + (W.packed ? ".cached" : ".stream");
+            const auto encode_gemm = [](GemmPlan::Mode m, int param) noexcept -> int {
+                return (static_cast<int>(m) << 8) | (param & 255);
+            };
             const int stored = search_->lookup(id);
             if (stored >= 0) {
                 GemmPlan restored{};
                 const int kind = stored >> 8, algo = stored & 255;
+                const auto mode = static_cast<GemmPlan::Mode>(kind);
                 const bool bf = W.fmt == WeightFormat::BF16;
+                const bool is_f16 = W.fmt == WeightFormat::F16 && W.tensor_scale == 1.0f && (W.K % 8) == 0 && (W.N % 8) == 0;
+                const bool is_q_aligned = W.aligned_repack && (W.fmt == WeightFormat::GGUF_Q8_0 || W.fmt == WeightFormat::GGUF_Q4_0);
                 if (kind == (bf ? GemmPlan::CuBlasLtDirect : GemmPlan::DequantCuBlasLt) &&
                     parent_.cublaslt_ready_ && W.N && W.K) {
                     const auto variants = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, cuda_tuning::lt_limit(bf));
                     if (static_cast<std::size_t>(algo) < variants.size()) {
-                        restored.mode = static_cast<GemmPlan::Mode>(kind);
+                        restored.mode = mode;
                         restored.lt_algo = variants[algo];
                     }
                 } else if (kind == (bf ? GemmPlan::CuBlasDirect : GemmPlan::DequantCuBlas) &&
                            algo >= 99 && algo <= 123 && parent_.cublas_ready_) {
-                    restored.mode = static_cast<GemmPlan::Mode>(kind);
+                    restored.mode = mode;
                     restored.cublas_algo = algo;
-                } else if (kind == GemmPlan::TcMma) restored.mode = GemmPlan::TcMma;
+                } else if ((mode == GemmPlan::F16CuBlasLt16F || mode == GemmPlan::F16CuBlasLt32F) &&
+                           is_f16 && parent_.cublaslt_ready_ && W.N && W.K &&
+                           (mode == GemmPlan::F16CuBlasLt32F || allow_f16_compute16f())) {
+                    const bool c16f = (mode == GemmPlan::F16CuBlasLt16F);
+                    const auto variants = parent_.query_cublaslt_f16_algos(seq_len, W.N, W.N, W.K, c16f, 12);
+                    if (static_cast<std::size_t>(algo) < variants.size()) {
+                        restored.mode = mode;
+                        restored.lt_algo = variants[algo];
+                    }
+                } else if ((mode == GemmPlan::F16CuBlas16F || mode == GemmPlan::F16CuBlas32F) &&
+                           is_f16 && parent_.cublas_ready_ && algo >= 99 && algo <= 123 &&
+                           (mode == GemmPlan::F16CuBlas32F || allow_f16_compute16f())) {
+                    restored.mode = mode;
+                    restored.cublas_algo = algo;
+                } else if (mode == GemmPlan::DequantF16CuBlasLt16F &&
+                           allow_f16_compute16f() && is_q_aligned && (W.N % 8) == 0 && (W.K % 32) == 0 &&
+                           parent_.cublaslt_ready_ && W.N && W.K) {
+                    const auto variants = parent_.query_cublaslt_f16_algos(seq_len, W.N, W.N, W.K, true, 8);
+                    if (static_cast<std::size_t>(algo) < variants.size()) {
+                        restored.mode = mode;
+                        restored.lt_algo = variants[algo];
+                    }
+                } else if (mode == GemmPlan::DequantF16CuBlas16F &&
+                           allow_f16_compute16f() && is_q_aligned && (W.N % 8) == 0 && (W.K % 32) == 0 &&
+                           parent_.cublas_ready_ && algo >= 99 && algo <= 123) {
+                    restored.mode = mode;
+                    restored.cublas_algo = algo;
+                } else if (is_imma_mode(mode) && parent_.cc_major_ >= 8 && is_q_aligned && (W.K % 32) == 0) {
+                    restored.mode = mode;
+                    restored.cublas_algo = 0;
+                } else if (mode == GemmPlan::TcMma) {
+                    restored.mode = GemmPlan::TcMma;
+                    restored.cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+                }
+                if (require_f32_bias && parent_.cc_major_ >= 8 && is_q_aligned && !is_imma_mode(restored.mode))
+                    restored.mode = GemmPlan::Default;
                 if (restored.mode != GemmPlan::Default) { gemm_cache_[key] = restored; return; }
             }
             if (!search_->can_tune()) return;
@@ -8959,7 +9080,7 @@ private:
                         double us = measure_gpu_us_locked([&]() {
                             return parent_.run_cublaslt_bf16_gemm(dX, W.dW, W.dB, dY, seq_len, W.N, W.N, W.K, 0, eff_bias, lt_algos[li]);
                         }, 1, 3);
-                        if (race.leads(us, (GemmPlan::CuBlasLtDirect << 8) | li)) {
+                        if (race.leads(us, encode_gemm(GemmPlan::CuBlasLtDirect, li))) {
                             best_us = us;
                             best.mode = GemmPlan::CuBlasLtDirect;
                             best.lt_algo = lt_algos[li];
@@ -8972,7 +9093,7 @@ private:
                         double us = measure_gpu_us_locked([&]() {
                             return parent_.run_cublas_bf16_gemm(dX, W.dW, W.dB, dY, seq_len, W.N, W.N, W.K, 0, eff_bias, algo);
                         }, 1, 3);
-                        if (race.leads(us, (GemmPlan::CuBlasDirect << 8) | algo)) {
+                        if (race.leads(us, encode_gemm(GemmPlan::CuBlasDirect, algo))) {
                             best_us = us;
                             best.mode = GemmPlan::CuBlasDirect;
                             best.cublas_algo = algo;
@@ -8989,22 +9110,24 @@ private:
                         return parent_.cuLaunchKernel_(parent_.f_tc_bf16_, (uN + 63u) / 64u, (uM + 63u) / 64u, 1,
                             128, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
                     }, 1, 3);
-                    if (race.leads(us, (GemmPlan::TcMma << 8) | CUBLAS_GEMM_DEFAULT_TENSOR_OP)) { best_us = us; best.mode = GemmPlan::TcMma; best.cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP; best_lt_idx = -1; }
+                    if (race.leads(us, encode_gemm(GemmPlan::TcMma, CUBLAS_GEMM_DEFAULT_TENSOR_OP))) { best_us = us; best.mode = GemmPlan::TcMma; best.cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP; best_lt_idx = -1; }
                 }
             } else if (W.fmt == WeightFormat::F16 && W.tensor_scale == 1.0f && (W.K % 8) == 0 && (W.N % 8) == 0 &&
                        (parent_.cublas_ready_ || parent_.cublaslt_ready_)) {
                 const bool try_16f = allow_f16_compute16f();
                 const int f16_algos[] = {CUBLAS_GEMM_DEFAULT_TENSOR_OP, 100, 102, 105, 107, 110, 114};
                 auto try_f16_prec = [&](bool c16f) {
+                    const GemmPlan::Mode lt_mode = c16f ? GemmPlan::F16CuBlasLt16F : GemmPlan::F16CuBlasLt32F;
+                    const GemmPlan::Mode cb_mode = c16f ? GemmPlan::F16CuBlas16F : GemmPlan::F16CuBlas32F;
                     if (parent_.cublaslt_ready_) {
                         auto lt_algos = parent_.query_cublaslt_f16_algos(seq_len, W.N, W.N, W.K, c16f, 12);
                         for (int li = 0; li < static_cast<int>(lt_algos.size()); ++li) {
                             double us = measure_gpu_us_locked([&]() {
                                 return launch_f16_native_cublas(dX, W, dY, seq_len, CUBLAS_GEMM_DEFAULT_TENSOR_OP, c16f, skip_bias, &lt_algos[li]);
                             }, 1, 3);
-                            if (us < best_us) {
+                            if (race.leads(us, encode_gemm(lt_mode, li))) {
                                 best_us = us;
-                                best.mode = c16f ? GemmPlan::F16CuBlasLt16F : GemmPlan::F16CuBlasLt32F;
+                                best.mode = lt_mode;
                                 best.lt_algo = lt_algos[li];
                                 best_lt_idx = li;
                             }
@@ -9015,9 +9138,9 @@ private:
                             double us = measure_gpu_us_locked([&]() {
                                 return launch_f16_native_cublas(dX, W, dY, seq_len, algo, c16f, skip_bias);
                             }, 1, 3);
-                            if (us < best_us) {
+                            if (race.leads(us, encode_gemm(cb_mode, algo))) {
                                 best_us = us;
-                                best.mode = c16f ? GemmPlan::F16CuBlas16F : GemmPlan::F16CuBlas32F;
+                                best.mode = cb_mode;
                                 best.cublas_algo = algo;
                                 best_lt_idx = -1;
                             }
@@ -9038,15 +9161,19 @@ private:
                         double us = measure_gpu_us_locked([&]() {
                             return launch_imma_gemm(dX, W, dY, seq_len, im, skip_bias, imma_preq);
                         }, 1, 3);
-                        if (us < best_us) {
+                        if (race.leads(us, encode_gemm(im, 0))) {
                             best_us = us;
                             best.mode = im;
+                            best.cublas_algo = 0;
                             best_lt_idx = -1;
                         }
                     }
                 }
+                const bool imma_only = require_f32_bias && parent_.cc_major_ >= 8 && W.aligned_repack &&
+                                       (W.fmt == WeightFormat::GGUF_Q8_0 || W.fmt == WeightFormat::GGUF_Q4_0) &&
+                                       best.mode != GemmPlan::Default;
                 // 2) Dequant -> FP16 cuBLASLt/cuBLAS COMPUTE_16F (when architecture is FP16-overflow-safe)
-                if (allow_f16_compute16f() && W.aligned_repack && (W.N % 8) == 0 &&
+                if (!imma_only && allow_f16_compute16f() && W.aligned_repack && (W.N % 8) == 0 &&
                     (W.fmt == WeightFormat::GGUF_Q8_0 || W.fmt == WeightFormat::GGUF_Q4_0)) {
                     const std::size_t max_chunk = std::min<std::size_t>(W.N, std::max<std::size_t>(2048u, (128ULL * 1024ULL * 1024ULL) / (W.K * 2ull)));
                     if (parent_.cublaslt_ready_ && max_chunk == W.N) {
@@ -9055,7 +9182,7 @@ private:
                             double us = measure_gpu_us_locked([&]() {
                                 return launch_dequant_f16_cublas(dX, W, dY, seq_len, CUBLAS_GEMM_DEFAULT_TENSOR_OP, true, skip_bias, &lt_algos[li]);
                             }, 1, 3);
-                            if (us < best_us) {
+                            if (race.leads(us, encode_gemm(GemmPlan::DequantF16CuBlasLt16F, li))) {
                                 best_us = us;
                                 best.mode = GemmPlan::DequantF16CuBlasLt16F;
                                 best.lt_algo = lt_algos[li];
@@ -9069,7 +9196,7 @@ private:
                             double us = measure_gpu_us_locked([&]() {
                                 return launch_dequant_f16_cublas(dX, W, dY, seq_len, algo, true, skip_bias);
                             }, 1, 3);
-                            if (us < best_us) {
+                            if (race.leads(us, encode_gemm(GemmPlan::DequantF16CuBlas16F, algo))) {
                                 best_us = us;
                                 best.mode = GemmPlan::DequantF16CuBlas16F;
                                 best.cublas_algo = algo;
@@ -9079,7 +9206,7 @@ private:
                     }
                 }
                 // 3) Dequant -> BF16 cuBLASLt/cuBLAS COMPUTE_32F (always safe; wins on A100/H100!)
-                if (parent_.cublaslt_ready_) {
+                if (!imma_only && parent_.cublaslt_ready_) {
                     const std::size_t max_chunk = std::min<std::size_t>(W.N, std::max<std::size_t>(2048u, (128ULL * 1024ULL * 1024ULL) / (W.K * sizeof(bf16))));
                     if (W.packed || max_chunk == W.N) {
                         auto lt_algos = parent_.query_cublaslt_bf16_algos(seq_len, W.N, W.N, W.K, cuda_tuning::lt_limit(false));
@@ -9096,7 +9223,7 @@ private:
                         }
                     }
                 }
-                if (parent_.cublas_ready_) {
+                if (!imma_only && parent_.cublas_ready_) {
                     for (int algo : cuda_tuning::algorithms(false)) {
                         double us = measure_gpu_us_locked([&]() {
                             return launch_dequant_cublas(dX, W, dY, seq_len, algo, skip_bias);
@@ -9123,7 +9250,7 @@ private:
                             return parent_.cuLaunchKernel_(tcfn, (uN + 63u) / 64u, (uM + 63u) / 64u, 1,
                                 128, 1, 1, 0, parent_.stream_, args, nullptr) == CUDA_SUCCESS;
                         }, 1, 3);
-                        if (race.leads(us, (GemmPlan::TcMma << 8) | CUBLAS_GEMM_DEFAULT_TENSOR_OP)) { best_us = us; best.mode = GemmPlan::TcMma; best_lt_idx = -1; }
+                        if (race.leads(us, encode_gemm(GemmPlan::TcMma, CUBLAS_GEMM_DEFAULT_TENSOR_OP))) { best_us = us; best.mode = GemmPlan::TcMma; best.cublas_algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP; best_lt_idx = -1; }
                     }
                 }
             }
@@ -9160,7 +9287,7 @@ private:
         };
 
         const auto& l0 = layers_[0];
-        if (l0.has_fused_qkv) tune_gemm_shape(l0.w_qkv, d_normed_, d_qkv_, "qkv", true);
+        if (l0.has_fused_qkv) tune_gemm_shape(l0.w_qkv, d_normed_, d_qkv_, "qkv", !any_large_qkv_bias_, false, any_large_qkv_bias_);
         else {
             tune_gemm_shape(l0.wq, d_normed_, d_q_, "wq");
             tune_gemm_shape(l0.wk, d_normed_, d_k_, "wk");
@@ -9328,15 +9455,26 @@ private:
         unsigned int u_nl   = static_cast<unsigned int>(L);
         float attn_scale    = 1.0f / std::sqrt(static_cast<float>(head_dim_));
         const bool preq_h   = (total_tok <= 4 && (H_ % 32) == 0 && parent_.f_quant_x_q8_ != nullptr);
+        const bool f32_res = use_f32_residual_ && d_hidden_f32_ != 0;
         const bool use_vec4_norm = ((H_ % 8) == 0 && parent_.f_rmsnorm_v4_ != nullptr && parent_.f_fused_rn_v4_ != nullptr);
-        CUfunction fn_rmsnorm  = use_vec4_norm ? parent_.f_rmsnorm_v4_ : parent_.f_rmsnorm_;
-        CUfunction fn_fused_rn = use_vec4_norm ? parent_.f_fused_rn_v4_ : parent_.f_fused_res_norm_;
+        CUfunction fn_rmsnorm  = f32_res ? parent_.f_rmsnorm_f32_v4_ : (use_vec4_norm ? parent_.f_rmsnorm_v4_ : parent_.f_rmsnorm_);
+        CUfunction fn_fused_rn = f32_res ? parent_.f_fused_rn_f32_v4_ : (use_vec4_norm ? parent_.f_fused_rn_v4_ : parent_.f_fused_res_norm_);
+        CUfunction fn_fused_nrn = f32_res ? parent_.f_fused_nrn_f32_v4_ : parent_.f_fused_nrn_v4_;
+        CUdeviceptr d_res_buf = f32_res ? d_hidden_f32_ : d_hidden_;
+
+        if (f32_res && !hidden_f32_ready_) {
+            unsigned int n_tot = static_cast<unsigned int>(total_tok * H_);
+            void* cargs[] = {&d_hidden_, &d_hidden_f32_, &n_tot};
+            if (parent_.cuLaunchKernel_(parent_.f_bf16_to_f32_v4_, ((n_tot + 7u) / 8u + 255u) / 256u, 1, 1, 256, 1, 1, 0,
+                                        parent_.stream_, cargs, nullptr) != CUDA_SUCCESS) return false;
+        }
+        hidden_f32_ready_ = false;
 
         {
             CUdeviceptr gn = layers_[0].d_in_norm;
             float eps      = layers_[0].norm_eps;
             int zc         = layers_[0].zero_centered;
-            void* nargs[]  = {&d_hidden_, &gn, &d_normed_, &uM, &uD, &eps, &zc};
+            void* nargs[]  = {&d_res_buf, &gn, &d_normed_, &uM, &uD, &eps, &zc};
             if (parent_.cuLaunchKernel_(fn_rmsnorm, uM, 1, 1, 256, 1, 1, 0,
                                         parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) return false;
         }
@@ -9352,7 +9490,7 @@ private:
             if (use_packed_qkv) {
                 // Single fused QKV GEMM/GEMV -> packed d_qkv_ -> single fused Bias+Unpack+RoPE+KV scatter!
                 // On M > 1, fuse QKV bias directly into drex_rope_kv_scatter_packed_qkv to save an entire kernel + 33MB R/W!
-                const bool fuse_qkv_bias = (total_tok > 1 && lay.w_qkv.has_bias && lay.w_qkv.dB != 0);
+                const bool fuse_qkv_bias = (total_tok > 1 && lay.w_qkv.has_bias && lay.w_qkv.dB != 0 && !any_large_qkv_bias_);
                 if (!enqueue_linear(d_normed_, lay.w_qkv, d_qkv_, total_tok, false, fuse_qkv_bias)) return false;
                 unsigned int u_li = static_cast<unsigned int>(l);
                 CUdeviceptr qn = lay.d_q_norm, kn = lay.d_k_norm;
@@ -9510,16 +9648,16 @@ private:
                 CUdeviceptr pfn = lay.d_pre_ffn_norm;
                 float eps = lay.norm_eps;
                 int zc    = lay.zero_centered;
-                if ((H_ % 8) == 0 && parent_.f_fused_nrn_v4_) {
-                    void* nrnargs[] = {&d_hidden_, &d_delta_, &pn, &pfn, &d_normed_, &uM, &uD, &eps, &zc};
-                    if (parent_.cuLaunchKernel_(parent_.f_fused_nrn_v4_, uM, 1, 1, 256, 1, 1, 0,
+                if ((H_ % 8) == 0 && fn_fused_nrn) {
+                    void* nrnargs[] = {&d_res_buf, &d_delta_, &pn, &pfn, &d_normed_, &uM, &uD, &eps, &zc};
+                    if (parent_.cuLaunchKernel_(fn_fused_nrn, uM, 1, 1, 256, 1, 1, 0,
                                                 parent_.stream_, nrnargs, nullptr) != CUDA_SUCCESS) return false;
                 } else {
                     if (!parent_.f_rmsnorm_inplace_) return false;
                     void* rniargs[] = {&d_delta_, &pn, &uM, &uD, &eps, &zc};
                     if (parent_.cuLaunchKernel_(parent_.f_rmsnorm_inplace_, uM, 1, 1, 256, 1, 1, 0,
                                                 parent_.stream_, rniargs, nullptr) != CUDA_SUCCESS) return false;
-                    void* fnargs[] = {&d_hidden_, &d_delta_, &pfn, &d_normed_, &uM, &uD, &eps, &zc};
+                    void* fnargs[] = {&d_res_buf, &d_delta_, &pfn, &d_normed_, &uM, &uD, &eps, &zc};
                     if (parent_.cuLaunchKernel_(fn_fused_rn, uM, 1, 1, 256, 1, 1, 0,
                                                 parent_.stream_, fnargs, nullptr) != CUDA_SUCCESS) return false;
                 }
@@ -9527,7 +9665,7 @@ private:
                 CUdeviceptr pn = lay.d_post_norm;
                 float eps = lay.norm_eps;
                 int zc    = lay.zero_centered;
-                void* fnargs[] = {&d_hidden_, &d_delta_, &pn, &d_normed_, &uM, &uD, &eps, &zc};
+                void* fnargs[] = {&d_res_buf, &d_delta_, &pn, &d_normed_, &uM, &uD, &eps, &zc};
                 if (parent_.cuLaunchKernel_(fn_fused_rn, uM, 1, 1, 256, 1, 1, 0,
                                             parent_.stream_, fnargs, nullptr) != CUDA_SUCCESS) return false;
             }
@@ -9613,15 +9751,15 @@ private:
 
             if (!enqueue_linear(d_gate_, lay.w_down, d_delta_, total_tok, w_down_preq_imma)) return false;
 
-            const bool can_fuse_4norm_tail = lay.has_4norm && (H_ % 8) == 0 && parent_.f_fused_nrn_v4_ != nullptr;
+            const bool can_fuse_4norm_tail = lay.has_4norm && (H_ % 8) == 0 && fn_fused_nrn != nullptr;
             if (l + 1 < L && can_fuse_4norm_tail &&
                 layers_[l + 1].norm_eps == lay.norm_eps && layers_[l + 1].zero_centered == lay.zero_centered) {
                 CUdeviceptr pfn2 = lay.d_post_ffn_norm;
                 CUdeviceptr nn   = layers_[l + 1].d_in_norm;
                 float eps = lay.norm_eps;
                 int zc    = lay.zero_centered;
-                void* nrnargs[] = {&d_hidden_, &d_delta_, &pfn2, &nn, &d_normed_, &uM, &uD, &eps, &zc};
-                if (parent_.cuLaunchKernel_(parent_.f_fused_nrn_v4_, uM, 1, 1, 256, 1, 1, 0,
+                void* nrnargs[] = {&d_res_buf, &d_delta_, &pfn2, &nn, &d_normed_, &uM, &uD, &eps, &zc};
+                if (parent_.cuLaunchKernel_(fn_fused_nrn, uM, 1, 1, 256, 1, 1, 0,
                                             parent_.stream_, nrnargs, nullptr) != CUDA_SUCCESS) return false;
                 continue;
             }
@@ -9630,8 +9768,8 @@ private:
                 CUdeviceptr pfn2 = lay.d_post_ffn_norm;
                 float eps = lay.norm_eps;
                 int zc    = lay.zero_centered;
-                void* nrnargs[] = {&d_hidden_, &d_delta_, &pfn2, &d_final_norm_, &d_normed_, &uM, &uD, &eps, &zc};
-                if (parent_.cuLaunchKernel_(parent_.f_fused_nrn_v4_, uM, 1, 1, 256, 1, 1, 0,
+                void* nrnargs[] = {&d_res_buf, &d_delta_, &pfn2, &d_final_norm_, &d_normed_, &uM, &uD, &eps, &zc};
+                if (parent_.cuLaunchKernel_(fn_fused_nrn, uM, 1, 1, 256, 1, 1, 0,
                                             parent_.stream_, nrnargs, nullptr) != CUDA_SUCCESS) return false;
                 continue;
             }
@@ -9650,14 +9788,19 @@ private:
                 CUdeviceptr nn = layers_[l + 1].d_in_norm;
                 float eps      = layers_[l + 1].norm_eps;
                 int zc         = layers_[l + 1].zero_centered;
-                void* fnargs[] = {&d_hidden_, &d_delta_, &nn, &d_normed_, &uM, &uD, &eps, &zc};
+                void* fnargs[] = {&d_res_buf, &d_delta_, &nn, &d_normed_, &uM, &uD, &eps, &zc};
                 if (parent_.cuLaunchKernel_(fn_fused_rn, uM, 1, 1, 256, 1, 1, 0,
                                             parent_.stream_, fnargs, nullptr) != CUDA_SUCCESS) return false;
             } else if (fuse_tail_final_norm && total_tok == B) {
-                void* fnargs[] = {&d_hidden_, &d_delta_, &d_final_norm_, &d_normed_,
+                void* fnargs[] = {&d_res_buf, &d_delta_, &d_final_norm_, &d_normed_,
                                   &uM, &uD, &final_norm_eps_, &final_norm_zero_centered_};
                 if (parent_.cuLaunchKernel_(fn_fused_rn, uM, 1, 1, 256, 1, 1, 0,
                                             parent_.stream_, fnargs, nullptr) != CUDA_SUCCESS) return false;
+            } else if (f32_res) {
+                unsigned int res_n = static_cast<unsigned int>(total_tok * H_);
+                void* rargs[] = {&d_hidden_f32_, &d_delta_, &res_n};
+                if (parent_.cuLaunchKernel_(parent_.f_res_add_f32_bf16_, ((res_n + 7u) / 8u + 255u) / 256u, 1, 1, 256, 1, 1, 0,
+                                            parent_.stream_, rargs, nullptr) != CUDA_SUCCESS) return false;
             } else {
                 unsigned int res_n = static_cast<unsigned int>(total_tok * H_);
                 void* rargs[] = {&d_hidden_, &d_delta_, &res_n};
@@ -9674,14 +9817,21 @@ private:
         if (!fused_tail) {
             unsigned int uB = static_cast<unsigned int>(B);
             unsigned int uH = static_cast<unsigned int>(H_);
-            void* gargs[] = {&d_hidden_, &d_delta_, &d_last_idx_, &uB, &uH};
-            if (parent_.cuLaunchKernel_(parent_.f_gather_last_, (uH + 255u) / 256u, uB, 1, 256, 1, 1, 0,
-                                        parent_.stream_, gargs, nullptr) != CUDA_SUCCESS) return false;
-            CUfunction fn_rn = ((H_ % 8) == 0 && parent_.f_rmsnorm_v4_) ? parent_.f_rmsnorm_v4_ : parent_.f_rmsnorm_;
-            void* nargs[] = {&d_delta_, &d_final_norm_, &d_normed_, &uB, &uH,
-                             &final_norm_eps_, &final_norm_zero_centered_};
-            if (parent_.cuLaunchKernel_(fn_rn, uB, 1, 1, 256, 1, 1, 0,
-                                        parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) return false;
+            if (use_f32_residual_ && d_hidden_f32_) {
+                void* gnargs[] = {&d_hidden_f32_, &d_last_idx_, &d_final_norm_, &d_normed_, &uB, &uH,
+                                  &final_norm_eps_, &final_norm_zero_centered_};
+                if (parent_.cuLaunchKernel_(parent_.f_gather_last_f32_rn_, uB, 1, 1, 256, 1, 1, 0,
+                                            parent_.stream_, gnargs, nullptr) != CUDA_SUCCESS) return false;
+            } else {
+                void* gargs[] = {&d_hidden_, &d_delta_, &d_last_idx_, &uB, &uH};
+                if (parent_.cuLaunchKernel_(parent_.f_gather_last_, (uH + 255u) / 256u, uB, 1, 256, 1, 1, 0,
+                                            parent_.stream_, gargs, nullptr) != CUDA_SUCCESS) return false;
+                CUfunction fn_rn = ((H_ % 8) == 0 && parent_.f_rmsnorm_v4_) ? parent_.f_rmsnorm_v4_ : parent_.f_rmsnorm_;
+                void* nargs[] = {&d_delta_, &d_final_norm_, &d_normed_, &uB, &uH,
+                                 &final_norm_eps_, &final_norm_zero_centered_};
+                if (parent_.cuLaunchKernel_(fn_rn, uB, 1, 1, 256, 1, 1, 0,
+                                            parent_.stream_, nargs, nullptr) != CUDA_SUCCESS) return false;
+            }
         }
         return true;
     }
@@ -9846,6 +9996,7 @@ private:
         free_p(d_argmax_ids_);
         free_p(d_argmax_out_);
         free_p(d_hidden_);
+        free_p(d_hidden_f32_);
         free_p(d_normed_);
         free_p(d_delta_);
         free_p(d_q_);
@@ -9892,7 +10043,7 @@ private:
     bool embed_tied_with_lm_head_ = false;
     float embed_scale_ = 1.0f;
     bool any_output_gate_ = false;
-    bool any_4norm_ = false;
+    bool any_4norm_ = false, any_large_qkv_bias_ = false, use_f32_residual_ = false, hidden_f32_ready_ = false;
     int  rope_interleaved_ = 0;
     float final_norm_eps_ = 1e-6f;
     float final_logit_softcap_ = 0.0f;
@@ -9914,7 +10065,7 @@ private:
     CUdeviceptr d_pos_arr_ = 0, d_seq_offs_ = 0, d_seq_lens_ = 0, d_last_idx_ = 0;
     CUdeviceptr d_logits_ = 0, d_logits_f32_ = 0;
     CUdeviceptr d_argmax_vals_ = 0, d_argmax_ids_ = 0, d_argmax_out_ = 0;
-    CUdeviceptr d_hidden_ = 0, d_normed_ = 0, d_delta_ = 0;
+    CUdeviceptr d_hidden_ = 0, d_hidden_f32_ = 0, d_normed_ = 0, d_delta_ = 0;
     CUdeviceptr d_q_ = 0, d_q_raw_ = 0, d_attn_gate_ = 0, d_k_ = 0, d_v_ = 0, d_attn_out_ = 0;
     CUdeviceptr d_gate_ = 0, d_up_ = 0, d_qkv_ = 0, d_gu_ = 0, d_x_q8_ = 0, d_tok_ids_ = 0;
     CUdeviceptr d_x_f16_ = 0, d_xq_qs_ = 0, d_xq_sc_ = 0, d_xq_sum_ = 0;

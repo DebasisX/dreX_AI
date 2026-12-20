@@ -1396,7 +1396,9 @@ bool StrategyManager::make_prompt() {
     if (workload_.max_seq_len <= kMaxTrialSteps + 2) return false;
     prompt_.resize(std::min(length_bucket(opts_.prompt_tokens), workload_.max_seq_len - kMaxTrialSteps - 2));
     const std::size_t span = std::max<std::size_t>(1, std::min<std::size_t>(workload_.vocab, 20000));
+    const bool use_bos = workload_.add_bos_token && workload_.bos_token_id < workload_.vocab;
     for (std::size_t i = 0; i < prompt_.size(); ++i) prompt_[i] = (i * 7919 + 1013) % span;
+    if (use_bos && !prompt_.empty()) prompt_[0] = workload_.bos_token_id;
     reference_ = {};
     best_request_ms_ = 0;
     cpu_logits_.clear();
@@ -1408,10 +1410,14 @@ bool StrategyManager::make_prompt() {
     for (std::size_t start : {std::size_t{0}, span / 2}) {
         auto& seq = validation_prompts_.emplace_back(n);
         for (std::size_t i = 0; i < n; ++i) seq[i] = (start + i) % span;
+        if (use_bos && !seq.empty()) seq[0] = workload_.bos_token_id;
         if (span <= n) break;
     }
     // Low entropy prompts can amplify numerical drift hidden by scattered IDs.
-    if (n > 1 && span > 1) validation_prompts_.emplace_back(n, 1);
+    if (n > 1 && span > 1) {
+        auto& rep = validation_prompts_.emplace_back(n, 1);
+        if (use_bos) rep[0] = workload_.bos_token_id;
+    }
     trial_cost_s_ = 0.0;
     return true;
 }

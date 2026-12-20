@@ -5141,3 +5141,313 @@ DREX_DEFINE_IMMA_Q4A_8W(drex_imma_q4a_128x128_8w, 128, 128, 32, 64, 1u, 1u)
 )CU";
 
 } // namespace drex::hal
+
+
+static const char* kCudaFastFp32ResSrc = R"CU(
+extern "C" {
+
+__global__ void drex_bf16_to_f32_vec4(
+    const unsigned short* __restrict__ src, float* __restrict__ dst, unsigned int N)
+{
+    unsigned int i = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
+    if (i >= N) return;
+    if (i + 8u <= N) {
+        uint4 v = *reinterpret_cast<const uint4*>(src + i);
+        float4 a, b;
+        bf16x2_to_f32x2_fast(v.x, a.x, a.y); bf16x2_to_f32x2_fast(v.y, a.z, a.w);
+        bf16x2_to_f32x2_fast(v.z, b.x, b.y); bf16x2_to_f32x2_fast(v.w, b.z, b.w);
+        *reinterpret_cast<float4*>(dst + i)      = a;
+        *reinterpret_cast<float4*>(dst + i + 4u) = b;
+    } else {
+        for (unsigned int k = i; k < N; ++k) dst[k] = bf16_to_f32(src[k]);
+    }
+}
+
+__global__ void drex_f32_to_bf16_vec4(
+    const float* __restrict__ src, unsigned short* __restrict__ dst, unsigned int N)
+{
+    unsigned int i = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
+    if (i >= N) return;
+    if (i + 8u <= N) {
+        float4 a = *reinterpret_cast<const float4*>(src + i);
+        float4 b = *reinterpret_cast<const float4*>(src + i + 4u);
+        uint4 v;
+        v.x = f32x2_to_bf16x2_hw(a.x, a.y); v.y = f32x2_to_bf16x2_hw(a.z, a.w);
+        v.z = f32x2_to_bf16x2_hw(b.x, b.y); v.w = f32x2_to_bf16x2_hw(b.z, b.w);
+        *reinterpret_cast<uint4*>(dst + i) = v;
+    } else {
+        for (unsigned int k = i; k < N; ++k) dst[k] = f32_to_bf16(src[k]);
+    }
+}
+
+__global__ void drex_embed_lookup_q8a_f32(
+    const unsigned int* __restrict__ tok_ids,
+    const signed char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc,
+    float* __restrict__ out,
+    unsigned int M, unsigned int H, unsigned int V, float scale)
+{
+    unsigned int h4 = H >> 3;
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int m = blockIdx.y;
+    if (m >= M || c >= h4) return;
+    unsigned int tid = tok_ids[m];
+    if (tid >= V) tid = 0u;
+    unsigned long long elem_idx = (unsigned long long)tid * h4 + c;
+    unsigned long long sb = elem_idx >> 2;
+    float dw = fp16_to_f32(__ldg(&W_sc[sb])) * scale;
+    int2 q8 = __ldg(&reinterpret_cast<const int2*>(W_qs)[elem_idx]);
+    float4 a = make_float4(dw * (float)(signed char)(q8.x & 0xFF),
+                           dw * (float)(signed char)((q8.x >> 8) & 0xFF),
+                           dw * (float)(signed char)((q8.x >> 16) & 0xFF),
+                           dw * (float)(signed char)((q8.x >> 24) & 0xFF));
+    float4 b = make_float4(dw * (float)(signed char)(q8.y & 0xFF),
+                           dw * (float)(signed char)((q8.y >> 8) & 0xFF),
+                           dw * (float)(signed char)((q8.y >> 16) & 0xFF),
+                           dw * (float)(signed char)((q8.y >> 24) & 0xFF));
+    float* dst = out + (unsigned long long)m * H + (c << 3);
+    *reinterpret_cast<float4*>(dst)      = a;
+    *reinterpret_cast<float4*>(dst + 4u) = b;
+}
+
+__global__ void drex_rmsnorm_f32_to_bf16_v4(
+    const float* __restrict__ X,
+    const unsigned short* __restrict__ gamma,
+    unsigned short* __restrict__ Y,
+    unsigned int M, unsigned int D, float eps, int zero_centered)
+{
+    unsigned int m = blockIdx.x;
+    if (m >= M) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, d8 = D >> 3;
+    const float4* x4 = reinterpret_cast<const float4*>(X + (unsigned long long)m * D);
+    const uint4*  g4 = reinterpret_cast<const uint4*>(gamma);
+    uint4*        y4 = reinterpret_cast<uint4*>(Y + (unsigned long long)m * D);
+    __shared__ float smem[8];
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 a = x4[2u * i], b = x4[2u * i + 1u];
+        ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss))));
+        ss = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, ss))));
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0u) smem[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 a = x4[2u * i], b = x4[2u * i + 1u];
+        uint4 gv = __ldg(&g4[i]), out;
+        float g0, g1;
+        bf16x2_to_f32x2_fast(gv.x, g0, g1); out.x = f32x2_to_bf16x2_hw(a.x * inv * (zero_centered ? (1.0f + g0) : g0), a.y * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.y, g0, g1); out.y = f32x2_to_bf16x2_hw(a.z * inv * (zero_centered ? (1.0f + g0) : g0), a.w * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.z, g0, g1); out.z = f32x2_to_bf16x2_hw(b.x * inv * (zero_centered ? (1.0f + g0) : g0), b.y * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.w, g0, g1); out.w = f32x2_to_bf16x2_hw(b.z * inv * (zero_centered ? (1.0f + g0) : g0), b.w * inv * (zero_centered ? (1.0f + g1) : g1));
+        y4[i] = out;
+    }
+}
+
+__global__ void drex_fused_res_rmsnorm_f32_v4(
+    float* __restrict__ residual,
+    const unsigned short* __restrict__ delta,
+    const unsigned short* __restrict__ gamma,
+    unsigned short* __restrict__ norm_out,
+    unsigned int M, unsigned int D, float eps, int zero_centered)
+{
+    unsigned int m = blockIdx.x;
+    if (m >= M) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, d8 = D >> 3;
+    float4*      r4 = reinterpret_cast<float4*>(residual + (unsigned long long)m * D);
+    const uint4* d4 = reinterpret_cast<const uint4*>(delta + (unsigned long long)m * D);
+    const uint4* g4 = reinterpret_cast<const uint4*>(gamma);
+    uint4*       n4 = reinterpret_cast<uint4*>(norm_out + (unsigned long long)m * D);
+    __shared__ float smem[8];
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 ra = r4[2u * i], rb = r4[2u * i + 1u];
+        uint4 dv = d4[i];
+        float da0, da1, da2, da3, db0, db1, db2, db3;
+        bf16x2_to_f32x2_fast(dv.x, da0, da1); bf16x2_to_f32x2_fast(dv.y, da2, da3);
+        bf16x2_to_f32x2_fast(dv.z, db0, db1); bf16x2_to_f32x2_fast(dv.w, db2, db3);
+        ra.x += da0; ra.y += da1; ra.z += da2; ra.w += da3;
+        rb.x += db0; rb.y += db1; rb.z += db2; rb.w += db3;
+        r4[2u * i] = ra; r4[2u * i + 1u] = rb;
+        ss = fmaf(ra.x, ra.x, fmaf(ra.y, ra.y, fmaf(ra.z, ra.z, fmaf(ra.w, ra.w, ss))));
+        ss = fmaf(rb.x, rb.x, fmaf(rb.y, rb.y, fmaf(rb.z, rb.z, fmaf(rb.w, rb.w, ss))));
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0u) smem[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 ra = r4[2u * i], rb = r4[2u * i + 1u];
+        uint4 gv = __ldg(&g4[i]), out;
+        float g0, g1;
+        bf16x2_to_f32x2_fast(gv.x, g0, g1); out.x = f32x2_to_bf16x2_hw(ra.x * inv * (zero_centered ? (1.0f + g0) : g0), ra.y * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.y, g0, g1); out.y = f32x2_to_bf16x2_hw(ra.z * inv * (zero_centered ? (1.0f + g0) : g0), ra.w * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.z, g0, g1); out.z = f32x2_to_bf16x2_hw(rb.x * inv * (zero_centered ? (1.0f + g0) : g0), rb.y * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.w, g0, g1); out.w = f32x2_to_bf16x2_hw(rb.z * inv * (zero_centered ? (1.0f + g0) : g0), rb.w * inv * (zero_centered ? (1.0f + g1) : g1));
+        n4[i] = out;
+    }
+}
+
+__global__ void drex_fused_norm_res_norm_f32_v4(
+    float* __restrict__ residual,
+    const unsigned short* __restrict__ delta,
+    const unsigned short* __restrict__ g_delta,
+    const unsigned short* __restrict__ g_next,
+    unsigned short* __restrict__ norm_out,
+    unsigned int M, unsigned int D, float eps, int zero_centered)
+{
+    unsigned int m = blockIdx.x;
+    if (m >= M) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, d8 = D >> 3;
+    float4*      r4  = reinterpret_cast<float4*>(residual + (unsigned long long)m * D);
+    const uint4* d4p = reinterpret_cast<const uint4*>(delta + (unsigned long long)m * D);
+    const uint4* gd4 = reinterpret_cast<const uint4*>(g_delta);
+    const uint4* gn4 = reinterpret_cast<const uint4*>(g_next);
+    uint4*       n4  = reinterpret_cast<uint4*>(norm_out + (unsigned long long)m * D);
+    __shared__ float smem[8];
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        uint4 dv = d4p[i]; float a, b;
+        bf16x2_to_f32x2_fast(dv.x, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+        bf16x2_to_f32x2_fast(dv.y, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+        bf16x2_to_f32x2_fast(dv.z, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+        bf16x2_to_f32x2_fast(dv.w, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0u) smem[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv_d = smem[0];
+
+    float ss2 = 0.0f;
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 ra = r4[2u * i], rb = r4[2u * i + 1u];
+        uint4 dv = d4p[i], gdv = __ldg(&gd4[i]);
+        float da, db, g0, g1;
+        bf16x2_to_f32x2_fast(dv.x, da, db); bf16x2_to_f32x2_fast(gdv.x, g0, g1);
+        ra.x += da * inv_d * (zero_centered ? (1.0f + g0) : g0);
+        ra.y += db * inv_d * (zero_centered ? (1.0f + g1) : g1);
+        bf16x2_to_f32x2_fast(dv.y, da, db); bf16x2_to_f32x2_fast(gdv.y, g0, g1);
+        ra.z += da * inv_d * (zero_centered ? (1.0f + g0) : g0);
+        ra.w += db * inv_d * (zero_centered ? (1.0f + g1) : g1);
+        bf16x2_to_f32x2_fast(dv.z, da, db); bf16x2_to_f32x2_fast(gdv.z, g0, g1);
+        rb.x += da * inv_d * (zero_centered ? (1.0f + g0) : g0);
+        rb.y += db * inv_d * (zero_centered ? (1.0f + g1) : g1);
+        bf16x2_to_f32x2_fast(dv.w, da, db); bf16x2_to_f32x2_fast(gdv.w, g0, g1);
+        rb.z += da * inv_d * (zero_centered ? (1.0f + g0) : g0);
+        rb.w += db * inv_d * (zero_centered ? (1.0f + g1) : g1);
+        r4[2u * i] = ra; r4[2u * i + 1u] = rb;
+        ss2 = fmaf(ra.x, ra.x, fmaf(ra.y, ra.y, fmaf(ra.z, ra.z, fmaf(ra.w, ra.w, ss2))));
+        ss2 = fmaf(rb.x, rb.x, fmaf(rb.y, rb.y, fmaf(rb.z, rb.z, fmaf(rb.w, rb.w, ss2))));
+    }
+    ss2 = warp_reduce_sum(ss2);
+    if (lane == 0u) smem[warp] = ss2;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv_r = smem[0];
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 ra = r4[2u * i], rb = r4[2u * i + 1u];
+        uint4 gnv = __ldg(&gn4[i]), out;
+        float g0, g1;
+        bf16x2_to_f32x2_fast(gnv.x, g0, g1); out.x = f32x2_to_bf16x2_hw(ra.x * inv_r * (zero_centered ? (1.0f + g0) : g0), ra.y * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gnv.y, g0, g1); out.y = f32x2_to_bf16x2_hw(ra.z * inv_r * (zero_centered ? (1.0f + g0) : g0), ra.w * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gnv.z, g0, g1); out.z = f32x2_to_bf16x2_hw(rb.x * inv_r * (zero_centered ? (1.0f + g0) : g0), rb.y * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gnv.w, g0, g1); out.w = f32x2_to_bf16x2_hw(rb.z * inv_r * (zero_centered ? (1.0f + g0) : g0), rb.w * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        n4[i] = out;
+    }
+}
+
+__global__ void drex_residual_add_f32_bf16(
+    float* __restrict__ residual, const unsigned short* __restrict__ delta, unsigned int N)
+{
+    unsigned int i = (blockIdx.x * blockDim.x + threadIdx.x) << 3;
+    if (i >= N) return;
+    if (i + 8u <= N) {
+        float4 ra = *reinterpret_cast<float4*>(residual + i);
+        float4 rb = *reinterpret_cast<float4*>(residual + i + 4u);
+        uint4 dv = *reinterpret_cast<const uint4*>(delta + i);
+        float a0, a1, a2, a3, b0, b1, b2, b3;
+        bf16x2_to_f32x2_fast(dv.x, a0, a1); bf16x2_to_f32x2_fast(dv.y, a2, a3);
+        bf16x2_to_f32x2_fast(dv.z, b0, b1); bf16x2_to_f32x2_fast(dv.w, b2, b3);
+        ra.x += a0; ra.y += a1; ra.z += a2; ra.w += a3;
+        rb.x += b0; rb.y += b1; rb.z += b2; rb.w += b3;
+        *reinterpret_cast<float4*>(residual + i)      = ra;
+        *reinterpret_cast<float4*>(residual + i + 4u) = rb;
+    } else {
+        for (unsigned int k = i; k < N; ++k) residual[k] += bf16_to_f32(delta[k]);
+    }
+}
+
+__global__ void drex_gather_last_f32_rmsnorm_bf16(
+    const float* __restrict__ H_f32,
+    const unsigned int* __restrict__ last_idx,
+    const unsigned short* __restrict__ gamma,
+    unsigned short* __restrict__ norm_out,
+    unsigned int B, unsigned int D, float eps, int zero_centered)
+{
+    unsigned int b = blockIdx.x;
+    if (b >= B) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, d8 = D >> 3;
+    unsigned int row = last_idx[b];
+    const float4* x4 = reinterpret_cast<const float4*>(H_f32 + (unsigned long long)row * D);
+    const uint4*  g4 = reinterpret_cast<const uint4*>(gamma);
+    uint4*        n4 = reinterpret_cast<uint4*>(norm_out + (unsigned long long)b * D);
+    __shared__ float smem[8];
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 a = x4[2u * i], b2 = x4[2u * i + 1u];
+        ss = fmaf(a.x, a.x, fmaf(a.y, a.y, fmaf(a.z, a.z, fmaf(a.w, a.w, ss))));
+        ss = fmaf(b2.x, b2.x, fmaf(b2.y, b2.y, fmaf(b2.z, b2.z, fmaf(b2.w, b2.w, ss))));
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0u) smem[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv = smem[0];
+    for (unsigned int i = tid; i < d8; i += 256u) {
+        float4 a = x4[2u * i], b2 = x4[2u * i + 1u];
+        uint4 gv = __ldg(&g4[i]), out;
+        float g0, g1;
+        bf16x2_to_f32x2_fast(gv.x, g0, g1); out.x = f32x2_to_bf16x2_hw(a.x * inv * (zero_centered ? (1.0f + g0) : g0), a.y * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.y, g0, g1); out.y = f32x2_to_bf16x2_hw(a.z * inv * (zero_centered ? (1.0f + g0) : g0), a.w * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.z, g0, g1); out.z = f32x2_to_bf16x2_hw(b2.x * inv * (zero_centered ? (1.0f + g0) : g0), b2.y * inv * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(gv.w, g0, g1); out.w = f32x2_to_bf16x2_hw(b2.z * inv * (zero_centered ? (1.0f + g0) : g0), b2.w * inv * (zero_centered ? (1.0f + g1) : g1));
+        n4[i] = out;
+    }
+}
+
+} // extern "C"
+)CU";
+

@@ -1270,6 +1270,8 @@ strategy::ModelWorkload Qwen2Model::describe_workload() const {
     w.kv_bytes_per_token = 2 * layers_.size() * cfg_.num_key_value_heads * cfg_.head_dim * kv_elem;
     w.tied_embeddings    = cfg_.tie_word_embeddings;
     w.multimodal         = vision_.valid();
+    w.bos_token_id       = cfg_.bos_token_id;
+    w.add_bos_token      = cfg_.add_bos_token;
 
     w.attention_windows.resize(layers_.size());
     // One entry per kernel call, with the same (N, K, stride) the kernel gives to the planner

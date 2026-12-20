@@ -76,6 +76,8 @@ struct ModelWorkload {
     std::size_t sliding_window     = 0;
     bool        tied_embeddings    = false;
     bool        multimodal         = false;
+    std::size_t bos_token_id       = 0;
+    bool        add_bos_token      = false;
     std::vector<OperatorShape> ops;
 
     // Zero denotes full attention. Some models alternate full and local layers.

@@ -117,6 +117,8 @@ struct ModelConfig {
     float       query_pre_attn_scalar  = 0.0f;
     bool        scale_embeddings_sqrt_d = false;
     bool        use_geglu              = false;
+    std::size_t bos_token_id           = 0;
+    bool        add_bos_token          = false;
 
     // DeepSeek-V2 / V3 / R1 Multi-Head Latent Attention (MLA)
     std::size_t kv_lora_rank           = 0;
@@ -632,6 +634,10 @@ struct ModelConfig {
         // local layers with the global base (1e6), which degrades output as the sequence grows.
         cfg.rope_local_base_freq    = g.get_f32(p + "rope.freq_base_swa", cfg.model_type == "gemma3" ? 10000.0f : 0.0f);
         cfg.rope_dim_override       = g.get_u64(p + "rope.dimension_count", 0);
+        if (g.has_u64("tokenizer.ggml.bos_token_id")) {
+            cfg.bos_token_id  = g.get_u64("tokenizer.ggml.bos_token_id", 0);
+            cfg.add_bos_token = g.get_u64("tokenizer.ggml.add_bos_token", 0) != 0;
+        }
         if (g.has_str(p + "rope.scaling.type")) {
             cfg.rope_scaling_type = g.get_str(p + "rope.scaling.type");
         }
