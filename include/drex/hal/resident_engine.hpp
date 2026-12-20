@@ -72,6 +72,8 @@ struct ResidentModelDesc {
     std::vector<ResidentLayerDesc> layers;
 
     bool              has_lm_head              = false;
+    bool              embed_tied_with_lm_head  = false;
+    float             embed_scale              = 1.0f;
     const bf16*       final_norm_w             = nullptr;
     float             final_norm_eps           = 1e-6f;
     bool              final_norm_zero_centered = false;
@@ -97,6 +99,19 @@ public:
         std::size_t past_len,
         std::uint64_t& out_linear_ops,
         std::uint64_t& out_linear_rows) = 0;
+
+    // Optional zero-copy GPU embedding lookup + greedy forward (avoids CPU gather + H2D hidden copy)
+    virtual bool supports_gpu_embedding() const noexcept { return false; }
+
+    virtual Result<std::size_t> forward_tokens_greedy(
+        std::span<const std::size_t> tokens,
+        std::size_t past_len,
+        std::uint64_t& out_linear_ops,
+        std::uint64_t& out_linear_rows)
+    {
+        (void)tokens; (void)past_len; (void)out_linear_ops; (void)out_linear_rows;
+        return fail(ErrorCode::UnsupportedDtype, "Backend does not implement GPU embedding lookup");
+    }
 
     virtual Result<std::vector<std::size_t>> forward_batch_greedy(
         const bf16* hidden_in,

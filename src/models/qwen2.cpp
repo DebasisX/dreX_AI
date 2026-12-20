@@ -1544,6 +1544,14 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
         }
 
         desc.has_lm_head              = lm_head_flag;
+        desc.embed_tied_with_lm_head  = lm_head_flag && embedding_.weight().valid() &&
+                                        embedding_.weight().ptr == lmw.ptr &&
+                                        embedding_.weight().format == lmw.format &&
+                                        embedding_.weight().rows == lmw.rows &&
+                                        embedding_.weight().cols == lmw.cols;
+        desc.embed_scale              = cfg_.scale_embeddings_sqrt_d
+                                            ? std::sqrt(static_cast<float>(cfg_.hidden_size))
+                                            : 1.0f;
         desc.final_norm_w             = final_norm_.weight_ptr();
         desc.final_norm_eps           = final_norm_.eps();
         desc.final_norm_zero_centered = final_norm_.zero_centered();
@@ -1782,11 +1790,32 @@ Result<std::size_t> Qwen2Model::prefill(
     for (std::size_t t : tokens) record_recent_token(0, t);
     mark_prompt_end(0);
 
+    const bool res_ready = !cpu_kv_only_seq_ && ensure_resident_ready(planner);
+    if (res_ready && placement_.mode == hal::PlacementMode::GpuResidentFull &&
+        sampling.is_plain_greedy() && resident_->supports_gpu_embedding()) {
+        auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+        const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
+        const std::size_t past = kv_cache_.seq_len();
+        std::uint64_t ops = 0, rows = 0;
+        Result<std::size_t> r = fail(ErrorCode::InternalError, "");
+        {
+            ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+            r = resident_->forward_tokens_greedy(tokens, past, ops, rows);
+        }
+        if (r) {
+            kv_cache_.advance(seq);
+            executed_ = strategy::Placement::GpuResident;
+            if (hp) hp->record_resident_forward(ops, rows);
+            rng_.seed(sampling.seed);
+            record_recent_token(0, *r);
+            return *r;
+        }
+    }
+
     mdspan2d<bf16> hidden(hidden_.data(), seq, H);
     embedding_.lookup(tokens, hidden);
     maybe_scale_embeddings(seq);
 
-    const bool res_ready = !cpu_kv_only_seq_ && ensure_resident_ready(planner);
     if (res_ready && placement_.mode == hal::PlacementMode::GpuResidentFull) {
         auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
         const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
@@ -2136,6 +2165,27 @@ Result<std::size_t> Qwen2Model::decode_next(
     if (recent_tokens_.empty()) recent_tokens_.resize(1);
     if (recent_tokens_[0].empty() || recent_tokens_[0].back() != token_id) {
         record_recent_token(0, token_id);
+    }
+
+    if (!cpu_kv_only_seq_ && ensure_resident_ready(planner) &&
+        placement_.mode == hal::PlacementMode::GpuResidentFull &&
+        sampling.is_plain_greedy() && resident_->supports_gpu_embedding()) {
+        auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr());
+        const bool is_uma = !hp || hp->gpu_profile().caps.is_uma;
+        const std::size_t past = kv_cache_.seq_len();
+        std::uint64_t ops = 0, rows = 0;
+        std::array<std::size_t, 1> tok_arr{token_id};
+        Result<std::size_t> r = fail(ErrorCode::InternalError, "");
+        {
+            ThreadPool::ScopedAccelYield yield_guard(pool, is_uma);
+            r = resident_->forward_tokens_greedy(tok_arr, past, ops, rows);
+        }
+        if (r) {
+            kv_cache_.advance(1);
+            if (hp) hp->record_resident_forward(ops, rows);
+            record_recent_token(0, *r);
+            return *r;
+        }
     }
 
     embedding_.lookup_single(token_id, std::span<bf16>(hidden_.data(), H));
