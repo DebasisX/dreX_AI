@@ -1122,13 +1122,18 @@ __global__ __launch_bounds__(((BR)/16)*32, MIN_BLKS) void NAME( \
     const float scale_log2 = scale * kLog2e; \
     const bool use_sc = (logit_softcap > 0.0f); \
     const float inv_sc = use_sc ? (1.0f / logit_softcap) : 0.0f; \
-    unsigned int unmasked_end = k_start; \
-    if (!use_sc && sliding_window == 0u && past + q_tile > k_start) { \
-        unsigned int lim = ((past + q_tile) / (BC)) * (BC); \
-        if (lim > kv_limit) lim = (kv_limit / (BC)) * (BC); \
-        if (lim > k_start) unmasked_end = lim; \
+    unsigned int unmasked_beg = k_start, unmasked_end = k_start; \
+    if (!use_sc && past + q_tile > k_start) { \
+        unsigned int w_max = (sliding_window > 0u && past + max_q_in_blk + 1u > sliding_window) ? (past + max_q_in_blk + 1u - sliding_window) : 0u; \
+        unsigned int ub = ((w_max + (BC) - 1u) / (BC)) * (BC); \
+        if (ub < k_start) ub = k_start; \
+        unsigned int ue = ((past + q_tile) / (BC)) * (BC); \
+        unsigned int kv_fl = (kv_limit / (BC)) * (BC); \
+        if (ue > kv_fl) ue = kv_fl; \
+        if (ue > ub) { unmasked_beg = ub; unmasked_end = ue; } \
     } \
-    for (unsigned int k0 = k_start; k0 < unmasked_end; k0 += (BC)) { DREX_FA2_TILE_BODY(BR, BC, D, NTHREADS, CHUNKS, 0) } \
+    for (unsigned int k0 = k_start; k0 < unmasked_beg; k0 += (BC)) { DREX_FA2_TILE_BODY(BR, BC, D, NTHREADS, CHUNKS, 1) } \
+    for (unsigned int k0 = unmasked_beg; k0 < unmasked_end; k0 += (BC)) { DREX_FA2_TILE_BODY(BR, BC, D, NTHREADS, CHUNKS, 0) } \
     for (unsigned int k0 = unmasked_end; k0 < kv_limit; k0 += (BC)) { DREX_FA2_TILE_BODY(BR, BC, D, NTHREADS, CHUNKS, 1) } \
     float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f; \
     float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f; \
@@ -1144,7 +1149,12 @@ __global__ __launch_bounds__(((BR)/16)*32, MIN_BLKS) void NAME( \
 DREX_DEFINE_FA2_TC(drex_fa2_tc_d128_32x32, 32, 32, 128, 2)
 DREX_DEFINE_FA2_TC(drex_fa2_tc_d128_64x32, 64, 32, 128, 2)
 DREX_DEFINE_FA2_TC(drex_fa2_tc_d128_64x64, 64, 64, 128, 2)
-DREX_DEFINE_FA2_TC(drex_fa2_tc_d64_64x64,  64, 64, 64,  2)
+DREX_DEFINE_FA2_TC(drex_fa2_tc_d64_64x32,  64, 32, 64,  4)
+DREX_DEFINE_FA2_TC(drex_fa2_tc_d64_64x64,  64, 64, 64,  3)
+DREX_DEFINE_FA2_TC(drex_fa2_tc_d64_128x64, 128, 64, 64, 1)
+DREX_DEFINE_FA2_TC(drex_fa2_tc_d256_32x32, 32, 32, 256, 1)
+DREX_DEFINE_FA2_TC(drex_fa2_tc_d256_64x32, 64, 32, 256, 1)
+DREX_DEFINE_FA2_TC(drex_fa2_tc_d256_64x64, 64, 64, 256, 1)
 #undef DREX_DEFINE_FA2_TC
 #undef DREX_FA2_TILE_BODY
 #endif
@@ -1847,8 +1857,9 @@ __global__ void drex_flash_decode_gqa_v2(
     unsigned int kvh = blockIdx.x, gt = blockIdx.y, sp = blockIdx.z;
     unsigned int gqa = nh / nkv;
     unsigned int tid = threadIdx.x;
-    unsigned int q_idx = tid >> 4;
-    unsigned int lane16 = tid & 15u;
+    const bool is_d256 = (hd == 256u);
+    unsigned int q_idx  = is_d256 ? (tid >> 5) : (tid >> 4);
+    unsigned int lane16 = is_d256 ? (tid & 31u) : (tid & 15u);
     if (kvh >= nkv || gt >= total_tok || sp >= num_splits || q_idx >= gqa) return;
 
     unsigned int b = 0u, past = 0u, qi = gt;
@@ -1873,7 +1884,10 @@ __global__ void drex_flash_decode_gqa_v2(
 
     if (t_beg >= t_end) {
         if (lane16 == 0u) { M_part[poff] = -1e30f; L_part[poff] = 0.0f; }
-        if (is_d128) {
+        if (is_d256) {
+            *reinterpret_cast<float4*>(&O_part[poff * 256u + lane16 * 8u])      = make_float4(0,0,0,0);
+            *reinterpret_cast<float4*>(&O_part[poff * 256u + lane16 * 8u + 4u]) = make_float4(0,0,0,0);
+        } else if (is_d128) {
             *reinterpret_cast<float4*>(&O_part[poff * 128u + lane16 * 8u])      = make_float4(0,0,0,0);
             *reinterpret_cast<float4*>(&O_part[poff * 128u + lane16 * 8u + 4u]) = make_float4(0,0,0,0);
         } else {
@@ -1891,7 +1905,44 @@ __global__ void drex_flash_decode_gqa_v2(
     const bool use_sc = (logit_softcap > 0.0f);
     const float inv_sc = use_sc ? (1.0f / logit_softcap) : 0.0f;
 
-    if (is_d128) {
+    if (is_d256) {
+        uint4 qv = __ldg(reinterpret_cast<const uint4*>(Q + ((unsigned long long)gt * nh + h) * 256u + lane16 * 8u));
+        float q0,q1,q2,q3,q4,q5,q6,q7;
+        bf16x2_to_f32x2_fast(qv.x, q0, q1); bf16x2_to_f32x2_fast(qv.y, q2, q3);
+        bf16x2_to_f32x2_fast(qv.z, q4, q5); bf16x2_to_f32x2_fast(qv.w, q6, q7);
+        float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0, m_w=-1e30f, l_w=0.0f;
+        const unsigned long long base_l = kv_base + lane16 * 8u;
+        #pragma unroll 4
+        for (unsigned int t = t_beg; t < t_end; ++t) {
+            uint4 kv = __ldg(reinterpret_cast<const uint4*>(K_cache + base_l + (unsigned long long)t * 256u));
+            uint4 vv = __ldg(reinterpret_cast<const uint4*>(V_cache + base_l + (unsigned long long)t * 256u));
+            float k0,k1,k2,k3,k4,k5,k6,k7;
+            bf16x2_to_f32x2_fast(kv.x, k0, k1); bf16x2_to_f32x2_fast(kv.y, k2, k3);
+            bf16x2_to_f32x2_fast(kv.z, k4, k5); bf16x2_to_f32x2_fast(kv.w, k6, k7);
+            float dot = fmaf(q0, k0, fmaf(q1, k1, fmaf(q2, k2, fmaf(q3, k3,
+                        fmaf(q4, k4, fmaf(q5, k5, fmaf(q6, k6, q7 * k7)))))));
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 16);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 8);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
+            float s = use_sc ? (logit_softcap * tanhf(dot * scale * inv_sc) * kLog2e) : (dot * scale_log2);
+            float mn = fmaxf(m_w, s);
+            float rsc = (l_w > 0.0f) ? exp2f(m_w - mn) : 0.0f;
+            float p   = exp2f(s - mn);
+            m_w = mn; l_w = l_w * rsc + p;
+            float v0,v1,v2,v3,v4,v5,v6,v7;
+            bf16x2_to_f32x2_fast(vv.x, v0, v1); bf16x2_to_f32x2_fast(vv.y, v2, v3);
+            bf16x2_to_f32x2_fast(vv.z, v4, v5); bf16x2_to_f32x2_fast(vv.w, v6, v7);
+            a0 = fmaf(p, v0, a0 * rsc); a1 = fmaf(p, v1, a1 * rsc);
+            a2 = fmaf(p, v2, a2 * rsc); a3 = fmaf(p, v3, a3 * rsc);
+            a4 = fmaf(p, v4, a4 * rsc); a5 = fmaf(p, v5, a5 * rsc);
+            a6 = fmaf(p, v6, a6 * rsc); a7 = fmaf(p, v7, a7 * rsc);
+        }
+        if (lane16 == 0u) { M_part[poff] = m_w; L_part[poff] = l_w; }
+        *reinterpret_cast<float4*>(&O_part[poff * 256u + lane16 * 8u])      = make_float4(a0,a1,a2,a3);
+        *reinterpret_cast<float4*>(&O_part[poff * 256u + lane16 * 8u + 4u]) = make_float4(a4,a5,a6,a7);
+    } else if (is_d128) {
         uint4 qv = __ldg(reinterpret_cast<const uint4*>(Q + ((unsigned long long)gt * nh + h) * 128u + lane16 * 8u));
         float q0,q1,q2,q3,q4,q5,q6,q7;
         bf16x2_to_f32x2_fast(qv.x, q0, q1); bf16x2_to_f32x2_fast(qv.y, q2, q3);
@@ -1959,6 +2010,12 @@ __global__ void drex_flash_decode_gqa_v2(
     }
 }
 
+} // extern "C"
+)CU";
+
+static const char* kCudaFastFlashDecodeReduceSrc = R"CU(
+extern "C" {
+
 // 8-warp parallel Split-KV reduce with 128-bit float4 loads (M_part in log2 space)
 // Grid: (nh, total_tok), Block: 256 threads (8 warps, each warp covers all hd via 32 lanes * (hd/32))
 __global__ void drex_flash_decode_reduce_v2(
@@ -1977,14 +2034,47 @@ __global__ void drex_flash_decode_reduce_v2(
     }
     __shared__ float sm_m[8];
     __shared__ float sm_l[8];
-    __shared__ float sm_o[8 * 128];
+    __shared__ float sm_o[8 * 256];
     if (lane == 0u) sm_m[warp] = mw;
     __syncthreads();
     float m_glob = fmaxf(fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3])),
                          fmaxf(fmaxf(sm_m[4], sm_m[5]), fmaxf(sm_m[6], sm_m[7])));
 
     float lw = 0.0f;
-    if (hd == 128u) {
+    if (hd == 256u) {
+        float a0=0,a1=0,a2=0,a3=0,a4=0,a5=0,a6=0,a7=0;
+        for (unsigned int sp = warp; sp < num_splits; sp += 8u) {
+            float ls = L_part[base_s + sp];
+            if (ls <= 0.0f) continue;
+            float w = exp2f(M_part[base_s + sp] - m_glob);
+            lw += w * ls;
+            const float* op = &O_part[(base_s + sp) * 256u + lane * 8u];
+            float4 v0 = *reinterpret_cast<const float4*>(op);
+            float4 v1 = *reinterpret_cast<const float4*>(op + 4u);
+            a0 = fmaf(w, v0.x, a0); a1 = fmaf(w, v0.y, a1); a2 = fmaf(w, v0.z, a2); a3 = fmaf(w, v0.w, a3);
+            a4 = fmaf(w, v1.x, a4); a5 = fmaf(w, v1.y, a5); a6 = fmaf(w, v1.z, a6); a7 = fmaf(w, v1.w, a7);
+        }
+        if (lane == 0u) sm_l[warp] = lw;
+        *reinterpret_cast<float4*>(&sm_o[warp * 256u + lane * 8u])      = make_float4(a0,a1,a2,a3);
+        *reinterpret_cast<float4*>(&sm_o[warp * 256u + lane * 8u + 4u]) = make_float4(a4,a5,a6,a7);
+        __syncthreads();
+        if (warp == 0u) {
+            float l_tot = (sm_l[0]+sm_l[1]) + (sm_l[2]+sm_l[3]) + (sm_l[4]+sm_l[5]) + (sm_l[6]+sm_l[7]);
+            float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+            float s0=0,s1=0,s2=0,s3=0,s4=0,s5=0,s6=0,s7=0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                float4 v0 = *reinterpret_cast<const float4*>(&sm_o[w * 256u + lane * 8u]);
+                float4 v1 = *reinterpret_cast<const float4*>(&sm_o[w * 256u + lane * 8u + 4u]);
+                s0 += v0.x; s1 += v0.y; s2 += v0.z; s3 += v0.w;
+                s4 += v1.x; s5 += v1.y; s6 += v1.z; s7 += v1.w;
+            }
+            uint4 out4 = make_uint4(
+                f32x2_to_bf16x2_hw(s0 * inv_l, s1 * inv_l), f32x2_to_bf16x2_hw(s2 * inv_l, s3 * inv_l),
+                f32x2_to_bf16x2_hw(s4 * inv_l, s5 * inv_l), f32x2_to_bf16x2_hw(s6 * inv_l, s7 * inv_l));
+            *reinterpret_cast<uint4*>(&Out[((unsigned long long)gt * nh + h) * 256u + lane * 8u]) = out4;
+        }
+    } else if (hd == 128u) {
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         for (unsigned int sp = warp; sp < num_splits; sp += 8u) {
             float ls = L_part[base_s + sp];
@@ -2686,6 +2776,2366 @@ __global__ void drex_rope_kv_scatter_packed_qkv_fast(
         }
     }
 }
+
+} // extern "C"
+)CU";
+
+
+static const char* kCudaFastGemvF16Src = R"CU(
+extern "C" {
+
+__device__ __forceinline__ void f16x2_to_f32x2_hw(unsigned int u, float& a, float& b) {
+    a = fp16_to_f32((unsigned short)(u & 0xFFFFu));
+    b = fp16_to_f32((unsigned short)(u >> 16));
+}
+
+__device__ __forceinline__ unsigned short f32_to_fp16_hw(float f) {
+#if __CUDA_ARCH__ >= 530
+    unsigned short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+#else
+    unsigned int x = __float_as_uint(f);
+    unsigned short s = (unsigned short)((x >> 16) & 0x8000u);
+    int e = (int)((x >> 23) & 0xFFu) - 112;
+    unsigned int m = (x >> 13) & 0x03FFu;
+    if (e <= 0) return s;
+    if (e >= 31) return s | 0x7BFFu;
+    return s | (unsigned short)((e << 10) | m);
+#endif
+}
+
+__device__ __forceinline__ unsigned int f32x2_to_f16x2_hw(float a, float b) {
+#if __CUDA_ARCH__ >= 800
+    unsigned int r;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
+    return r;
+#else
+    return (unsigned int)f32_to_fp16_hw(a) | ((unsigned int)f32_to_fp16_hw(b) << 16);
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
+#if __CUDA_ARCH__ >= 700
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ int4 ld_cs_i4(const int4* p) {
+#if __CUDA_ARCH__ >= 700
+    int4 r;
+    asm volatile("ld.global.cs.v4.s32 {%0,%1,%2,%3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p));
+    return r;
+#else
+    return __ldg(p);
+#endif
+}
+
+__device__ __forceinline__ float dot_uint4_bf16_f16(uint4 xv, uint4 wv, float acc) {
+    float x0, x1, w0, w1;
+    bf16x2_to_f32x2_fast(xv.x, x0, x1); f16x2_to_f32x2_hw(wv.x, w0, w1); acc = fmaf(x0, w0, fmaf(x1, w1, acc));
+    bf16x2_to_f32x2_fast(xv.y, x0, x1); f16x2_to_f32x2_hw(wv.y, w0, w1); acc = fmaf(x0, w0, fmaf(x1, w1, acc));
+    bf16x2_to_f32x2_fast(xv.z, x0, x1); f16x2_to_f32x2_hw(wv.z, w0, w1); acc = fmaf(x0, w0, fmaf(x1, w1, acc));
+    bf16x2_to_f32x2_fast(xv.w, x0, x1); f16x2_to_f32x2_hw(wv.w, w0, w1); acc = fmaf(x0, w0, fmaf(x1, w1, acc));
+    return acc;
+}
+
+__global__ void drex_gemv_f16_vec4_r1(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 4u + warp;
+    if (n >= N) return;
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) acc = dot_uint4_bf16_f16(__ldg(&x4[i]), __ldg(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) { if (has_bias) acc += bias[n]; Y[n] = f32_to_bf16(acc); }
+}
+
+__global__ void drex_gemv_f16_vec4_r2(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 4u + warp) * 2u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u < N);
+    unsigned int k4 = K >> 3;
+    const uint4* x4  = reinterpret_cast<const uint4*>(X);
+    const uint4* w40 = reinterpret_cast<const uint4*>(W + (unsigned long long)n0 * K);
+    const uint4* w41 = has1 ? reinterpret_cast<const uint4*>(W + (unsigned long long)(n0 + 1u) * K) : nullptr;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        uint4 xv = __ldg(&x4[i]);
+        a0 = dot_uint4_bf16_f16(xv, __ldg(&w40[i]), a0);
+        if (has1) a1 = dot_uint4_bf16_f16(xv, __ldg(&w41[i]), a1);
+    }
+    a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+    if (lane == 0u) {
+        if (has_bias) a0 += bias[n0];
+        Y[n0] = f32_to_bf16(a0);
+        if (has1) { if (has_bias) a1 += bias[n0 + 1u]; Y[n0 + 1u] = f32_to_bf16(a1); }
+    }
+}
+
+__global__ void drex_gemv_f16_vec4_r4(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 4u + warp) * 4u;
+    if (n0 >= N) return;
+    unsigned int cnt = (N - n0 < 4u) ? (N - n0) : 4u, k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        uint4 xv = __ldg(&x4[i]);
+        #pragma unroll
+        for (unsigned int r = 0u; r < 4u; ++r) {
+            if (r < cnt) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)(n0 + r) * K);
+                acc[r] = dot_uint4_bf16_f16(xv, __ldg(&w4[i]), acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < 4u; ++r) {
+        if (r < cnt) {
+            float s = warp_reduce_sum(acc[r]);
+            if (lane == 0u) { if (has_bias) s += bias[n0 + r]; Y[n0 + r] = f32_to_bf16(s); }
+        }
+    }
+}
+
+__global__ void drex_gemv_f16_splitk_w2(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int n = blockIdx.x;
+    if (n >= N) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = tid; i < k4; i += 64u) acc = dot_uint4_bf16_f16(__ldg(&x4[i]), __ldg(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[2];
+    if (lane == 0u) sm[warp] = acc;
+    __syncthreads();
+    if (tid == 0u) { float s = sm[0] + sm[1]; if (has_bias) s += bias[n]; Y[n] = f32_to_bf16(s); }
+}
+
+__global__ void drex_gemv_f16_splitk_w4(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int n = blockIdx.x;
+    if (n >= N) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = tid; i < k4; i += 128u) acc = dot_uint4_bf16_f16(__ldg(&x4[i]), __ldg(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[4];
+    if (lane == 0u) sm[warp] = acc;
+    __syncthreads();
+    if (tid == 0u) { float s = (sm[0] + sm[1]) + (sm[2] + sm[3]); if (has_bias) s += bias[n]; Y[n] = f32_to_bf16(s); }
+}
+
+__global__ void drex_gemv_f16_cs_r2(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 2u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u < N);
+    unsigned int k4 = K >> 3;
+    const uint4* x4  = reinterpret_cast<const uint4*>(X);
+    const uint4* w40 = reinterpret_cast<const uint4*>(W + (unsigned long long)n0 * K);
+    const uint4* w41 = has1 ? reinterpret_cast<const uint4*>(W + (unsigned long long)(n0 + 1u) * K) : nullptr;
+    float a0 = 0.0f, a1 = 0.0f;
+    if (has1) {
+        for (unsigned int i = lane; i < k4; i += 32u) {
+            uint4 xv = __ldg(&x4[i]);
+            uint4 wv0 = ld_cs_u4(&w40[i]);
+            uint4 wv1 = ld_cs_u4(&w41[i]);
+            a0 = dot_uint4_bf16_f16(xv, wv0, a0);
+            a1 = dot_uint4_bf16_f16(xv, wv1, a1);
+        }
+    } else {
+        for (unsigned int i = lane; i < k4; i += 32u) {
+            a0 = dot_uint4_bf16_f16(__ldg(&x4[i]), ld_cs_u4(&w40[i]), a0);
+        }
+    }
+    a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+    if (lane == 0u) {
+        if (has_bias) a0 += bias[n0];
+        Y[n0] = f32_to_bf16(a0);
+        if (has1) { if (has_bias) a1 += bias[n0 + 1u]; Y[n0 + 1u] = f32_to_bf16(a1); }
+    }
+}
+
+__global__ void drex_gemv_f16_cs_k64(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int tid = threadIdx.x, n = blockIdx.x * 4u + (tid >> 6), lane64 = tid & 63u;
+    if (n >= N) return;
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = lane64; i < k4; i += 64u) acc = dot_uint4_bf16_f16(__ldg(&x4[i]), ld_cs_u4(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (lane64 == 0u) {
+        unsigned int w = tid >> 5;
+        float s = sm[w] + sm[w + 1u];
+        if (has_bias) s += bias[n];
+        Y[n] = f32_to_bf16(s);
+    }
+}
+
+__global__ void drex_fused_gu_act_f16_vec4(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ Wg,
+    const unsigned short* __restrict__ Wu, unsigned short* __restrict__ Y_gate,
+    unsigned int I, unsigned int K, int use_geglu)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 8u + warp;
+    if (n >= I) return;
+    unsigned int k4 = K >> 3;
+    const uint4* x4  = reinterpret_cast<const uint4*>(X);
+    const uint4* wg4 = reinterpret_cast<const uint4*>(Wg + (unsigned long long)n * K);
+    const uint4* wu4 = reinterpret_cast<const uint4*>(Wu + (unsigned long long)n * K);
+    float ag = 0.0f, au = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        uint4 xv = __ldg(&x4[i]);
+        ag = dot_uint4_bf16_f16(xv, ld_cs_u4(&wg4[i]), ag);
+        au = dot_uint4_bf16_f16(xv, ld_cs_u4(&wu4[i]), au);
+    }
+    ag = warp_reduce_sum(ag); au = warp_reduce_sum(au);
+    if (lane == 0u) Y_gate[n] = f32_to_bf16(drex_glu_act(ag, au, use_geglu));
+}
+
+__global__ void drex_bf16_to_f16_vec4(
+    const unsigned short* __restrict__ src, unsigned short* __restrict__ dst, unsigned long long n8)
+{
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    uint4 v = reinterpret_cast<const uint4*>(src)[i], out;
+    float a, b;
+    bf16x2_to_f32x2_fast(v.x, a, b); out.x = f32x2_to_f16x2_hw(a, b);
+    bf16x2_to_f32x2_fast(v.y, a, b); out.y = f32x2_to_f16x2_hw(a, b);
+    bf16x2_to_f32x2_fast(v.z, a, b); out.z = f32x2_to_f16x2_hw(a, b);
+    bf16x2_to_f32x2_fast(v.w, a, b); out.w = f32x2_to_f16x2_hw(a, b);
+    reinterpret_cast<uint4*>(dst)[i] = out;
+}
+
+__global__ void drex_f16_to_bf16_inplace_vec4(
+    unsigned short* __restrict__ XY, const float* __restrict__ bias,
+    unsigned int M, unsigned int N, int has_bias)
+{
+    unsigned int n8 = N >> 3;
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int m = blockIdx.y;
+    if (m >= M || c >= n8) return;
+    uint4* p = reinterpret_cast<uint4*>(XY + (unsigned long long)m * N);
+    uint4 v = p[c], out;
+    float a, b;
+    if (has_bias) {
+        const float4* b4 = reinterpret_cast<const float4*>(bias + c * 8u);
+        float4 b0 = __ldg(&b4[0]), b1 = __ldg(&b4[1]);
+        f16x2_to_f32x2_hw(v.x, a, b); out.x = f32x2_to_bf16x2_hw(a + b0.x, b + b0.y);
+        f16x2_to_f32x2_hw(v.y, a, b); out.y = f32x2_to_bf16x2_hw(a + b0.z, b + b0.w);
+        f16x2_to_f32x2_hw(v.z, a, b); out.z = f32x2_to_bf16x2_hw(a + b1.x, b + b1.y);
+        f16x2_to_f32x2_hw(v.w, a, b); out.w = f32x2_to_bf16x2_hw(a + b1.z, b + b1.w);
+    } else {
+        f16x2_to_f32x2_hw(v.x, a, b); out.x = f32x2_to_bf16x2_hw(a, b);
+        f16x2_to_f32x2_hw(v.y, a, b); out.y = f32x2_to_bf16x2_hw(a, b);
+        f16x2_to_f32x2_hw(v.z, a, b); out.z = f32x2_to_bf16x2_hw(a, b);
+        f16x2_to_f32x2_hw(v.w, a, b); out.w = f32x2_to_bf16x2_hw(a, b);
+    }
+    p[c] = out;
+}
+
+__global__ void drex_embed_lookup_f16(
+    const unsigned int* __restrict__ tok_ids, const unsigned short* __restrict__ table,
+    unsigned short* __restrict__ out, unsigned int M, unsigned int H, unsigned int V, float scale)
+{
+    unsigned int h4 = H >> 3;
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int m = blockIdx.y;
+    if (m >= M || c >= h4) return;
+    unsigned int tid = tok_ids[m];
+    if (tid >= V) tid = 0u;
+    uint4 v = __ldg(&reinterpret_cast<const uint4*>(table + (unsigned long long)tid * H)[c]);
+    uint4 o;
+    float a, b;
+    f16x2_to_f32x2_hw(v.x, a, b); o.x = f32x2_to_bf16x2_hw(a * scale, b * scale);
+    f16x2_to_f32x2_hw(v.y, a, b); o.y = f32x2_to_bf16x2_hw(a * scale, b * scale);
+    f16x2_to_f32x2_hw(v.z, a, b); o.z = f32x2_to_bf16x2_hw(a * scale, b * scale);
+    f16x2_to_f32x2_hw(v.w, a, b); o.w = f32x2_to_bf16x2_hw(a * scale, b * scale);
+    reinterpret_cast<uint4*>(out + (unsigned long long)m * H)[c] = o;
+}
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastGemvCsSrc = R"CU(
+extern "C" {
+
+__global__ void drex_gemv_bf16_cs_r2(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 2u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u < N);
+    unsigned int k4 = K >> 3;
+    const uint4* x4  = reinterpret_cast<const uint4*>(X);
+    const uint4* w40 = reinterpret_cast<const uint4*>(W + (unsigned long long)n0 * K);
+    const uint4* w41 = has1 ? reinterpret_cast<const uint4*>(W + (unsigned long long)(n0 + 1u) * K) : nullptr;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        uint4 xv = __ldg(&x4[i]);
+        a0 = dot_uint4_bf16(xv, ld_cs_u4(&w40[i]), a0);
+        if (has1) a1 = dot_uint4_bf16(xv, ld_cs_u4(&w41[i]), a1);
+    }
+    a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+    if (lane == 0u) {
+        if (has_bias) a0 += bias[n0];
+        Y[n0] = f32_to_bf16(a0);
+        if (has1) { if (has_bias) a1 += bias[n0 + 1u]; Y[n0 + 1u] = f32_to_bf16(a1); }
+    }
+}
+
+__global__ void drex_gemv_bf16_cs_k64(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int tid = threadIdx.x, n = blockIdx.x * 4u + (tid >> 6), lane64 = tid & 63u;
+    if (n >= N) return;
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = lane64; i < k4; i += 64u) acc = dot_uint4_bf16(__ldg(&x4[i]), ld_cs_u4(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (lane64 == 0u) {
+        unsigned int w = tid >> 5;
+        float s = sm[w] + sm[w + 1u];
+        if (has_bias) s += bias[n];
+        Y[n] = f32_to_bf16(s);
+    }
+}
+
+__device__ __forceinline__ float dot_q8a_block_cs(
+    const int4* __restrict__ w_qs4, const unsigned short* __restrict__ w_sc,
+    const unsigned char* __restrict__ X_q8, unsigned int b)
+{
+    int4 w0 = ld_cs_i4(&w_qs4[b * 2u + 0u]);
+    int4 w1 = ld_cs_i4(&w_qs4[b * 2u + 1u]);
+    float dw = fp16_to_f32(__ldg(&w_sc[b]));
+    const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+    float dx = __ldg(reinterpret_cast<const float*>(xb));
+    const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+    int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+    int dp = 0;
+    dp = drex_dp4a(w0.x, x0.x, dp); dp = drex_dp4a(w0.y, x0.y, dp);
+    dp = drex_dp4a(w0.z, x1.x, dp); dp = drex_dp4a(w0.w, x1.y, dp);
+    dp = drex_dp4a(w1.x, x2.x, dp); dp = drex_dp4a(w1.y, x2.y, dp);
+    dp = drex_dp4a(w1.z, x3.x, dp); dp = drex_dp4a(w1.w, x3.y, dp);
+    return (dw * dx) * (float)dp;
+}
+
+__global__ void drex_gemv_q8a_dp4a_cs_r2(
+    const unsigned char* __restrict__ X_q8, const signed char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 2u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u < N);
+    unsigned int nb = K >> 5;
+    const int4* wq0 = reinterpret_cast<const int4*>(W_qs + (unsigned long long)n0 * K);
+    const unsigned short* ws0 = W_sc + (unsigned long long)n0 * nb;
+    const int4* wq1 = has1 ? reinterpret_cast<const int4*>(W_qs + (unsigned long long)(n0 + 1u) * K) : nullptr;
+    const unsigned short* ws1 = has1 ? (W_sc + (unsigned long long)(n0 + 1u) * nb) : nullptr;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float dx = __ldg(reinterpret_cast<const float*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        {
+            int4 w0 = ld_cs_i4(&wq0[b * 2u + 0u]), w1 = ld_cs_i4(&wq0[b * 2u + 1u]);
+            int dp = 0;
+            dp = drex_dp4a(w0.x, x0.x, dp); dp = drex_dp4a(w0.y, x0.y, dp);
+            dp = drex_dp4a(w0.z, x1.x, dp); dp = drex_dp4a(w0.w, x1.y, dp);
+            dp = drex_dp4a(w1.x, x2.x, dp); dp = drex_dp4a(w1.y, x2.y, dp);
+            dp = drex_dp4a(w1.z, x3.x, dp); dp = drex_dp4a(w1.w, x3.y, dp);
+            a0 = fmaf(fp16_to_f32(__ldg(&ws0[b])) * dx, (float)dp, a0);
+        }
+        if (has1) {
+            int4 w0 = ld_cs_i4(&wq1[b * 2u + 0u]), w1 = ld_cs_i4(&wq1[b * 2u + 1u]);
+            int dp = 0;
+            dp = drex_dp4a(w0.x, x0.x, dp); dp = drex_dp4a(w0.y, x0.y, dp);
+            dp = drex_dp4a(w0.z, x1.x, dp); dp = drex_dp4a(w0.w, x1.y, dp);
+            dp = drex_dp4a(w1.x, x2.x, dp); dp = drex_dp4a(w1.y, x2.y, dp);
+            dp = drex_dp4a(w1.z, x3.x, dp); dp = drex_dp4a(w1.w, x3.y, dp);
+            a1 = fmaf(fp16_to_f32(__ldg(&ws1[b])) * dx, (float)dp, a1);
+        }
+    }
+    a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+    if (lane == 0u) {
+        if (has_bias) a0 += bias[n0];
+        Y[n0] = f32_to_bf16(a0);
+        if (has1) { if (has_bias) a1 += bias[n0 + 1u]; Y[n0 + 1u] = f32_to_bf16(a1); }
+    }
+}
+
+__global__ void drex_gemv_q8a_dp4a_cs_k64(
+    const unsigned char* __restrict__ X_q8, const signed char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int tid = threadIdx.x, n = blockIdx.x * 4u + (tid >> 6), lane64 = tid & 63u;
+    if (n >= N) return;
+    unsigned int nb = K >> 5;
+    const int4* w_qs4 = reinterpret_cast<const int4*>(W_qs + (unsigned long long)n * K);
+    const unsigned short* w_sc = W_sc + (unsigned long long)n * nb;
+    float acc = 0.0f;
+    for (unsigned int b = lane64; b < nb; b += 64u) acc += dot_q8a_block_cs(w_qs4, w_sc, X_q8, b);
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (lane64 == 0u) {
+        unsigned int w = tid >> 5;
+        float s = sm[w] + sm[w + 1u];
+        if (has_bias) s += bias[n];
+        Y[n] = f32_to_bf16(s);
+    }
+}
+
+__global__ void drex_fused_gu_act_q8a_dp4a(
+    const unsigned char* __restrict__ X_q8,
+    const signed char* __restrict__ Wg_qs, const unsigned short* __restrict__ Wg_sc,
+    const signed char* __restrict__ Wu_qs, const unsigned short* __restrict__ Wu_sc,
+    unsigned short* __restrict__ Y_gate, unsigned int I, unsigned int K, int use_geglu)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 8u + warp;
+    if (n >= I) return;
+    unsigned int nb = K >> 5;
+    const int4* wg4 = reinterpret_cast<const int4*>(Wg_qs + (unsigned long long)n * K);
+    const int4* wu4 = reinterpret_cast<const int4*>(Wu_qs + (unsigned long long)n * K);
+    const unsigned short* sg = Wg_sc + (unsigned long long)n * nb;
+    const unsigned short* su = Wu_sc + (unsigned long long)n * nb;
+    float ag = 0.0f, au = 0.0f;
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float dx = __ldg(reinterpret_cast<const float*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        {
+            int4 w0 = ld_cs_i4(&wg4[b * 2u + 0u]), w1 = ld_cs_i4(&wg4[b * 2u + 1u]);
+            int dp = 0;
+            dp = drex_dp4a(w0.x, x0.x, dp); dp = drex_dp4a(w0.y, x0.y, dp);
+            dp = drex_dp4a(w0.z, x1.x, dp); dp = drex_dp4a(w0.w, x1.y, dp);
+            dp = drex_dp4a(w1.x, x2.x, dp); dp = drex_dp4a(w1.y, x2.y, dp);
+            dp = drex_dp4a(w1.z, x3.x, dp); dp = drex_dp4a(w1.w, x3.y, dp);
+            ag = fmaf(fp16_to_f32(__ldg(&sg[b])) * dx, (float)dp, ag);
+        }
+        {
+            int4 w0 = ld_cs_i4(&wu4[b * 2u + 0u]), w1 = ld_cs_i4(&wu4[b * 2u + 1u]);
+            int dp = 0;
+            dp = drex_dp4a(w0.x, x0.x, dp); dp = drex_dp4a(w0.y, x0.y, dp);
+            dp = drex_dp4a(w0.z, x1.x, dp); dp = drex_dp4a(w0.w, x1.y, dp);
+            dp = drex_dp4a(w1.x, x2.x, dp); dp = drex_dp4a(w1.y, x2.y, dp);
+            dp = drex_dp4a(w1.z, x3.x, dp); dp = drex_dp4a(w1.w, x3.y, dp);
+            au = fmaf(fp16_to_f32(__ldg(&su[b])) * dx, (float)dp, au);
+        }
+    }
+    ag = warp_reduce_sum(ag); au = warp_reduce_sum(au);
+    if (lane == 0u) Y_gate[n] = f32_to_bf16(drex_glu_act(ag, au, use_geglu));
+}
+
+__global__ void drex_dequant_q8a_to_f16(
+    const signed char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc,
+    unsigned short* __restrict__ W_f16, unsigned int N_chunk, unsigned int K)
+{
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total8 = (unsigned long long)N_chunk * (K >> 3);
+    if (idx >= total8) return;
+    float dw = fp16_to_f32(__ldg(&W_sc[idx >> 2]));
+    int2 q8 = __ldg(&reinterpret_cast<const int2*>(W_qs)[idx]);
+    uint4 out;
+    out.x = f32x2_to_f16x2_hw(dw * (float)(signed char)(q8.x & 0xFF),        dw * (float)(signed char)((q8.x >> 8) & 0xFF));
+    out.y = f32x2_to_f16x2_hw(dw * (float)(signed char)((q8.x >> 16) & 0xFF), dw * (float)(signed char)((q8.x >> 24) & 0xFF));
+    out.z = f32x2_to_f16x2_hw(dw * (float)(signed char)(q8.y & 0xFF),        dw * (float)(signed char)((q8.y >> 8) & 0xFF));
+    out.w = f32x2_to_f16x2_hw(dw * (float)(signed char)((q8.y >> 16) & 0xFF), dw * (float)(signed char)((q8.y >> 24) & 0xFF));
+    reinterpret_cast<uint4*>(W_f16)[idx] = out;
+}
+
+} // extern "C"
+)CU";
+
+
+static const char* kCudaFastGemvQ4AlignedSrc = R"CU(
+extern "C" {
+
+__global__ void drex_repack_q4_0_aligned(
+    const unsigned char* __restrict__ W_raw, unsigned char* __restrict__ W_qs,
+    unsigned short* __restrict__ W_sc, unsigned int N, unsigned int K)
+{
+    unsigned long long sb = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total_sb = (unsigned long long)N * (K >> 5);
+    if (sb >= total_sb) return;
+    const unsigned char* bp = W_raw + sb * 18ull;
+    W_sc[sb] = (unsigned short)bp[0] | ((unsigned short)bp[1] << 8);
+    unsigned char* dst = W_qs + sb * 16ull;
+    const unsigned char* src = bp + 2;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) dst[i] = src[i];
+}
+
+__device__ __forceinline__ float dot_q4a_u4(
+    uint4 wv, float dw, float dx, float dsum, int2 x0, int2 x1, int2 x2, int2 x3)
+{
+    int dp = 0;
+    dp = drex_dp4a((int)(wv.x & 0x0F0F0F0Fu), x0.x, dp);
+    dp = drex_dp4a((int)((wv.x >> 4) & 0x0F0F0F0Fu), x2.x, dp);
+    dp = drex_dp4a((int)(wv.y & 0x0F0F0F0Fu), x0.y, dp);
+    dp = drex_dp4a((int)((wv.y >> 4) & 0x0F0F0F0Fu), x2.y, dp);
+    dp = drex_dp4a((int)(wv.z & 0x0F0F0F0Fu), x1.x, dp);
+    dp = drex_dp4a((int)((wv.z >> 4) & 0x0F0F0F0Fu), x3.x, dp);
+    dp = drex_dp4a((int)(wv.w & 0x0F0F0F0Fu), x1.y, dp);
+    dp = drex_dp4a((int)((wv.w >> 4) & 0x0F0F0F0Fu), x3.y, dp);
+    return dw * fmaf(dx, (float)dp, -8.0f * dsum);
+}
+
+__global__ void drex_gemv_q4a_dp4a_r1(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 4u + warp;
+    if (n >= N) return;
+    unsigned int nb = K >> 5;
+    const uint4* wq = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)n * (K >> 1));
+    const unsigned short* ws = W_sc + (unsigned long long)n * nb;
+    float acc = 0.0f;
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        acc += dot_q4a_u4(__ldg(&wq[b]), fp16_to_f32(__ldg(&ws[b])), xs.x, xs.y,
+                          __ldg(&xp[0]), __ldg(&xp[1]), __ldg(&xp[2]), __ldg(&xp[3]));
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) { if (has_bias) acc += bias[n]; Y[n] = f32_to_bf16(acc); }
+}
+
+__global__ void drex_gemv_q4a_dp4a_r2(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 4u + warp) * 2u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u < N);
+    unsigned int nb = K >> 5;
+    const uint4* wq0 = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)n0 * (K >> 1));
+    const unsigned short* ws0 = W_sc + (unsigned long long)n0 * nb;
+    const uint4* wq1 = has1 ? reinterpret_cast<const uint4*>(W_qs + (unsigned long long)(n0 + 1u) * (K >> 1)) : nullptr;
+    const unsigned short* ws1 = has1 ? (W_sc + (unsigned long long)(n0 + 1u) * nb) : nullptr;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        a0 += dot_q4a_u4(__ldg(&wq0[b]), fp16_to_f32(__ldg(&ws0[b])), xs.x, xs.y, x0, x1, x2, x3);
+        if (has1) a1 += dot_q4a_u4(__ldg(&wq1[b]), fp16_to_f32(__ldg(&ws1[b])), xs.x, xs.y, x0, x1, x2, x3);
+    }
+    a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+    if (lane == 0u) {
+        if (has_bias) a0 += bias[n0];
+        Y[n0] = f32_to_bf16(a0);
+        if (has1) { if (has_bias) a1 += bias[n0 + 1u]; Y[n0 + 1u] = f32_to_bf16(a1); }
+    }
+}
+
+__global__ void drex_gemv_q4a_dp4a_r4(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 4u + warp) * 4u;
+    if (n0 >= N) return;
+    unsigned int cnt = (N - n0 < 4u) ? (N - n0) : 4u, nb = K >> 5;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        #pragma unroll
+        for (unsigned int r = 0u; r < 4u; ++r) {
+            if (r < cnt) {
+                const uint4* wq = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)(n0 + r) * (K >> 1));
+                acc[r] += dot_q4a_u4(__ldg(&wq[b]), fp16_to_f32(__ldg(&W_sc[(unsigned long long)(n0 + r) * nb + b])),
+                                     xs.x, xs.y, x0, x1, x2, x3);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < 4u; ++r) {
+        if (r < cnt) {
+            float s = warp_reduce_sum(acc[r]);
+            if (lane == 0u) { if (has_bias) s += bias[n0 + r]; Y[n0 + r] = f32_to_bf16(s); }
+        }
+    }
+}
+
+__global__ void drex_gemv_q4a_dp4a_splitk2(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int n = blockIdx.x;
+    if (n >= N) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, nb = K >> 5;
+    const uint4* wq = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)n * (K >> 1));
+    const unsigned short* ws = W_sc + (unsigned long long)n * nb;
+    float acc = 0.0f;
+    for (unsigned int b = tid; b < nb; b += 64u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        acc += dot_q4a_u4(__ldg(&wq[b]), fp16_to_f32(__ldg(&ws[b])), xs.x, xs.y,
+                          __ldg(&xp[0]), __ldg(&xp[1]), __ldg(&xp[2]), __ldg(&xp[3]));
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[2];
+    if (lane == 0u) sm[warp] = acc;
+    __syncthreads();
+    if (tid == 0u) { float s = sm[0] + sm[1]; if (has_bias) s += bias[n]; Y[n] = f32_to_bf16(s); }
+}
+
+__global__ void drex_gemv_q4a_dp4a_splitk4(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int n = blockIdx.x;
+    if (n >= N) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, nb = K >> 5;
+    const uint4* wq = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)n * (K >> 1));
+    const unsigned short* ws = W_sc + (unsigned long long)n * nb;
+    float acc = 0.0f;
+    for (unsigned int b = tid; b < nb; b += 128u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        acc += dot_q4a_u4(__ldg(&wq[b]), fp16_to_f32(__ldg(&ws[b])), xs.x, xs.y,
+                          __ldg(&xp[0]), __ldg(&xp[1]), __ldg(&xp[2]), __ldg(&xp[3]));
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[4];
+    if (lane == 0u) sm[warp] = acc;
+    __syncthreads();
+    if (tid == 0u) { float s = (sm[0] + sm[1]) + (sm[2] + sm[3]); if (has_bias) s += bias[n]; Y[n] = f32_to_bf16(s); }
+}
+
+__global__ void drex_gemv_f16_cs_r4(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 4u;
+    if (n0 >= N) return;
+    unsigned int cnt = (N - n0 < 4u) ? (N - n0) : 4u, k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        uint4 xv = __ldg(&x4[i]);
+        #pragma unroll
+        for (unsigned int r = 0u; r < 4u; ++r) {
+            if (r < cnt) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)(n0 + r) * K);
+                acc[r] = dot_uint4_bf16_f16(xv, ld_cs_u4(&w4[i]), acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < 4u; ++r) {
+        if (r < cnt) {
+            float s = warp_reduce_sum(acc[r]);
+            if (lane == 0u) { if (has_bias) s += bias[n0 + r]; Y[n0 + r] = f32_to_bf16(s); }
+        }
+    }
+}
+
+__global__ void drex_gemv_bf16_cs_r4(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 4u;
+    if (n0 >= N) return;
+    unsigned int cnt = (N - n0 < 4u) ? (N - n0) : 4u, k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int i = lane; i < k4; i += 32u) {
+        uint4 xv = __ldg(&x4[i]);
+        #pragma unroll
+        for (unsigned int r = 0u; r < 4u; ++r) {
+            if (r < cnt) {
+                const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)(n0 + r) * K);
+                acc[r] = dot_uint4_bf16(xv, ld_cs_u4(&w4[i]), acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < 4u; ++r) {
+        if (r < cnt) {
+            float s = warp_reduce_sum(acc[r]);
+            if (lane == 0u) { if (has_bias) s += bias[n0 + r]; Y[n0 + r] = f32_to_bf16(s); }
+        }
+    }
+}
+
+__global__ void drex_gemv_q8a_dp4a_cs_r4(
+    const unsigned char* __restrict__ X_q8, const signed char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 4u;
+    if (n0 >= N) return;
+    unsigned int cnt = (N - n0 < 4u) ? (N - n0) : 4u, nb = K >> 5;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float dx = __ldg(reinterpret_cast<const float*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        #pragma unroll
+        for (unsigned int r = 0u; r < 4u; ++r) {
+            if (r < cnt) {
+                const int4* wq = reinterpret_cast<const int4*>(W_qs + (unsigned long long)(n0 + r) * K);
+                const unsigned short* ws = W_sc + (unsigned long long)(n0 + r) * nb;
+                int4 w0 = ld_cs_i4(&wq[b * 2u + 0u]), w1 = ld_cs_i4(&wq[b * 2u + 1u]);
+                int dp = 0;
+                dp = drex_dp4a(w0.x, x0.x, dp); dp = drex_dp4a(w0.y, x0.y, dp);
+                dp = drex_dp4a(w0.z, x1.x, dp); dp = drex_dp4a(w0.w, x1.y, dp);
+                dp = drex_dp4a(w1.x, x2.x, dp); dp = drex_dp4a(w1.y, x2.y, dp);
+                dp = drex_dp4a(w1.z, x3.x, dp); dp = drex_dp4a(w1.w, x3.y, dp);
+                acc[r] = fmaf(fp16_to_f32(__ldg(&ws[b])) * dx, (float)dp, acc[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < 4u; ++r) {
+        if (r < cnt) {
+            float s = warp_reduce_sum(acc[r]);
+            if (lane == 0u) { if (has_bias) s += bias[n0 + r]; Y[n0 + r] = f32_to_bf16(s); }
+        }
+    }
+}
+
+__global__ void drex_gemv_f16_cs_r1(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 8u + warp;
+    if (n >= N) return;
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) acc = dot_uint4_bf16_f16(__ldg(&x4[i]), ld_cs_u4(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) { if (has_bias) acc += bias[n]; Y[n] = f32_to_bf16(acc); }
+}
+
+__global__ void drex_gemv_bf16_cs_r1(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W,
+    const float* __restrict__ bias, unsigned short* __restrict__ Y,
+    unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 8u + warp;
+    if (n >= N) return;
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W + (unsigned long long)n * K);
+    float acc = 0.0f;
+    for (unsigned int i = lane; i < k4; i += 32u) acc = dot_uint4_bf16(__ldg(&x4[i]), ld_cs_u4(&w4[i]), acc);
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) { if (has_bias) acc += bias[n]; Y[n] = f32_to_bf16(acc); }
+}
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastGemvQ4AlignedSrc2 = R"CU(
+extern "C" {
+
+__global__ void drex_gemv_q4a_dp4a_cs_r2(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 2u;
+    if (n0 >= N) return;
+    bool has1 = (n0 + 1u < N);
+    unsigned int nb = K >> 5;
+    const uint4* wq0 = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)n0 * (K >> 1));
+    const unsigned short* ws0 = W_sc + (unsigned long long)n0 * nb;
+    const uint4* wq1 = has1 ? reinterpret_cast<const uint4*>(W_qs + (unsigned long long)(n0 + 1u) * (K >> 1)) : nullptr;
+    const unsigned short* ws1 = has1 ? (W_sc + (unsigned long long)(n0 + 1u) * nb) : nullptr;
+    float a0 = 0.0f, a1 = 0.0f;
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        a0 += dot_q4a_u4(ld_cs_u4(&wq0[b]), fp16_to_f32(__ldg(&ws0[b])), xs.x, xs.y, x0, x1, x2, x3);
+        if (has1) a1 += dot_q4a_u4(ld_cs_u4(&wq1[b]), fp16_to_f32(__ldg(&ws1[b])), xs.x, xs.y, x0, x1, x2, x3);
+    }
+    a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+    if (lane == 0u) {
+        if (has_bias) a0 += bias[n0];
+        Y[n0] = f32_to_bf16(a0);
+        if (has1) { if (has_bias) a1 += bias[n0 + 1u]; Y[n0 + 1u] = f32_to_bf16(a1); }
+    }
+}
+
+__global__ void drex_gemv_q4a_dp4a_cs_k64(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int tid = threadIdx.x, n = blockIdx.x * 4u + (tid >> 6), lane64 = tid & 63u;
+    if (n >= N) return;
+    unsigned int nb = K >> 5;
+    const uint4* wq = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)n * (K >> 1));
+    const unsigned short* ws = W_sc + (unsigned long long)n * nb;
+    float acc = 0.0f;
+    for (unsigned int b = lane64; b < nb; b += 64u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        acc += dot_q4a_u4(ld_cs_u4(&wq[b]), fp16_to_f32(__ldg(&ws[b])), xs.x, xs.y,
+                          __ldg(&xp[0]), __ldg(&xp[1]), __ldg(&xp[2]), __ldg(&xp[3]));
+    }
+    acc = warp_reduce_sum(acc);
+    __shared__ float sm[8];
+    if ((tid & 31u) == 0u) sm[tid >> 5] = acc;
+    __syncthreads();
+    if (lane64 == 0u) {
+        unsigned int w = tid >> 5;
+        float s = sm[w] + sm[w + 1u];
+        if (has_bias) s += bias[n];
+        Y[n] = f32_to_bf16(s);
+    }
+}
+
+__global__ void drex_fused_gu_act_q4a_dp4a(
+    const unsigned char* __restrict__ X_q8,
+    const unsigned char* __restrict__ Wg_qs, const unsigned short* __restrict__ Wg_sc,
+    const unsigned char* __restrict__ Wu_qs, const unsigned short* __restrict__ Wu_sc,
+    unsigned short* __restrict__ Y_gate, unsigned int I, unsigned int K, int use_geglu)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n = blockIdx.x * 8u + warp;
+    if (n >= I) return;
+    unsigned int nb = K >> 5;
+    const uint4* wg4 = reinterpret_cast<const uint4*>(Wg_qs + (unsigned long long)n * (K >> 1));
+    const uint4* wu4 = reinterpret_cast<const uint4*>(Wu_qs + (unsigned long long)n * (K >> 1));
+    const unsigned short* sg = Wg_sc + (unsigned long long)n * nb;
+    const unsigned short* su = Wu_sc + (unsigned long long)n * nb;
+    float ag = 0.0f, au = 0.0f;
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        ag += dot_q4a_u4(ld_cs_u4(&wg4[b]), fp16_to_f32(__ldg(&sg[b])), xs.x, xs.y, x0, x1, x2, x3);
+        au += dot_q4a_u4(ld_cs_u4(&wu4[b]), fp16_to_f32(__ldg(&su[b])), xs.x, xs.y, x0, x1, x2, x3);
+    }
+    ag = warp_reduce_sum(ag); au = warp_reduce_sum(au);
+    if (lane == 0u) Y_gate[n] = f32_to_bf16(drex_glu_act(ag, au, use_geglu));
+}
+
+__global__ void drex_dequant_q4a_to_bf16(
+    const unsigned char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc,
+    unsigned short* __restrict__ W_bf16, unsigned int N_chunk, unsigned int K)
+{
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total_sb = (unsigned long long)N_chunk * (K >> 5);
+    if (idx >= total_sb * 2ull) return;
+    unsigned long long sb = idx >> 1;
+    unsigned int hi = (unsigned int)(idx & 1ull);
+    float dw = fp16_to_f32(__ldg(&W_sc[sb]));
+    uint4 qv = __ldg(&reinterpret_cast<const uint4*>(W_qs)[sb]);
+    unsigned int s = hi * 4u;
+    auto pack2 = [&](unsigned int word, unsigned int shift) {
+        int a = (int)((word >> (shift + s)) & 0xFu) - 8;
+        int b = (int)((word >> (shift + 8u + s)) & 0xFu) - 8;
+        return f32x2_to_bf16x2_hw(dw * (float)a, dw * (float)b);
+    };
+    uint4 o0, o1;
+    o0.x = pack2(qv.x, 0u);  o0.y = pack2(qv.x, 16u);
+    o0.z = pack2(qv.y, 0u);  o0.w = pack2(qv.y, 16u);
+    o1.x = pack2(qv.z, 0u);  o1.y = pack2(qv.z, 16u);
+    o1.z = pack2(qv.w, 0u);  o1.w = pack2(qv.w, 16u);
+    uint4* dst = reinterpret_cast<uint4*>(W_bf16) + sb * 4ull + hi * 2u;
+    dst[0] = o0; dst[1] = o1;
+}
+
+__global__ void drex_dequant_q4a_to_f16(
+    const unsigned char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc,
+    unsigned short* __restrict__ W_f16, unsigned int N_chunk, unsigned int K)
+{
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total_sb = (unsigned long long)N_chunk * (K >> 5);
+    if (idx >= total_sb * 2ull) return;
+    unsigned long long sb = idx >> 1;
+    unsigned int hi = (unsigned int)(idx & 1ull);
+    float dw = fp16_to_f32(__ldg(&W_sc[sb]));
+    uint4 qv = __ldg(&reinterpret_cast<const uint4*>(W_qs)[sb]);
+    unsigned int s = hi * 4u;
+    auto pack2 = [&](unsigned int word, unsigned int shift) {
+        int a = (int)((word >> (shift + s)) & 0xFu) - 8;
+        int b = (int)((word >> (shift + 8u + s)) & 0xFu) - 8;
+        return f32x2_to_f16x2_hw(dw * (float)a, dw * (float)b);
+    };
+    uint4 o0, o1;
+    o0.x = pack2(qv.x, 0u);  o0.y = pack2(qv.x, 16u);
+    o0.z = pack2(qv.y, 0u);  o0.w = pack2(qv.y, 16u);
+    o1.x = pack2(qv.z, 0u);  o1.y = pack2(qv.z, 16u);
+    o1.z = pack2(qv.w, 0u);  o1.w = pack2(qv.w, 16u);
+    uint4* dst = reinterpret_cast<uint4*>(W_f16) + sb * 4ull + hi * 2u;
+    dst[0] = o0; dst[1] = o1;
+}
+
+__global__ void drex_embed_lookup_q4a(
+    const unsigned int* __restrict__ tok_ids, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, unsigned short* __restrict__ out,
+    unsigned int M, unsigned int H, unsigned int V, float scale)
+{
+    unsigned int h4 = H >> 3;
+    unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int m = blockIdx.y;
+    if (m >= M || c >= h4) return;
+    unsigned int tid = tok_ids[m];
+    if (tid >= V) tid = 0u;
+    unsigned int b = c >> 2, grp = c & 3u;
+    unsigned long long sb = (unsigned long long)tid * (H >> 5) + b;
+    float dw = fp16_to_f32(__ldg(&W_sc[sb])) * scale;
+    unsigned int hi = grp >> 1;
+    const unsigned char* qp = W_qs + sb * 16ull + (grp & 1u) * 8u;
+    uint2 q2 = __ldg(reinterpret_cast<const uint2*>(qp));
+    unsigned int sh = hi * 4u;
+    auto p2 = [&](unsigned int w, unsigned int s0) {
+        int a = (int)((w >> (s0 + sh)) & 0xFu) - 8;
+        int b0 = (int)((w >> (s0 + 8u + sh)) & 0xFu) - 8;
+        return f32x2_to_bf16x2_hw(dw * (float)a, dw * (float)b0);
+    };
+    uint4 o;
+    o.x = p2(q2.x, 0u); o.y = p2(q2.x, 16u);
+    o.z = p2(q2.y, 0u); o.w = p2(q2.y, 16u);
+    reinterpret_cast<uint4*>(out + (unsigned long long)m * H)[c] = o;
+}
+
+__global__ void drex_gemv_q4a_dp4a_cs_r4(
+    const unsigned char* __restrict__ X_q8, const unsigned char* __restrict__ W_qs,
+    const unsigned short* __restrict__ W_sc, const float* __restrict__ bias,
+    unsigned short* __restrict__ Y, unsigned int N, unsigned int K, int has_bias)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int n0 = (blockIdx.x * 8u + warp) * 4u;
+    if (n0 >= N) return;
+    unsigned int cnt = (N - n0 < 4u) ? (N - n0) : 4u, nb = K >> 5;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (unsigned int b = lane; b < nb; b += 32u) {
+        const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+        const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+        int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+        #pragma unroll
+        for (unsigned int r = 0u; r < 4u; ++r) {
+            if (r < cnt) {
+                const uint4* wq = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)(n0 + r) * (K >> 1));
+                const unsigned short* ws = W_sc + (unsigned long long)(n0 + r) * nb;
+                acc[r] += dot_q4a_u4(ld_cs_u4(&wq[b]), fp16_to_f32(__ldg(&ws[b])), xs.x, xs.y, x0, x1, x2, x3);
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int r = 0u; r < 4u; ++r) {
+        if (r < cnt) {
+            float s = warp_reduce_sum(acc[r]);
+            if (lane == 0u) { if (has_bias) s += bias[n0 + r]; Y[n0 + r] = f32_to_bf16(s); }
+        }
+    }
+}
+
+} // extern "C"
+)CU";
+
+
+static const char* kCudaFastScreenedLmHeadSrc = R"CU(
+extern "C" {
+
+// Exact Mathematically Guaranteed GPU Screened LM Head (Q4_0 screen + exact Cauchy-Schwarz F16/BF16 verify)
+__global__ void drex_build_screen_to_q4a(
+    const unsigned short* __restrict__ W_raw, int is_f16,
+    unsigned char* __restrict__ W_qs, unsigned short* __restrict__ W_sc,
+    float2* __restrict__ W_en2, unsigned int V, unsigned int K)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int v = blockIdx.x * 4u + warp;
+    if (v >= V) return;
+    unsigned int nb = K >> 5;
+    const unsigned short* row = W_raw + (unsigned long long)v * K;
+    unsigned char* dst_qs = W_qs + (unsigned long long)v * (K >> 1);
+    unsigned short* dst_sc = W_sc + (unsigned long long)v * nb;
+    float err_sq = 0.0f, wn_sq = 0.0f;
+    for (unsigned int b = 0u; b < nb; ++b) {
+        unsigned short raw_w = __ldg(&row[b * 32u + lane]);
+        float w = is_f16 ? fp16_to_f32(raw_w) : bf16_to_f32(raw_w);
+        float amax = fabsf(w);
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        unsigned short d_h = f32_to_fp16_hw(amax * (1.0f / 7.5f));
+        float d_ex = fp16_to_f32(d_h);
+        float inv_d = (d_ex > 0.0f) ? (1.0f / d_ex) : 0.0f;
+        int q = max(0, min(15, __float2int_rn(w * inv_d + 8.0f)));
+        int q_hi = __shfl_down_sync(0xFFFFFFFFu, q, 16);
+        if (lane < 16u) dst_qs[b * 16u + lane] = (unsigned char)((q & 0xF) | ((q_hi & 0xF) << 4));
+        if (lane == 0u) dst_sc[b] = d_h;
+        float wh = d_ex * (float)(q - 8);
+        float diff = w - wh;
+        err_sq = fmaf(diff, diff, err_sq);
+        wn_sq  = fmaf(wh, wh, wn_sq);
+    }
+    err_sq = warp_reduce_sum(err_sq);
+    wn_sq  = warp_reduce_sum(wn_sq);
+    if (lane == 0u) W_en2[v] = make_float2(sqrtf(err_sq) * 1.002f + 1e-5f, sqrtf(wn_sq) * 1.002f + 1e-5f);
+}
+
+__global__ void drex_quant_x_q8_with_norms(
+    const unsigned short* __restrict__ X, unsigned char* __restrict__ X_q8,
+    float* __restrict__ d_norms, unsigned int K)
+{
+    unsigned int nb = K >> 5;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    float x2_sum = 0.0f, dx2_sum = 0.0f;
+    for (unsigned int b = warp; b < nb; b += 8u) {
+        float x = bf16_to_f32(__ldg(&X[b * 32u + lane]));
+        x2_sum = fmaf(x, x, x2_sum);
+        float amax = fabsf(x);
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        float d = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(x * inv_d)));
+        float xh = d * (float)q;
+        float diff = x - xh;
+        dx2_sum = fmaf(diff, diff, dx2_sum);
+        float bsum = x;
+        for (int off = 16; off > 0; off >>= 1) bsum += __shfl_down_sync(0xFFFFFFFFu, bsum, off);
+        unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+        if (lane == 0u) {
+            reinterpret_cast<float*>(xb)[0] = d;
+            reinterpret_cast<float*>(xb)[1] = bsum;
+        }
+        reinterpret_cast<signed char*>(xb + 8)[lane] = (signed char)q;
+    }
+    x2_sum = warp_reduce_sum(x2_sum);
+    dx2_sum = warp_reduce_sum(dx2_sum);
+    __shared__ float s_x2[8], s_dx2[8];
+    if (lane == 0u) { s_x2[warp] = x2_sum; s_dx2[warp] = dx2_sum; }
+    __syncthreads();
+    if (warp == 0u) {
+        float a = (lane < 8u) ? s_x2[lane] : 0.0f;
+        float b = (lane < 8u) ? s_dx2[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            a += __shfl_down_sync(0xFFFFFFFFu, a, off);
+            b += __shfl_down_sync(0xFFFFFFFFu, b, off);
+        }
+        if (lane == 0u) { d_norms[0] = sqrtf(a); d_norms[1] = sqrtf(b); }
+    }
+}
+
+__global__ void drex_screen_lm_head_q4a(
+    const unsigned char* __restrict__ X_q8, const float* __restrict__ d_norms,
+    const unsigned char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc,
+    const float2* __restrict__ W_en2, float* __restrict__ d_hi,
+    float* __restrict__ blk_val, unsigned int* __restrict__ blk_id,
+    unsigned int V, unsigned int K)
+{
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    unsigned int nb = K >> 5;
+    float norm_x = d_norms[0], norm_dx = d_norms[1];
+    unsigned int w_global = blockIdx.x * 8u + warp;
+    unsigned int w_stride = gridDim.x * 8u;
+
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0u;
+    for (unsigned int v0 = w_global * 2u; v0 < V; v0 += w_stride * 2u) {
+        bool has1 = (v0 + 1u < V);
+        const uint4* wq0 = reinterpret_cast<const uint4*>(W_qs + (unsigned long long)v0 * (K >> 1));
+        const unsigned short* ws0 = W_sc + (unsigned long long)v0 * nb;
+        const uint4* wq1 = has1 ? reinterpret_cast<const uint4*>(W_qs + (unsigned long long)(v0 + 1u) * (K >> 1)) : nullptr;
+        const unsigned short* ws1 = has1 ? (W_sc + (unsigned long long)(v0 + 1u) * nb) : nullptr;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (unsigned int b = lane; b < nb; b += 32u) {
+            const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+            float2 xs = __ldg(reinterpret_cast<const float2*>(xb));
+            const int2* xp = reinterpret_cast<const int2*>(xb + 8);
+            int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]), x2 = __ldg(&xp[2]), x3 = __ldg(&xp[3]);
+            a0 += dot_q4a_u4(ld_cs_u4(&wq0[b]), fp16_to_f32(__ldg(&ws0[b])), xs.x, xs.y, x0, x1, x2, x3);
+            if (has1) a1 += dot_q4a_u4(ld_cs_u4(&wq1[b]), fp16_to_f32(__ldg(&ws1[b])), xs.x, xs.y, x0, x1, x2, x3);
+        }
+        a0 = warp_reduce_sum(a0); if (has1) a1 = warp_reduce_sum(a1);
+        if (lane == 0u) {
+            float2 en0 = __ldg(&W_en2[v0]);
+            float err0 = fmaf(en0.x, norm_x, fmaf(en0.y, norm_dx, 1e-4f * fabsf(a0) + 1e-4f));
+            d_hi[v0] = a0 + err0;
+            if (a0 > best_v) { best_v = a0; best_i = v0; }
+            if (has1) {
+                float2 en1 = __ldg(&W_en2[v0 + 1u]);
+                float err1 = fmaf(en1.x, norm_x, fmaf(en1.y, norm_dx, 1e-4f * fabsf(a1) + 1e-4f));
+                d_hi[v0 + 1u] = a1 + err1;
+                if (a1 > best_v) { best_v = a1; best_i = v0 + 1u; }
+            }
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ unsigned int si[8];
+    if (lane == 0u) { sv[warp] = best_v; si[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sv[0]; unsigned int bi = si[0];
+        for (int w = 1; w < 8; ++w) { if (sv[w] > bv) { bv = sv[w]; bi = si[w]; } }
+        blk_val[blockIdx.x] = bv;
+        blk_id[blockIdx.x]  = bi;
+    }
+}
+
+__global__ void drex_screen_pick_lb(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W_raw, int is_f16,
+    const float* __restrict__ blk_val, const unsigned int* __restrict__ blk_id,
+    float* __restrict__ d_global_lo, unsigned int* __restrict__ d_best_id,
+    unsigned int n_blks, unsigned int K)
+{
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    float v = (tid < n_blks) ? blk_val[tid] : -3.402823466e+38f;
+    unsigned int id = (tid < n_blks) ? blk_id[tid] : 0u;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xFFFFFFFFu, v, off);
+        unsigned int oi = __shfl_down_sync(0xFFFFFFFFu, id, off);
+        if (ov > v) { v = ov; id = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ unsigned int si[8];
+    if (lane == 0u) { sv[warp] = v; si[warp] = id; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sv[0]; unsigned int bi = si[0];
+        for (int w = 1; w < 8; ++w) { if (sv[w] > bv) { bv = sv[w]; bi = si[w]; } }
+        si[0] = bi;
+    }
+    __syncthreads();
+    unsigned int top_v = si[0];
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+    const uint4* w4 = reinterpret_cast<const uint4*>(W_raw + (unsigned long long)top_v * K);
+    float acc = 0.0f;
+    for (unsigned int i = tid; i < k4; i += 256u) {
+        uint4 xv = __ldg(&x4[i]), wv = __ldg(&w4[i]);
+        acc = is_f16 ? dot_uint4_bf16_f16(xv, wv, acc) : dot_uint4_bf16(xv, wv, acc);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0u) sv[warp] = acc;
+    __syncthreads();
+    if (tid == 0u) {
+        float exact = (sv[0] + sv[1]) + (sv[2] + sv[3]) + (sv[4] + sv[5]) + (sv[6] + sv[7]);
+        d_global_lo[0] = exact;
+        d_best_id[0]   = top_v;
+    }
+}
+
+__global__ void drex_screen_verify(
+    const unsigned short* __restrict__ X, const unsigned short* __restrict__ W_raw, int is_f16,
+    const float* __restrict__ d_hi, const float* __restrict__ d_global_lo,
+    const unsigned int* __restrict__ d_best_id,
+    float* __restrict__ out_vals, unsigned int* __restrict__ out_ids,
+    unsigned int V, unsigned int K)
+{
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    unsigned int w_global = blockIdx.x * 8u + warp;
+    unsigned int w_stride = gridDim.x * 8u;
+    float lo = d_global_lo[0];
+    unsigned int k4 = K >> 3;
+    const uint4* x4 = reinterpret_cast<const uint4*>(X);
+
+    float best_val = (blockIdx.x == 0u && warp == 0u) ? lo : -3.402823466e+38f;
+    unsigned int best_id = (blockIdx.x == 0u && warp == 0u) ? d_best_id[0] : 0u;
+
+    for (unsigned int base_v = w_global * 32u; base_v < V; base_v += w_stride * 32u) {
+        unsigned int rv = base_v + lane;
+        bool pass = (rv < V) && (d_hi[rv] >= lo);
+        unsigned int mask = __ballot_sync(0xFFFFFFFFu, pass);
+        while (mask != 0u) {
+            int bit = __ffs((int)mask) - 1;
+            mask &= (mask - 1u);
+            unsigned int row = base_v + (unsigned int)bit;
+            const uint4* w4 = reinterpret_cast<const uint4*>(W_raw + (unsigned long long)row * K);
+            float acc = 0.0f;
+            for (unsigned int i = lane; i < k4; i += 32u) {
+                uint4 xv = __ldg(&x4[i]), wv = __ldg(&w4[i]);
+                acc = is_f16 ? dot_uint4_bf16_f16(xv, wv, acc) : dot_uint4_bf16(xv, wv, acc);
+            }
+            acc = warp_reduce_sum(acc);
+            if (lane == 0u && acc > best_val) { best_val = acc; best_id = row; }
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ unsigned int si[8];
+    if (lane == 0u) { sv[warp] = best_val; si[warp] = best_id; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sv[0]; unsigned int bi = si[0];
+        for (int w = 1; w < 8; ++w) { if (sv[w] > bv) { bv = sv[w]; bi = si[w]; } }
+        out_vals[blockIdx.x] = bv;
+        out_ids[blockIdx.x]  = bi;
+    }
+}
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastScreenedLmHeadQ8Src = R"CU(
+extern "C" {
+
+// Ultra-tight Exact GPU Screened LM Head using Q8_0 screen (~0.01% survivors, ~2x faster than F16/BF16)
+__global__ void drex_build_screen_to_q8a(
+    const unsigned short* __restrict__ W_raw, int is_f16,
+    signed char* __restrict__ W_qs, unsigned short* __restrict__ W_sc,
+    float2* __restrict__ W_en2, unsigned int V, unsigned int K)
+{
+    unsigned int warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    unsigned int v = blockIdx.x * 4u + warp;
+    if (v >= V) return;
+    unsigned int nb = K >> 5;
+    const unsigned short* row = W_raw + (unsigned long long)v * K;
+    signed char* dst_qs = W_qs + (unsigned long long)v * K;
+    unsigned short* dst_sc = W_sc + (unsigned long long)v * nb;
+    float err_sq = 0.0f, wn_sq = 0.0f;
+    for (unsigned int b = 0u; b < nb; ++b) {
+        unsigned short raw_w = __ldg(&row[b * 32u + lane]);
+        float w = is_f16 ? fp16_to_f32(raw_w) : bf16_to_f32(raw_w);
+        float amax = fabsf(w);
+        for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        unsigned short d_h = f32_to_fp16_hw(amax * (1.0f / 127.0f));
+        float d_ex = fp16_to_f32(d_h);
+        float inv_d = (d_ex > 0.0f) ? (1.0f / d_ex) : 0.0f;
+        int q = max(-127, min(127, __float2int_rn(w * inv_d)));
+        dst_qs[b * 32u + lane] = (signed char)q;
+        if (lane == 0u) dst_sc[b] = d_h;
+        float wh = d_ex * (float)q;
+        float diff = w - wh;
+        err_sq = fmaf(diff, diff, err_sq);
+        wn_sq  = fmaf(wh, wh, wn_sq);
+    }
+    err_sq = warp_reduce_sum(err_sq);
+    wn_sq  = warp_reduce_sum(wn_sq);
+    if (lane == 0u) W_en2[v] = make_float2(sqrtf(err_sq) * 1.002f + 1e-5f, sqrtf(wn_sq) * 1.002f + 1e-5f);
+}
+
+__global__ void drex_screen_lm_head_q8a(
+    const unsigned char* __restrict__ X_q8, const float* __restrict__ d_norms,
+    const signed char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc,
+    const float2* __restrict__ W_en2, float* __restrict__ d_hi,
+    float* __restrict__ blk_val, unsigned int* __restrict__ blk_id,
+    unsigned int V, unsigned int K)
+{
+    // 100% contiguous 128B-coalesced .cs loads: 1 warp processes 16B/lane (half-blocks!)
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    unsigned int nb = K >> 5, n16 = K >> 4;
+    float norm_x = d_norms[0], norm_dx = d_norms[1];
+    unsigned int w_global = blockIdx.x * 8u + warp;
+    unsigned int w_stride = gridDim.x * 8u;
+
+    float best_v = -3.402823466e+38f;
+    unsigned int best_i = 0u;
+    for (unsigned int v = w_global; v < V; v += w_stride) {
+        const int4* wq = reinterpret_cast<const int4*>(W_qs + (unsigned long long)v * K);
+        const unsigned short* ws = W_sc + (unsigned long long)v * nb;
+        float acc = 0.0f;
+        for (unsigned int h = lane; h < n16; h += 32u) {
+            unsigned int b = h >> 1, hi = h & 1u;
+            int4 wv = ld_cs_i4(&wq[h]);
+            const unsigned char* xb = X_q8 + (unsigned long long)b * 40ull;
+            float dx = __ldg(reinterpret_cast<const float*>(xb));
+            const int2* xp = reinterpret_cast<const int2*>(xb + 8 + hi * 16u);
+            int2 x0 = __ldg(&xp[0]), x1 = __ldg(&xp[1]);
+            int dp = 0;
+            dp = drex_dp4a(wv.x, x0.x, dp); dp = drex_dp4a(wv.y, x0.y, dp);
+            dp = drex_dp4a(wv.z, x1.x, dp); dp = drex_dp4a(wv.w, x1.y, dp);
+            acc = fmaf(fp16_to_f32(__ldg(&ws[b])) * dx, (float)dp, acc);
+        }
+        acc = warp_reduce_sum(acc);
+        if (lane == 0u) {
+            float2 en = __ldg(&W_en2[v]);
+            float err = fmaf(en.x, norm_x, fmaf(en.y, norm_dx, 1e-4f * fabsf(acc) + 1e-4f));
+            d_hi[v] = acc + err;
+            if (acc > best_v) { best_v = acc; best_i = v; }
+        }
+    }
+    __shared__ float sv[8];
+    __shared__ unsigned int si[8];
+    if (lane == 0u) { sv[warp] = best_v; si[warp] = best_i; }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sv[0]; unsigned int bi = si[0];
+        for (int w = 1; w < 8; ++w) { if (sv[w] > bv) { bv = sv[w]; bi = si[w]; } }
+        blk_val[blockIdx.x] = bv;
+        blk_id[blockIdx.x]  = bi;
+    }
+}
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastImmaQ8Src = R"CU(
+extern "C" {
+
+// Ultra-fast 8-threads/block vectorized activation quantizer (uint2 load -> int32 coalesced store!)
+// Grid: ((nb + 31)/32, M), Block: 256 threads (32 blocks of 32 elems per block!)
+__global__ void drex_quantize_x_q8_aligned(
+    const unsigned short* __restrict__ X_bf16,
+    signed char* __restrict__ X_qs,
+    float* __restrict__ X_sc,
+    float* __restrict__ X_sum,
+    unsigned int M, unsigned int K, int need_sum)
+{
+    unsigned int m = blockIdx.y;
+    unsigned int nb = K >> 5;
+    unsigned int tid = threadIdx.x;
+    unsigned int b = blockIdx.x * 32u + (tid >> 3);
+    unsigned int sub = tid & 7u;
+    if (m >= M || b >= nb) return;
+    unsigned long long base = (unsigned long long)m * K + (unsigned long long)b * 32ull;
+    uint2 xv = __ldg(reinterpret_cast<const uint2*>(X_bf16 + base + sub * 4u));
+    float x0, x1, x2, x3;
+    bf16x2_to_f32x2_fast(xv.x, x0, x1);
+    bf16x2_to_f32x2_fast(xv.y, x2, x3);
+    float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    float d = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(x0 * inv_d)));
+    int q1 = max(-127, min(127, __float2int_rn(x1 * inv_d)));
+    int q2 = max(-127, min(127, __float2int_rn(x2 * inv_d)));
+    int q3 = max(-127, min(127, __float2int_rn(x3 * inv_d)));
+    unsigned int packed = ((unsigned int)(q0 & 0xFF)) | (((unsigned int)(q1 & 0xFF)) << 8)
+                        | (((unsigned int)(q2 & 0xFF)) << 16) | (((unsigned int)(q3 & 0xFF)) << 24);
+    reinterpret_cast<unsigned int*>(X_qs + base)[sub] = packed;
+    if (need_sum) {
+        int qs = (q0 + q1) + (q2 + q3);
+        qs += __shfl_xor_sync(0xFFFFFFFFu, qs, 4);
+        qs += __shfl_xor_sync(0xFFFFFFFFu, qs, 2);
+        qs += __shfl_xor_sync(0xFFFFFFFFu, qs, 1);
+        if (sub == 0u) {
+            unsigned long long sb = (unsigned long long)m * nb + b;
+            X_sc[sb]  = d;
+            X_sum[sb] = d * (float)qs;
+        }
+    } else if (sub == 0u) {
+        X_sc[(unsigned long long)m * nb + b] = d;
+    }
+}
+
+// Fused SwiGLU/GeGLU(packed GU) -> Q8_0 aligned quantize! Eliminates d_gate_ write+read before IMMA w_down!
+// Grid: ((nb + 31)/32, M), Block: 256 threads (I % 32 == 0)
+__global__ void drex_glu_quant_q8_aligned(
+    const unsigned short* __restrict__ GU,
+    signed char* __restrict__ X_qs,
+    float* __restrict__ X_sc,
+    float* __restrict__ X_sum,
+    unsigned int M, unsigned int I, int use_geglu, int need_sum)
+{
+    unsigned int m = blockIdx.y;
+    unsigned int nb = I >> 5;
+    unsigned int tid = threadIdx.x;
+    unsigned int b = blockIdx.x * 32u + (tid >> 3);
+    unsigned int sub = tid & 7u;
+    if (m >= M || b >= nb) return;
+    unsigned long long gu_row = (unsigned long long)m * (2ull * I);
+    unsigned int col = b * 32u + sub * 4u;
+    uint2 gv = __ldg(reinterpret_cast<const uint2*>(GU + gu_row + col));
+    uint2 uv = __ldg(reinterpret_cast<const uint2*>(GU + gu_row + I + col));
+    float g0, g1, g2, g3, u0, u1, u2, u3;
+    bf16x2_to_f32x2_fast(gv.x, g0, g1); bf16x2_to_f32x2_fast(gv.y, g2, g3);
+    bf16x2_to_f32x2_fast(uv.x, u0, u1); bf16x2_to_f32x2_fast(uv.y, u2, u3);
+    float x0 = drex_glu_act(g0, u0, use_geglu);
+    float x1 = drex_glu_act(g1, u1, use_geglu);
+    float x2 = drex_glu_act(g2, u2, use_geglu);
+    float x3 = drex_glu_act(g3, u3, use_geglu);
+    float amax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    float d = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+    int q0 = max(-127, min(127, __float2int_rn(x0 * inv_d)));
+    int q1 = max(-127, min(127, __float2int_rn(x1 * inv_d)));
+    int q2 = max(-127, min(127, __float2int_rn(x2 * inv_d)));
+    int q3 = max(-127, min(127, __float2int_rn(x3 * inv_d)));
+    unsigned int packed = ((unsigned int)(q0 & 0xFF)) | (((unsigned int)(q1 & 0xFF)) << 8)
+                        | (((unsigned int)(q2 & 0xFF)) << 16) | (((unsigned int)(q3 & 0xFF)) << 24);
+    unsigned long long base = (unsigned long long)m * I + (unsigned long long)b * 32ull;
+    reinterpret_cast<unsigned int*>(X_qs + base)[sub] = packed;
+    if (need_sum) {
+        int qs = (q0 + q1) + (q2 + q3);
+        qs += __shfl_xor_sync(0xFFFFFFFFu, qs, 4);
+        qs += __shfl_xor_sync(0xFFFFFFFFu, qs, 2);
+        qs += __shfl_xor_sync(0xFFFFFFFFu, qs, 1);
+        if (sub == 0u) {
+            unsigned long long sb = (unsigned long long)m * nb + b;
+            X_sc[sb]  = d;
+            X_sum[sb] = d * (float)qs;
+        }
+    } else if (sub == 0u) {
+        X_sc[(unsigned long long)m * nb + b] = d;
+    }
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void cp_async_wait_1() {
+    asm volatile("cp.async.wait_group 1;\n" ::);
+}
+
+#define DREX_IMMA_Q8A_LOAD_STAGE(STG, KB_IDX, BM, BN) \
+    do { \
+        unsigned int _kb = (KB_IDX); \
+        unsigned int _koff = _kb * 32u; \
+        for (unsigned int _i = tid; _i < (BM) * 2u; _i += 128u) { \
+            unsigned int _r = _i >> 1, _c16 = _i & 1u; \
+            unsigned int _cs = _c16 ^ ((_r >> 2) & 1u); \
+            unsigned int _gm = m0 + _r; \
+            signed char* _dst = &sm_A[(STG)][_r * 32u + _cs * 16u]; \
+            if (_gm < M) cp_async_16(_dst, X_qs + (unsigned long long)_gm * K + _koff + _c16 * 16u); \
+            else *reinterpret_cast<uint4*>(_dst) = make_uint4(0, 0, 0, 0); \
+        } \
+        for (unsigned int _i = tid; _i < (BN) * 2u; _i += 128u) { \
+            unsigned int _r = _i >> 1, _c16 = _i & 1u; \
+            unsigned int _cs = _c16 ^ ((_r >> 2) & 1u); \
+            unsigned int _gn = n0 + _r; \
+            signed char* _dst = &sm_B[(STG)][_r * 32u + _cs * 16u]; \
+            if (_gn < N) cp_async_16(_dst, W_qs + (unsigned long long)_gn * K + _koff + _c16 * 16u); \
+            else *reinterpret_cast<uint4*>(_dst) = make_uint4(0, 0, 0, 0); \
+        } \
+        cp_async_commit(); \
+        for (unsigned int _r = tid; _r < (BM); _r += 128u) { \
+            unsigned int _gm = m0 + _r; \
+            sm_sx[(STG)][_r] = (_gm < M) ? __ldg(&X_sc[(unsigned long long)_gm * nb + _kb]) : 0.0f; \
+        } \
+        for (unsigned int _r = tid; _r < (BN); _r += 128u) { \
+            unsigned int _gn = n0 + _r; \
+            sm_sw[(STG)][_r] = (_gn < N) ? __ldg(&W_sc[(unsigned long long)_gn * nb + _kb]) : (unsigned short)0u; \
+        } \
+    } while (0)
+
+#define DREX_DEFINE_IMMA_Q8A(NAME, BM, BN, WM, WN) \
+__global__ void __launch_bounds__(128) NAME( \
+    const signed char* __restrict__ X_qs, const float* __restrict__ X_sc, \
+    const signed char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc, \
+    const float* __restrict__ bias, unsigned short* __restrict__ Y, \
+    unsigned int M, unsigned int N, unsigned int K, int has_bias) \
+{ \
+    constexpr unsigned int TM = (WM) / 16u; \
+    constexpr unsigned int TN = (WN) / 8u; \
+    unsigned int grid_m = (M + (BM) - 1u) / (BM); \
+    unsigned int grid_n = (N + (BN) - 1u) / (BN); \
+    unsigned int grp_sz = 8u * grid_n; \
+    unsigned int grp_id = blockIdx.x / grp_sz; \
+    unsigned int first_m = grp_id * 8u; \
+    unsigned int grp_m = (grid_m - first_m < 8u) ? (grid_m - first_m) : 8u; \
+    unsigned int in_grp = blockIdx.x % grp_sz; \
+    unsigned int bm = first_m + (in_grp % grp_m); \
+    unsigned int bn = in_grp / grp_m; \
+    unsigned int m0 = bm * (BM), n0 = bn * (BN); \
+    if (m0 >= M || n0 >= N) return; \
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u; \
+    unsigned int wm = warp >> 1, wn = warp & 1u; \
+    unsigned int g = lane >> 2, t = lane & 3u; \
+    unsigned int nb = K >> 5; \
+    __shared__ alignas(16) signed char sm_A[3][(BM) * 32]; \
+    __shared__ alignas(16) signed char sm_B[3][(BN) * 32]; \
+    __shared__ float sm_sx[3][(BM)]; \
+    __shared__ unsigned short sm_sw[3][(BN)]; \
+    float acc[TM][TN][4]; \
+    _Pragma("unroll") \
+    for (unsigned int i = 0u; i < TM; ++i) \
+        _Pragma("unroll") \
+        for (unsigned int j = 0u; j < TN; ++j) { \
+            acc[i][j][0] = 0.0f; acc[i][j][1] = 0.0f; acc[i][j][2] = 0.0f; acc[i][j][3] = 0.0f; \
+        } \
+    DREX_IMMA_Q8A_LOAD_STAGE(0, 0u, BM, BN); \
+    if (nb > 1u) DREX_IMMA_Q8A_LOAD_STAGE(1, 1u, BM, BN); \
+    if (nb > 1u) cp_async_wait_1(); else cp_async_wait_0(); \
+    __syncthreads(); \
+    for (unsigned int kb = 0u; kb < nb; ++kb) { \
+        unsigned int cur = kb % 3u; \
+        if (kb + 2u < nb) { \
+            unsigned int spf = (kb + 2u) % 3u; \
+            DREX_IMMA_Q8A_LOAD_STAGE(spf, kb + 2u, BM, BN); \
+        } \
+        unsigned int a0[TM], a1[TM], a2[TM], a3[TM]; \
+        float sx0[TM], sx1[TM]; \
+        _Pragma("unroll") \
+        for (unsigned int im = 0u; im < TM; ++im) { \
+            unsigned int r0 = wm * (WM) + im * 16u + g; \
+            unsigned int r1 = r0 + 8u; \
+            unsigned int c0_0 = (0u ^ ((r0 >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int c1_0 = (1u ^ ((r0 >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int c0_1 = (0u ^ ((r1 >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int c1_1 = (1u ^ ((r1 >> 2) & 1u)) * 16u + t * 4u; \
+            a0[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r0 * 32u + c0_0]); \
+            a1[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r1 * 32u + c0_1]); \
+            a2[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r0 * 32u + c1_0]); \
+            a3[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r1 * 32u + c1_1]); \
+            sx0[im] = sm_sx[cur][r0]; \
+            sx1[im] = sm_sx[cur][r1]; \
+        } \
+        _Pragma("unroll") \
+        for (unsigned int jn = 0u; jn < TN; ++jn) { \
+            unsigned int nr = wn * (WN) + jn * 8u + g; \
+            unsigned int bc0 = (0u ^ ((nr >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int bc1 = (1u ^ ((nr >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int b0 = *reinterpret_cast<const unsigned int*>(&sm_B[cur][nr * 32u + bc0]); \
+            unsigned int b1 = *reinterpret_cast<const unsigned int*>(&sm_B[cur][nr * 32u + bc1]); \
+            unsigned int nc = wn * (WN) + jn * 8u + t * 2u; \
+            float sw0 = fp16_to_f32(sm_sw[cur][nc]); \
+            float sw1 = fp16_to_f32(sm_sw[cur][nc + 1u]); \
+            _Pragma("unroll") \
+            for (unsigned int im = 0u; im < TM; ++im) { \
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0; \
+                asm volatile( \
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n" \
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) \
+                    : "r"(a0[im]), "r"(a1[im]), "r"(a2[im]), "r"(a3[im]), "r"(b0), "r"(b1), \
+                      "r"(0), "r"(0), "r"(0), "r"(0)); \
+                acc[im][jn][0] = fmaf(sx0[im] * sw0, (float)d0, acc[im][jn][0]); \
+                acc[im][jn][1] = fmaf(sx0[im] * sw1, (float)d1, acc[im][jn][1]); \
+                acc[im][jn][2] = fmaf(sx1[im] * sw0, (float)d2, acc[im][jn][2]); \
+                acc[im][jn][3] = fmaf(sx1[im] * sw1, (float)d3, acc[im][jn][3]); \
+            } \
+        } \
+        if (kb + 2u < nb) cp_async_wait_1(); \
+        else if (kb + 1u < nb) cp_async_wait_0(); \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (unsigned int jn = 0u; jn < TN; ++jn) { \
+        unsigned int col = n0 + wn * (WN) + jn * 8u + t * 2u; \
+        if (col >= N) continue; \
+        bool has1 = (col + 1u < N); \
+        float bv0 = has_bias ? __ldg(&bias[col]) : 0.0f; \
+        float bv1 = (has_bias && has1) ? __ldg(&bias[col + 1u]) : 0.0f; \
+        _Pragma("unroll") \
+        for (unsigned int im = 0u; im < TM; ++im) { \
+            unsigned int row0 = m0 + wm * (WM) + im * 16u + g; \
+            unsigned int row1 = row0 + 8u; \
+            if (row0 < M) { \
+                float v0 = acc[im][jn][0] + bv0, v1 = acc[im][jn][1] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row0 * N + col]) = f32x2_to_bf16x2_hw(v0, v1); \
+                else Y[(unsigned long long)row0 * N + col] = f32_to_bf16(v0); \
+            } \
+            if (row1 < M) { \
+                float v2 = acc[im][jn][2] + bv0, v3 = acc[im][jn][3] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row1 * N + col]) = f32x2_to_bf16x2_hw(v2, v3); \
+                else Y[(unsigned long long)row1 * N + col] = f32_to_bf16(v2); \
+            } \
+        } \
+    } \
+}
+
+DREX_DEFINE_IMMA_Q8A(drex_imma_q8a_32x64_s3,  32,  64, 16, 32)
+DREX_DEFINE_IMMA_Q8A(drex_imma_q8a_64x64_s3,  64,  64, 32, 32)
+DREX_DEFINE_IMMA_Q8A(drex_imma_q8a_64x128_s3, 64, 128, 32, 64)
+DREX_DEFINE_IMMA_Q8A(drex_imma_q8a_128x64_s3, 128, 64, 64, 32)
+#endif
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastImmaQ4Src = R"CU(
+extern "C" {
+
+#if __CUDA_ARCH__ >= 800
+#define DREX_IMMA_Q4A_LOAD_STAGE(STG, KB_IDX, BM, BN) \
+    do { \
+        unsigned int _kb = (KB_IDX); \
+        unsigned int _koff = _kb * 32u; \
+        unsigned int _koff4 = _kb * 16u; \
+        for (unsigned int _i = tid; _i < (BM) * 2u; _i += 128u) { \
+            unsigned int _r = _i >> 1, _c16 = _i & 1u; \
+            unsigned int _cs = _c16 ^ ((_r >> 2) & 1u); \
+            unsigned int _gm = m0 + _r; \
+            signed char* _dst = &sm_A[(STG)][_r * 32u + _cs * 16u]; \
+            if (_gm < M) cp_async_16(_dst, X_qs + (unsigned long long)_gm * K + _koff + _c16 * 16u); \
+            else *reinterpret_cast<uint4*>(_dst) = make_uint4(0, 0, 0, 0); \
+        } \
+        for (unsigned int _r = tid; _r < (BN); _r += 128u) { \
+            unsigned int _gn = n0 + _r; \
+            unsigned char* _dst = &sm_B[(STG)][_r * 16u]; \
+            if (_gn < N) cp_async_16(_dst, W_qs + (unsigned long long)_gn * (K >> 1) + _koff4); \
+            else *reinterpret_cast<uint4*>(_dst) = make_uint4(0, 0, 0, 0); \
+        } \
+        cp_async_commit(); \
+        for (unsigned int _r = tid; _r < (BM); _r += 128u) { \
+            unsigned int _gm = m0 + _r; \
+            sm_sx[(STG)][_r] = (_gm < M) ? __ldg(&X_sc[(unsigned long long)_gm * nb + _kb]) : 0.0f; \
+            sm_xs[(STG)][_r] = (_gm < M) ? (-8.0f * __ldg(&X_sum[(unsigned long long)_gm * nb + _kb])) : 0.0f; \
+        } \
+        for (unsigned int _r = tid; _r < (BN); _r += 128u) { \
+            unsigned int _gn = n0 + _r; \
+            sm_sw[(STG)][_r] = (_gn < N) ? __ldg(&W_sc[(unsigned long long)_gn * nb + _kb]) : (unsigned short)0u; \
+        } \
+    } while (0)
+
+#define DREX_DEFINE_IMMA_Q4A(NAME, BM, BN, WM, WN) \
+__global__ void __launch_bounds__(128) NAME( \
+    const signed char* __restrict__ X_qs, const float* __restrict__ X_sc, const float* __restrict__ X_sum, \
+    const unsigned char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc, \
+    const float* __restrict__ bias, unsigned short* __restrict__ Y, \
+    unsigned int M, unsigned int N, unsigned int K, int has_bias) \
+{ \
+    constexpr unsigned int TM = (WM) / 16u; \
+    constexpr unsigned int TN = (WN) / 8u; \
+    unsigned int grid_m = (M + (BM) - 1u) / (BM); \
+    unsigned int grid_n = (N + (BN) - 1u) / (BN); \
+    unsigned int grp_sz = 8u * grid_n; \
+    unsigned int grp_id = blockIdx.x / grp_sz; \
+    unsigned int first_m = grp_id * 8u; \
+    unsigned int grp_m = (grid_m - first_m < 8u) ? (grid_m - first_m) : 8u; \
+    unsigned int in_grp = blockIdx.x % grp_sz; \
+    unsigned int bm = first_m + (in_grp % grp_m); \
+    unsigned int bn = in_grp / grp_m; \
+    unsigned int m0 = bm * (BM), n0 = bn * (BN); \
+    if (m0 >= M || n0 >= N) return; \
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u; \
+    unsigned int wm = warp >> 1, wn = warp & 1u; \
+    unsigned int g = lane >> 2, t = lane & 3u; \
+    unsigned int nb = K >> 5; \
+    __shared__ alignas(16) signed char sm_A[3][(BM) * 32]; \
+    __shared__ alignas(16) unsigned char sm_B[3][(BN) * 16]; \
+    __shared__ float sm_sx[3][(BM)]; \
+    __shared__ float sm_xs[3][(BM)]; \
+    __shared__ unsigned short sm_sw[3][(BN)]; \
+    float acc[TM][TN][4]; \
+    _Pragma("unroll") \
+    for (unsigned int i = 0u; i < TM; ++i) \
+        _Pragma("unroll") \
+        for (unsigned int j = 0u; j < TN; ++j) { \
+            acc[i][j][0] = 0.0f; acc[i][j][1] = 0.0f; acc[i][j][2] = 0.0f; acc[i][j][3] = 0.0f; \
+        } \
+    DREX_IMMA_Q4A_LOAD_STAGE(0, 0u, BM, BN); \
+    if (nb > 1u) DREX_IMMA_Q4A_LOAD_STAGE(1, 1u, BM, BN); \
+    if (nb > 1u) cp_async_wait_1(); else cp_async_wait_0(); \
+    __syncthreads(); \
+    for (unsigned int kb = 0u; kb < nb; ++kb) { \
+        unsigned int cur = kb % 3u; \
+        if (kb + 2u < nb) { \
+            unsigned int spf = (kb + 2u) % 3u; \
+            DREX_IMMA_Q4A_LOAD_STAGE(spf, kb + 2u, BM, BN); \
+        } \
+        unsigned int a0[TM], a1[TM], a2[TM], a3[TM]; \
+        float sx0[TM], sx1[TM], xs0[TM], xs1[TM]; \
+        _Pragma("unroll") \
+        for (unsigned int im = 0u; im < TM; ++im) { \
+            unsigned int r0 = wm * (WM) + im * 16u + g; \
+            unsigned int r1 = r0 + 8u; \
+            unsigned int c0_0 = (0u ^ ((r0 >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int c1_0 = (1u ^ ((r0 >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int c0_1 = (0u ^ ((r1 >> 2) & 1u)) * 16u + t * 4u; \
+            unsigned int c1_1 = (1u ^ ((r1 >> 2) & 1u)) * 16u + t * 4u; \
+            a0[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r0 * 32u + c0_0]); \
+            a1[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r1 * 32u + c0_1]); \
+            a2[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r0 * 32u + c1_0]); \
+            a3[im] = *reinterpret_cast<const unsigned int*>(&sm_A[cur][r1 * 32u + c1_1]); \
+            sx0[im] = sm_sx[cur][r0]; sx1[im] = sm_sx[cur][r1]; \
+            xs0[im] = sm_xs[cur][r0]; xs1[im] = sm_xs[cur][r1]; \
+        } \
+        _Pragma("unroll") \
+        for (unsigned int jn = 0u; jn < TN; ++jn) { \
+            unsigned int nr = wn * (WN) + jn * 8u + g; \
+            unsigned int w32 = *reinterpret_cast<const unsigned int*>(&sm_B[cur][nr * 16u + t * 4u]); \
+            unsigned int b0 = w32 & 0x0F0F0F0Fu; \
+            unsigned int b1 = (w32 >> 4) & 0x0F0F0F0Fu; \
+            unsigned int nc = wn * (WN) + jn * 8u + t * 2u; \
+            float sw0 = fp16_to_f32(sm_sw[cur][nc]); \
+            float sw1 = fp16_to_f32(sm_sw[cur][nc + 1u]); \
+            _Pragma("unroll") \
+            for (unsigned int im = 0u; im < TM; ++im) { \
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0; \
+                asm volatile( \
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n" \
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) \
+                    : "r"(a0[im]), "r"(a1[im]), "r"(a2[im]), "r"(a3[im]), "r"(b0), "r"(b1), \
+                      "r"(0), "r"(0), "r"(0), "r"(0)); \
+                acc[im][jn][0] = fmaf(sw0, fmaf(sx0[im], (float)d0, xs0[im]), acc[im][jn][0]); \
+                acc[im][jn][1] = fmaf(sw1, fmaf(sx0[im], (float)d1, xs0[im]), acc[im][jn][1]); \
+                acc[im][jn][2] = fmaf(sw0, fmaf(sx1[im], (float)d2, xs1[im]), acc[im][jn][2]); \
+                acc[im][jn][3] = fmaf(sw1, fmaf(sx1[im], (float)d3, xs1[im]), acc[im][jn][3]); \
+            } \
+        } \
+        if (kb + 2u < nb) cp_async_wait_1(); \
+        else if (kb + 1u < nb) cp_async_wait_0(); \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (unsigned int jn = 0u; jn < TN; ++jn) { \
+        unsigned int col = n0 + wn * (WN) + jn * 8u + t * 2u; \
+        if (col >= N) continue; \
+        bool has1 = (col + 1u < N); \
+        float bv0 = has_bias ? __ldg(&bias[col]) : 0.0f; \
+        float bv1 = (has_bias && has1) ? __ldg(&bias[col + 1u]) : 0.0f; \
+        _Pragma("unroll") \
+        for (unsigned int im = 0u; im < TM; ++im) { \
+            unsigned int row0 = m0 + wm * (WM) + im * 16u + g; \
+            unsigned int row1 = row0 + 8u; \
+            if (row0 < M) { \
+                float v0 = acc[im][jn][0] + bv0, v1 = acc[im][jn][1] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row0 * N + col]) = f32x2_to_bf16x2_hw(v0, v1); \
+                else Y[(unsigned long long)row0 * N + col] = f32_to_bf16(v0); \
+            } \
+            if (row1 < M) { \
+                float v2 = acc[im][jn][2] + bv0, v3 = acc[im][jn][3] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row1 * N + col]) = f32x2_to_bf16x2_hw(v2, v3); \
+                else Y[(unsigned long long)row1 * N + col] = f32_to_bf16(v2); \
+            } \
+        } \
+    } \
+}
+
+DREX_DEFINE_IMMA_Q4A(drex_imma_q4a_32x64_s3,  32,  64, 16, 32)
+DREX_DEFINE_IMMA_Q4A(drex_imma_q4a_64x64_s3,  64,  64, 32, 32)
+DREX_DEFINE_IMMA_Q4A(drex_imma_q4a_64x128_s3, 64, 128, 32, 64)
+DREX_DEFINE_IMMA_Q4A(drex_imma_q4a_128x64_s3, 128, 64, 64, 32)
+#endif
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastGemmaFusionsSrc = R"CU(
+extern "C" {
+
+// Fused 4-norm sandwich: residual += rmsnorm(delta, g_delta); norm_out = rmsnorm(residual, g_next)
+__global__ void drex_fused_norm_res_norm_bf16_vec4(
+    unsigned short* __restrict__ residual,
+    const unsigned short* __restrict__ delta,
+    const unsigned short* __restrict__ g_delta,
+    const unsigned short* __restrict__ g_next,
+    unsigned short* __restrict__ norm_out,
+    unsigned int M, unsigned int D, float eps, int zero_centered)
+{
+    unsigned int m = blockIdx.x;
+    if (m >= M) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, d4 = D >> 3;
+    uint4*       r4  = reinterpret_cast<uint4*>(residual + (unsigned long long)m * D);
+    const uint4* d4p = reinterpret_cast<const uint4*>(delta + (unsigned long long)m * D);
+    const uint4* gd4 = reinterpret_cast<const uint4*>(g_delta);
+    const uint4* gn4 = reinterpret_cast<const uint4*>(g_next);
+    uint4*       n4  = reinterpret_cast<uint4*>(norm_out + (unsigned long long)m * D);
+    __shared__ float smem[8];
+
+    if (d4 <= 256u) {
+        uint4 dv = (tid < d4) ? d4p[tid] : make_uint4(0,0,0,0);
+        float d0=0,d1=0,d2=0,d3=0,d4v=0,d5=0,d6=0,d7=0, ss = 0.0f;
+        if (tid < d4) {
+            bf16x2_to_f32x2_fast(dv.x, d0, d1);  ss = fmaf(d0, d0, fmaf(d1, d1, ss));
+            bf16x2_to_f32x2_fast(dv.y, d2, d3);  ss = fmaf(d2, d2, fmaf(d3, d3, ss));
+            bf16x2_to_f32x2_fast(dv.z, d4v, d5); ss = fmaf(d4v, d4v, fmaf(d5, d5, ss));
+            bf16x2_to_f32x2_fast(dv.w, d6, d7);  ss = fmaf(d6, d6, fmaf(d7, d7, ss));
+        }
+        ss = warp_reduce_sum(ss);
+        if (lane == 0u) smem[warp] = ss;
+        __syncthreads();
+        if (warp == 0u) {
+            float v = (lane < 8u) ? smem[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+        }
+        __syncthreads();
+        float inv_d = smem[0];
+
+        uint4 sum_reg = make_uint4(0,0,0,0);
+        float ss2 = 0.0f;
+        if (tid < d4) {
+            uint4 rv = r4[tid], gdv = __ldg(&gd4[tid]);
+            auto step2 = [&](unsigned int ru, unsigned int gu, float da, float db, unsigned int& out_u) {
+                float r0, r1, g0, g1, n0, n1, s0, s1;
+                bf16x2_to_f32x2_fast(ru, r0, r1); bf16x2_to_f32x2_fast(gu, g0, g1);
+                float nd0 = da * inv_d * (zero_centered ? (1.0f + g0) : g0);
+                float nd1 = db * inv_d * (zero_centered ? (1.0f + g1) : g1);
+                bf16x2_to_f32x2_fast(f32x2_to_bf16x2_hw(nd0, nd1), n0, n1);
+                out_u = f32x2_to_bf16x2_hw(r0 + n0, r1 + n1);
+                bf16x2_to_f32x2_fast(out_u, s0, s1);
+                ss2 = fmaf(s0, s0, fmaf(s1, s1, ss2));
+            };
+            step2(rv.x, gdv.x, d0,  d1, sum_reg.x);
+            step2(rv.y, gdv.y, d2,  d3, sum_reg.y);
+            step2(rv.z, gdv.z, d4v, d5, sum_reg.z);
+            step2(rv.w, gdv.w, d6,  d7, sum_reg.w);
+            r4[tid] = sum_reg;
+        }
+        ss2 = warp_reduce_sum(ss2);
+        if (lane == 0u) smem[warp] = ss2;
+        __syncthreads();
+        if (warp == 0u) {
+            float v = (lane < 8u) ? smem[lane] : 0.0f;
+            for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+            if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+        }
+        __syncthreads();
+        if (tid < d4) {
+            float inv_r = smem[0];
+            uint4 gnv = __ldg(&gn4[tid]), out;
+            float x0, x1, g0, g1;
+            bf16x2_to_f32x2_fast(sum_reg.x, x0, x1); bf16x2_to_f32x2_fast(gnv.x, g0, g1);
+            out.x = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+            bf16x2_to_f32x2_fast(sum_reg.y, x0, x1); bf16x2_to_f32x2_fast(gnv.y, g0, g1);
+            out.y = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+            bf16x2_to_f32x2_fast(sum_reg.z, x0, x1); bf16x2_to_f32x2_fast(gnv.z, g0, g1);
+            out.z = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+            bf16x2_to_f32x2_fast(sum_reg.w, x0, x1); bf16x2_to_f32x2_fast(gnv.w, g0, g1);
+            out.w = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+            n4[tid] = out;
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (unsigned int i = tid; i < d4; i += 256u) {
+        uint4 dv = d4p[i]; float a, b;
+        bf16x2_to_f32x2_fast(dv.x, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+        bf16x2_to_f32x2_fast(dv.y, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+        bf16x2_to_f32x2_fast(dv.z, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+        bf16x2_to_f32x2_fast(dv.w, a, b); ss = fmaf(a, a, fmaf(b, b, ss));
+    }
+    ss = warp_reduce_sum(ss);
+    if (lane == 0u) smem[warp] = ss;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv_d = smem[0], ss2 = 0.0f;
+    for (unsigned int i = tid; i < d4; i += 256u) {
+        uint4 dv = d4p[i], rv = r4[i], gdv = __ldg(&gd4[i]), sreg;
+        auto st2 = [&](unsigned int du, unsigned int ru, unsigned int gu, unsigned int& ou) {
+            float d0, d1, r0, r1, g0, g1, n0, n1, s0, s1;
+            bf16x2_to_f32x2_fast(du, d0, d1); bf16x2_to_f32x2_fast(ru, r0, r1); bf16x2_to_f32x2_fast(gu, g0, g1);
+            bf16x2_to_f32x2_fast(f32x2_to_bf16x2_hw(d0 * inv_d * (zero_centered ? (1.0f + g0) : g0),
+                                                    d1 * inv_d * (zero_centered ? (1.0f + g1) : g1)), n0, n1);
+            ou = f32x2_to_bf16x2_hw(r0 + n0, r1 + n1);
+            bf16x2_to_f32x2_fast(ou, s0, s1); ss2 = fmaf(s0, s0, fmaf(s1, s1, ss2));
+        };
+        st2(dv.x, rv.x, gdv.x, sreg.x); st2(dv.y, rv.y, gdv.y, sreg.y);
+        st2(dv.z, rv.z, gdv.z, sreg.z); st2(dv.w, rv.w, gdv.w, sreg.w);
+        r4[i] = sreg;
+    }
+    ss2 = warp_reduce_sum(ss2);
+    if (lane == 0u) smem[warp] = ss2;
+    __syncthreads();
+    if (warp == 0u) {
+        float v = (lane < 8u) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0u) smem[0] = rsqrtf(v / (float)D + eps);
+    }
+    __syncthreads();
+    float inv_r = smem[0];
+    for (unsigned int i = tid; i < d4; i += 256u) {
+        uint4 sreg = r4[i], gnv = __ldg(&gn4[i]), out;
+        float x0, x1, g0, g1;
+        bf16x2_to_f32x2_fast(sreg.x, x0, x1); bf16x2_to_f32x2_fast(gnv.x, g0, g1);
+        out.x = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(sreg.y, x0, x1); bf16x2_to_f32x2_fast(gnv.y, g0, g1);
+        out.y = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(sreg.z, x0, x1); bf16x2_to_f32x2_fast(gnv.z, g0, g1);
+        out.z = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        bf16x2_to_f32x2_fast(sreg.w, x0, x1); bf16x2_to_f32x2_fast(gnv.w, g0, g1);
+        out.w = f32x2_to_bf16x2_hw(x0 * inv_r * (zero_centered ? (1.0f + g0) : g0), x1 * inv_r * (zero_centered ? (1.0f + g1) : g1));
+        n4[i] = out;
+    }
+}
+
+// Fast 1-block-per-token vectorized QK-Norm + half-split RoPE + KV-Scatter (hd <= 256, hd % 16 == 0)
+__global__ void drex_rope_kv_scatter_packed_qknorm_fast(
+    const unsigned short* __restrict__ QKV,
+    const unsigned short* __restrict__ q_norm_w,
+    const unsigned short* __restrict__ k_norm_w,
+    unsigned short* __restrict__ Q_out,
+    unsigned short* __restrict__ K_cache,
+    unsigned short* __restrict__ V_cache,
+    const float* __restrict__ cos_tbl, const float* __restrict__ sin_tbl,
+    const unsigned int* __restrict__ d_pos_arr,
+    const unsigned int* __restrict__ d_seq_offs,
+    const unsigned int* __restrict__ d_seq_lens,
+    unsigned int B, unsigned int total_tok, unsigned int num_heads, unsigned int num_kv_heads,
+    unsigned int head_dim, unsigned int max_seq, unsigned int layer_idx, unsigned int num_layers,
+    float eps, int zero_centered, int has_qn, int has_kn)
+{
+    unsigned int gt = blockIdx.x;
+    if (gt >= total_tok) return;
+    unsigned int b = 0u, pos = 0u;
+    if (B == 1u) { pos = d_pos_arr[0] + gt; }
+    else {
+        for (unsigned int bi = 0u; bi < B; ++bi) {
+            unsigned int off = d_seq_offs[bi], sl = d_seq_lens[bi];
+            if (gt >= off && gt < off + sl) { b = bi; pos = d_pos_arr[bi] + (gt - off); break; }
+        }
+    }
+    if (pos >= max_seq) return;
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    unsigned int q_dim = num_heads * head_dim, kv_dim = num_kv_heads * head_dim;
+    unsigned int half = head_dim >> 1, half2 = half >> 1;
+    const unsigned short* row = QKV + (unsigned long long)gt * (q_dim + 2u * kv_dim);
+    const float* cs = cos_tbl + (unsigned long long)pos * half;
+    const float* sn = sin_tbl + (unsigned long long)pos * half;
+    const unsigned long long layer_stride = (unsigned long long)num_kv_heads * max_seq * head_dim;
+    const unsigned long long kv_layer_base = (unsigned long long)b * num_layers * layer_stride
+                                           + (unsigned long long)layer_idx * layer_stride;
+
+    for (unsigned int h = warp; h < num_heads; h += 4u) {
+        const unsigned short* q_in = row + (unsigned long long)h * head_dim;
+        unsigned short* q_dst = Q_out + ((unsigned long long)gt * num_heads + h) * head_dim;
+        float inv_q = 1.0f;
+        if (has_qn) {
+            float ss = 0.0f;
+            for (unsigned int d2 = lane; d2 < half2; d2 += 32u) {
+                unsigned int d = d2 << 1; float a0, a1, b0, b1;
+                bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&q_in[d]), a0, a1);
+                bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&q_in[d + half]), b0, b1);
+                ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, fmaf(b1, b1, ss))));
+            }
+            ss = warp_reduce_sum(ss);
+            inv_q = __shfl_sync(0xFFFFFFFFu, rsqrtf(ss / (float)head_dim + eps), 0);
+        }
+        for (unsigned int d2 = lane; d2 < half2; d2 += 32u) {
+            unsigned int d = d2 << 1; float x0a, x0b, x1a, x1b;
+            bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&q_in[d]), x0a, x0b);
+            bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&q_in[d + half]), x1a, x1b);
+            if (has_qn) {
+                float g0a, g0b, g1a, g1b;
+                bf16x2_to_f32x2_fast(__ldg(reinterpret_cast<const unsigned int*>(&q_norm_w[d])), g0a, g0b);
+                bf16x2_to_f32x2_fast(__ldg(reinterpret_cast<const unsigned int*>(&q_norm_w[d + half])), g1a, g1b);
+                x0a *= inv_q * (zero_centered ? (1.0f + g0a) : g0a);
+                x0b *= inv_q * (zero_centered ? (1.0f + g0b) : g0b);
+                x1a *= inv_q * (zero_centered ? (1.0f + g1a) : g1a);
+                x1b *= inv_q * (zero_centered ? (1.0f + g1b) : g1b);
+            }
+            float2 c2 = __ldg(reinterpret_cast<const float2*>(&cs[d]));
+            float2 s2 = __ldg(reinterpret_cast<const float2*>(&sn[d]));
+            *reinterpret_cast<unsigned int*>(&q_dst[d])        = f32x2_to_bf16x2_hw(x0a * c2.x - x1a * s2.x, x0b * c2.y - x1b * s2.y);
+            *reinterpret_cast<unsigned int*>(&q_dst[d + half]) = f32x2_to_bf16x2_hw(x1a * c2.x + x0a * s2.x, x1b * c2.y + x0b * s2.y);
+        }
+    }
+    for (unsigned int h = warp; h < num_kv_heads; h += 4u) {
+        const unsigned short* k_in = row + q_dim + (unsigned long long)h * head_dim;
+        const unsigned short* v_in = row + q_dim + kv_dim + (unsigned long long)h * head_dim;
+        const unsigned long long dst_off = kv_layer_base + ((unsigned long long)h * max_seq + pos) * head_dim;
+        float inv_k = 1.0f;
+        if (has_kn) {
+            float ss = 0.0f;
+            for (unsigned int d2 = lane; d2 < half2; d2 += 32u) {
+                unsigned int d = d2 << 1; float a0, a1, b0, b1;
+                bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&k_in[d]), a0, a1);
+                bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&k_in[d + half]), b0, b1);
+                ss = fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, fmaf(b1, b1, ss))));
+            }
+            ss = warp_reduce_sum(ss);
+            inv_k = __shfl_sync(0xFFFFFFFFu, rsqrtf(ss / (float)head_dim + eps), 0);
+        }
+        for (unsigned int d2 = lane; d2 < half2; d2 += 32u) {
+            unsigned int d = d2 << 1; float x0a, x0b, x1a, x1b;
+            bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&k_in[d]), x0a, x0b);
+            bf16x2_to_f32x2_fast(*reinterpret_cast<const unsigned int*>(&k_in[d + half]), x1a, x1b);
+            if (has_kn) {
+                float g0a, g0b, g1a, g1b;
+                bf16x2_to_f32x2_fast(__ldg(reinterpret_cast<const unsigned int*>(&k_norm_w[d])), g0a, g0b);
+                bf16x2_to_f32x2_fast(__ldg(reinterpret_cast<const unsigned int*>(&k_norm_w[d + half])), g1a, g1b);
+                x0a *= inv_k * (zero_centered ? (1.0f + g0a) : g0a);
+                x0b *= inv_k * (zero_centered ? (1.0f + g0b) : g0b);
+                x1a *= inv_k * (zero_centered ? (1.0f + g1a) : g1a);
+                x1b *= inv_k * (zero_centered ? (1.0f + g1b) : g1b);
+            }
+            float2 c2 = __ldg(reinterpret_cast<const float2*>(&cs[d]));
+            float2 s2 = __ldg(reinterpret_cast<const float2*>(&sn[d]));
+            *reinterpret_cast<unsigned int*>(&K_cache[dst_off + d])        = f32x2_to_bf16x2_hw(x0a * c2.x - x1a * s2.x, x0b * c2.y - x1b * s2.y);
+            *reinterpret_cast<unsigned int*>(&K_cache[dst_off + d + half]) = f32x2_to_bf16x2_hw(x1a * c2.x + x0a * s2.x, x1b * c2.y + x0b * s2.y);
+        }
+        unsigned int hd8 = head_dim >> 3;
+        for (unsigned int d8 = lane; d8 < hd8; d8 += 32u) {
+            reinterpret_cast<uint4*>(V_cache + dst_off)[d8] = reinterpret_cast<const uint4*>(v_in)[d8];
+        }
+    }
+}
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastImmaWideQ8Src = R"CU(
+extern "C" {
+
+#if __CUDA_ARCH__ >= 800
+// 8-warp (256 threads) ldmatrix.x4 BK=64 2-stage cp.async Q8_0 IMMA (~41 TOPS, full FP32 acc, K % 64 == 0!)
+#define DREX_DEFINE_IMMA_Q8A_8W(NAME, BM, BN, WM, WN, W_N_SHIFT, W_N_MASK) \
+__global__ void __launch_bounds__(256, 2) NAME( \
+    const signed char* __restrict__ X_qs, const float* __restrict__ X_sc, \
+    const signed char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc, \
+    const float* __restrict__ bias, unsigned short* __restrict__ Y, \
+    unsigned int M, unsigned int N, unsigned int K, int has_bias) \
+{ \
+    constexpr unsigned int TM = (WM) / 16u; \
+    constexpr unsigned int TN = (WN) / 8u; \
+    constexpr unsigned int NG = (TN) / 2u; \
+    unsigned int grid_m = (M + (BM) - 1u) / (BM); \
+    unsigned int grid_n = (N + (BN) - 1u) / (BN); \
+    unsigned int grp_sz = 8u * grid_n; \
+    unsigned int grp_id = blockIdx.x / grp_sz; \
+    unsigned int first_m = grp_id * 8u; \
+    unsigned int grp_m = (grid_m - first_m < 8u) ? (grid_m - first_m) : 8u; \
+    unsigned int in_grp = blockIdx.x % grp_sz; \
+    unsigned int bm = first_m + (in_grp % grp_m); \
+    unsigned int bn = in_grp / grp_m; \
+    unsigned int m0 = bm * (BM), n0 = bn * (BN); \
+    if (m0 >= M || n0 >= N) return; \
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u; \
+    unsigned int wm = warp >> (W_N_SHIFT), wn = warp & (W_N_MASK); \
+    unsigned int g = lane >> 2, t = lane & 3u; \
+    unsigned int nb = K >> 5, nb2 = nb >> 1; \
+    extern __shared__ unsigned char smem_imma[]; \
+    signed char* sm_A = reinterpret_cast<signed char*>(smem_imma); \
+    signed char* sm_B = sm_A + 2 * (BM) * 64; \
+    float* sm_sx = reinterpret_cast<float*>(sm_B + 2 * (BN) * 64); \
+    float* sm_sw = sm_sx + 2 * (BM) * 2; \
+    float acc[TM][TN][4]; \
+    _Pragma("unroll") \
+    for (unsigned int i = 0u; i < TM; ++i) \
+        _Pragma("unroll") \
+        for (unsigned int j = 0u; j < TN; ++j) { acc[i][j][0]=0.0f; acc[i][j][1]=0.0f; acc[i][j][2]=0.0f; acc[i][j][3]=0.0f; } \
+    auto load_stage = [&](unsigned int stg, unsigned int kb2) { \
+        unsigned int kb0 = kb2 * 2u, koff = kb0 * 32u; \
+        signed char* pA = sm_A + stg * ((BM) * 64u); \
+        signed char* pB = sm_B + stg * ((BN) * 64u); \
+        float* pSx = sm_sx + stg * ((BM) * 2u); \
+        float* pSw = sm_sw + stg * ((BN) * 2u); \
+        for (unsigned int idx = tid; idx < (BM) * 4u; idx += 256u) { \
+            unsigned int r = idx >> 2, c16 = idx & 3u, cs = c16 ^ (r & 3u); \
+            unsigned int gm = m0 + r; \
+            if (gm < M) cp_async_16(&pA[r * 64u + cs * 16u], X_qs + (unsigned long long)gm * K + koff + c16 * 16u); \
+            else *reinterpret_cast<uint4*>(&pA[r * 64u + cs * 16u]) = make_uint4(0,0,0,0); \
+        } \
+        for (unsigned int idx = tid; idx < (BN) * 4u; idx += 256u) { \
+            unsigned int r = idx >> 2, c16 = idx & 3u, cs = c16 ^ (r & 3u); \
+            unsigned int gn = n0 + r; \
+            if (gn < N) cp_async_16(&pB[r * 64u + cs * 16u], W_qs + (unsigned long long)gn * K + koff + c16 * 16u); \
+            else *reinterpret_cast<uint4*>(&pB[r * 64u + cs * 16u]) = make_uint4(0,0,0,0); \
+        } \
+        cp_async_commit(); \
+        for (unsigned int idx = tid; idx < (BM) * 2u; idx += 256u) { \
+            unsigned int r = idx >> 1, sub = idx & 1u, gm = m0 + r; \
+            pSx[sub * (BM) + r] = (gm < M) ? __ldg(&X_sc[(unsigned long long)gm * nb + kb0 + sub]) : 0.0f; \
+        } \
+        for (unsigned int idx = tid; idx < (BN) * 2u; idx += 256u) { \
+            unsigned int r = idx >> 1, sub = idx & 1u, gn = n0 + r; \
+            pSw[sub * (BN) + r] = (gn < N) ? fp16_to_f32(__ldg(&W_sc[(unsigned long long)gn * nb + kb0 + sub])) : 0.0f; \
+        } \
+    }; \
+    load_stage(0u, 0u); \
+    cp_async_wait_0(); \
+    __syncthreads(); \
+    for (unsigned int kb2 = 0u; kb2 < nb2; ++kb2) { \
+        unsigned int cur = kb2 & 1u; \
+        if (kb2 + 1u < nb2) load_stage(cur ^ 1u, kb2 + 1u); \
+        const signed char* pA = sm_A + cur * ((BM) * 64u); \
+        const signed char* pB = sm_B + cur * ((BN) * 64u); \
+        const float* pSx = sm_sx + cur * ((BM) * 2u); \
+        const float* pSw = sm_sw + cur * ((BN) * 2u); \
+        _Pragma("unroll") \
+        for (unsigned int sub = 0u; sub < 2u; ++sub) { \
+            unsigned int a0[TM], a1[TM], a2[TM], a3[TM]; \
+            float sx0[TM], sx1[TM]; \
+            _Pragma("unroll") \
+            for (unsigned int im = 0u; im < TM; ++im) { \
+                unsigned int ar = wm * (WM) + im * 16u + (lane & 15u); \
+                unsigned int ac16 = (sub * 2u + (lane >> 4)) ^ (ar & 3u); \
+                unsigned int aaddr = smem_u32(&pA[ar * 64u + ac16 * 16u]); \
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" \
+                             : "=r"(a0[im]), "=r"(a1[im]), "=r"(a2[im]), "=r"(a3[im]) : "r"(aaddr)); \
+                unsigned int r0 = wm * (WM) + im * 16u + g; \
+                sx0[im] = pSx[sub * (BM) + r0]; \
+                sx1[im] = pSx[sub * (BM) + r0 + 8u]; \
+            } \
+            _Pragma("unroll") \
+            for (unsigned int ng = 0u; ng < NG; ++ng) { \
+                unsigned int br = wn * (WN) + ng * 16u + ((lane >> 4) * 8u) + (lane & 7u); \
+                unsigned int bc16 = (sub * 2u + ((lane >> 3) & 1u)) ^ (br & 3u); \
+                unsigned int bf[4]; \
+                unsigned int baddr = smem_u32(&pB[br * 64u + bc16 * 16u]); \
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" \
+                             : "=r"(bf[0]), "=r"(bf[1]), "=r"(bf[2]), "=r"(bf[3]) : "r"(baddr)); \
+                unsigned int nc0 = wn * (WN) + (ng * 2u) * 8u + t * 2u; \
+                float sw00 = pSw[sub * (BN) + nc0],     sw01 = pSw[sub * (BN) + nc0 + 1u]; \
+                float sw10 = pSw[sub * (BN) + nc0 + 8u], sw11 = pSw[sub * (BN) + nc0 + 9u]; \
+                _Pragma("unroll") \
+                for (unsigned int im = 0u; im < TM; ++im) { \
+                    int d0=0,d1=0,d2=0,d3=0, e0=0,e1=0,e2=0,e3=0; \
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n" \
+                        : "=r"(d0),"=r"(d1),"=r"(d2),"=r"(d3) : "r"(a0[im]),"r"(a1[im]),"r"(a2[im]),"r"(a3[im]),"r"(bf[0]),"r"(bf[1]),"r"(0),"r"(0),"r"(0),"r"(0)); \
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n" \
+                        : "=r"(e0),"=r"(e1),"=r"(e2),"=r"(e3) : "r"(a0[im]),"r"(a1[im]),"r"(a2[im]),"r"(a3[im]),"r"(bf[2]),"r"(bf[3]),"r"(0),"r"(0),"r"(0),"r"(0)); \
+                    acc[im][ng*2][0]   = fmaf(sx0[im] * sw00, (float)d0, acc[im][ng*2][0]); \
+                    acc[im][ng*2][1]   = fmaf(sx0[im] * sw01, (float)d1, acc[im][ng*2][1]); \
+                    acc[im][ng*2][2]   = fmaf(sx1[im] * sw00, (float)d2, acc[im][ng*2][2]); \
+                    acc[im][ng*2][3]   = fmaf(sx1[im] * sw01, (float)d3, acc[im][ng*2][3]); \
+                    acc[im][ng*2+1][0] = fmaf(sx0[im] * sw10, (float)e0, acc[im][ng*2+1][0]); \
+                    acc[im][ng*2+1][1] = fmaf(sx0[im] * sw11, (float)e1, acc[im][ng*2+1][1]); \
+                    acc[im][ng*2+1][2] = fmaf(sx1[im] * sw10, (float)e2, acc[im][ng*2+1][2]); \
+                    acc[im][ng*2+1][3] = fmaf(sx1[im] * sw11, (float)e3, acc[im][ng*2+1][3]); \
+                } \
+            } \
+        } \
+        if (kb2 + 1u < nb2) cp_async_wait_0(); \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (unsigned int jn = 0u; jn < TN; ++jn) { \
+        unsigned int col = n0 + wn * (WN) + jn * 8u + t * 2u; \
+        if (col >= N) continue; \
+        bool has1 = (col + 1u < N); \
+        float bv0 = has_bias ? __ldg(&bias[col]) : 0.0f; \
+        float bv1 = (has_bias && has1) ? __ldg(&bias[col + 1u]) : 0.0f; \
+        _Pragma("unroll") \
+        for (unsigned int im = 0u; im < TM; ++im) { \
+            unsigned int row0 = m0 + wm * (WM) + im * 16u + g, row1 = row0 + 8u; \
+            if (row0 < M) { \
+                float v0 = acc[im][jn][0] + bv0, v1 = acc[im][jn][1] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row0 * N + col]) = f32x2_to_bf16x2_hw(v0, v1); \
+                else Y[(unsigned long long)row0 * N + col] = f32_to_bf16(v0); \
+            } \
+            if (row1 < M) { \
+                float v2 = acc[im][jn][2] + bv0, v3 = acc[im][jn][3] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row1 * N + col]) = f32x2_to_bf16x2_hw(v2, v3); \
+                else Y[(unsigned long long)row1 * N + col] = f32_to_bf16(v2); \
+            } \
+        } \
+    } \
+}
+
+DREX_DEFINE_IMMA_Q8A_8W(drex_imma_q8a_64x128_8w,  64,  128, 32, 32, 2u, 3u)
+DREX_DEFINE_IMMA_Q8A_8W(drex_imma_q8a_128x128_8w, 128, 128, 32, 64, 1u, 1u)
+#undef DREX_DEFINE_IMMA_Q8A_8W
+#endif
+
+} // extern "C"
+)CU";
+
+static const char* kCudaFastImmaWideQ4Src = R"CU(
+extern "C" {
+
+#if __CUDA_ARCH__ >= 800
+// 8-warp (256 threads) ldmatrix.x4(A) + packed 4-bit B, BK=64 2-stage cp.async Q4_0 IMMA!
+#define DREX_DEFINE_IMMA_Q4A_8W(NAME, BM, BN, WM, WN, W_N_SHIFT, W_N_MASK) \
+__global__ void __launch_bounds__(256, 2) NAME( \
+    const signed char* __restrict__ X_qs, const float* __restrict__ X_sc, const float* __restrict__ X_sum, \
+    const unsigned char* __restrict__ W_qs, const unsigned short* __restrict__ W_sc, \
+    const float* __restrict__ bias, unsigned short* __restrict__ Y, \
+    unsigned int M, unsigned int N, unsigned int K, int has_bias) \
+{ \
+    constexpr unsigned int TM = (WM) / 16u; \
+    constexpr unsigned int TN = (WN) / 8u; \
+    unsigned int grid_m = (M + (BM) - 1u) / (BM); \
+    unsigned int grid_n = (N + (BN) - 1u) / (BN); \
+    unsigned int grp_sz = 8u * grid_n; \
+    unsigned int grp_id = blockIdx.x / grp_sz; \
+    unsigned int first_m = grp_id * 8u; \
+    unsigned int grp_m = (grid_m - first_m < 8u) ? (grid_m - first_m) : 8u; \
+    unsigned int in_grp = blockIdx.x % grp_sz; \
+    unsigned int bm = first_m + (in_grp % grp_m); \
+    unsigned int bn = in_grp / grp_m; \
+    unsigned int m0 = bm * (BM), n0 = bn * (BN); \
+    if (m0 >= M || n0 >= N) return; \
+    unsigned int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u; \
+    unsigned int wm = warp >> (W_N_SHIFT), wn = warp & (W_N_MASK); \
+    unsigned int g = lane >> 2, t = lane & 3u; \
+    unsigned int nb = K >> 5, nb2 = nb >> 1; \
+    extern __shared__ unsigned char smem_imma[]; \
+    signed char* sm_A = reinterpret_cast<signed char*>(smem_imma); \
+    unsigned char* sm_B = reinterpret_cast<unsigned char*>(sm_A + 2 * (BM) * 64); \
+    float* sm_sx = reinterpret_cast<float*>(sm_B + 2 * (BN) * 32); \
+    float* sm_xs = sm_sx + 2 * (BM) * 2; \
+    float* sm_sw = sm_xs + 2 * (BM) * 2; \
+    float acc[TM][TN][4]; \
+    _Pragma("unroll") \
+    for (unsigned int i = 0u; i < TM; ++i) \
+        _Pragma("unroll") \
+        for (unsigned int j = 0u; j < TN; ++j) { acc[i][j][0]=0.0f; acc[i][j][1]=0.0f; acc[i][j][2]=0.0f; acc[i][j][3]=0.0f; } \
+    auto load_stage = [&](unsigned int stg, unsigned int kb2) { \
+        unsigned int kb0 = kb2 * 2u, koff = kb0 * 32u, koff4 = kb0 * 16u; \
+        signed char* pA = sm_A + stg * ((BM) * 64u); \
+        unsigned char* pB = sm_B + stg * ((BN) * 32u); \
+        float* pSx = sm_sx + stg * ((BM) * 2u); \
+        float* pXs = sm_xs + stg * ((BM) * 2u); \
+        float* pSw = sm_sw + stg * ((BN) * 2u); \
+        for (unsigned int idx = tid; idx < (BM) * 4u; idx += 256u) { \
+            unsigned int r = idx >> 2, c16 = idx & 3u, cs = c16 ^ (r & 3u); \
+            unsigned int gm = m0 + r; \
+            if (gm < M) cp_async_16(&pA[r * 64u + cs * 16u], X_qs + (unsigned long long)gm * K + koff + c16 * 16u); \
+            else *reinterpret_cast<uint4*>(&pA[r * 64u + cs * 16u]) = make_uint4(0,0,0,0); \
+        } \
+        for (unsigned int idx = tid; idx < (BN) * 2u; idx += 256u) { \
+            unsigned int r = idx >> 1, sub = idx & 1u, gn = n0 + r; \
+            unsigned char* dst = &pB[r * 32u + (sub ^ ((r >> 2) & 1u)) * 16u]; \
+            if (gn < N) cp_async_16(dst, W_qs + (unsigned long long)gn * (K >> 1) + koff4 + sub * 16u); \
+            else *reinterpret_cast<uint4*>(dst) = make_uint4(0,0,0,0); \
+        } \
+        cp_async_commit(); \
+        for (unsigned int idx = tid; idx < (BM) * 2u; idx += 256u) { \
+            unsigned int r = idx >> 1, sub = idx & 1u, gm = m0 + r; \
+            pSx[sub * (BM) + r] = (gm < M) ? __ldg(&X_sc[(unsigned long long)gm * nb + kb0 + sub]) : 0.0f; \
+            pXs[sub * (BM) + r] = (gm < M) ? (-8.0f * __ldg(&X_sum[(unsigned long long)gm * nb + kb0 + sub])) : 0.0f; \
+        } \
+        for (unsigned int idx = tid; idx < (BN) * 2u; idx += 256u) { \
+            unsigned int r = idx >> 1, sub = idx & 1u, gn = n0 + r; \
+            pSw[sub * (BN) + r] = (gn < N) ? fp16_to_f32(__ldg(&W_sc[(unsigned long long)gn * nb + kb0 + sub])) : 0.0f; \
+        } \
+    }; \
+    load_stage(0u, 0u); \
+    cp_async_wait_0(); \
+    __syncthreads(); \
+    for (unsigned int kb2 = 0u; kb2 < nb2; ++kb2) { \
+        unsigned int cur = kb2 & 1u; \
+        if (kb2 + 1u < nb2) load_stage(cur ^ 1u, kb2 + 1u); \
+        const signed char* pA = sm_A + cur * ((BM) * 64u); \
+        const unsigned char* pB = sm_B + cur * ((BN) * 32u); \
+        const float* pSx = sm_sx + cur * ((BM) * 2u); \
+        const float* pXs = sm_xs + cur * ((BM) * 2u); \
+        const float* pSw = sm_sw + cur * ((BN) * 2u); \
+        _Pragma("unroll") \
+        for (unsigned int sub = 0u; sub < 2u; ++sub) { \
+            unsigned int a0[TM], a1[TM], a2[TM], a3[TM]; \
+            float sx0[TM], sx1[TM], xs0[TM], xs1[TM]; \
+            _Pragma("unroll") \
+            for (unsigned int im = 0u; im < TM; ++im) { \
+                unsigned int ar = wm * (WM) + im * 16u + (lane & 15u); \
+                unsigned int ac16 = (sub * 2u + (lane >> 4)) ^ (ar & 3u); \
+                unsigned int aaddr = smem_u32(&pA[ar * 64u + ac16 * 16u]); \
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" \
+                             : "=r"(a0[im]), "=r"(a1[im]), "=r"(a2[im]), "=r"(a3[im]) : "r"(aaddr)); \
+                unsigned int r0 = wm * (WM) + im * 16u + g; \
+                sx0[im] = pSx[sub * (BM) + r0]; sx1[im] = pSx[sub * (BM) + r0 + 8u]; \
+                xs0[im] = pXs[sub * (BM) + r0]; xs1[im] = pXs[sub * (BM) + r0 + 8u]; \
+            } \
+            _Pragma("unroll") \
+            for (unsigned int jn = 0u; jn < TN; ++jn) { \
+                unsigned int nr = wn * (WN) + jn * 8u + g; \
+                unsigned int w32 = *reinterpret_cast<const unsigned int*>(&pB[nr * 32u + (sub ^ ((nr >> 2) & 1u)) * 16u + t * 4u]); \
+                unsigned int b0 = w32 & 0x0F0F0F0Fu, b1 = (w32 >> 4) & 0x0F0F0F0Fu; \
+                unsigned int nc = wn * (WN) + jn * 8u + t * 2u; \
+                float sw0 = pSw[sub * (BN) + nc], sw1 = pSw[sub * (BN) + nc + 1u]; \
+                _Pragma("unroll") \
+                for (unsigned int im = 0u; im < TM; ++im) { \
+                    int d0=0,d1=0,d2=0,d3=0; \
+                    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n" \
+                        : "=r"(d0),"=r"(d1),"=r"(d2),"=r"(d3) : "r"(a0[im]),"r"(a1[im]),"r"(a2[im]),"r"(a3[im]),"r"(b0),"r"(b1),"r"(0),"r"(0),"r"(0),"r"(0)); \
+                    acc[im][jn][0] = fmaf(sw0, fmaf(sx0[im], (float)d0, xs0[im]), acc[im][jn][0]); \
+                    acc[im][jn][1] = fmaf(sw1, fmaf(sx0[im], (float)d1, xs0[im]), acc[im][jn][1]); \
+                    acc[im][jn][2] = fmaf(sw0, fmaf(sx1[im], (float)d2, xs1[im]), acc[im][jn][2]); \
+                    acc[im][jn][3] = fmaf(sw1, fmaf(sx1[im], (float)d3, xs1[im]), acc[im][jn][3]); \
+                } \
+            } \
+        } \
+        if (kb2 + 1u < nb2) cp_async_wait_0(); \
+        __syncthreads(); \
+    } \
+    _Pragma("unroll") \
+    for (unsigned int jn = 0u; jn < TN; ++jn) { \
+        unsigned int col = n0 + wn * (WN) + jn * 8u + t * 2u; \
+        if (col >= N) continue; \
+        bool has1 = (col + 1u < N); \
+        float bv0 = has_bias ? __ldg(&bias[col]) : 0.0f; \
+        float bv1 = (has_bias && has1) ? __ldg(&bias[col + 1u]) : 0.0f; \
+        _Pragma("unroll") \
+        for (unsigned int im = 0u; im < TM; ++im) { \
+            unsigned int row0 = m0 + wm * (WM) + im * 16u + g, row1 = row0 + 8u; \
+            if (row0 < M) { \
+                float v0 = acc[im][jn][0] + bv0, v1 = acc[im][jn][1] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row0 * N + col]) = f32x2_to_bf16x2_hw(v0, v1); \
+                else Y[(unsigned long long)row0 * N + col] = f32_to_bf16(v0); \
+            } \
+            if (row1 < M) { \
+                float v2 = acc[im][jn][2] + bv0, v3 = acc[im][jn][3] + bv1; \
+                if (has1) *reinterpret_cast<unsigned int*>(&Y[(unsigned long long)row1 * N + col]) = f32x2_to_bf16x2_hw(v2, v3); \
+                else Y[(unsigned long long)row1 * N + col] = f32_to_bf16(v2); \
+            } \
+        } \
+    } \
+}
+
+DREX_DEFINE_IMMA_Q4A_8W(drex_imma_q4a_64x128_8w,  64,  128, 32, 32, 2u, 3u)
+DREX_DEFINE_IMMA_Q4A_8W(drex_imma_q4a_128x128_8w, 128, 128, 32, 64, 1u, 1u)
+#undef DREX_DEFINE_IMMA_Q4A_8W
+#endif
 
 } // extern "C"
 )CU";
