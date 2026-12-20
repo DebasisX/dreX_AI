@@ -78,6 +78,25 @@ struct ModelWorkload {
     bool        multimodal         = false;
     std::vector<OperatorShape> ops;
 
+    // Zero denotes full attention. Some models alternate full and local layers.
+    std::vector<std::size_t> attention_windows;
+
+    double attention_pairs(std::size_t tokens, bool decode) const noexcept {
+        double pairs = 0;
+        for (std::size_t i = 0; i < layers; ++i) {
+            const auto window = i < attention_windows.size() ? attention_windows[i] : sliding_window;
+            const double w = static_cast<double>(window ? std::min(window, tokens) : tokens);
+            pairs += decode ? w : w * (2.0 * tokens - w + 1) / 2;
+        }
+        return pairs;
+    }
+    double attention_flops(std::size_t tokens, bool decode) const noexcept {
+        return 4.0 * heads * head_dim * attention_pairs(tokens, decode);
+    }
+    double kv_read_bytes(std::size_t tokens) const noexcept {
+        return layers ? attention_pairs(tokens, true) * kv_bytes_per_token / layers : 0;
+    }
+
     // Identical shapes are merged: one measurement covers all their executions
     void add(OperatorShape op) {
         if (op.N == 0 || op.K == 0 || op.per_forward == 0) return;
@@ -150,6 +169,7 @@ inline std::string workload_fingerprint(const ModelWorkload& w) {
                                 w.kv_bytes_per_token, w.sliding_window})
         f.add(static_cast<std::uint64_t>(v));
     f.add(static_cast<std::uint64_t>((w.tied_embeddings ? 1u : 0u) | (w.multimodal ? 2u : 0u)));
+    for (const auto window : w.attention_windows) f.add(static_cast<std::uint64_t>(window));
     for (const OperatorShape& o : w.ops) {
         f.add(static_cast<std::uint64_t>(o.fmt));
         for (const std::size_t v : {o.N, o.K, o.row_bytes, o.stream_row_bytes, o.per_forward})

@@ -208,7 +208,7 @@ void print_help() {
               << "  --kv-dtype <fmt>     KV cache precision: bf16|int8|fp8|q4_0 (default: bf16)\n"
               << "  --hw <mask>          Device mask: all|cpu|gpu|npu|cpu+gpu|cuda|rocm (default: all)\n"
               << "  --no-hetero          Disable GPU/NPU offload (CPU-only)\n"
-              << "  --tune <mode>        Execution strategy: auto|quick|deep|verify|off (default: auto)\n"
+              << "  --tune <mode>        Execution strategy: auto|quick|deep|verify|off|offline (default: auto)\n"
               << "  --tune-budget <s>    Startup time auto and quick tuning may use (default: 10)\n"
               << "  --strategy-cache <d> Folder for stored strategies (default: per-user cache)\n"
               << "  --help               Show this help\n\n"
@@ -255,7 +255,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-hetero") no_hetero = true;
         else if (a == "--tune") {
             tune = drex::strategy::parse_tune_mode(next_val("--tune"));
-            if (!tune) { std::cerr << "Invalid --tune (auto|quick|deep|verify|off)\n"; return 1; }
+            if (!tune) { std::cerr << "Invalid --tune (auto|quick|deep|verify|off|offline)\n"; return 1; }
         }
         else if (a == "--tune-budget") {
             tuning.startup_budget_s = std::atof(next_val("--tune-budget").c_str());

@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -25,6 +26,7 @@ enum class TuneMode : std::uint8_t {
     Deep,   // full search without the startup budget; resumable
     Verify, // measure the stored winner against the default, change nothing
     Off,    // automatic placement and profile kernels, as without this feature
+    Offline, // verified prepared routes only, with no timed trials
 };
 
 const char* tune_mode_name(TuneMode m) noexcept;
@@ -36,6 +38,11 @@ struct TuneOptions {
     std::size_t prompt_tokens    = 128;   // workload hint: typical prompt length
     std::size_t server_batch     = 0;     // above 1: also tune batched serving for this many sequences
     std::filesystem::path cache_dir;      // empty = StrategyStore::default_root()
+    std::size_t expected_decode_steps = 64;
+    std::vector<std::size_t> prepare_lengths;
+    std::vector<std::size_t> validation_tokens;
+    aligned_vector<float> validation_logits; // Optional trusted final-position reference
+    std::string benchmark_pin; // Explicit diagnostic placement, isolated from normal strategy keys
 };
 
 // One row of the strategy report
@@ -93,6 +100,11 @@ public:
 
     // Request boundary: select the plan of this prompt length. No I/O, no search.
     void on_request(std::size_t prompt_tokens);
+    Status select_request(std::size_t prompt_tokens, std::size_t outputs = 0);
+    bool allow_decode() const noexcept;
+    void complete_prefill(std::size_t tokens);
+    Status restore_prepared(bool required);
+    std::string prepared_key() const;
     // The same for a paged batch in which no sequence is in flight yet
     void on_server_batch();
 
@@ -112,6 +124,9 @@ public:
     const ModelWorkload&        workload() const noexcept { return workload_; }
 
 private:
+    using Routes = std::map<std::size_t, StrategyRecord>;
+    Status prepare(Routes& updates);
+    Status publish(Routes updates);
     struct Reference { // what a correct run of the trial prompt produces
         std::vector<std::size_t> tokens;
         aligned_vector<float>    logits;
@@ -133,6 +148,8 @@ private:
     void   install(std::size_t bucket, StrategyRecord rec);
     void   refresh_nearest() noexcept;
     bool   make_prompt();
+    Status check_short_route(bool measure, Routes* updates = nullptr);
+    void calibrate_long_prompt(double deadline);
     Status verify();
     Status tune(TuneMode mode, bool reopen);
     Status tune_step(std::optional<StrategyRecord>& rec, const StrategyPlan& fallback,
@@ -148,7 +165,7 @@ private:
     bool        tune_head(const std::vector<ShapeKernel>& kernels, bool deep, double deadline_s);
     void        use_head(bool screened);
     Status save(StrategyRecord& rec, bool new_plan);
-    std::string key_for(std::size_t prompt_tokens) const;
+    std::string key_for(std::size_t prompt_tokens, std::optional<std::size_t> steps = {}) const;
     std::string plan_label(const StrategyPlan& p) const;
 
     IModel&                     model_;
@@ -174,6 +191,10 @@ private:
     double                      used_s_         = 0.0;   // startup budget spent on an earlier stage
     std::vector<std::size_t>    prompt_;
     Reference                   reference_;
+    std::vector<aligned_vector<float>> cpu_logits_;
+    std::vector<std::vector<std::size_t>> validation_prompts_;
+    double                      best_request_ms_ = 0;
+    PromotionRules text_rules() const noexcept;
     double                      trial_cost_s_ = 0.0; // slowest trial so far
     double                      trial_deadline_s_ = 0.0; // a running trial stops here
     bool                        short_trials_ = false;  // screening only confirms correctness, pairs decide
@@ -181,6 +202,13 @@ private:
     double                      pair_first_ms_ = 0.0;   // its TTFT
     std::size_t                 pair_token_   = 0;      // its latest token
     std::uint64_t               revision_     = 0;   // of the stored record this run builds on
+    Routes prepared_;
+    std::uint64_t prepared_revision_ = 0;
+    std::size_t saved_trials_ = 0, calibrated_long_ = 0;
+    bool learn_ = false, alternate_horizon_ = false;
+    std::map<std::string, std::optional<StrategyRecord>> horizons_;
+    std::optional<StrategyRecord> request_plan_, short_cpu_;
+    std::size_t offline_prompt_ = 0;
     std::atomic<bool>          cancel_{false};
     RuntimePerformanceMonitor   monitor_;
     TuneReport                  report_;

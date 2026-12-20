@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drex/core/kernel_search.hpp"
+
 #include "drex/components/kv_cache.hpp"
 #include "drex/core/quant_weights.hpp"
 #include "drex/core/status.hpp"
@@ -52,6 +54,7 @@ struct ResidentLayerDesc {
 };
 
 struct ResidentModelDesc {
+    std::shared_ptr<strategy::KernelSearch> kernel_search;
     std::size_t hidden_size     = 0;
     std::size_t intermediate_size = 0;
     std::size_t vocab_size      = 0;

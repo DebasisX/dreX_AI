@@ -293,6 +293,12 @@ DREX_TEST(strategy_record_round_trips, "core,strategy") {
     const auto r = record_from_json(*parsed);
     if (!t.expect(static_cast<bool>(r), r ? "" : r.error().message)) return;
     t.expect(r->plan == s.plan, "plan and kernels are identical");
+    t.expect(!parsed->get("measured_prompt") && !r->measured_prompt, "legacy records have no placement length");
+    auto measured = s;
+    measured.measured_prompt = 128;
+    const auto current = record_from_json(record_to_json(measured));
+    t.expect(current && current->measured_prompt == 128, "preserve placement length");
+    t.expect(!record_from_json(with_field(*parsed, "measured_prompt", json::Value(-1))), "invalid placement length");
     t.expect(r->status == Validation::Validated && r->pairs == 10 && r->windows == 2 && r->gain == s.gain &&
                  r->ci_low == s.ci_low && r->measured.step_ms == s.measured.step_ms && r->created_utc == s.created_utc,
              "evidence is preserved");

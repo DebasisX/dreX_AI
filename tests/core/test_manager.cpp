@@ -24,6 +24,22 @@ void spin_ms(double ms) {
 
 class MockModel final : public IModel {
 public:
+    bool invalid_default = false, short_error = false;
+    Placement executing = Placement::CpuOnly;
+    void set_strategy(const StrategyPlan* p) override {
+        executing = short_error && p ? p->placement : Placement::CpuOnly;
+    }
+    Placement executed_placement() const noexcept override { return executing; }
+    StrategyPlan resolve_plan(const RuntimePlanner&) override {
+        StrategyPlan p;
+        if (invalid_default || short_error) {
+            p.placement = Placement::GpuResident;
+            p.backend = "mock";
+            p.gpu_layers = 4;
+            p.lm_head_on_gpu = true;
+        }
+        return p;
+    }
     bool wrong_when_tuned = false;
     bool screening_is_faster = false; // the screened LM head halves the decode time
     std::size_t paged_forwards = 0;
@@ -44,9 +60,11 @@ public:
         ++kv_;
         return next(token, (fast(pl) ? 0.5 : 1.0) * head_factor(pl), pl);
     }
-    Result<aligned_vector<float>> forward_logits(std::span<const std::size_t>, const RuntimePlanner&, ThreadPool&) override {
-        aligned_vector<float> v(3);
+    Result<aligned_vector<float>> forward_logits(std::span<const std::size_t> ids, const RuntimePlanner&, ThreadPool&) override {
+        aligned_vector<float> v(1000);
         v[0] = 1.0f; v[1] = 2.0f; v[2] = 3.0f;
+        if (short_error && executing == Placement::GpuResident && ids.size() == 32 && ids.front() == 32)
+            v[2] = -3.0f;
         return v;
     }
     bool supports_paged_attention() const noexcept override { return true; }
@@ -89,7 +107,7 @@ private:
     Result<std::size_t> next(std::size_t token, double ms, const RuntimePlanner& pl) {
         ++forwards;
         if (on_forward) on_forward();
-        spin_ms(ms);
+        spin_ms(short_error && executing == Placement::GpuResident ? ms * 0.1 : ms);
         return (token * 31 + 7 + (wrong_when_tuned && fast(pl) ? 1 : 0)) % 1000;
     }
     double head_factor(const RuntimePlanner& pl) const { return screening_is_faster && pl.head_screen() ? 0.5 : 1.0; }
@@ -119,9 +137,10 @@ struct Fixture {
     ~Fixture() { wipe(); }
     void wipe() const { std::error_code ec; std::filesystem::remove_all(root, ec); }
 
-    StrategyManager manager(std::size_t server_batch = 0) {
+    StrategyManager manager(std::size_t server_batch = 0, std::size_t steps = 64) {
         TuneOptions o;
         o.server_batch = server_batch;
+        o.expected_decode_steps = steps;
         o.cache_dir = root;
         return StrategyManager(model, planner, pool, nullptr, kCpuBit, o);
     }
@@ -195,6 +214,15 @@ DREX_TEST(fast_but_wrong_kernel_is_refused, "core,strategy") {
     bool reported = false;
     for (const auto& c : m.report().candidates) reported = reported || c.state == CandidateState::Incorrect;
     t.expect(reported, "the report says why");
+}
+
+DREX_TEST(decode_hints_do_not_share_cached_winners, "core,strategy") {
+    Fixture f("drex_manager_horizon");
+    auto short_run = f.manager(0, 1);
+    auto long_run = f.manager(0, 128);
+    (void)short_run.start(TuneMode::Off);
+    (void)long_run.start(TuneMode::Off);
+    t.expect(short_run.report().key != long_run.report().key, "workload horizons have distinct keys");
 }
 
 DREX_TEST(verify_changes_nothing, "core,strategy") {
@@ -280,6 +308,154 @@ DREX_TEST(batched_serving_has_its_own_strategy, "core,strategy") {
     m.on_request(128);
     m.on_server_batch();
     t.expect(m.active() && MockModel::fast(f.planner), "switching between the two keeps the kernels");
+}
+
+DREX_TEST(auto_and_deep_share_offline_and_learn_unseen_shapes, "core,strategy") {
+    Fixture f("drex_unified_snapshot");
+    auto m = f.manager();
+    auto& search = *f.model.kernel_search;
+    f.model.on_forward = [&] { search.choices["decode"] = 1; };
+    t.expect(bool(m.start(TuneMode::Auto)), "cold automatic search");
+    f.model.on_forward = {};
+    t.expect(search.allowed() && MockModel::fast(f.planner), "first-use tuning remains enabled");
+    t.expect(bool(m.start(TuneMode::Offline)) && bool(m.select_request(128)), "automatic winner published");
+    t.expect(!m.select_request(257) && !search.allowed() && search.lookup("decode") == 1, "strict coverage");
+    t.expect(bool(m.start(TuneMode::Auto)) && m.report().from_cache && search.allowed(), "warm automatic startup");
+    t.expect(bool(m.select_request(257)), "uncached prompt");
+    search.choices["long"] = 4;
+    ++search.trials;
+    m.complete_prefill(257);
+    const auto revision = StrategyStore(f.root).load(m.prepared_key()).revision;
+    m.complete_prefill(257);
+    t.expect(StrategyStore(f.root).load(m.prepared_key()).revision == revision, "no repeated publication");
+    bool compared = false;
+    f.model.on_forward = [&] {
+        compared |= search.incumbent("decode") == 1;
+        search.choices["decode"] = 2;
+    };
+    t.expect(bool(m.start(TuneMode::Deep)) && compared, "deep revisits previous kernel choices");
+    f.model.on_forward = {};
+    t.expect(StrategyStore(f.root).load(m.prepared_key()).revision > revision, "deep commits without length list");
+    f.model.forwards = 0;
+    auto replay = f.manager();
+    t.expect(bool(replay.start(TuneMode::Offline)) && bool(replay.select_request(128)) &&
+             bool(replay.select_request(257)) && !replay.select_request(258), "exact coverage survives retuning");
+    t.expect(search.lookup("decode") == 2 && search.lookup("long") == 4, "new winner and untouched shapes");
+    t.expect(f.model.forwards == 0 && !search.allowed() && MockModel::fast(f.planner), "no replay timing");
+}
+
+DREX_TEST(stale_auto_cannot_replace_a_newer_snapshot, "core,strategy") {
+    Fixture f("drex_stale_writer");
+    auto stale = f.manager();
+    t.expect(bool(stale.start(TuneMode::Auto)), "initial generation");
+    t.expect(bool(stale.select_request(301)), "new length selected");
+    StrategyStore store(f.root);
+    const auto key = stale.prepared_key();
+    const auto before = store.load(key);
+    if (!t.expect(before.active.has_value(), "automatic snapshot exists")) return;
+    t.expect(bool(store.promote(key, *before.active, before.revision)), "another writer committed");
+    stale.complete_prefill(301);
+    t.expect(!stale.report().warnings.empty(), "revision conflict reported");
+    auto replay = f.manager();
+    t.expect(bool(replay.start(TuneMode::Offline)) && bool(replay.select_request(128)) &&
+             !replay.select_request(301), "stale writer did not change coverage");
+    t.expect(store.load(key).revision == before.revision + 1, "reader and stale writer leave generation intact");
+}
+
+DREX_TEST(incomplete_deep_keeps_committed_snapshot, "core,strategy") {
+    Fixture f("drex_preserve_snapshot");
+    auto m = f.manager();
+    auto& search = *f.model.kernel_search;
+    f.model.on_forward = [&] { search.choices["decode"] = 1; };
+    t.expect(bool(m.start(TuneMode::Auto)), "establish incumbent");
+    auto store = StrategyStore(f.root);
+    const auto revision = store.load(m.prepared_key()).revision;
+    f.model.on_forward = [&] { search.choices["decode"] = 9; m.cancel(); };
+    (void)m.start(TuneMode::Deep);
+    t.expect(m.report().cancelled && search.lookup("decode") == 1, "cancel restores the in-memory incumbent");
+    TuneOptions opts;
+    opts.cache_dir = f.root;
+    opts.prepare_lengths = {17, 512};
+    StrategyManager invalid(f.model, f.planner, f.pool, nullptr, kCpuBit, opts);
+    f.model.on_forward = [&] { search.choices["decode"] = 7; };
+    t.expect(!invalid.start(TuneMode::Deep), "partial preparation fails");
+    t.expect(store.load(m.prepared_key()).revision == revision, "no partial commit");
+    t.expect(bool(m.start(TuneMode::Offline)) && !m.select_request(17) && bool(m.select_request(128)) &&
+             search.lookup("decode") == 1, "old snapshot still works");
+}
+
+DREX_TEST(offline_requires_preparation_and_runs_no_search, "core,strategy") {
+    Fixture f("drex_offline");
+    t.expect(parse_tune_mode("offline") == TuneMode::Offline, "offline parser");
+    t.expect(!f.manager().start(TuneMode::Offline), "requires prepared routes");
+    TuneOptions opts;
+    opts.cache_dir = f.root;
+    opts.prepare_lengths = {16, 128};
+    StrategyManager prep(f.model, f.planner, f.pool, nullptr, kCpuBit, opts);
+    t.expect(bool(prep.start(TuneMode::Deep)), "prepare");
+    f.model.forwards = 0;
+    auto offline = f.manager();
+    t.expect(bool(offline.start(TuneMode::Offline)), "reopen snapshot");
+    t.expect(bool(offline.select_request(16)) && bool(offline.select_request(128)), "covered");
+    t.expect(!offline.select_request(17) && !offline.select_request(128, 1000), "reject missing coverage");
+    t.expect(f.model.forwards == 0 && !offline.report().measured, "zero timing trials");
+    offline.load_only(kCpuBit | kGpuBit);
+    t.expect(!offline.select_request(128), "no cross-mask reuse");
+}
+
+DREX_TEST(cached_backend_choices_and_trusted_examples, "core,strategy") {
+    Fixture f("drex_manager_oracle");
+    TuneOptions opts;
+    opts.cache_dir = f.root;
+    opts.validation_tokens = {1, 2};
+    opts.validation_logits.resize(1000);
+    opts.validation_logits[0] = 1; opts.validation_logits[1] = 2; opts.validation_logits[2] = 3;
+    const auto make = [&] {
+        return StrategyManager(f.model, f.planner, f.pool, nullptr, kCpuBit, opts);
+    };
+    f.model.on_forward = [&] { f.model.kernel_search->choices["mock"] = 3; };
+    auto first = make();
+    t.expect(bool(first.start(TuneMode::Deep)), "matching trusted example");
+    f.model.on_forward = {};
+    auto reuse = make();
+    t.expect(bool(reuse.start(TuneMode::Auto)) && reuse.report().from_cache, "ready on startup");
+    t.expect(f.model.kernel_search->lookup("mock") == 3, "recovers kernel choices without explicit preparation");
+    opts.validation_logits[2] = -3;
+    auto reject = make();
+    t.expect(!reject.start(TuneMode::Deep) && !reject.active(), "reject a wrong trusted example");
+    t.expect(first.report().key != reject.report().key, "trusted data isolates strategies");
+    opts.validation_tokens[0] = 1000;
+    t.expect(!make().start(TuneMode::Auto), "invalid prompt rejected before inference");
+}
+
+DREX_TEST(rejected_default_cannot_displace_survivor, "core,strategy") {
+    Fixture f("drex_manager_rejected_default");
+    f.model.invalid_default = true; // asks for GPU but actually executes on CPU
+    auto m = f.manager();
+    t.expect(bool(m.start(TuneMode::Deep)), "search recovers");
+    t.expect(m.active() && m.active()->status == Validation::Validated &&
+             m.active()->plan.placement == Placement::CpuOnly, "surviving CPU plan validated");
+    std::size_t attempts = 0;
+    for (const auto& row : m.report().candidates)
+        if (row.plan.placement == Placement::GpuResident) ++attempts;
+    t.expect(attempts == 1, "failed default is not retried");
+}
+
+DREX_TEST(short_numerical_fallback_does_not_leak, "core,strategy") {
+    Fixture f("drex_manager_specific_length");
+    f.model.short_error = true;
+    TuneOptions opts;
+    opts.cache_dir = f.root;
+    opts.prepare_lengths = {1, 32, 128};
+    for (auto mode : {TuneMode::Deep, TuneMode::Auto, TuneMode::Offline}) {
+        StrategyManager m(f.model, f.planner, f.pool, nullptr, kCpuBit | kGpuBit, opts);
+        t.expect(bool(m.start(mode)), "open");
+        for (const auto n : {128u, 32u, 1u, 32u, 128u}) {
+            t.expect(bool(m.select_request(n)), "covered");
+            const auto expected = n == 32 ? Placement::CpuOnly : Placement::GpuResident;
+            t.expect(f.model.executed_placement() == expected, "only the failing length uses CPU");
+        }
+    }
 }
 
 DREX_TEST_MAIN("manager")

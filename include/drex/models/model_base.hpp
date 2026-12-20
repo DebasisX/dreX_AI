@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drex/core/kernel_search.hpp"
+
 #include "drex/components/kv_cache.hpp"
 #include "drex/components/lm_head.hpp"
 #include "drex/components/model_config.hpp"
@@ -27,6 +29,8 @@ namespace drex {
 // ============================================================================
 class IModel {
 public:
+    std::shared_ptr<strategy::KernelSearch> kernel_search = std::make_shared<strategy::KernelSearch>();
+
     virtual ~IModel() = default;
 
     virtual const ModelConfig& config() const noexcept = 0;

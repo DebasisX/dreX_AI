@@ -17,7 +17,7 @@
 namespace drex::strategy {
 
 // Bump when kernels or plan semantics change: stored winners then need revalidation
-inline constexpr std::int64_t kKernelRevision = 2;
+inline constexpr std::int64_t kKernelRevision = 6;
 
 enum class Placement : std::uint8_t {
     CpuOnly, GpuResident, NpuResident, GpuPrefillCpuDecode, Tiered,
@@ -110,6 +110,9 @@ struct StrategyRecord {
     bool         rival_is_challenger = false; // else `rival` is the reference and `plan` challenges it
     StrategyPlan rival;
     std::vector<PairedTrial> evidence;       // pairs of the contested comparison so far
+    // Exact length used for placement trials. Other lengths can reuse the
+    // plan without becoming independent placement measurements.
+    std::size_t measured_prompt = 0;
 };
 
 // Why a stored record cannot be used as is (empty = usable). Precision and device mask are explicit
@@ -328,6 +331,7 @@ inline json::Value record_to_json(const StrategyRecord& s) {
     json::Array screened;
     for (const std::string& k : s.screened) screened.emplace_back(k);
     json::Object o;
+    if (s.measured_prompt) o["measured_prompt"] = num(s.measured_prompt);
     o["explored"]        = json::Value(s.explored);
     o["starts"]          = num(s.starts);
     o["screened"]        = json::Value(std::move(screened));
@@ -374,6 +378,7 @@ inline Result<StrategyRecord> record_from_json(const json::Value& v) {
     const auto* rival    = r.child("rival");
     const auto* evidence = r.child("evidence");
     const auto* screened = r.child("screened");
+    if (v.get("measured_prompt")) s.measured_prompt = r.size("measured_prompt", std::size_t{1} << 30);
     s.explored            = r.flag("explored");
     s.starts              = r.size("starts", std::size_t{1} << 30);
     s.contested           = r.flag("contested");

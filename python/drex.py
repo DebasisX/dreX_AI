@@ -165,6 +165,14 @@ class _DrexTuneOptions(ctypes.Structure):
         ("deep_budget_s", ctypes.c_double),
         ("prompt_tokens", ctypes.c_size_t),
         ("cache_dir", ctypes.c_char_p),
+        ("expected_decode_steps", ctypes.c_size_t),
+        ("prepare_lengths", ctypes.POINTER(ctypes.c_size_t)),
+        ("prepare_count", ctypes.c_size_t),
+        ("benchmark_pin", ctypes.c_char_p),
+        ("validation_tokens", ctypes.POINTER(ctypes.c_size_t)),
+        ("validation_count", ctypes.c_size_t),
+        ("validation_logits", ctypes.POINTER(ctypes.c_float)),
+        ("validation_vocab", ctypes.c_size_t),
     ]
 
 
@@ -385,9 +393,18 @@ class DrexRuntime:
         deep_budget_s: float = 0.0,
         prompt_tokens_hint: int = 0,
         cache_dir: Optional[str | os.PathLike[str]] = None,
+        expected_decode_steps: int = 0,
+        prepare_lengths: tuple[int, ...] = (),
+        benchmark_pin: Optional[str] = None,
+        validation_tokens: Sequence[int] = (),
+        validation_logits: Sequence[float] = (),
     ) -> None:
-        """`tune`: auto, quick, deep, verify or off (None: DREX_TUNE, else auto). Zeros keep the defaults."""
+        """`tune`: auto, quick, deep, offline, verify or off (None: DREX_TUNE, else auto). Zeros keep the defaults."""
         self._clib = get_clib(lib_path)
+        if expected_decode_steps < 0 or any(n <= 0 for n in prepare_lengths):
+            raise ValueError("Invalid workload length")
+        if bool(len(validation_tokens)) != bool(len(validation_logits)) or any(i < 0 for i in validation_tokens):
+            raise ValueError("Provide both trusted token IDs and reference logits")
         pb_flag = -1 if pack_b is None else (1 if pack_b else 0)
         prof = str(hw_profile_json).encode("utf-8") if hw_profile_json else b""
         dt = dtype.encode("utf-8") if dtype else b""
@@ -397,7 +414,8 @@ class DrexRuntime:
         )
         if not self._handle:
             raise RuntimeError("drex_create_v2 failed")
-        if tune or startup_budget_s or deep_budget_s or prompt_tokens_hint or cache_dir:
+        if (tune or startup_budget_s or deep_budget_s or prompt_tokens_hint or cache_dir
+                or expected_decode_steps or prepare_lengths or benchmark_pin or len(validation_tokens)):
             self._need_strategy()
             opts = _DrexTuneOptions(
                 struct_size=ctypes.sizeof(_DrexTuneOptions),
@@ -406,6 +424,14 @@ class DrexRuntime:
                 deep_budget_s=float(deep_budget_s),
                 prompt_tokens=int(prompt_tokens_hint),
                 cache_dir=str(cache_dir).encode("utf-8") if cache_dir else None,
+                expected_decode_steps=expected_decode_steps,
+                prepare_lengths=(ctypes.c_size_t * len(prepare_lengths))(*prepare_lengths),
+                prepare_count=len(prepare_lengths),
+                benchmark_pin=benchmark_pin.encode() if benchmark_pin else None,
+                validation_tokens=(ctypes.c_size_t * len(validation_tokens))(*validation_tokens),
+                validation_count=len(validation_tokens),
+                validation_logits=(ctypes.c_float * len(validation_logits))(*validation_logits),
+                validation_vocab=len(validation_logits),
             )
             if self._clib.lib.drex_set_tune_options(self._handle, ctypes.byref(opts)) != 0:
                 raise ValueError(self.last_error())

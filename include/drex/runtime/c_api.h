@@ -125,7 +125,7 @@ DREX_API const char*    drex_last_error(drex_runtime_t* rt);
 
 /* Execution strategy: measured on this machine, stored per user, reused on later starts.
  * Modes: "auto" (stored strategy, else up to startup_budget_s of tuning while loading), "quick", "deep",
- * "verify", "off". Without drex_set_tune_options the DREX_TUNE environment variable decides, else auto. */
+ * "verify", "off", "offline". Without drex_set_tune_options the DREX_TUNE environment variable decides, else auto. */
 typedef struct drex_tune_options {
     size_t      struct_size;        /* sizeof(drex_tune_options_t): later versions only append fields */
     const char* mode;               /* NULL = DREX_TUNE, else auto */
@@ -133,6 +133,15 @@ typedef struct drex_tune_options {
     double      deep_budget_s;      /* 0 = default (900) */
     size_t      prompt_tokens;      /* typical prompt length, 0 = default (128) */
     const char* cache_dir;          /* NULL = per-user default */
+    size_t expected_decode_steps; /* zero preserves the default */
+    const size_t* prepare_lengths; /* deep only, copied by drex_set_tune_options */
+    size_t prepare_count;
+    const char* benchmark_pin; /* optional backend:index:placement[:shared] */
+    /* Optional trusted prefill example. Both arrays are copied. */
+    const size_t* validation_tokens;
+    size_t validation_count;
+    const float* validation_logits;
+    size_t validation_vocab;
 } drex_tune_options_t;
 
 DREX_API int            drex_set_tune_options(drex_runtime_t* rt, const drex_tune_options_t* opts); /* before drex_load_model */

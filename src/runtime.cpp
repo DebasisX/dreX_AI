@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <charconv>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -426,10 +427,18 @@ Status DrexRuntime::start_strategy() {
     if (opts_.tune) mode = *opts_.tune;
     else if (const char* e = std::getenv("DREX_TUNE"); e && e[0]) {
         if (const auto m = strategy::parse_tune_mode(e)) mode = *m;
-        else std::fprintf(stderr, "[drex] WARNING: DREX_TUNE='%s' is not auto, quick, deep, verify or off; using auto\n", e);
+        else std::fprintf(stderr, "[drex] WARNING: DREX_TUNE='%s' is not auto, quick, deep, offline, verify or off; using auto\n", e);
+    }
+    auto tuning = opts_.tuning;
+    if (const char* hint = std::getenv("DREX_EXPECTED_DECODE_STEPS"); hint && *hint) {
+        std::size_t steps = 0;
+        const char* end = hint + std::char_traits<char>::length(hint);
+        const auto parsed = std::from_chars(hint, end, steps);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && steps > 0)
+            tuning.expected_decode_steps = steps;
     }
     strategy_ = std::make_unique<strategy::StrategyManager>(*model_, *planner_, *pool_, hetero_planner_.get(),
-                                                            opts_.hw_mask, opts_.tuning);
+                                                            opts_.hw_mask, tuning);
     return tune(mode);
 }
 
@@ -449,14 +458,17 @@ std::string DrexRuntime::strategy_report() const {
     return strategy_ ? json::dump(strategy_->report_json()) : std::string("{}");
 }
 
-void DrexRuntime::begin_request(std::size_t prompt_tokens) {
-    if (!strategy_ || model_->kv_seq_len() != 0) return; // mid-sequence: the KV cache belongs to the current plan
+Status DrexRuntime::begin_request(std::size_t prompt_tokens, std::size_t outputs) {
+    if (!strategy_ || model_->kv_seq_len() != 0) return {}; // mid-sequence: the KV cache belongs to the current plan
     check_drift();
-    strategy_->on_request(prompt_tokens);
+    return strategy_->select_request(prompt_tokens, outputs);
 }
 
 void DrexRuntime::note_prefill(std::size_t tokens, double ms) noexcept {
-    if (strategy_) strategy_->monitor().on_prefill(tokens, ms);
+    if (strategy_) {
+        strategy_->monitor().on_prefill(tokens, ms);
+        strategy_->complete_prefill(tokens);
+    }
 }
 
 void DrexRuntime::note_decode(double ms) noexcept {
@@ -491,7 +503,7 @@ Result<std::size_t> DrexRuntime::prefill(std::span<const std::size_t> tokens,
                                         const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     if (hetero_planner_) hetero_planner_->reset_telemetry();
-    begin_request(tokens.size());
+    if (auto st = begin_request(tokens.size()); !st) return std::unexpected(st.error());
     const bool fresh = model_->kv_seq_len() == 0;
     const auto t0 = std::chrono::steady_clock::now();
     auto r = model_->prefill(tokens, sampling, *planner_, *pool_);
@@ -504,8 +516,13 @@ Result<std::vector<std::size_t>> DrexRuntime::prefill_batch(
     const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     if (hetero_planner_) hetero_planner_->reset_telemetry();
-    if (!sequences.empty()) begin_request(sequences[0].size());
-    return model_->prefill_batch(sequences, sampling, *planner_, *pool_);
+    if (!sequences.empty()) {
+        if (auto st = begin_request(sequences[0].size()); !st) return std::unexpected(st.error());
+    }
+    const bool single = sequences.size() == 1 && model_->kv_seq_len() == 0;
+    auto result = model_->prefill_batch(sequences, sampling, *planner_, *pool_);
+    if (result && single && strategy_) strategy_->complete_prefill(sequences.front().size());
+    return result;
 }
 
 Result<std::size_t> DrexRuntime::prefill_multimodal(std::span<const std::size_t> tokens,
@@ -513,13 +530,15 @@ Result<std::size_t> DrexRuntime::prefill_multimodal(std::span<const std::size_t>
                                                    std::array<std::size_t, 3> grid_thw,
                                                    const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
-    begin_request(tokens.size());
+    if (auto st = begin_request(tokens.size()); !st) return std::unexpected(st.error());
     return model_->prefill_multimodal(tokens, image_patches, grid_thw, sampling, *planner_, *pool_);
 }
 
 Result<std::size_t> DrexRuntime::decode_next(std::size_t token_id,
                                             const SamplingParams& sampling) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
+    if (strategy_ && !strategy_->allow_decode())
+        return fail(ErrorCode::InvalidArgument, "Decode outside prepared request");
     const auto t0 = std::chrono::steady_clock::now();
     auto r = model_->decode_next(token_id, sampling, *planner_, *pool_);
     if (r) note_decode(ms_since(t0));
@@ -569,7 +588,7 @@ Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
     using clock = std::chrono::steady_clock;
-    begin_request(prompt_sequences[0].size());
+    if (auto st = begin_request(prompt_sequences[0].size(), max_new_tokens); !st) return std::unexpected(st.error());
     auto t0 = clock::now();
     auto first = model_->prefill_batch(prompt_sequences, sampling, *planner_, *pool_);
     auto t1 = clock::now();
@@ -641,7 +660,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
-    begin_request(prompt_tokens.size());
+    if (auto st = begin_request(prompt_tokens.size(), max_new_tokens); !st) return std::unexpected(st.error());
 
     using clock = std::chrono::steady_clock;
     auto t0 = clock::now();
@@ -713,7 +732,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
     if (use_draft_model) draft_model_->reset();
-    begin_request(prompt_tokens.size());
+    if (auto st = begin_request(prompt_tokens.size(), max_new_tokens); !st) return std::unexpected(st.error());
 
     SamplingParams greedy_sp;
     greedy_sp.temperature = 0.0f;
@@ -722,6 +741,7 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     auto t0 = clock::now();
     auto first = model_->prefill(prompt_tokens, sampling, *planner_, *pool_);
     if (!first) return std::unexpected(first.error());
+    if (strategy_) strategy_->complete_prefill(prompt_tokens.size());
     if (use_draft_model) {
         auto df = draft_model_->prefill(prompt_tokens, greedy_sp, *planner_, *pool_);
         if (!df) return std::unexpected(df.error());
@@ -886,7 +906,11 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
 
 Result<aligned_vector<float>> DrexRuntime::forward_logits(std::span<const std::size_t> tokens) {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
-    return model_->forward_logits(tokens, *planner_, *pool_);
+    if (auto st = begin_request(tokens.size()); !st) return std::unexpected(st.error());
+    const bool fresh = model_->kv_seq_len() == 0;
+    auto result = model_->forward_logits(tokens, *planner_, *pool_);
+    if (result && fresh && strategy_) strategy_->complete_prefill(tokens.size());
+    return result;
 }
 
 void DrexRuntime::reset() noexcept {
@@ -1036,6 +1060,25 @@ DREX_API int drex_set_tune_options(drex_runtime_t* h, const drex_tune_options_t*
         if (o->deep_budget_s > 0.0)    t.deep_budget_s    = o->deep_budget_s;
         if (o->prompt_tokens > 0)      t.prompt_tokens    = o->prompt_tokens;
         if (o->cache_dir && o->cache_dir[0]) t.cache_dir = o->cache_dir;
+        if (o->struct_size >= offsetof(drex_tune_options_t, expected_decode_steps) + sizeof(size_t) &&
+            o->expected_decode_steps) t.expected_decode_steps = o->expected_decode_steps;
+        if (o->struct_size >= offsetof(drex_tune_options_t, prepare_count) + sizeof(size_t) && o->prepare_count) {
+            if (!o->prepare_lengths || o->prepare_count > 1024) {
+                h->last_error = "Invalid preparation lengths"; return -1;
+            }
+            t.prepare_lengths.assign(o->prepare_lengths, o->prepare_lengths + o->prepare_count);
+        }
+        if (o->struct_size >= offsetof(drex_tune_options_t, benchmark_pin) + sizeof(const char*) &&
+            o->benchmark_pin) t.benchmark_pin = o->benchmark_pin;
+        if (o->struct_size >= offsetof(drex_tune_options_t, validation_vocab) + sizeof(size_t) &&
+            (o->validation_count || o->validation_vocab)) {
+            if (!o->validation_tokens || !o->validation_count || !o->validation_logits || !o->validation_vocab ||
+                o->validation_count > (1u << 20) || o->validation_vocab > (1u << 24)) {
+                h->last_error = "Invalid validation example"; return -1;
+            }
+            t.validation_tokens.assign(o->validation_tokens, o->validation_tokens + o->validation_count);
+            t.validation_logits.assign(o->validation_logits, o->validation_logits + o->validation_vocab);
+        }
         h->rt->set_tuning(mode, std::move(t));
         return 0;
     });
