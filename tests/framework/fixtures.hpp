@@ -20,11 +20,19 @@
 #include <tuple>
 #include <vector>
 
+// The message is evaluated only when the check fails (as in the original legacy suites): messages such as
+// `res.error().message` are valid only on failure.
 #define CHECK(cond, msg)                                                         \
     do {                                                                         \
-        if (!t.expect(static_cast<bool>(cond), std::string(msg))) return;         \
+        if (static_cast<bool>(cond)) {                                           \
+            t.expect(true, std::string());                                       \
+        } else {                                                                 \
+            t.expect(false, std::string(msg));                                   \
+            return;                                                              \
+        }                                                                        \
     } while (0)
-#define EXPECT(cond, msg) t.expect(static_cast<bool>(cond), std::string(msg))
+#define EXPECT(cond, msg) \
+    (static_cast<bool>(cond) ? t.expect(true, std::string()) : t.expect(false, std::string(msg)))
 
 namespace drex_test {
 
