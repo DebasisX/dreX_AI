@@ -332,7 +332,7 @@ struct HardwareProfile {
         std::string  recommended_mode;
     };
 
-    // DREX v4.0+ Heterogeneous Accelerators (GPU / NPU), Concurrent Contention & Per-Dtype Rooflines
+    // Heterogeneous Accelerators (GPU / NPU), Concurrent Contention & Per-Dtype Rooflines
     std::uint32_t profile_schema_version = kProfileSchemaVersion;
     ProfileFingerprint fingerprint;
     AttentionProfile   attention;

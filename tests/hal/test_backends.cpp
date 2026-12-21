@@ -197,7 +197,7 @@ DREX_TEST(backend_discovery_lifecycle_never_crashes, "hardware") {
 
 // Whole-model parity on the accelerator: GPU-resident / tiered / per-op placement vs CPU-only and vs the
 // HuggingFace oracle. DREX only offloads with a probed hardware profile (`drex_probe --output <json>`), passed in
-// DREX_TEST_HW_PROFILE (tests/run_all.py generates it when a GPU/NPU backend is present).
+// DREX_TEST_HW_PROFILE (python/tests/run_all.py generates it when a GPU/NPU backend is present).
 DREX_TEST(resident_model_accelerator_vs_cpu_vs_oracle, "hardware,resident") {
     const char* prof = std::getenv("DREX_TEST_HW_PROFILE");
     if (!prof || !fs::exists(prof)) t.skip("no probed hardware profile (set DREX_TEST_HW_PROFILE; run_all.py does this)");

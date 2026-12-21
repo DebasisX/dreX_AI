@@ -6,7 +6,7 @@
 
 Checks
   readmes   every source folder documents itself (README.md: role, inputs/outputs, dependencies, how to extend)
-  links     relative links in tracked markdown files point at files that exist
+  links     relative links in tracked markdown files point at files (and #headings) that exist
   stale     no references to pre-v5 paths (include/drex, src/backends, root scripts, legacy test names...)
   layering  #include "drex/<stage>/..." edges between pipeline stages stay within scripts/tools/layering.json:
             a new dependency between stages is a design decision; add it there with a reason, and update
@@ -79,18 +79,48 @@ def check_readmes(files: List[Path]) -> List[str]:
 _LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 
 
+def _slug(heading: str) -> str:
+    """GitHub's anchor for a heading: rendered text, lower-cased, punctuation dropped, spaces -> '-'."""
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", heading)      # [text](url) -> text
+    t = re.sub(r"<[^>]+>", "", t).replace("`", "").replace("*", "").strip().lower()
+    t = re.sub(r"[^\w\- ]", "", t)
+    return t.replace(" ", "-")
+
+
+_ANCHORS: Dict[Path, Set[str]] = {}
+
+
+def anchors(md: Path) -> Set[str]:
+    if md not in _ANCHORS:
+        seen: Dict[str, int] = {}
+        out: Set[str] = set()
+        text = re.sub(r"```.*?```", "", md.read_text(encoding="utf-8", errors="replace"), flags=re.S)
+        for m in re.finditer(r"^#{1,6}\s+(.+?)\s*#*\s*$", text, flags=re.M):
+            base = _slug(m.group(1))
+            n = seen.get(base, 0)
+            seen[base] = n + 1
+            out.add(base if n == 0 else f"{base}-{n}")
+        out |= set(re.findall(r'<a\s+(?:name|id)="([^"]+)"', text))
+        _ANCHORS[md] = out
+    return _ANCHORS[md]
+
+
 def check_links(files: List[Path]) -> List[str]:
     errs = []
     for f in files:
         if f.suffix != ".md":
             continue
         text = re.sub(r"```.*?```", "", f.read_text(encoding="utf-8", errors="replace"), flags=re.S)
+        text = re.sub(r"`[^`\n]*`", "", text)
         for m in _LINK.finditer(text):
-            target = m.group(1).split("#", 1)[0]
-            if not target or re.match(r"^[a-z]+:", target):
+            target, _, frag = m.group(1).partition("#")
+            if re.match(r"^[a-z]+:", target):
                 continue
-            if not (f.parent / target).exists():
+            dest = (f.parent / target) if target else f
+            if not dest.exists():
                 errs.append(f"{rel(f)}: broken link -> {m.group(1)}")
+            elif frag and dest.suffix == ".md" and frag not in anchors(dest.resolve()):
+                errs.append(f"{rel(f)}: no heading for anchor -> {m.group(1)}")
     return errs
 
 

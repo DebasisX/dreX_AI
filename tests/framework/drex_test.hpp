@@ -4,7 +4,7 @@
 //
 // Binary options:  --filter <substr>   run tests whose name or tags contain <substr>
 //                  --list              list tests
-//                  --json <path>       write machine-readable results (consumed by tests/run_all.py)
+//                  --json <path>       write machine-readable results (consumed by python/tests/run_all.py)
 // Exit code: 0 when no test failed (skips are not failures), 1 otherwise.
 #pragma once
 

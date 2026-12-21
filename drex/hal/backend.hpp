@@ -366,7 +366,7 @@ private:
     bool has_preferred_[3] = {false, false, false};
 };
 
-// Factory declarations (defined in src/backends/*)
+// Factory declarations (defined in drex/kernels/{gpu,npu}/*)
 std::unique_ptr<IComputeBackend> create_opencl_backend();
 std::vector<std::unique_ptr<IComputeBackend>> create_all_cuda_backends();
 Result<std::unique_ptr<IResidentTransformer>> create_multi_gpu_resident_transformer(

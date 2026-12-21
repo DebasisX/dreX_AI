@@ -30,7 +30,7 @@ struct GpuDtypeKernelPolicy {
 namespace drex::hal {
 
 // ============================================================================
-// DREX v4.0 Hardware Abstraction Layer (HAL) — Device & Accelerator Taxonomy
+// DREX Hardware Abstraction Layer (HAL) — Device & Accelerator Taxonomy
 // Zero external SDK dependencies; all GPU/NPU backends load via dlopen/LoadLibrary.
 // ============================================================================
 

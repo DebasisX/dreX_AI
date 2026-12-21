@@ -1,0 +1,155 @@
+# Changelog
+
+## v5.0.0: pipeline-stage layout (2026-12)
+
+A clean-up and restructuring release. **The engine's behaviour and performance are unchanged.** Files were
+moved and renamed. Include paths, build scripts, tests and docs were updated to match. No kernel, planner
+or model logic changed. The C ABI only gains one function. Versioned as a major release because every
+include path and script path changed.
+
+### Verified unchanged
+
+- Built from the same frozen hardware profile and generated headers before and after the move. The
+  `drex_static` disassembly is identical function by function, and its symbols and sizes match. The one
+  new symbol is `drex_version`.
+- Logits and greedy tokens from the synthetic models are bit-identical to the pre-move build for every
+  dtype at batch sizes 1 and 3.
+- Every pre-v5 test case still runs. The two legacy monolithic suites were split into self-registering
+  cases in the stage suites, and the assertion count went up.
+
+### Layout
+
+Source files are grouped by pipeline stage, **profiler → tuner → planner → models → kernels → execution**,
+with headers and sources side by side. Every folder has a README covering its role, files, dependencies
+and how to extend it. `tests/` mirrors `drex/`. See [docs/architecture.md](docs/architecture.md).
+
+| Before (v4.x) | Now (v5.0) |
+|---|---|
+| `include/drex/core/{types,status,parallel,numa_mem,weight_format}.hpp`, `src/parallel.cpp`, `include/drex/loader/{mmap_file,json_lite,json_write}.hpp` | `drex/common/` |
+| `include/drex/core/{hw_profile,compiled_config,roofline,profile_records,workload}.hpp`, `src/hw_profile.cpp` | `drex/profiler/` |
+| `include/drex/core/hw_autotuner.hpp`, `hw_autotuner_v6.hpp`, `hw_autotuner_v7.hpp` | `drex/tuner/autotuner.hpp`, `autotuner_stages.hpp`, `autotuner_rooflines.hpp` |
+| `include/drex/core/strategy*.hpp`, `include/drex/runtime/strategy_*`, `src/strategy_*.cpp` | `drex/tuner/` |
+| `include/drex/core/planner.hpp`, `include/drex/hal/{hetero_planner,online_calibrator,backend_select}.hpp` | `drex/planner/` |
+| `include/drex/loader/{gguf,safetensors,image_io}.hpp` | `drex/loader/` |
+| `include/drex/loader/{bpe_tokenizer,pretokenizer,unicode_tables}.hpp` | `drex/loader/tokenizer/` |
+| `include/drex/models/qwen2.hpp`, `src/models/qwen2.cpp` (the universal decoder) | `drex/models/decoder.hpp`, `decoder.cpp` (class names unchanged) |
+| `include/drex/models/{model_base,qwen_image}.hpp`, `src/models/qwen_image.cpp`, `include/drex/components/model_config.hpp` | `drex/models/` |
+| `include/drex/components/*` (all other layers) | `drex/models/layers/` |
+| `include/drex/core/{kernels,gemm,microkernels,pack_b,quant_weights,amx_kernels,simd_ops,…}.hpp` | `drex/kernels/cpu/` |
+| `src/backends/{cuda,rocm,opencl,vulkan,metal}/` (Vulkan shaders included) | `drex/kernels/gpu/{cuda,rocm,opencl,vulkan,metal}/` |
+| `src/backends/npu/{qnn_htp,directml,openvino,hailo}_backend.cpp` | `drex/kernels/npu/{qnn_htp,directml,openvino,hailo}/` |
+| `include/drex/hal/{backend,device,buffer,resident_engine}.hpp`, `include/drex/core/kernel_search.hpp`, `src/backends/backend_registry.cpp` | `drex/hal/` |
+| `include/drex/runtime/{runtime,continuous_scheduler,paged_kv_cache,perf_monitor}.hpp`, `c_api.h`, `src/runtime.cpp`, `include/drex/hal/{dispatcher,npu_cache}.hpp` | `drex/execution/` |
+| — | `drex/version.hpp` (`DREX_VERSION_STRING`) |
+| root CMake ISA logic and source list | `cmake/DrexIsa.cmake`, `cmake/DrexSources.cmake` (the source list is shared with the Android build) |
+
+`#include "drex/<stage>/<file>"` resolves from the repository root. Namespaces (`drex`, `drex::hal`,
+`drex::strategy`, …) did not change.
+
+### Tests
+
+| Before | Now |
+|---|---|
+| `tests/test_drex_v3.cpp` (`test_drex_core`, 25 blocks in one `main`) | `DREX_TEST` cases in `tests/kernels/cpu`, `tests/models`, `tests/loader`, `tests/common`, … |
+| `tests/test_drex_v4_hetero.cpp` (`test_drex_hetero`) | `DREX_TEST` cases in `tests/planner`, `tests/hal`, `tests/execution`, … |
+| `tests/core/`, `tests/hardware/`, `tests/hardware/test_v6_profile.cpp` | `tests/<stage>/`, `tests/profiler/test_profile.cpp` |
+| `tests/common/drex_test.hpp` | `tests/framework/drex_test.hpp` |
+| `tests/run_all.py`, `tests/test_python_shared.py`, `tests/models/test_models_e2e.py` | `python/tests/run_all.py`, `python/tests/test_shared_lib.py`, `python/models/validate.py` |
+| one binary per area | `build/tests/<stage>/drex_test_<stage>`; `ctest -L <stage>` runs one stage |
+
+### Python
+
+| Before | Now |
+|---|---|
+| `python/drex.py` | `python/drex/__init__.py` (`from python.drex import …` still works) |
+| `scripts/drex_io_helper.py` | `python/drex/io_helper.py` |
+| `scripts/synth_models.py`, `scripts/quantize_to_gguf.py`, `tests/models/*` | `python/models/` |
+| `scripts/bench_vs_llamacpp.py`, `scripts/bench_vs_vllm.py`, `scripts/bench_models.py` | `python/benchmarks/` (`python -m python.benchmarks run\|render\|import-legacy`; `smoke.py`) |
+| `scripts/{check,recheck,report}_profiled_routes.py` | `python/benchmarks/cuda_routes/` |
+
+The new benchmark harness takes any grid of `--input-sizes`, `--output-sizes` and `--batch-sizes`.
+Workloads are named `ppP`, `tgN`, `pgP,N` and `…@bB`. It runs dreX, llama.cpp (`llama-bench`, or
+`llama-batched-bench` for B > 1) and vLLM, writes `results.json` (schema `drex-bench/1`) and renders a
+LaTeX/PDF report. `import-legacy` re-renders pre-v5 report JSON.
+
+### Scripts
+
+| Before | Now |
+|---|---|
+| root `machine_setup.{sh,bat}` | `scripts/setup/` |
+| root `profile`, `build`, `build_lib`, `build-android` (`.sh`/`.bat`) | `scripts/build/` (`build-android` → `build_android`) |
+| root `bench.{sh,bat}`, `bench_vs_llamacpp.bat`, `chat_linux.sh`, `chat_win.bat` | `scripts/run/{bench,chat,serve,test}.{sh,bat}` |
+| `scripts/win_env.bat`, `persist_win_env.ps1`, `install_qnn_libs.bat` | `scripts/setup/windows/` |
+| `scripts/compile_vulkan_shaders.py`, `gen_iq_grids.py`, `gen_unicode_tables.py` | `scripts/codegen/` |
+| `scripts/hailo_export_linear_hef.py` | `scripts/tools/` |
+| duplicated compiler/ninja/build-dir logic in every script | `scripts/lib/common.{sh,bat}` |
+
+New: `scripts/tools/check_repo.py`, which CI runs. It checks that every folder has a README, that every
+relative link and anchor resolves, that no pre-v5 path is referenced, that stage-to-stage includes stay
+within `scripts/tools/layering.json`, and that `docs/guide.md` is up to date.
+`scripts/tools/build_guide.py` generates `docs/guide.md`.
+
+### Benchmarks
+
+Benchmark output moved out of the repository root into `benchmarks/`:
+
+| Before | Now |
+|---|---|
+| `benchmark_report.pdf`, `benchmark_report_llama32_1b_f16.*`, `benchmark_report_gemma3_1b_q8.*` | `benchmarks/reports/2026-12-19_i7-1165g7_vs_llamacpp/` |
+| `benchmark_report_vs_vllm.{pdf,json}` | `benchmarks/reports/a100_vs_vllm/report.*` |
+| `docs/profile_guided_engine.md`, `docs/profiled_cuda_*` | `benchmarks/reports/rtx5050_profile_guided/` |
+| `drex_hw_profile.json`, `drex_A100_profile.json` (committed) | `benchmarks/profiles/i7-1165g7.json`, `a100.json` (a freshly probed `drex_hw_profile.json` at the root is ignored by git) |
+
+### Documentation
+
+The 15 `BOOK_*.md` files, the 8 numbered manuals and the hand-maintained `guide.md` repeated each other.
+They were merged into one tree; content was merged, not dropped:
+
+| Before | Now |
+|---|---|
+| `00_INDEX.md` | `docs/README.md` |
+| `01_PRIMER_AI_AND_CPP.md`, `BOOK_01_THEORY.md` | `docs/theory.md` |
+| `02_ARCHITECTURE.md`, `BOOK_02_END_TO_END_FLOW.md` | `docs/architecture.md` |
+| `03_KERNELS_AND_QUANTIZATION.md`, `BOOK_05_KERNELS.md` | `drex/kernels/*/README.md` |
+| `04_RUNTIME_THREADING_PROFILING.md`, `BOOK_04_HARDWARE_PROFILING.md`, `BOOK_07_PARALLELIZATION.md` | `drex/profiler`, `drex/tuner`, `drex/planner`, `drex/common` READMEs |
+| `BOOK_03_IMPLEMENTATION.md`, `BOOK_08_LOADERS_APIS_RUNTIME.md` | `drex/models`, `drex/models/layers`, `drex/loader`, `drex/execution` READMEs; `docs/reference/` |
+| `05_BUILD_RUN_TEST.md`, `BOOK_10_SETUP_BUILD_AND_RUN.md` | `docs/getting-started.md`, `docs/building.md`, `docs/testing.md` |
+| `06_ANDROID_APP.md` | `docs/android.md` |
+| `07_EXTENDING.md`, `BOOK_09_EXTENDING_AND_STANDARDS.md` | `docs/extending/` (one step-by-step page per extension type) |
+| `08_GLOSSARY_TROUBLESHOOTING.md` | `docs/troubleshooting.md` |
+| `BOOK_06`, `BOOK_11`, `BOOK_12`, `BOOK_13` | `docs/platforms.md`, `docs/heterogeneous-execution.md`, `docs/memory-layouts.md`, `docs/reference/models-formats-hardware.md` |
+| `BOOK_14`, `BOOK_15` | `docs/case-studies/` |
+| `tests/TEST_REPORT.md` | `docs/testing.md#test-report-2026-12-14` |
+| `docs/guide.md` (hand-written) | `docs/guide.md` (generated) |
+
+New pages: `docs/benchmarking.md`, `docs/reference/{cli,environment,c-api,python-sdk}.md`. Facts were
+re-checked against the code, including paths, the schema version, environment variables and API
+signatures.
+
+### Added
+
+- `drex_version()` in the C ABI, `python.drex.library_version()`, and `DREX_VERSION_STRING`. The CLI
+  banners use it in place of the hard-coded "DREX v4.0".
+- CI (`.github/workflows/ci.yml`): GCC and Clang builds, ctest by label, the Python tests, repository
+  checks, script syntax checks and an aarch64 cross build.
+- `.editorconfig`, `.clang-format` (for new code; existing code was not reformatted) and a pull request
+  template.
+
+### Removed
+
+- Committed build output: `android/.gradle/`, `android/app/.cxx/`, and `android/local.properties`, which
+  held a machine-specific SDK path.
+- Root-level wrapper scripts and benchmark files, all moved as listed above.
+
+### Roadmap
+
+Not part of this release, because each item changes logic:
+
+- Stricter layering: split `quant_weights.hpp` into the format and the kernels, and forward-declare HAL
+  types, so kernels no longer include the planner and models no longer include execution.
+- Split the large GPU backends (CUDA, ROCm, OpenCL, Vulkan) into backend glue plus kernel files. This
+  needs GPU hardware to verify.
+- A table-driven model-architecture registry and self-registering backends.
+- A batched-throughput campaign (continuous batching vs vLLM and the llama.cpp server) with the new
+  harness.
+- ASan/UBSan and loader fuzzing (GGUF, safetensors, tokenizer) in CI; a pip-installable SDK.

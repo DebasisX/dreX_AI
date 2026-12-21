@@ -486,7 +486,7 @@ class DrexViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 isProfiling = true,
                 profilerPercent = 0,
-                profilerStage = "Starting DREX v4 device profiler..."
+                profilerStage = "Starting DREX device profiler..."
             )
         }
         viewModelScope.launch(Dispatchers.IO) {

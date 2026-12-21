@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DREX v4.0 — Hailo-8 / Hailo-8L / Hailo-10H Linear Tile HEF Compiler Helper
+DREX — Hailo-8 / Hailo-8L / Hailo-10H Linear Tile HEF Compiler Helper
 ===========================================================================
 Exports a linear projection slice W[N_slice, K] into ONNX (or compiles it
 directly to a Hailo Executable Format `.hef` via Hailo Dataflow Compiler)

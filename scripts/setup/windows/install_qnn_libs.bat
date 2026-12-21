@@ -14,7 +14,7 @@ set "QAIRT_ROOT=%~1"
 set "DST_DIR=%~dp0..\..\..\android\app\src\main\jniLibs\arm64-v8a"
 mkdir "%DST_DIR%" 2>nul
 
-echo [DREX v4 QNN] Copying ARM64 Android HTP host libraries...
+echo [DREX QNN] Copying ARM64 Android HTP host libraries...
 for %%F in (libQnnHtp.so libQnnSystem.so libQnnHtpPrepare.so libQnnHtpV79Stub.so libQnnHtpV75Stub.so libQnnHtpV73Stub.so) do (
     if exist "%QAIRT_ROOT%\lib\aarch64-android\%%F" (
         copy /Y "%QAIRT_ROOT%\lib\aarch64-android\%%F" "%DST_DIR%\" >nul
@@ -22,7 +22,7 @@ for %%F in (libQnnHtp.so libQnnSystem.so libQnnHtpPrepare.so libQnnHtpV79Stub.so
     )
 )
 
-echo [DREX v4 QNN] Copying Hexagon DSP Skel libraries (v79 = S25 Ultra / 8 Elite, v75 = 8 Gen 3, v73 = 8s Gen 4)...
+echo [DREX QNN] Copying Hexagon DSP Skel libraries (v79 = S25 Ultra / 8 Elite, v75 = 8 Gen 3, v73 = 8s Gen 4)...
 for %%A in ("v79:libQnnHtpV79Skel.so" "v75:libQnnHtpV75Skel.so" "v73:libQnnHtpV73Skel.so") do (
     for /f "tokens=1,2 delims=:" %%V in ("%%~A") do (
         if exist "%QAIRT_ROOT%\lib\hexagon-%%V\unsigned\%%W" (
@@ -32,5 +32,5 @@ for %%A in ("v79:libQnnHtpV79Skel.so" "v75:libQnnHtpV75Skel.so" "v73:libQnnHtpV7
     )
 )
 
-echo [DREX v4 QNN] Done! Rebuild APK with: cd android ^&^& gradle assembleRelease
+echo [DREX QNN] Done! Rebuild APK with: cd android ^&^& gradle assembleRelease
 exit /b 0
