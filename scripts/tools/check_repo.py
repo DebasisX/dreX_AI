@@ -72,7 +72,8 @@ def check_readmes(files: List[Path]) -> List[str]:
             if README_SKIP_PARTS & set(d[1:]):
                 break
             dirs.add(ROOT.joinpath(*d))
-    return [f"{rel(d)}/ has no README.md" for d in sorted(dirs) if not (d / "README.md").exists()]
+    readmes = {f for f in files if f.name == "README.md"}      # tracked only: an ignored README does not count
+    return [f"{rel(d)}/ has no tracked README.md" for d in sorted(dirs) if (d / "README.md") not in readmes]
 
 
 # --------------------------------------------------------------------------------------------- links
