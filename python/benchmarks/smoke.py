@@ -1,4 +1,9 @@
-"""Shared-library benchmark suite for all DREX models (single & batched, multi-precision, selectable HW)."""
+"""Quick per-model smoke benchmark through the shared library: every synthetic family (or a given model), several
+dtypes and batch sizes, selectable hardware, including the Qwen-Image pipeline. For publishable comparisons use
+`python -m python.benchmarks run`.
+
+  python -m python.benchmarks.smoke --model all --dtype auto,bf16 --batch 1,4 --hw cpu
+"""
 
 from __future__ import annotations
 
@@ -10,7 +15,7 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from python.drex import (
@@ -25,7 +30,7 @@ from python.drex import (
     hw_mask_name,
     parse_hw_mask,
 )
-from scripts.synth_models import generate_model
+from python.models.synth_models import generate_model
 
 
 def resolve_hw_mask(args: argparse.Namespace) -> int:
