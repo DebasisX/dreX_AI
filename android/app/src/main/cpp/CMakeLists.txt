@@ -11,24 +11,18 @@ find_package(Threads REQUIRED)
 find_library(LOG_LIB log REQUIRED)
 find_library(ANDROID_LIB android REQUIRED)
 
+# Same engine sources as the desktop build (single list in cmake/DrexSources.cmake; Android picks
+# the OpenCL, Vulkan and QNN HTP backends automatically).
+include("${DREX_ROOT}/cmake/DrexSources.cmake")
+drex_engine_sources(DREX_ENGINE_SOURCES "${DREX_ROOT}")
 add_library(drex_jni SHARED
     drex_jni.cpp
-    "${DREX_ROOT}/src/hw_profile.cpp"
-    "${DREX_ROOT}/src/parallel.cpp"
-    "${DREX_ROOT}/src/models/qwen2.cpp"
-    "${DREX_ROOT}/src/models/qwen_image.cpp"
-    "${DREX_ROOT}/src/runtime.cpp"
-    "${DREX_ROOT}/src/strategy_store.cpp"
-    "${DREX_ROOT}/src/strategy_manager.cpp"
-    "${DREX_ROOT}/src/backends/backend_registry.cpp"
-    "${DREX_ROOT}/src/backends/opencl/opencl_backend.cpp"
-    "${DREX_ROOT}/src/backends/vulkan/vulkan_backend.cpp"
-    "${DREX_ROOT}/src/backends/npu/qnn_htp_backend.cpp"
+    ${DREX_ENGINE_SOURCES}
 )
 
 target_include_directories(drex_jni PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
-    "${DREX_ROOT}/include"
+    "${DREX_ROOT}"
 )
 
 target_compile_definitions(drex_jni PRIVATE NDEBUG)
@@ -47,7 +41,7 @@ if(DEFINED DREX_QNN_SDK_ROOT)
     endif()
 endif()
 if(_qnn_inc_dir)
-    message(STATUS "[DREX v4 QNN] Enabling full QnnGraph Hexagon HTP NPU compilation from ${_qnn_inc_dir}")
+    message(STATUS "[DREX QNN] Enabling full QnnGraph Hexagon HTP NPU compilation from ${_qnn_inc_dir}")
     target_include_directories(drex_jni PRIVATE "${_qnn_inc_dir}")
     target_compile_definitions(drex_jni PRIVATE DREX_HAS_QNN_SDK=1)
 endif()

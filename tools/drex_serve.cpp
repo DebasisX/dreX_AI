@@ -16,11 +16,11 @@
 #  include <unistd.h>
 #endif
 
-#include "drex/loader/bpe_tokenizer.hpp"
+#include "drex/loader/tokenizer/bpe_tokenizer.hpp"
 #include "drex/loader/gguf.hpp"
-#include "drex/loader/json_lite.hpp"
-#include "drex/runtime/continuous_scheduler.hpp"
-#include "drex/runtime/runtime.hpp"
+#include "drex/common/json_lite.hpp"
+#include "drex/execution/continuous_scheduler.hpp"
+#include "drex/execution/runtime.hpp"
 
 #include <atomic>
 #include <cctype>

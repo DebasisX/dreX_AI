@@ -21,7 +21,7 @@ re-licensed by DREX; each remains governed by its respective license:
   - Microsoft DirectML & Direct3D 12 (Microsoft Corporation)
   - Qualcomm AI Engine Direct / QAIRT / QNN SDK (Qualcomm Technologies, Inc.)
   - HailoRT runtime (Hailo Technologies Ltd.)
-  - Optional external benchmark binary `llama.cpp` downloaded on demand by
-    `scripts/bench_vs_llamacpp.py` (MIT License, ggml-org/llama.cpp)
+  - Optional external benchmark binaries from `llama.cpp` downloaded on demand by
+    `python/benchmarks/engines/llamacpp.py` (MIT License, ggml-org/llama.cpp)
   - User-supplied LLM / VLM / Diffusion model weights (GGUF / SafeTensors)
     and tokenizers (governed by their respective model authors' licenses)

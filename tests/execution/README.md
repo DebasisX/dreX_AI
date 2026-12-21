@@ -1,0 +1,7 @@
+# tests/execution
+
+Tests for [`drex/execution`](../../drex/execution/README.md). Binary `drex_test_execution` (ctest label `execution`).
+
+**Covers:** runtime and C ABI, multi-device dispatcher, paged KV cache with copy-on-write, batching.
+
+**Files:** test_runtime.cpp, test_dispatcher.cpp, test_paged_kv.cpp. Run: `ctest --test-dir build -L execution` or `build/tests/execution/drex_test_execution --list`.

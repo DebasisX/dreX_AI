@@ -1,6 +1,6 @@
-#include "drex/core/amx_kernels.hpp"
-#include "drex/core/hw_autotuner.hpp"
-#include "drex/core/hw_profile.hpp"
+#include "drex/kernels/cpu/amx_kernels.hpp"
+#include "drex/tuner/autotuner.hpp"
+#include "drex/profiler/hw_profile.hpp"
 
 #include <cctype>
 #include <chrono>

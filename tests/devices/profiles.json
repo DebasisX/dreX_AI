@@ -1,29 +1,29 @@
 {
-  "_doc": "Device-class test profiles used by tests/run_all.py. 'emulator' runs foreign-ISA binaries (QEMU user mode); with --adb the android profiles run on a connected phone instead. 'env' is applied to every suite run in the profile.",
+  "_doc": "Device-class test profiles used by python/tests/run_all.py. 'emulator' runs foreign-ISA binaries (QEMU user mode); with --adb the android profiles run on a connected phone instead. 'env' is applied to every suite run in the profile.",
   "laptop-avx2": {
     "class": "laptop", "description": "Mainstream x86 laptop (Haswell..Alder Lake class): AVX2 + FMA, no AVX-512",
     "cmake": ["-DDREX_ISA=avx2", "-DDREX_NATIVE_ARCH=OFF"],
-    "suites": ["kernels", "tokenizer", "legacy_core", "models", "hardware"],
+    "suites": ["kernels", "loader", "common", "profiler", "tuner", "planner", "model_families", "execution", "models", "hal"],
     "env": {"DREX_THREADS": "8", "DREX_E2E_DTYPES": "bf16,q8_0,q4_0", "DREX_E2E_KV": "int8", "DREX_E2E_MAX_BATCH": "2"}
   },
   "laptop-avx2-vnni": {
     "class": "laptop", "description": "Intel Core 12th-14th gen / Core Ultra laptop: AVX2 + AVX-VNNI",
     "cmake": ["-DDREX_ISA=avx2_vnni", "-DDREX_NATIVE_ARCH=OFF"],
-    "suites": ["kernels", "legacy_core", "models"],
+    "suites": ["kernels", "common", "profiler", "tuner", "planner", "model_families", "execution", "models"],
     "env": {"DREX_THREADS": "8", "DREX_E2E_DTYPES": "bf16,q8_0,q8_vnni4,q4_0", "DREX_E2E_KV": "none",
             "DREX_E2E_FORMATS": "f32,q8_0,q4_0,q4_k,q5_k,q6_k,iq4_xs,mix_q4_k_m,mix_iq3_xxs"}
   },
   "laptop-avx512": {
     "class": "laptop", "description": "AVX-512 laptop (Tiger Lake / Zen 4 class)",
     "cmake": ["-DDREX_ISA=avx512", "-DDREX_NATIVE_ARCH=OFF", "-DCMAKE_CXX_FLAGS=-mavx512vnni"],
-    "suites": ["kernels", "legacy_core", "models"],
+    "suites": ["kernels", "common", "profiler", "tuner", "planner", "model_families", "execution", "models"],
     "env": {"DREX_THREADS": "4", "DREX_E2E_DTYPES": "bf16,bf16_vnni2,q8_vnni4", "DREX_E2E_KV": "none",
             "DREX_E2E_FORMATS": "f32,q8_0,q4_0,q4_k,q6_k,iq3_xxs,mix_q4_k_m"}
   },
   "server-x86-amx": {
     "class": "server", "description": "Xeon Sapphire Rapids+ server: AVX-512 BF16/VNNI + AMX, NUMA-aware pool, large batch, quantised KV, OpenAI server",
     "cmake": ["-DDREX_ISA=amx"],
-    "suites": ["kernels", "tokenizer", "legacy_core", "legacy_hetero", "models", "hardware", "python_models", "python_shared", "serve"],
+    "suites": ["kernels", "loader", "common", "profiler", "tuner", "planner", "model_families", "execution", "models", "hal", "python_models", "python_shared", "serve"],
     "env": {"DREX_NUMA": "1", "DREX_E2E_DTYPES": "bf16,f32,q8_0,q4_0", "DREX_E2E_KV": "int8,fp8,q4_0", "DREX_E2E_MAX_BATCH": "8",
             "DREX_OPENCL_ALLOW_CPU": "1"}
   },
@@ -31,7 +31,7 @@
     "class": "android", "description": "Flagship Android (Snapdragon 8 Gen 1+ / 8 Elite, Dimensity 9000+): the dreX_AI app's ISA (armv8.6-a+dotprod+i8mm+bf16), GGUF models, Peak Mode (Pack-B)",
     "cross": "aarch64", "emulator": ["qemu-aarch64", "-cpu", "max"],
     "cmake": ["-DDREX_ISA=neon_i8mm", "-DDREX_NATIVE_ARCH=OFF", "-DDREX_BUILD_SHARED=OFF"],
-    "suites": ["kernels", "tokenizer", "legacy_core", "models", "models_peak", "hardware"],
+    "suites": ["kernels", "loader", "common", "profiler", "tuner", "planner", "model_families", "execution", "models", "models_peak", "hal"],
     "env": {"DREX_THREADS": "8", "DREX_E2E_DTYPES": "none", "DREX_E2E_KV": "none",
             "DREX_E2E_FORMATS": "q8_0,q4_0,q4_k,q6_k,iq2_xxs,iq3_xxs,iq4_xs,mix_q4_k_m,mix_iq3_xxs,mix_iq2_xxs"}
   },
@@ -39,7 +39,7 @@
     "class": "android", "description": "Mid-range / older Android (ARMv8.2 dotprod, no i8mm): Cortex-A76/A78 class",
     "cross": "aarch64", "emulator": ["qemu-aarch64", "-cpu", "cortex-a76"],
     "cmake": ["-DDREX_ISA=neon_dotprod", "-DDREX_NATIVE_ARCH=OFF", "-DDREX_BUILD_SHARED=OFF"],
-    "suites": ["kernels", "legacy_core", "models"],
+    "suites": ["kernels", "common", "profiler", "tuner", "planner", "model_families", "execution", "models"],
     "env": {"DREX_THREADS": "8", "DREX_E2E_DTYPES": "none", "DREX_E2E_KV": "none",
             "DREX_E2E_FORMATS": "q8_0,q4_0,q4_k,iq3_xxs,mix_iq3_xxs", "DREX_E2E_FAMILIES": "qwen2,llama3,phi4_mini,gemma3,qwen3"}
   },
@@ -56,7 +56,7 @@
     "class": "edge", "description": "Raspberry Pi 4 (4x Cortex-A72, plain NEON: no dotprod / i8mm)",
     "cross": "aarch64", "emulator": ["qemu-aarch64", "-cpu", "cortex-a72"],
     "cmake": ["-DDREX_ISA=neon", "-DDREX_NATIVE_ARCH=OFF", "-DDREX_BUILD_SHARED=OFF"],
-    "suites": ["kernels", "legacy_core", "models"],
+    "suites": ["kernels", "common", "profiler", "tuner", "planner", "model_families", "execution", "models"],
     "env": {"DREX_THREADS": "4", "DREX_E2E_DTYPES": "bf16,q8_0,q4_0", "DREX_E2E_KV": "none",
             "DREX_E2E_FORMATS": "q4_0,q4_k,mix_q4_k_m", "DREX_E2E_FAMILIES": "qwen2,llama3,phi4_mini,gemma,qwen3"}
   },
@@ -64,7 +64,7 @@
     "class": "server", "description": "ARMv9 server (Graviton4 / Grace / Neoverse V2): SVE2 + bf16 + i8mm",
     "cross": "aarch64", "emulator": ["qemu-aarch64", "-cpu", "max"],
     "cmake": ["-DDREX_ISA=sve2", "-DDREX_NATIVE_ARCH=OFF", "-DDREX_BUILD_SHARED=OFF"],
-    "suites": ["kernels", "legacy_core", "models"],
+    "suites": ["kernels", "common", "profiler", "tuner", "planner", "model_families", "execution", "models"],
     "env": {"DREX_THREADS": "16", "DREX_E2E_DTYPES": "bf16,q8_0", "DREX_E2E_KV": "int8", "DREX_E2E_MAX_BATCH": "4",
             "DREX_E2E_FORMATS": "q8_0,q4_k,mix_q4_k_m", "DREX_E2E_FAMILIES": "qwen2,llama3,mixtral,deepseek_v3,qwen3_moe"}
   }

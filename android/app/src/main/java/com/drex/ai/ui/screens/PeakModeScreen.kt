@@ -48,7 +48,7 @@ fun PeakModeScreen(
             Text("Peak Performance Mode", style = MaterialTheme.typography.headlineSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                "DREX v4 Hardware Profiler analyzes your SoC caches, P/E core throughput, DRAM bandwidth & Pack-B kernels to squeeze peak inference speed.",
+                "DREX Hardware Profiler analyzes your SoC caches, P/E core throughput, DRAM bandwidth & Pack-B kernels to squeeze peak inference speed.",
                 style = MaterialTheme.typography.bodyMedium
             )
         }

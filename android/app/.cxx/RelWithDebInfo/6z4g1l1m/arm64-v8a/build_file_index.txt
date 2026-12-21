@@ -1,1 +1,0 @@
-C:\Users\debas\Desktop\drex_AI\android\app\src\main\cpp\CMakeLists.txt
