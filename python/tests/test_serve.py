@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_MODEL = HERE.parent / "models" / "fixtures" / "qwen2" / "model-q4_k.gguf"
+DEFAULT_MODEL = HERE.parents[1] / "tests" / "fixtures" / "models" / "qwen2" / "model-q4_k.gguf"
 
 
 def free_port() -> int:
@@ -117,7 +117,7 @@ def main() -> int:
         print(f"[SKIP] drex_serve binary not found at {args.serve}")
         return 0
     if not args.model.exists():
-        print(f"[SKIP] model fixture {args.model} missing (tests/models/build_reference_models.py)")
+        print(f"[SKIP] model fixture {args.model} missing (python/models/build_reference_models.py)")
         return 0
 
     prompts = ["hello world", "The quick brown fox", "1 2 3 4 5", "def f(x):", "naïve café", "zzz", "abc abc abc",

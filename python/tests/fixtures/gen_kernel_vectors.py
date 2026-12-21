@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Generate reference vectors for the C++ core kernel tests (tests/core/test_kernels.cpp).
+"""Generate reference vectors for the C++ core kernel tests (tests/kernels/cpu/test_kernels.cpp).
 
-Writes tests/core/fixtures/kernel_vectors.gguf containing:
+Writes tests/fixtures/kernels/kernel_vectors.gguf containing:
   * w.<fmt>   : a [N, K] weight tensor in every GGUF format DREX supports (native gguf-py quantizers for the
                 legacy formats, random-but-valid blocks for K-quants / IQ formats, see models/gguf_export.py)
   * ref.<fmt> : the same weights dequantised by gguf-py (llama.cpp's reference dequantizer), F32
@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "models"))
+sys.path.insert(0, str(HERE.parents[1] / "models"))
 
 import gguf  # noqa: E402
 from gguf import GGMLQuantizationType as QT  # noqa: E402
@@ -91,7 +91,7 @@ def rope_cases():
 
 
 def main() -> int:
-    out_dir = HERE / "fixtures"
+    out_dir = HERE.parents[2] / "tests" / "fixtures" / "kernels"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / "kernel_vectors.gguf"
     rng = np.random.default_rng(2024)

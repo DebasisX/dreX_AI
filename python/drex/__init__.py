@@ -71,7 +71,7 @@ def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
     if env_p and Path(env_p).exists():
         return Path(env_p)
 
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parents[2]
     names = ["drex_lib.dll", "libdrex_lib.dll"] if is_win else ["libdrex_lib.so", "libdrex_lib.dylib"]
 
     env_build = os.environ.get("DREX_BUILD_DIR")
@@ -90,7 +90,7 @@ def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
                 return cand
     raise FileNotFoundError(
         f"Could not locate {names[0]} in {[str(d) for d in search_dirs]}. "
-        "Run ./build_lib.sh (Linux/macOS) or .\\build_lib.bat (Windows) first."
+        "Run scripts/build/build_lib.sh (Linux/macOS) or scripts\\build\\build_lib.bat (Windows) first."
     )
 
 

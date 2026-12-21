@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Reference pieces for DREX's regex pre-tokenizer (tests/core/test_tokenizer.cpp: pretokenizer_* tests).
+"""Reference pieces for DREX's regex pre-tokenizer (tests/loader/test_tokenizer.cpp: pretokenizer_* tests).
 
 Uses Python's `regex` module (full Unicode property support) as an independent oracle for the HF / tiktoken
 pre-tokenizer patterns, applied with llama.cpp's multi-pattern semantics (each pattern splits the previous pieces,
-unmatched gaps are kept). Writes tests/core/fixtures/pretokenizer_cases.json.
+unmatched gaps are kept). Writes tests/fixtures/tokenizer/pretokenizer_cases.json.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ def main() -> int:
     for _ in range(2000):
         texts.append("".join(rng.choice(ALPH) for _ in range(rng.randint(1, 24))))
     out = {name: [{"text": t, "pieces": split(pats, t)} for t in texts] for name, pats in PATTERNS.items()}
-    dst = HERE / "fixtures" / "pretokenizer_cases.json"
+    dst = HERE.parents[2] / "tests" / "fixtures" / "tokenizer" / "pretokenizer_cases.json"
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(json.dumps(out, ensure_ascii=False))
     print(f"wrote {dst}: {len(texts)} strings x {len(PATTERNS)} pre-tokenizers (regex {regex.__version__})")

@@ -152,13 +152,14 @@ inline int run_all(int argc, char** argv, const char* suite) {
     return n_fail ? 1 : 0;
 }
 
-// Directory holding generated fixtures (tests/<area>/fixtures). Overridable for on-device runs.
+// Directory holding generated fixtures (tests/fixtures/<area>: kernels, tokenizer, models), written by the
+// generators in python/tests/fixtures and python/models. Overridable for on-device runs.
 inline std::string fixture_dir(const char* area) {
     if (const char* env = std::getenv("DREX_TEST_FIXTURES")) return std::string(env) + "/" + area;
 #ifdef DREX_TESTS_SOURCE_DIR
-    return std::string(DREX_TESTS_SOURCE_DIR) + "/" + area + "/fixtures";
+    return std::string(DREX_TESTS_SOURCE_DIR) + "/fixtures/" + area;
 #else
-    return std::string("tests/") + area + "/fixtures";
+    return std::string("tests/fixtures/") + area;
 #endif
 }
 

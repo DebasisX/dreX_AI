@@ -2,10 +2,10 @@
 //
 // References are independent of DREX:
 //   * quantised weights are dequantised by gguf-py (llama.cpp's reference dequantiser) at generation time
-//     (tests/core/gen_kernel_vectors.py -> fixtures/kernel_vectors.gguf),
+//     (python/tests/fixtures/gen_kernel_vectors.py -> tests/fixtures/kernels/kernel_vectors.gguf),
 //   * RoPE inverse frequencies come from HF transformers' ROPE_INIT_FUNCTIONS,
 //   * everything else is checked against straightforward FP64 loops written here.
-#include "common/drex_test.hpp"
+#include "framework/drex_test.hpp"
 
 #include "drex/models/layers/lm_head.hpp"
 #include "drex/models/model_config.hpp"
@@ -68,7 +68,7 @@ Vectors& vectors(drex_test::Ctx& t) {
     static bool loaded = false;
     if (!loaded) {
         loaded = true;
-        const auto path = std::filesystem::path(drex_test::fixture_dir("core")) / "kernel_vectors.gguf";
+        const auto path = std::filesystem::path(drex_test::fixture_dir("kernels")) / "kernel_vectors.gguf";
         auto g = GgufArchive::open(path);
         if (g) {
             v.g = std::make_unique<GgufArchive>(std::move(*g));
@@ -78,7 +78,7 @@ Vectors& vectors(drex_test::Ctx& t) {
             v.formats = split(v.g->get_str("vectors.formats"), ',');
         }
     }
-    if (!v.g) t.skip("fixtures/kernel_vectors.gguf missing: run tests/core/gen_kernel_vectors.py");
+    if (!v.g) t.skip("tests/fixtures/kernels/kernel_vectors.gguf missing: run python/tests/fixtures/gen_kernel_vectors.py");
     return v;
 }
 
@@ -986,5 +986,3 @@ DREX_TEST(flash_gqa_tile_bc_and_split_kv_variants_vs_fp64, "core,attention,v6") 
             }
     t.expect(true, "flash_gqa: B_c {16,32,64} x prefill B_c {legacy,16,64} x split-KV {on,off} cases checked");
 }
-
-DREX_TEST_MAIN("DREX core kernels")

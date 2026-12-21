@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT))
 
 from python.drex import DrexRuntime  # noqa: E402
 
-FIXTURES = Path(__file__).resolve().parent / "fixtures"
+FIXTURES = ROOT / "tests" / "fixtures" / "models"
 
 # Tolerance tiers. "bf16" = DREX BF16 activations vs FP32 oracle on identical weights. "q8_0"/"q4_0" are
 # on-load conversions of the BF16 checkpoint, judged against the oracle's own degradation under llama.cpp's

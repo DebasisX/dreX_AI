@@ -7,7 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from python.drex import (
@@ -21,7 +21,7 @@ from python.drex import (
     hw_mask_name,
     parse_hw_mask,
 )
-from scripts.synth_models import generate_model
+from python.models.synth_models import generate_model
 
 
 def main() -> int:

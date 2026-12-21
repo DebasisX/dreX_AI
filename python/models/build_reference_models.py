@@ -13,7 +13,7 @@ For each family this script:
 
 The outputs are consumed by the portable C++ end-to-end runner (`tests/models/test_model_e2e.cpp`),
 which runs unchanged on laptops, servers, Android (adb) and Raspberry Pi, and by the Python
-shared-library runner (`tests/models/test_models_e2e.py`).
+shared-library runner (`python/models/validate.py`).
 
 Requires: torch, transformers (>= 4.55), safetensors, numpy. GGUF export additionally needs the `gguf`
 Python package (PyPI); see gguf_export.py for the llama.cpp-compatible conventions it reproduces.
@@ -478,7 +478,7 @@ def build_family(fam: Family, out_root: Path, gguf_types: List[str]) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parent / "fixtures")
+    ap.add_argument("--out", type=Path, default=Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "models")
     ap.add_argument("--families", default="all", help="comma-separated subset of: " + ",".join(FAMILIES))
     ap.add_argument("--gguf-types", default=",".join(ALL_FORMATS),
                     help="GGUF formats to export ('' disables GGUF); reduced set for non-matrix families")

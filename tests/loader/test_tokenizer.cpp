@@ -2,8 +2,8 @@
 //
 // The vocab files (ggml-vocab-<name>.gguf + .inp + .out) come from llama.cpp's `models/` directory and are
 // generated there with the HuggingFace tokenizers (add_special=false, parse_special=false). Fetch them with
-// tests/core/fetch_vocabs.sh (or point DREX_VOCAB_DIR at a llama.cpp checkout's models/ directory).
-#include "common/drex_test.hpp"
+// python/tests/fixtures/fetch_vocabs.sh (or point DREX_VOCAB_DIR at a llama.cpp checkout's models/ directory).
+#include "framework/drex_test.hpp"
 
 #include "drex/models/model_config.hpp"
 #include "drex/loader/tokenizer/bpe_tokenizer.hpp"
@@ -24,7 +24,7 @@ namespace {
 
 fs::path vocab_dir() {
     if (const char* e = std::getenv("DREX_VOCAB_DIR")) return e;
-    return fs::path(drex_test::fixture_dir("core")) / "vocab";
+    return fs::path(drex_test::fixture_dir("tokenizer")) / "vocab";
 }
 
 struct VocabCase {
@@ -36,7 +36,7 @@ struct VocabCase {
 
 std::unique_ptr<VocabCase> load_vocab(drex_test::Ctx& t, const std::string& name) {
     const fs::path base = vocab_dir() / ("ggml-vocab-" + name + ".gguf");
-    if (!fs::exists(base)) t.skip(base.string() + " missing (run tests/core/fetch_vocabs.sh)");
+    if (!fs::exists(base)) t.skip(base.string() + " missing (run python/tests/fixtures/fetch_vocabs.sh)");
     auto vc = std::make_unique<VocabCase>();
     vc->name = name;
     auto g = GgufArchive::open(base);
@@ -213,7 +213,7 @@ DREX_TEST(tokenizer_chatml_drops_previous_reasoning, "core,tokenizer,chat") {
 // Model metadata the app relies on, read the way real checkpoints store it.
 DREX_TEST(model_config_llamacpp_gemma3_gguf_defaults_and_sampling, "core,config,gemma3") {
     const fs::path f = fs::path(drex_test::fixture_dir("models")) / "gemma3" / "model-q8_0_llamacpp.gguf";
-    if (!fs::exists(f)) t.skip("gemma3 llama.cpp-style fixture missing (run tests/models/build_reference_models.py)");
+    if (!fs::exists(f)) t.skip("gemma3 llama.cpp-style fixture missing (run python/models/build_reference_models.py)");
     auto g = GgufArchive::open(f, false);
     if (!t.expect(g.has_value(), "open fixture")) return;
     auto cfg = ModelConfig::from_gguf(*g);
@@ -281,9 +281,9 @@ DREX_TEST(tokenizer_stream_decoder_utf8_boundaries, "core,tokenizer") {
 // Differential fuzz: DREX's regex engine vs Python `regex` for every supported pre-tokenizer family
 // (covers GPT-4o / Phi-4, Tekken / Mistral-Nemo and DeepSeek-V3, which have no llama.cpp reference vocab).
 DREX_TEST(pretokenizer_regex_matches_python_regex_oracle, "core,tokenizer,pretokenizer") {
-    const fs::path path = fs::path(drex_test::fixture_dir("core")) / "pretokenizer_cases.json";
+    const fs::path path = fs::path(drex_test::fixture_dir("tokenizer")) / "pretokenizer_cases.json";
     std::ifstream f(path);
-    if (!f) t.skip("fixtures/pretokenizer_cases.json missing (run tests/core/gen_pretokenizer_vectors.py)");
+    if (!f) t.skip("tests/fixtures/tokenizer/pretokenizer_cases.json missing (run python/tests/fixtures/gen_pretokenizer_vectors.py)");
     std::stringstream ss;
     ss << f.rdbuf();
     auto root = json::parse(ss.str());
@@ -311,5 +311,3 @@ DREX_TEST(pretokenizer_regex_matches_python_regex_oracle, "core,tokenizer,pretok
         t.note(pre + ": " + std::to_string(ok) + "/" + std::to_string(total));
     }
 }
-
-DREX_TEST_MAIN("DREX tokenizer")

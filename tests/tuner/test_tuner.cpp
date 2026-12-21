@@ -1,6 +1,6 @@
 // Joint kernel search and workload descriptors on synthetic cost models with a known optimum.
 // Time is simulated, so results do not depend on the machine running the tests.
-#include "common/drex_test.hpp"
+#include "framework/drex_test.hpp"
 #include "drex/tuner/joint_tuner.hpp"
 #include "drex/models/layers/lm_head.hpp"
 #include "drex/profiler/roofline.hpp"
@@ -708,5 +708,3 @@ DREX_TEST(monitor_reports_lasting_slowdowns_only, "core,strategy") {
     for (int i = 0; i < 4; ++i) { window(fine, 11.2); window(fine, 14.0, 3000); }
     t.expect(!fine.drifted(), "within 15 %, and other context lengths have no expectation");
 }
-
-DREX_TEST_MAIN("tuner")

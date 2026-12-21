@@ -169,24 +169,18 @@ endif()
 # ---------------------------------------------------------------------------
 if(DREX_BUILD_TESTS)
     enable_testing()
-    add_executable(test_drex_core tests/test_drex_v3.cpp)
-    target_link_libraries(test_drex_core PRIVATE drex_static)
-    add_test(NAME test_drex_core COMMAND test_drex_core)
+    # C++ stage suites (tests/<stage>/, mirroring drex/): see tests/README.md
+    add_subdirectory(tests)
 
-    add_executable(test_drex_hetero tests/test_drex_v4_hetero.cpp)
-    target_link_libraries(test_drex_hetero PRIVATE drex_static)
-    add_test(NAME test_drex_hetero COMMAND test_drex_hetero)
-
+    # Python SDK through the shared library (python/tests/)
     if(DREX_BUILD_SHARED AND NOT CMAKE_CROSSCOMPILING)
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_FOUND)
-            add_test(NAME test_python_shared COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_shared.py")
-            set_tests_properties(test_python_shared PROPERTIES ENVIRONMENT "DREX_SHARED_LIB=$<TARGET_FILE:drex_lib>")
+            add_test(NAME python_shared_lib COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_shared_lib.py")
+            set_tests_properties(python_shared_lib PROPERTIES LABELS "python;execution;core"
+                ENVIRONMENT "DREX_SHARED_LIB=$<TARGET_FILE:drex_lib>;DREX_TUNE=off")
         endif()
     endif()
-
-    # Layered test suite (core / models / devices / hardware): see tests/README.md
-    add_subdirectory(tests)
 endif()
 
 # ---------------------------------------------------------------------------
@@ -202,7 +196,7 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         endif()
     endforeach()
     if(_INTEL_RUNTIME_DLLS)
-        foreach(_t drex_lib drex_cli drex_probe drex_serve test_drex_core test_drex_hetero)
+        foreach(_t drex_lib drex_cli drex_probe drex_serve)
             if(TARGET ${_t})
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different

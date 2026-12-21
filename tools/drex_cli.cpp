@@ -110,12 +110,12 @@ bool parse_f32_strict(const char* s, float& out) noexcept {
 fs::path find_helper_script(const char* argv0) {
     fs::path exe_dir = fs::absolute(fs::path(argv0)).parent_path();
     for (const auto& cand : {
-             exe_dir / "scripts" / "drex_io_helper.py",
-             exe_dir.parent_path() / "scripts" / "drex_io_helper.py",
-             fs::current_path() / "scripts" / "drex_io_helper.py"}) {
+             exe_dir / "python" / "drex" / "io_helper.py",
+             exe_dir.parent_path() / "python" / "drex" / "io_helper.py",
+             fs::current_path() / "python" / "drex" / "io_helper.py"}) {
         if (fs::exists(cand)) return cand;
     }
-    return fs::path("scripts/drex_io_helper.py");
+    return fs::path("python/drex/io_helper.py");
 }
 
 std::vector<std::size_t> parse_tokens_csv(const std::string& csv) {

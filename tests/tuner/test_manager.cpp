@@ -1,6 +1,6 @@
 // StrategyManager end to end on a mock model: one operator whose speed depends only on its kernel policy.
 // The good kernel is twice as fast, so timing noise on a busy test machine cannot change the outcome.
-#include "common/drex_test.hpp"
+#include "framework/drex_test.hpp"
 #include "drex/tuner/strategy_manager.hpp"
 
 #include <chrono>
@@ -457,5 +457,3 @@ DREX_TEST(short_numerical_fallback_does_not_leak, "core,strategy") {
         }
     }
 }
-
-DREX_TEST_MAIN("manager")

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Run the DREX test suite end to end and write tests/results/REPORT.md.
 
-  python3 tests/run_all.py                         # fixtures + every device profile available on this host
-  python3 tests/run_all.py --profiles laptop-avx2,server-x86-amx
-  python3 tests/run_all.py --profiles android-arm64-i8mm --adb   # run the android profile on a connected phone
+  python3 python/tests/run_all.py                         # fixtures + every device profile available on this host
+  python3 python/tests/run_all.py --profiles laptop-avx2,server-x86-amx
+  python3 python/tests/run_all.py --profiles android-arm64-i8mm --adb   # run the android profile on a connected phone
 
 Steps
-  1. fixtures  : HF oracle models (tests/models), kernel vectors + pre-tokenizer oracle (tests/core), llama.cpp
-                 reference vocabularies (tests/core/fetch_vocabs.sh). Skipped with --no-fixtures.
+  1. fixtures  : HF oracle models (python/models), kernel vectors + pre-tokenizer oracle + llama.cpp reference
+                 vocabularies (python/tests/fixtures), all written to tests/fixtures/. Skipped with --no-fixtures.
   2. profiles  : for each device profile in tests/devices/profiles.json: configure + build with that ISA
                  (cross-compiled for AArch64), then run its suites with the profile's environment. Foreign-ISA
                  binaries run under QEMU user mode, or on a phone through adb with --adb.
@@ -25,19 +25,24 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests"
 RESULTS = TESTS / "results"
 TOOLCHAIN = TESTS / "devices" / "toolchain-aarch64-linux-gnu.cmake"
 
+# suite name (tests/devices/profiles.json) -> test binary, relative to the build directory
 BINARIES = {
-    "kernels": "tests/drex_test_kernels",
-    "tokenizer": "tests/drex_test_tokenizer",
-    "models": "tests/drex_test_models",
-    "models_peak": "tests/drex_test_models",
-    "hardware": "tests/drex_test_hardware",
-    "legacy_core": "test_drex_core",
-    "legacy_hetero": "test_drex_hetero",
+    "common": "tests/common/drex_test_common",
+    "profiler": "tests/profiler/drex_test_profiler",
+    "tuner": "tests/tuner/drex_test_tuner",
+    "planner": "tests/planner/drex_test_planner",
+    "loader": "tests/loader/drex_test_loader",
+    "kernels": "tests/kernels/cpu/drex_test_kernels_cpu",
+    "models": "tests/models/drex_test_models",
+    "models_peak": "tests/models/drex_test_models",
+    "model_families": "tests/models/drex_test_model_families",
+    "hal": "tests/hal/drex_test_hal",
+    "execution": "tests/execution/drex_test_execution",
 }
 
 
@@ -60,10 +65,10 @@ def ensure_fixtures(skip: bool) -> list:
     if skip:
         return steps
     for name, cmd in [
-        ("model fixtures (HF oracle)", [sys.executable, "tests/models/build_reference_models.py"]),
-        ("kernel vectors", [sys.executable, "tests/core/gen_kernel_vectors.py"]),
-        ("pre-tokenizer oracle", [sys.executable, "tests/core/gen_pretokenizer_vectors.py"]),
-        ("llama.cpp vocabularies", ["bash", "tests/core/fetch_vocabs.sh"]),
+        ("model fixtures (HF oracle)", [sys.executable, "python/models/build_reference_models.py"]),
+        ("kernel vectors", [sys.executable, "python/tests/fixtures/gen_kernel_vectors.py"]),
+        ("pre-tokenizer oracle", [sys.executable, "python/tests/fixtures/gen_pretokenizer_vectors.py"]),
+        ("llama.cpp vocabularies", ["bash", "python/tests/fixtures/fetch_vocabs.sh"]),
     ]:
         log(f"fixtures: {name}")
         rc, out, dt = run(cmd, timeout=3600)
@@ -86,7 +91,7 @@ def build(profile: str, spec: dict, jobs: int) -> tuple[Path, str]:
     targets = sorted({BINARIES[s].split("/")[-1] for s in spec["suites"] if s in BINARIES})
     if "serve" in spec["suites"]:
         targets.append("drex_serve")
-    if "hardware" in spec["suites"] and not spec.get("cross"):
+    if "hal" in spec["suites"] and not spec.get("cross"):
         targets.append("drex_probe")
     if "python_models" in spec["suites"] or "python_shared" in spec["suites"]:
         targets.append("drex_lib")
@@ -111,8 +116,8 @@ def adb_run(bdir: Path, rel_bin: str, env: dict, out_json: Path) -> tuple[int, s
     dev = "/data/local/tmp/drex"
     t0 = time.time()
     run(["adb", "shell", "mkdir", "-p", f"{dev}/fixtures"])
-    for area in ("core", "models"):
-        run(["adb", "push", str(TESTS / area / "fixtures"), f"{dev}/fixtures/{area}"], timeout=3600)
+    for area in ("kernels", "tokenizer", "models"):
+        run(["adb", "push", str(TESTS / "fixtures" / area), f"{dev}/fixtures/{area}"], timeout=3600)
     run(["adb", "push", str(bdir / rel_bin), f"{dev}/"])
     exe = f"{dev}/{Path(rel_bin).name}"
     envs = " ".join(f"{k}={v}" for k, v in env.items() if k.startswith("DREX_"))
@@ -137,7 +142,7 @@ def run_profile(profile: str, spec: dict, args) -> dict:
     outdir.mkdir(parents=True, exist_ok=True)
     base_env = dict(os.environ)
     base_env.update(spec.get("env", {}))
-    if "hardware" in spec["suites"] and not spec.get("cross") and (bdir / "drex_probe").exists():
+    if "hal" in spec["suites"] and not spec.get("cross") and (bdir / "drex_probe").exists():
         # probed profile (incl. GPU/NPU accelerators) so the runtime actually offloads in the resident test
         prof = outdir / "hw_profile.json"
         rc, _, _ = run([str(bdir / "drex_probe"), "--quick", "--output", str(prof)], env=base_env, timeout=1800)
@@ -156,11 +161,11 @@ def run_profile(profile: str, spec: dict, args) -> dict:
                 rc, out, dt = run(prefix + [str(bdir / BINARIES[suite]), "--json", str(out_json)], env=env, timeout=7200)
         elif suite == "python_models":
             env["DREX_SHARED_LIB"] = str(ROOT / "lib" / "libdrex_lib.so")
-            rc, out, dt = run([sys.executable, "tests/models/test_models_e2e.py", "--json", str(out_json)], env=env, timeout=7200)
+            rc, out, dt = run([sys.executable, "python/models/validate.py", "--json", str(out_json)], env=env, timeout=7200)
         elif suite == "python_shared":
-            rc, out, dt = run([sys.executable, "tests/test_python_shared.py"], env=env, timeout=3600)
+            rc, out, dt = run([sys.executable, "python/tests/test_shared_lib.py"], env=env, timeout=3600)
         elif suite == "serve":
-            rc, out, dt = run([sys.executable, "tests/devices/test_serve.py", "--serve", str(bdir / "drex_serve"),
+            rc, out, dt = run([sys.executable, "python/tests/test_serve.py", "--serve", str(bdir / "drex_serve"),
                                "--kv-dtype", "bf16,int8,q4_0", "--json", str(out_json)], env=env, timeout=3600)
         else:
             continue
@@ -182,7 +187,7 @@ def run_profile(profile: str, spec: dict, args) -> dict:
     # The runtime prefers Vulkan when both GPU APIs are present, so the GPU-resident model test would never reach
     # OpenCL (the Android-preferred path). Re-probe with Vulkan hidden and, if an OpenCL device shows up, run the
     # resident-model test against it as its own suite.
-    if "hardware" in spec["suites"] and not spec.get("cross") and (bdir / "drex_probe").exists():
+    if "hal" in spec["suites"] and not spec.get("cross") and (bdir / "drex_probe").exists():
         ocl_env = dict(base_env, VK_ICD_FILENAMES="/nonexistent", VK_DRIVER_FILES="/nonexistent")
         prof = outdir / "hw_profile_opencl.json"
         rc, _, _ = run([str(bdir / "drex_probe"), "--quick", "--output", str(prof)], env=ocl_env, timeout=1800)
@@ -195,24 +200,24 @@ def run_profile(profile: str, spec: dict, args) -> dict:
                 has_ocl = False
         if has_ocl:
             ocl_env["DREX_TEST_HW_PROFILE"] = str(prof)
-            out_json = outdir / "hardware_opencl.json"
-            log(f"{profile}: hardware_opencl")
-            rc, out, dt = run([str(bdir / BINARIES["hardware"]), "--filter", "resident", "--json", str(out_json)],
+            out_json = outdir / "hal_opencl.json"
+            log(f"{profile}: hal_opencl")
+            rc, out, dt = run([str(bdir / BINARIES["hal"]), "--filter", "resident", "--json", str(out_json)],
                               env=ocl_env, timeout=3600)
-            (outdir / "hardware_opencl.log").write_text(out)
+            (outdir / "hal_opencl.log").write_text(out)
             entry = {"rc": rc, "seconds": round(dt, 1), "crashed": rc < 0 and rc != -999, "timeout": rc == -999}
             if out_json.exists():
                 data = json.loads(out_json.read_text())
                 entry["tests"] = [{"name": t["name"] + "[opencl]", "status": t["status"],
                                    "detail": t.get("detail", "")[:400]} for t in data["tests"]]
-            res["suites"]["hardware_opencl"] = entry
+            res["suites"]["hal_opencl"] = entry
     return res
 
 
 def write_report(profiles: list, fixtures: list) -> Path:
     RESULTS.mkdir(parents=True, exist_ok=True)
     (RESULTS / "summary.json").write_text(json.dumps({"fixtures": fixtures, "profiles": profiles}, indent=2))
-    lines = ["# DREX test results", "", f"Generated {time.strftime('%Y-%m-%d %H:%M:%S')} by `tests/run_all.py`.", "",
+    lines = ["# DREX test results", "", f"Generated {time.strftime('%Y-%m-%d %H:%M:%S')} by `python/tests/run_all.py`.", "",
              "| Profile | Class | Suite | Passed | Failed | Skipped | Time (s) |", "|---|---|---|---:|---:|---:|---:|"]
     fails = []
     for p in profiles:

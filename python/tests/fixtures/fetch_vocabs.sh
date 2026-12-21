@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Fetch llama.cpp's reference tokenizer vocabularies (+ expected token ids) used by drex_test_tokenizer.
+# Fetch llama.cpp's reference tokenizer vocabularies (+ expected token ids) used by drex_test_loader.
 # Files are MIT-licensed test data from https://github.com/ggml-org/llama.cpp/tree/master/models
 set -euo pipefail
-DEST="${1:-$(cd "$(dirname "$0")" && pwd)/fixtures/vocab}"
+DEST="${1:-$(cd "$(dirname "$0")/../../.." && pwd)/tests/fixtures/tokenizer/vocab}"
 REF="${LLAMA_CPP_REF:-master}"
 BASE="https://raw.githubusercontent.com/ggml-org/llama.cpp/${REF}/models"
 mkdir -p "$DEST"

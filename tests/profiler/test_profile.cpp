@@ -1,6 +1,6 @@
 // Profile schema v6, stale-fingerprint detection, the closed-loop OnlineCalibrator and the zero-static
 // heterogeneous placement solver, checked on six synthetic machines (no real accelerator needed).
-#include "common/drex_test.hpp"
+#include "framework/drex_test.hpp"
 #include "drex/profiler/hw_profile.hpp"
 #include "drex/planner/planner.hpp"
 #include "drex/planner/hetero_planner.hpp"
@@ -496,5 +496,3 @@ DREX_TEST(per_dtype_gpu_api_selection_with_resident_bonus, "hardware,planner,v6"
                  pl.gpu_profile().caps.backend == BackendKind::OpenCL,
              "planner re-targets its primary GPU for the model's workload");
 }
-
-DREX_TEST_MAIN("DREX v6 profile, calibrator & zero-static placement")

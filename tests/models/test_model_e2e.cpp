@@ -1,6 +1,6 @@
 // Portable end-to-end model correctness runner (C++ only, no Python): runs on laptops, servers, Android (adb
 // push + run), Raspberry Pi and under QEMU. Compares DREX against the HuggingFace FP32 oracle fixtures written by
-// tests/models/build_reference_models.py.
+// python/models/build_reference_models.py.
 //
 // One test case per (family, variant). Configuration via environment (used by tests/devices/*):
 //   DREX_E2E_FAMILIES  comma list (default: all fixtures)
@@ -9,7 +9,7 @@
 //   DREX_E2E_KV        extra KV-cache dtypes to check on the bf16 variant (default "int8,fp8,q4_0")
 //   DREX_E2E_PACK_B    0/1 force Pack-B (Android "Peak Mode") for all variants (default: unset = library default)
 //   DREX_E2E_MAX_BATCH batch used for the batch-consistency check (default 2)
-#include "common/drex_test.hpp"
+#include "framework/drex_test.hpp"
 
 #include "drex/common/json_lite.hpp"
 #include "drex/execution/runtime.hpp"
@@ -276,7 +276,7 @@ int main(int argc, char** argv) {
         }
     }
     if (drex_test::registry().empty()) {
-        std::cout << "[SKIP] no model fixtures under " << root << " (run tests/models/build_reference_models.py)\n";
+        std::cout << "[SKIP] no model fixtures under " << root << " (run python/models/build_reference_models.py)\n";
         return 0;
     }
     return drex_test::run_all(argc, argv, "DREX models end-to-end (vs HuggingFace oracle)");

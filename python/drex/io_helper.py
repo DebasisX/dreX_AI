@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-DREX v3 Python Tokenizer & Image I/O Helper
-==========================================
+DREX tokenizer & image I/O helper (python/drex/io_helper.py)
+=============================================================
 Invoked automatically by `drex_cli` when plain-text `--prompt` / `--neg-prompt`
 or compressed images (`.png`, `.jpg`, `.webp`, `.bmp`) are supplied.
 
