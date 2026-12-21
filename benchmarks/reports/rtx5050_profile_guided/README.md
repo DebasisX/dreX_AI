@@ -1,5 +1,10 @@
 # Profile-guided text inference on the RTX 5050 laptop
 
+> **Superseded.** This is the earlier route-selection sweep, recorded before the dynamic CUDA IMMA/FP16/FA2
+> kernels. The current results on this laptop are in
+> [`../2026-12-21_i7-13700hx_rtx5050_vs_llamacpp/`](../2026-12-21_i7-13700hx_rtx5050_vs_llamacpp/README.md)
+> (45/45 ahead of llama.cpp).
+
 ## Scope
 
 This run uses the i7-13700HX, Intel UHD graphics and an 8 GB RTX 5050 Laptop GPU. The local probe exposed CUDA, Vulkan and OpenCL. No usable NPU appeared. The engine starts from upstream commit `f1ac90a`. The local tests do not reproduce the A100, Android or Iris Xe results.

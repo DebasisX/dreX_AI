@@ -129,7 +129,7 @@ sizes, output sizes and batch sizes and renders a LaTeX/PDF report; see
 |---|---|
 | [i7-1165G7 laptop vs llama.cpp b13333](benchmarks/reports/2026-12-19_i7-1165g7_vs_llamacpp/) (CPU + Iris Xe) | `--hw all` ahead in 15 of 15 workloads on each of 3 models; 1.03–2.32× vs the faster llama.cpp backend per workload |
 | [A100-SXM4-80GB vs vLLM 0.19.1](benchmarks/reports/a100_vs_vllm/) | ahead in 45 of 45 workloads across 3 models; decode `tg128` 1.55–1.70× |
-| [RTX 5050 profile-guided routes](benchmarks/reports/rtx5050_profile_guided/) | a bounded, incomplete sweep (i7-13700HX + RTX 5050 vs llama.cpp CUDA): Qwen Q4_0 ahead on 11 of 15 workloads by mean, Llama F16 and Gemma Q8_0 behind; kept as a record of where routing still loses |
+| [i7-13700HX + RTX 5050 Laptop vs llama.cpp](benchmarks/reports/2026-12-21_i7-13700hx_rtx5050_vs_llamacpp/) (CUDA and Vulkan builds) | ahead in 45 of 45 workloads across 3 models, all GPU-resident; 1.02–1.65× vs the faster llama.cpp backend per workload |
 
 All published results are at batch size 1. Batched throughput is next.
 

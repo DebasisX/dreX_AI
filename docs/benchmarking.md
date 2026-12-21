@@ -45,6 +45,7 @@ A quick per-model smoke run over every synthetic family, dtype and batch size (n
 |---|---|
 | i7-1165G7 laptop (4 cores, AVX-512 VNNI, Iris Xe) vs llama.cpp b13333 CPU and Vulkan, B = 1 | dreX `--hw all` ahead on all 15 workloads (pp128–pp8192, tg128, pg*,128) for each of Qwen2.5-0.5B Q4_0, Llama-3.2-1B F16 and Gemma-3-1B Q8_0; 1.03–2.32× vs the faster llama.cpp backend per workload |
 | A100-SXM4-80GB vs vLLM 0.19.1, B = 1 | 45 of 45 workloads ahead across Qwen2.5-1.5B BF16, Phi-4-mini Q8_0 and Llama-3.2-3B Q4_K_M; decode `tg128` 1.55–1.70× |
+| i7-13700HX + RTX 5050 Laptop (8 GB) vs llama.cpp CUDA and Vulkan, B = 1 | dreX `--hw all` ahead on all 15 workloads for each of Qwen2.5-0.5B Q4_0, Gemma-3-1B Q8_0 and Llama-3.2-1B F16 (45/45); 1.02–1.65× vs the faster llama.cpp backend; Llama F16 decode margins are narrow (1.02–1.07×) |
 
 Full tables, conditions and PDFs: [benchmarks/](../benchmarks/README.md). Engineering write-ups:
 [case-studies/roofline-vs-llamacpp.md](case-studies/roofline-vs-llamacpp.md) and

@@ -98,6 +98,7 @@ Benchmark output moved out of the repository root into `benchmarks/`:
 | `benchmark_report.pdf`, `benchmark_report_llama32_1b_f16.*`, `benchmark_report_gemma3_1b_q8.*` | `benchmarks/reports/2026-12-19_i7-1165g7_vs_llamacpp/` |
 | `benchmark_report_vs_vllm.{pdf,json}` | `benchmarks/reports/a100_vs_vllm/report.*` |
 | `docs/profile_guided_engine.md`, `docs/profiled_cuda_*` | `benchmarks/reports/rtx5050_profile_guided/` |
+| — | `benchmarks/reports/2026-12-21_i7-13700hx_rtx5050_vs_llamacpp/` (new: RTX 5050 laptop vs llama.cpp CUDA/Vulkan, 45/45 ahead; supersedes the route-selection sweep's throughput numbers) |
 | `drex_hw_profile.json`, `drex_A100_profile.json` (committed) | `benchmarks/profiles/i7-1165g7.json`, `a100.json` (a freshly probed `drex_hw_profile.json` at the root is ignored by git) |
 
 ### Documentation
