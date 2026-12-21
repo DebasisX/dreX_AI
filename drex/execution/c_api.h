@@ -122,6 +122,7 @@ DREX_API int            drex_is_eos(drex_runtime_t* rt, uint64_t token_id);
 DREX_API int            drex_get_stats(drex_runtime_t* rt, drex_stats_t* out_stats);
 DREX_API int            drex_get_compiled_config(char* out_buf, size_t buf_size);
 DREX_API const char*    drex_last_error(drex_runtime_t* rt);
+DREX_API const char*    drex_version(void);  /* library version, e.g. "5.0.0"; static string */
 
 /* Execution strategy: measured on this machine, stored per user, reused on later starts.
  * Modes: "auto" (stored strategy, else up to startup_budget_s of tuning while loading), "quick", "deep",

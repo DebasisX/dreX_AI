@@ -6,6 +6,7 @@
 #include "drex/loader/gguf.hpp"
 #include "drex/models/qwen_image.hpp"
 #include "drex/execution/runtime.hpp"
+#include "drex/version.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -188,7 +189,7 @@ void decode_with_python(
 
 void print_usage() {
     std::cerr <<
-        "DREX v4.0 Unified CLI — Heterogeneous CPU + GPU + NPU Inference\n"
+        "DREX v" DREX_VERSION_STRING " Unified CLI — Heterogeneous CPU + GPU + NPU Inference\n"
         "===============================================================\n"
         "Modes:\n"
         "  --mode chat  : Interactive Chat + Benchmark + Peak Mode TUI (zero Python!)\n"
@@ -301,7 +302,7 @@ bool load_native_tokenizer(drex::BpeTokenizer& tok, const std::string& model_pat
 
 void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOptions& opts, const std::string& model_path) {
     const auto& hw = rt.hw_profile();
-    std::cout << "\n==================== DREX v4.0 PEAK MODE & SILICON ====================\n";
+    std::cout << "\n==================== DREX v" DREX_VERSION_STRING " PEAK MODE & SILICON ====================\n";
     std::cout << std::left << std::setw(24) << "  CPU Silicon:"        << hw.cpu_model << "\n";
     std::cout << std::left << std::setw(24) << "  Active ISA:"         << drex::isa_name(hw.best_isa) << "\n";
     std::cout << std::left << std::setw(24) << "  Physical Cores:"     << hw.physical_cores
@@ -418,7 +419,7 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
         p95_itl = itls[std::min(itls.size() - 1, (itls.size() * 95) / 100)];
     }
 
-    std::cout << "\n==================== DREX v4.0 BENCHMARK RESULTS ======================\n";
+    std::cout << "\n==================== DREX v" DREX_VERSION_STRING " BENCHMARK RESULTS ======================\n";
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "  Prompt Tokens  : " << prompt.size() << "   |   Generated Tokens : " << generated << "\n";
     std::cout << "  TTFT           : " << ttft_ms << " ms\n";
@@ -440,7 +441,7 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
 
 void print_chat_help() {
     std::cout <<
-        "\n--- DREX v4.0 Interactive Commands (Mobile App Parity) ---\n"
+        "\n--- DREX v" DREX_VERSION_STRING " Interactive Commands (Mobile App Parity) ---\n"
         "  /bench [N]       Run pre-warmed TTFT + ITL benchmark (default N=64 tokens)\n"
         "  /peak            Show Peak Mode silicon, GPU/NPU accelerators & profile\n"
         "  /tune            Run drex_probe Auto-Tune and reload Peak Mode profile\n"
@@ -884,7 +885,7 @@ int main(int argc, char** argv) {
     if (mode == "chat" || mode == "bench") {
         auto local_models = discover_local_models(fs::current_path());
         if (model_dir.empty()) {
-            std::cerr << "[DREX v4.0] No local .gguf model found. Pass --model <path/to/model.gguf>\n";
+            std::cerr << "[DREX v" DREX_VERSION_STRING "] No local .gguf model found. Pass --model <path/to/model.gguf>\n";
             return 1;
         }
 
@@ -892,20 +893,20 @@ int main(int argc, char** argv) {
         drex::BpeTokenizer tok;
 
         auto load_active_model = [&](const std::string& path) -> bool {
-            std::cout << "[DREX v4.0] Loading model: " << path << " ..." << std::flush;
+            std::cout << "[DREX v" DREX_VERSION_STRING "] Loading model: " << path << " ..." << std::flush;
             auto t0 = std::chrono::steady_clock::now();
             auto st = rt->load_model(path);
             auto t1 = std::chrono::steady_clock::now();
             if (!st) {
-                std::cerr << "\n[DREX v4.0] Load failed: " << st.error().message << "\n";
+                std::cerr << "\n[DREX v" DREX_VERSION_STRING "] Load failed: " << st.error().message << "\n";
                 return false;
             }
             double load_s = std::chrono::duration<double>(t1 - t0).count();
             std::cout << " done (" << std::fixed << std::setprecision(2) << load_s << " s)\n";
             if (load_native_tokenizer(tok, path, tokenizer_path)) {
-                std::cout << "[DREX v4.0] Native C++ BPE tokenizer loaded (" << tok.vocab_size() << " tokens, zero Python!)\n";
+                std::cout << "[DREX v" DREX_VERSION_STRING "] Native C++ BPE tokenizer loaded (" << tok.vocab_size() << " tokens, zero Python!)\n";
             } else {
-                std::cout << "[DREX v4.0] Warning: native tokenizer not found; will fall back to raw/Python mode.\n";
+                std::cout << "[DREX v" DREX_VERSION_STRING "] Warning: native tokenizer not found; will fall back to raw/Python mode.\n";
             }
             model_dir = path;
             (void)report_strategy(*rt);

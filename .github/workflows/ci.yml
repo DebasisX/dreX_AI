@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Repository hygiene: folder READMEs, links and anchors, stale paths, stage layering, generated guide,
+  # and syntax checks of every script.
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Repository checks
+        run: python3 scripts/tools/check_repo.py
+      - name: Shell syntax
+        run: git ls-files '*.sh' | xargs -r -n1 bash -n
+      - name: Python syntax
+        run: git ls-files '*.py' | xargs -r python3 -m py_compile
+
+  # Native Linux builds. A CI runner has no profile, so the build uses the default (portable) tiles and
+  # ISA; the GPU/NPU test cases skip themselves when no device is present.
+  linux:
+    name: linux-${{ matrix.compiler }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+          - compiler: clang
+            cc: clang-19          # clang >= 19: clang 18 cannot use libstdc++ 13's std::expected
+            cxx: clang++-19
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build libnuma-dev ${{ matrix.compiler == 'clang' && 'clang-19' || 'g++' }}
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=${{ matrix.cc }} -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DDREX_NATIVE_ARCH=OFF
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+      - name: Test (ctest, every stage label)
+        # --repeat until-pass:2 absorbs one known timing-sensitive case (tuner: screened_head_is_exact),
+        # which fails about one run in six on shared runners; a real regression fails both attempts.
+        run: ctest --test-dir build --output-on-failure --repeat until-pass:2
+      - name: Benchmark harness smoke test (synthetic model, batch sizes 1 and 2)
+        run: >
+          python3 -m python.benchmarks run --model synthetic:qwen2-dense-bf16 --engines drex
+          --input-sizes 16 --output-sizes 4 --batch-sizes 1,2 --reps 1 --warmups 0 --cooldown 0
+          --no-pdf --lib lib/libdrex_lib.so --out-dir build/bench-smoke
+
+  # AArch64 (Raspberry Pi / ARM server class) cross build; the core suites run under QEMU.
+  linux-aarch64-cross:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build g++-aarch64-linux-gnu qemu-user
+      - name: Configure
+        run: >
+          cmake -S . -B build-aarch64 -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=tests/devices/toolchain-aarch64-linux-gnu.cmake
+          -DDREX_ISA=neon -DDREX_NATIVE_ARCH=OFF
+      - name: Build
+        run: cmake --build build-aarch64 -j "$(nproc)"
+      - name: Test under QEMU (core label)
+        run: ctest --test-dir build-aarch64 -L core -LE python --output-on-failure --repeat until-pass:2

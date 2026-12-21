@@ -121,9 +121,7 @@ class DrexEngine(Engine):
 
 
 def _library_version(rt: DrexRuntime) -> str:
-    fn = getattr(rt._clib.lib, "drex_version", None)  # noqa: SLF001 - optional symbol (v5+)
-    if fn is None:
+    lib = rt._clib.lib  # noqa: SLF001
+    if not hasattr(lib, "drex_version"):  # libraries older than v5
         return ""
-    import ctypes
-    fn.restype = ctypes.c_char_p
-    return (fn() or b"").decode()
+    return (lib.drex_version() or b"").decode()

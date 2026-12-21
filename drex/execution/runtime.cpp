@@ -2,6 +2,7 @@
 #include "drex/common/json_write.hpp"
 #include "drex/models/qwen_image.hpp"
 #include "drex/execution/c_api.h"
+#include "drex/version.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1407,6 +1408,10 @@ DREX_API int drex_get_compiled_config(char* out_buf, size_t buf_size) {
 
 DREX_API const char* drex_last_error(drex_runtime_t* h) {
     return h ? h->last_error.c_str() : "null handle";
+}
+
+DREX_API const char* drex_version(void) {
+    return DREX_VERSION_STRING;
 }
 
 DREX_API drex_image_t* drex_image_create(const char* hw_profile_json_path,

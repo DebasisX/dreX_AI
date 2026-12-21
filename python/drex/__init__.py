@@ -340,6 +340,10 @@ class _DrexCLib:
         lib.drex_last_error.argtypes = [vp]
         lib.drex_last_error.restype = cp
 
+        if hasattr(lib, "drex_version"):  # v5.0+
+            lib.drex_version.argtypes = []
+            lib.drex_version.restype = cp
+
         lib.drex_image_create.argtypes = [cp, cp, cp, cp, cp, cp, ctypes.c_int]
         lib.drex_image_create.restype = vp
 
@@ -365,6 +369,14 @@ def get_clib(lib_path: Optional[str | os.PathLike[str]] = None) -> _DrexCLib:
             _DrexCLib._instance = _DrexCLib(None)
         return _DrexCLib._instance
     return _DrexCLib(lib_path)
+
+
+def library_version(lib_path: Optional[str | os.PathLike[str]] = None) -> str:
+    """Version of the loaded shared library ("5.0.0"); "" for libraries older than v5."""
+    lib = get_clib(lib_path).lib
+    if not hasattr(lib, "drex_version"):
+        return ""
+    return (lib.drex_version() or b"").decode()
 
 
 def compiled_config(lib_path: Optional[str | os.PathLike[str]] = None) -> dict:
