@@ -7,8 +7,8 @@ REM CMake, Ninja, Git, MinGW/MSYS2, JDK 17+, Gradle, Android SDK/NDK, QAIRT NPU,
 REM Vulkan SDK, and OpenVINO, updating the caller's session environment.
 REM
 REM Usage:
-REM   call scripts\win_env.bat               -> Load MSVC/oneAPI & set tool vars
-REM   call scripts\win_env.bat --check-only  -> Detect paths without vcvars call
+REM   call scripts\setup\windows\win_env.bat               -> Load MSVC/oneAPI & set tool vars
+REM   call scripts\setup\windows\win_env.bat --check-only  -> Detect paths without vcvars call
 REM ============================================================================
 
 set "WIN_ENV_CHECK_ONLY=0"

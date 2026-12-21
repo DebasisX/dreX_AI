@@ -11,19 +11,18 @@ REM required compilers, SDKs, DLLs, and Python packages, persists User PATH and
 REM SDK env vars, profiles hardware, builds all targets, and runs CTest.
 REM
 REM Usage:
-REM   machine_setup.bat                  -> Interactive one-shot full setup
-REM   machine_setup.bat --auto | -y      -> Non-interactive full install + build
-REM   machine_setup.bat --check          -> Read-only environment diagnostic
-REM   machine_setup.bat --no-build       -> Install/persist tools & SDKs only
-REM   machine_setup.bat --mingw          -> Skip MSVC Build Tools install (MinGW)
-REM   machine_setup.bat --with-openvino  -> Force OpenVINO staging even w/o Intel silicon
-REM   machine_setup.bat --skip-android   -> Skip Android SDK/NDK/JDK setup
-REM   machine_setup.bat --skip-vulkan-sdk -> Skip Khronos Vulkan SDK (glslc)
-REM   machine_setup.bat --help           -> Show help
+REM   scripts\setup\machine_setup.bat                  -> Interactive one-shot full setup
+REM   scripts\setup\machine_setup.bat --auto | -y      -> Non-interactive full install + build
+REM   scripts\setup\machine_setup.bat --check          -> Read-only environment diagnostic
+REM   scripts\setup\machine_setup.bat --no-build       -> Install/persist tools & SDKs only
+REM   scripts\setup\machine_setup.bat --mingw          -> Skip MSVC Build Tools install (MinGW)
+REM   scripts\setup\machine_setup.bat --with-openvino  -> Force OpenVINO staging even w/o Intel silicon
+REM   scripts\setup\machine_setup.bat --skip-android   -> Skip Android SDK/NDK/JDK setup
+REM   scripts\setup\machine_setup.bat --skip-vulkan-sdk -> Skip Khronos Vulkan SDK (glslc)
+REM   scripts\setup\machine_setup.bat --help           -> Show help
 REM ============================================================================
 
-set "ROOT_DIR=%~dp0"
-if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
+for %%I in ("%~dp0..\..") do set "ROOT_DIR=%%~fI"
 cd /d "%ROOT_DIR%"
 
 if "%DREX_BUILD_DIR%"=="" (
@@ -32,6 +31,7 @@ if "%DREX_BUILD_DIR%"=="" (
     set "BUILD_DIR=%DREX_BUILD_DIR%"
 )
 set "PROFILE=%ROOT_DIR%\drex_hw_profile.json"
+if not "%DREX_PROFILE%"=="" set "PROFILE=%DREX_PROFILE%"
 set "CHECK_ONLY=0"
 set "NO_BUILD=0"
 set "AUTO_INSTALL=0"
@@ -58,7 +58,7 @@ goto show_help
 
 :show_help
 echo.
-echo Usage: machine_setup.bat [options]
+echo Usage: scripts\setup\machine_setup.bat [options]
 echo   --auto, -y          Install all missing tools/SDKs/DLLs non-interactively
 echo   --check             Read-only environment, HW vendor, SDK, and DLL check
 echo   --no-build          Install/persist tools & SDKs without CMake build/test
@@ -80,9 +80,9 @@ REM ----------------------------------------------------------------------------
 REM 1. Load compilers, SDKs, and tools into session environment
 REM ----------------------------------------------------------------------------
 if "%CHECK_ONLY%"=="1" (
-    call "%ROOT_DIR%\scripts\win_env.bat" --check-only
+    call "%ROOT_DIR%\scripts\setup\windows\win_env.bat" --check-only
 ) else (
-    call "%ROOT_DIR%\scripts\win_env.bat"
+    call "%ROOT_DIR%\scripts\setup\windows\win_env.bat"
 )
 
 call :detect_pci_vendors
@@ -151,7 +151,7 @@ if "%HAS_WINGET%"=="1" (
     echo [dreX_Setup] WARNING: winget not found; skipping winget package installs.
 )
 
-call "%ROOT_DIR%\scripts\win_env.bat"
+call "%ROOT_DIR%\scripts\setup\windows\win_env.bat"
 call :detect_python
 
 if "%HAS_PYTHON%"=="1" call :install_python_and_gpu_dlls
@@ -159,7 +159,7 @@ if "%NEED_OPENVINO%"=="1" if "%HAS_OPENVINO%"=="0" call :stage_openvino_from_dir
 if "%HAS_DIRECTML_RT%"=="0" call :stage_directml_rt
 
 if "%SKIP_ANDROID%"=="0" if "%HAS_ANDROID_SDK%"=="0" call :install_android_sdk
-call "%ROOT_DIR%\scripts\win_env.bat"
+call "%ROOT_DIR%\scripts\setup\windows\win_env.bat"
 if "%SKIP_ANDROID%"=="0" if defined ANDROID_HOME call :write_android_local_props
 if "%SKIP_ANDROID%"=="0" if defined QNN_SDK_ROOT call :stage_qnn_jnilibs
 
@@ -167,7 +167,7 @@ if "%SKIP_ANDROID%"=="0" if defined QNN_SDK_ROOT call :stage_qnn_jnilibs
 REM ----------------------------------------------------------------------------
 REM 4. Persist User Environment Variables & PATH permanently across terminals
 REM ----------------------------------------------------------------------------
-call "%ROOT_DIR%\scripts\win_env.bat"
+call "%ROOT_DIR%\scripts\setup\windows\win_env.bat"
 call :detect_all
 
 set "PERSIST_LIST="
@@ -188,7 +188,7 @@ if defined DREX_HAILO_BIN set "PERSIST_LIST=%PERSIST_LIST%;%DREX_HAILO_BIN%"
 if defined PY_DIR set "PERSIST_LIST=%PERSIST_LIST%;%PY_DIR%;%PY_DIR%\Scripts"
 
 echo [dreX_Setup] Persisting User PATH and SDK environment variables...
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT_DIR%\scripts\persist_win_env.ps1" ^
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT_DIR%\scripts\setup\windows\persist_win_env.ps1" ^
     -AddPaths "%PERSIST_LIST%" ^
     -JavaHome "%JAVA_HOME%" ^
     -AndroidHome "%ANDROID_HOME%" ^
@@ -223,7 +223,7 @@ if exist "%BUILD_DIR%\generated\drex_compiled_accel_config.hpp" del /f /q "%BUIL
 
 echo.
 echo [dreX_Setup] Configuring CMake ^(Release^) in "%BUILD_DIR%"...
-"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON
+"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON -DDREX_HW_PROFILE_FILE="%PROFILE%"
 if errorlevel 1 (
     echo [dreX_Setup] ERROR: CMake configure failed.
     exit /b 1
@@ -244,7 +244,7 @@ if errorlevel 1 (
 )
 
 echo [dreX_Setup] Re-building ALL dreX_AI binaries, shared library ^& tests with Auto-ISA + compiled profile...
-"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON >nul
+"%CMAKE_EXE%" -S "%ROOT_DIR%" -B "%BUILD_DIR%" %CMAKE_GEN_ARGS% -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON -DDREX_HW_PROFILE_FILE="%PROFILE%" >nul
 "%CMAKE_EXE%" --build "%BUILD_DIR%" --config Release --parallel
 if errorlevel 1 (
     echo [dreX_Setup] ERROR: Full Release build failed.
@@ -262,11 +262,12 @@ echo.
 echo ============================================================================
 echo  [dreX_Setup] Machine Setup Complete ^& Verified!
 echo ============================================================================
-echo   Interactive Chat : .\chat_win.bat
-echo   Benchmark        : .\chat_win.bat --bench
-echo   OpenAI HTTP Srv  : .\build\drex_serve.exe --model ^<model.gguf^> --port 8080
-echo   Test suites      : ctest --test-dir build -L core   (models / hardware labels too; run_all.py needs Linux, macOS or WSL)
-echo   Android APK      : .\build-android.bat apk
+echo   Interactive Chat : scripts\run\chat.bat
+echo   Benchmark        : scripts\run\chat.bat --bench
+echo   OpenAI HTTP Srv  : scripts\run\serve.bat --model ^<model.gguf^> --port 8080
+echo   Test suites      : scripts\run\test.bat -L core   (labels: core, models, hardware, python, ^<stage^>)
+echo   Benchmark report : scripts\run\bench.bat --model ^<model.gguf^> --batch-sizes 1,4
+echo   Android APK      : scripts\build\build_android.bat apk
 echo   Open a new terminal anytime - PATH and SDK env vars are now persisted.
 exit /b 0
 
@@ -416,7 +417,7 @@ exit /b 0
 :stage_qnn_jnilibs
 if exist "%ROOT_DIR%\android\app\src\main\jniLibs\arm64-v8a\libQnnHtp.so" exit /b 0
 echo [dreX_Setup] Staging Qualcomm QAIRT Hexagon HTP libs from "%QNN_SDK_ROOT%"...
-call "%ROOT_DIR%\scripts\install_qnn_libs.bat" "%QNN_SDK_ROOT%"
+call "%ROOT_DIR%\scripts\setup\windows\install_qnn_libs.bat" "%QNN_SDK_ROOT%"
 exit /b 0
 
 :clean_stale_generator_if_needed

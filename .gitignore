@@ -2,7 +2,7 @@
 build/
 build-*/
 build_*/
-lib/
+/lib/
 *.apk
 CMakeFiles/
 CMakeCache.txt
@@ -24,10 +24,6 @@ drex_hw_profile.json
 drex_ptx_cache/
 drex_npu_cache/
 kernel.errors.txt
-
-# Benchmark reports
-benchmark_report.json
-benchmark_report.tex
 
 # Android Gradle / CMake local caches
 android/.gradle/

@@ -11,7 +11,7 @@ if "%~1"=="" (
 )
 
 set "QAIRT_ROOT=%~1"
-set "DST_DIR=%~dp0..\android\app\src\main\jniLibs\arm64-v8a"
+set "DST_DIR=%~dp0..\..\..\android\app\src\main\jniLibs\arm64-v8a"
 mkdir "%DST_DIR%" 2>nul
 
 echo [DREX v4 QNN] Copying ARM64 Android HTP host libraries...

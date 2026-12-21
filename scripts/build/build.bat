@@ -1,26 +1,23 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set "ROOT_DIR=%~dp0"
-if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
-if "%DREX_BUILD_DIR%"=="" set "DREX_BUILD_DIR=%ROOT_DIR%\build"
-if "%DREX_ISA%"=="" set "DREX_ISA=auto"
+call "%~dp0..\lib\common.bat"
 set "ACTION=%~1"
 if "%ACTION%"=="" set "ACTION=all"
 
 if /I "%ACTION%"=="probe" (
-    call "%ROOT_DIR%\profile.bat"
+    call "%ROOT_DIR%\scripts\build\profile.bat"
     exit /b !errorlevel!
 )
 if /I "%ACTION%"=="shared" (
-    call "%ROOT_DIR%\build_lib.bat"
+    call "%ROOT_DIR%\scripts\build\build_lib.bat"
     exit /b !errorlevel!
 )
 
-call "%ROOT_DIR%\build_lib.bat"
+call "%ROOT_DIR%\scripts\build\build_lib.bat"
 if !errorlevel! neq 0 exit /b 1
 
-call "%ROOT_DIR%\scripts\win_env.bat"
+call "%WIN_ENV%"
 
 "%CMAKE_EXE%" --build "%DREX_BUILD_DIR%" --config Release --parallel
 if !errorlevel! neq 0 exit /b 1

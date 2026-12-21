@@ -11,21 +11,21 @@ set -euo pipefail
 # hardware, builds ALL targets, and verifies everything with CTest.
 #
 # Usage:
-#   ./machine_setup.sh                 # Interactive one-shot full setup
-#   ./machine_setup.sh --auto | -y     # Non-interactive install + build + test
-#   ./machine_setup.sh --check         # Read-only environment diagnostic
-#   ./machine_setup.sh --no-build      # Install/persist tools & SDKs only
-#   ./machine_setup.sh --with-hailo    # Force Hailo-8/8L hailo-all install
-#   ./machine_setup.sh --with-openvino # Force OpenVINO staging into lib/openvino/
-#   ./machine_setup.sh --android       # Also install OpenJDK 17 + Android SDK/NDK
-#   ./machine_setup.sh --help          # Show usage
+#   scripts/setup/machine_setup.sh                 # Interactive one-shot full setup
+#   scripts/setup/machine_setup.sh --auto | -y     # Non-interactive install + build + test
+#   scripts/setup/machine_setup.sh --check         # Read-only environment diagnostic
+#   scripts/setup/machine_setup.sh --no-build      # Install/persist tools & SDKs only
+#   scripts/setup/machine_setup.sh --with-hailo    # Force Hailo-8/8L hailo-all install
+#   scripts/setup/machine_setup.sh --with-openvino # Force OpenVINO staging into lib/openvino/
+#   scripts/setup/machine_setup.sh --android       # Also install OpenJDK 17 + Android SDK/NDK
+#   scripts/setup/machine_setup.sh --help          # Show usage
 # ============================================================================
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 BUILD_DIR="${DREX_BUILD_DIR:-$ROOT_DIR/build}"
-PROFILE="$ROOT_DIR/drex_hw_profile.json"
+PROFILE="${DREX_PROFILE:-$ROOT_DIR/drex_hw_profile.json}"
 CHECK_ONLY=0
 NO_BUILD=0
 AUTO_INSTALL=0
@@ -43,7 +43,7 @@ for arg in "$@"; do
         --android)       WITH_ANDROID=1 ;;
         --help|-h)
             cat <<'EOF'
-Usage: ./machine_setup.sh [options]
+Usage: scripts/setup/machine_setup.sh [options]
   --auto, -y        Install missing packages/runtimes without prompting
   --check           Read-only environment, PCI vendor & accelerator check
   --no-build        Install/persist tools & SDKs without CMake build/test
@@ -349,14 +349,7 @@ if [ "$CMAKE_OK" -eq 0 ] || [ "$CPP_OK" -eq 0 ]; then
 fi
 
 # Mark all shell scripts + Gradle wrapper executable
-chmod +x \
-    "$ROOT_DIR/profile.sh" \
-    "$ROOT_DIR/build_lib.sh" \
-    "$ROOT_DIR/build.sh" \
-    "$ROOT_DIR/bench.sh" \
-    "$ROOT_DIR/chat_linux.sh" \
-    "$ROOT_DIR/build-android.sh" \
-    "$ROOT_DIR/machine_setup.sh" \
+chmod +x "$ROOT_DIR"/scripts/*/*.sh \
     "$ROOT_DIR/android/gradlew" 2>/dev/null || true
 
 # Install Python runtime dependencies (handling PEP 668 externally-managed-environment)
@@ -509,7 +502,7 @@ JOBS="${DREX_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 
 
 rm -f "$BUILD_DIR/generated/drex_compiled_config.hpp" "$BUILD_DIR/generated/drex_compiled_accel_config.hpp"
 echo "[dreX_Setup] Configuring CMake (Release) in $BUILD_DIR..."
-cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON "${CMAKE_EXTRA[@]}"
+cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON "-DDREX_HW_PROFILE_FILE=$PROFILE" "${CMAKE_EXTRA[@]}"
 
 echo "[dreX_Setup] Building drex_probe..."
 cmake --build "$BUILD_DIR" -j"$JOBS" --target drex_probe
@@ -522,7 +515,7 @@ else
     echo "[dreX_Setup] WARNING: Hardware probe returned non-zero; continuing with runtime fallback."
 fi
 
-cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON "${CMAKE_EXTRA[@]}" >/dev/null
+cmake -S "$ROOT_DIR" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DDREX_BUILD_SHARED=ON -DDREX_BUILD_TOOLS=ON -DDREX_BUILD_TESTS=ON "-DDREX_HW_PROFILE_FILE=$PROFILE" "${CMAKE_EXTRA[@]}" >/dev/null
 cmake --build "$BUILD_DIR" -j"$JOBS"
 
 echo "[dreX_Setup] Running CTest verification suite..."
@@ -532,9 +525,10 @@ echo ""
 echo "============================================================================"
 echo " [dreX_Setup] Machine Setup Complete & Verified!"
 echo "============================================================================"
-echo "  Interactive Chat : ./chat_linux.sh"
-echo "  Benchmark        : ./chat_linux.sh --bench"
-echo "  OpenAI HTTP Srv  : ./build/drex_serve --model <model.gguf> --port 8080"
-echo "  Full test suite  : python3 tests/run_all.py   (see tests/README.md)"
-[ "$WITH_ANDROID" -eq 1 ] && echo "  Android APK      : ./build-android.sh apk"
+echo "  Interactive Chat : scripts/run/chat.sh"
+echo "  Quick benchmark  : scripts/run/chat.sh --bench"
+echo "  Benchmark report : scripts/run/bench.sh --model <model.gguf> --batch-sizes 1,4"
+echo "  OpenAI HTTP Srv  : scripts/run/serve.sh --model <model.gguf> --port 8080"
+echo "  Full test suite  : scripts/run/test.sh --full   (see tests/README.md)"
+[ "$WITH_ANDROID" -eq 1 ] && echo "  Android APK      : scripts/build/build_android.sh apk"
 exit 0

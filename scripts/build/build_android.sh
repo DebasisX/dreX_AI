@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
+# Cross-compile for Android with the NDK, or build the release APK with Gradle.
+#   scripts/build/build_android.sh [all|shared|apk]
+# Needs ANDROID_NDK_HOME (or ANDROID_NDK_ROOT); `apk` also stages Qualcomm QNN libraries when QNN_SDK_ROOT is set.
 set -euo pipefail
-
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TARGET="${1:-all}"
 
 if [ "$TARGET" = "apk" ]; then

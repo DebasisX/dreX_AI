@@ -11,7 +11,7 @@ using DREX's naming convention:
     <out_dir>/linear_<M>x<N_slice>x<K>.hef
 
 Usage on your dev host (with Hailo Dataflow Compiler installed):
-    python3 scripts/hailo_export_linear_hef.py \\
+    python3 scripts/tools/hailo_export_linear_hef.py \\
         --weights weights.npy \\
         --out-dir ./hailo_hefs \\
         --hw-arch hailo8l \\

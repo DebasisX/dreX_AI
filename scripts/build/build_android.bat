@@ -1,20 +1,19 @@
 @echo off
 setlocal enabledelayedexpansion
 
-set "ROOT_DIR=%~dp0"
-if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
+for %%I in ("%~dp0..\..") do set "ROOT_DIR=%%~fI"
 
-call "%ROOT_DIR%\scripts\win_env.bat"
+call "%ROOT_DIR%\scripts\setup\windows\win_env.bat"
 
 set "ACTION=%~1"
 if "%ACTION%"=="" set "ACTION=all"
 
 if /I "%ACTION%"=="apk" (
     if defined QNN_SDK_ROOT if not exist "%ROOT_DIR%\android\app\src\main\jniLibs\arm64-v8a\libQnnHtp.so" (
-        call "%ROOT_DIR%\scripts\install_qnn_libs.bat" "%QNN_SDK_ROOT%"
+        call "%ROOT_DIR%\scripts\setup\windows\install_qnn_libs.bat" "%QNN_SDK_ROOT%"
     )
     if not defined ANDROID_HOME (
-        echo Error: ANDROID_HOME not found. Run machine_setup.bat first.
+        echo Error: ANDROID_HOME not found. Run scripts\setup\machine_setup.bat first.
         exit /b 1
     )
     echo [DREX Android] Building release APK via Gradle wrapper...
@@ -28,7 +27,7 @@ if /I "%ACTION%"=="apk" (
 set "NDK_HOME=%ANDROID_NDK_HOME%"
 if "%NDK_HOME%"=="" set "NDK_HOME=%ANDROID_NDK_ROOT%"
 if "%NDK_HOME%"=="" (
-    echo Error: set ANDROID_NDK_HOME or run machine_setup.bat to configure the Android NDK.
+    echo Error: set ANDROID_NDK_HOME or run scripts\setup\machine_setup.bat to configure the Android NDK.
     exit /b 1
 )
 
