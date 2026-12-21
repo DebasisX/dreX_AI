@@ -1,7 +1,7 @@
 #include "drex/profiler/workload.hpp"
 // Adaptive strategy foundations: JSON writer, per-shape kernel policies and the promotion rules.
 // Everything here is synthetic and deterministic (no timing, no devices, no model files).
-#include "common/drex_test.hpp"
+#include "framework/drex_test.hpp"
 #include "drex/planner/backend_select.hpp"
 #include "drex/kernels/gpu/cuda/cuda_tuning.hpp"
 #include "drex/profiler/hw_profile.hpp"
@@ -102,7 +102,7 @@ DREX_TEST(k_unroll_is_independent_for_aliased_rows, "core,strategy") {
 DREX_TEST(archived_a100_gemm_choices_remain_candidates, "core,strategy") {
     using namespace hal::cuda_tuning;
     const auto root = std::filesystem::path(DREX_TESTS_SOURCE_DIR).parent_path();
-    std::ifstream input(root / "benchmark_report_vs_vllm.json", std::ios::binary);
+    std::ifstream input(root / "benchmarks" / "reports" / "a100_vs_vllm" / "report.json", std::ios::binary);
     const auto report = json::parse(std::string(std::istreambuf_iterator<char>(input), {}));
     if (!t.expect(report && report->get("dynamic_kernel_selections"), "read archived CUDA results")) return;
     std::size_t count = 0;
@@ -131,7 +131,7 @@ DREX_TEST(archived_a100_gemm_choices_remain_candidates, "core,strategy") {
 DREX_TEST(archived_profiles_preserve_cpu_and_accelerator_paths, "core,strategy") {
     const auto root = std::filesystem::path(DREX_TESTS_SOURCE_DIR).parent_path();
     for (const bool cuda : {true, false}) {
-        const auto hw = HardwareProfile::load_json(root / (cuda ? "drex_A100_profile.json" : "drex_hw_profile.json"));
+        const auto hw = HardwareProfile::load_json(root / "benchmarks" / "profiles" / (cuda ? "a100.json" : "i7-1165g7.json"));
         if (!t.expect(bool(hw), "load hardware profile")) return;
         RuntimePlanner planner(*hw);
         const auto formats = cuda ? std::vector{WeightFormat::BF16, WeightFormat::GGUF_Q8_0,
@@ -460,5 +460,3 @@ DREX_TEST(mixed_attention_cost, "strategy") {
     w.attention_windows = {2, 0};
     t.expect(fp != workload_fingerprint(w), "locality layout invalidates cached routes");
 }
-
-DREX_TEST_MAIN("strategy")

@@ -1,6 +1,6 @@
 # Historical laptop measurements before integration
 
-See [the current campaign](profile_guided_engine.md) for the integrated planner, current validation checks and sweep results. The figures below describe the earlier laptop-only implementation.
+See [the current campaign](README.md) for the integrated planner, current validation checks and sweep results. The figures below describe the earlier laptop-only implementation.
 
 ## RTX 5050 Laptop GPU inference review
 
@@ -71,5 +71,5 @@ Use a separate output directory for each build. The campaign directory must cont
 ```powershell
 $env:DREX_EXPECTED_DECODE_STEPS = '128'
 $env:PATH = "$PWD\lib;$env:PATH"
-python scripts/check_profiled_routes.py ../drex-rtx5050 build/opt/bin/drex_lib.dll build/opt/recheck q4 f16 q8 --budget 22 --check-decode
+python python/benchmarks/cuda_routes/check_profiled_routes.py ../drex-rtx5050 build/opt/bin/drex_lib.dll build/opt/recheck q4 f16 q8 --budget 22 --check-decode
 ```

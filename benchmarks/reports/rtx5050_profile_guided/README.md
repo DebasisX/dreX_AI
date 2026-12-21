@@ -4,7 +4,7 @@
 
 This run uses the i7-13700HX, Intel UHD graphics and an 8 GB RTX 5050 Laptop GPU. The local probe exposed CUDA, Vulkan and OpenCL. No usable NPU appeared. The engine starts from upstream commit `f1ac90a`. The local tests do not reproduce the A100, Android or Iris Xe results.
 
-The [workload matrix](profiled_cuda_matrix.csv) contains one row per model, configuration and test. The [close comparisons](profiled_cuda_rechecks.csv) are separate repeat runs. A blank throughput means there was no eligible timing. The [earlier laptop review](profiled_cuda_results.md) predates integration.
+The [workload matrix](matrix.csv) contains one row per model, configuration and test. The [close comparisons](rechecks.csv) are separate repeat runs. A blank throughput means there was no eligible timing. The [earlier laptop review](pre_integration_results.md) predates integration.
 
 ## Automatic results
 
@@ -132,14 +132,14 @@ From the repository root, set `$campaign` to the existing machine campaign conta
 ```powershell
 $env:PATH = "$PWD\lib;$env:PATH"
 $lib = "build/opt/bin/drex_lib.dll"
-python scripts/check_profiled_routes.py $campaign $lib build/opt/retest q4 f16 --modes all --budget 38 --slowdown 1.4 --route-limit 120
-python scripts/check_profiled_routes.py $campaign $lib build/opt/retest q8 --modes all --budget 22 --no-prepare --slowdown 1.4 --route-limit 32
-python scripts/check_profiled_routes.py $campaign $lib build/opt/retest q4 q8 f16 --modes cuda gpu --budget 24 --slowdown 1.4 --route-limit 95
-python scripts/check_profiled_routes.py $campaign $lib build/opt/retest q4 q8 f16 --modes cpu vulkan opencl hybrid shared --budget 7 --no-prepare --slowdown 1.4 --route-limit 17 --call-limit 1.6
-python scripts/report_profiled_routes.py $campaign build/opt/retest build/opt/matrix.csv
+python python/benchmarks/cuda_routes/check_profiled_routes.py $campaign $lib build/opt/retest q4 f16 --modes all --budget 38 --slowdown 1.4 --route-limit 120
+python python/benchmarks/cuda_routes/check_profiled_routes.py $campaign $lib build/opt/retest q8 --modes all --budget 22 --no-prepare --slowdown 1.4 --route-limit 32
+python python/benchmarks/cuda_routes/check_profiled_routes.py $campaign $lib build/opt/retest q4 q8 f16 --modes cuda gpu --budget 24 --slowdown 1.4 --route-limit 95
+python python/benchmarks/cuda_routes/check_profiled_routes.py $campaign $lib build/opt/retest q4 q8 f16 --modes cpu vulkan opencl hybrid shared --budget 7 --no-prepare --slowdown 1.4 --route-limit 17 --call-limit 1.6
+python python/benchmarks/cuda_routes/report_profiled_routes.py $campaign build/opt/retest build/opt/matrix.csv
 ```
 
-If a close comparison stays provisional, another start with the same cache resumes it. This was needed for Gemma. A second pass used an 18-second deep budget. Use `scripts/recheck_profiled_prefill.py` to retime just the close CUDA prefill references. `--only` accepts workload keys such as `pp512` and `--cached` skips the initial deep pass.
+If a close comparison stays provisional, another start with the same cache resumes it. This was needed for Gemma. A second pass used an 18-second deep budget. Use `python/benchmarks/cuda_routes/recheck_profiled_prefill.py` to retime just the close CUDA prefill references. `--only` accepts workload keys such as `pp512` and `--cached` skips the initial deep pass.
 
 ## Remaining engineering work
 
