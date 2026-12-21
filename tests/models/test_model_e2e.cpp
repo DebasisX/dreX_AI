@@ -11,8 +11,8 @@
 //   DREX_E2E_MAX_BATCH batch used for the batch-consistency check (default 2)
 #include "common/drex_test.hpp"
 
-#include "drex/loader/json_lite.hpp"
-#include "drex/runtime/runtime.hpp"
+#include "drex/common/json_lite.hpp"
+#include "drex/execution/runtime.hpp"
 
 #include <algorithm>
 #include <cmath>

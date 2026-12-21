@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.25)
-project(drex VERSION 4.1.0 LANGUAGES CXX)
+
+# The version lives in drex/version.hpp (single source of truth, also used by the Android build).
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/drex/version.hpp" _drex_ver REGEX "^#define DREX_VERSION_(MAJOR|MINOR|PATCH) ")
+foreach(_l IN LISTS _drex_ver)
+    if(_l MATCHES "^#define DREX_VERSION_([A-Z]+) ([0-9]+)")
+        set(_DREX_V_${CMAKE_MATCH_1} ${CMAKE_MATCH_2})
+    endif()
+endforeach()
+project(drex VERSION ${_DREX_V_MAJOR}.${_DREX_V_MINOR}.${_DREX_V_PATCH} LANGUAGES CXX)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     set(CMAKE_CXX_STANDARD 26)
@@ -32,100 +41,14 @@ endif()
 file(MAKE_DIRECTORY "${DREX_LIB_DIR}")
 
 # Keep static lib, shared DLL/SO, and executables in a predictable output folder
-# (WIN32 definitions applied above)
 
 if(MSVC)
     set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
 endif()
 
-# ---------------------------------------------------------------------------
-# Compiler & Multi-ISA Flags (AMX / AVX-512 BF16/VNNI / AVX-VNNI / AVX2 / AMD)
-# ---------------------------------------------------------------------------
-set(DREX_COMPILE_FLAGS "")
-set(DREX_LINK_LIBS "")
 
-string(TOLOWER "${DREX_ISA}" _DREX_ISA_LC)
-
-# Automatic ISA selection from hardware profile (`drex_hw_profile.json`) when DREX_ISA=auto!
-# Ensures Raspberry Pi 4 (neon), Pi 5 (neon_dotprod), Apple Silicon/S25 (neon_i8mm),
-# ARMv9 servers (sve2), laptops (avx2/avx2_vnni), and Xeons (avx512_bf16/amx) automatically
-# compile for the exact fastest ISA detected by `drex_probe` with ZERO manual flags.
-set(DREX_HW_PROFILE_FILE "${CMAKE_CURRENT_SOURCE_DIR}/drex_hw_profile.json" CACHE FILEPATH "Optional hardware profile JSON for auto ISA selection")
-if(_DREX_ISA_LC STREQUAL "auto" AND NOT ANDROID AND NOT CMAKE_CROSSCOMPILING AND EXISTS "${DREX_HW_PROFILE_FILE}" AND EXISTS "${DREX_GENERATED_DIR}/drex_compiled_config.hpp")
-    file(READ "${DREX_HW_PROFILE_FILE}" _DREX_PROF_JSON)
-    string(JSON _DREX_PROBED_ISA ERROR_VARIABLE _DREX_JSON_ERR GET "${_DREX_PROF_JSON}" "best_isa")
-    if(NOT _DREX_JSON_ERR AND _DREX_PROBED_ISA AND NOT _DREX_PROBED_ISA STREQUAL "scalar")
-        string(TOLOWER "${_DREX_PROBED_ISA}" _DREX_ISA_LC)
-        message(STATUS "[DREX Auto-ISA] Selected '${_DREX_ISA_LC}' automatically from ${DREX_HW_PROFILE_FILE}")
-    endif()
-endif()
-
-# (WIN32 definitions applied above)
-
-if(MSVC)
-    list(APPEND DREX_COMPILE_FLAGS /O2 /Oi /Ot /fp:precise /W4 /wd4100 /wd4244 /wd4267)
-    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-        list(APPEND DREX_COMPILE_FLAGS /GL)
-    endif()
-    if(_DREX_ISA_LC STREQUAL "amx" OR _DREX_ISA_LC STREQUAL "amx_bf16" OR _DREX_ISA_LC STREQUAL "avx512_bf16" OR
-       _DREX_ISA_LC STREQUAL "avx512_vnni" OR _DREX_ISA_LC STREQUAL "avx512" OR _DREX_ISA_LC STREQUAL "avx512f")
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-            list(APPEND DREX_COMPILE_FLAGS /QxHost)
-        else()
-            list(APPEND DREX_COMPILE_FLAGS /arch:AVX512)
-        endif()
-    elseif(_DREX_ISA_LC STREQUAL "avx2" OR _DREX_ISA_LC STREQUAL "avx2_fma" OR _DREX_ISA_LC STREQUAL "avx2_vnni")
-        list(APPEND DREX_COMPILE_FLAGS /arch:AVX2)
-    elseif(DREX_NATIVE_ARCH)
-        if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-            list(APPEND DREX_COMPILE_FLAGS /QxHost)
-        else()
-            list(APPEND DREX_COMPILE_FLAGS /arch:AVX2)
-        endif()
-    endif()
-    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
-else()
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-        list(APPEND DREX_COMPILE_FLAGS -O0 -g -Wall -Wextra)
-    else()
-        # Preserve the release model arithmetic used to generate reference logits.
-        # Keep finite checks enabled in the planner, cache parser and tests.
-        set_property(SOURCE src/models/qwen2.cpp APPEND PROPERTY COMPILE_OPTIONS -ffinite-math-only)
-        list(APPEND DREX_COMPILE_FLAGS -O3 -ffast-math -fno-finite-math-only -fno-math-errno -funroll-loops -fomit-frame-pointer -Wall -Wextra -Wno-unused-parameter)
-    endif()
-    if(_DREX_ISA_LC STREQUAL "amx" OR _DREX_ISA_LC STREQUAL "amx_bf16" OR _DREX_ISA_LC STREQUAL "amx_int8")
-        list(APPEND DREX_COMPILE_FLAGS -march=native -mamx-tile -mamx-bf16 -mamx-int8 -mavx512bf16 -mavx512vnni)
-    elseif(_DREX_ISA_LC STREQUAL "avx512_bf16")
-        list(APPEND DREX_COMPILE_FLAGS -march=native -mavx512f -mavx512vl -mavx512bw -mavx512vnni -mavx512bf16)
-    elseif(_DREX_ISA_LC STREQUAL "avx512_vnni")
-        list(APPEND DREX_COMPILE_FLAGS -march=native -mavx512f -mavx512vl -mavx512bw -mavx512vnni)
-    elseif(_DREX_ISA_LC STREQUAL "avx512" OR _DREX_ISA_LC STREQUAL "avx512f")
-        list(APPEND DREX_COMPILE_FLAGS -mavx512f -mavx512vl -mavx512bw -mfma)
-    elseif(_DREX_ISA_LC STREQUAL "avx2_vnni" OR _DREX_ISA_LC STREQUAL "avx_vnni")
-        list(APPEND DREX_COMPILE_FLAGS -mavx2 -mfma -mf16c -mavxvnni)
-    elseif(_DREX_ISA_LC STREQUAL "avx2" OR _DREX_ISA_LC STREQUAL "avx2_fma")
-        list(APPEND DREX_COMPILE_FLAGS -mavx2 -mfma -mf16c)
-    elseif(_DREX_ISA_LC STREQUAL "amd")
-        list(APPEND DREX_COMPILE_FLAGS -march=native -mtune=native)
-    elseif(_DREX_ISA_LC STREQUAL "sve2")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv9-a+sve2+bf16+i8mm)
-    elseif(_DREX_ISA_LC STREQUAL "sve")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8.2-a+sve+dotprod+fp16)
-    elseif(_DREX_ISA_LC STREQUAL "neon_i8mm" OR _DREX_ISA_LC STREQUAL "i8mm")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8.6-a+dotprod+i8mm+bf16)
-    elseif(_DREX_ISA_LC STREQUAL "neon_dotprod" OR _DREX_ISA_LC STREQUAL "dotprod")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8.2-a+dotprod+fp16)
-    elseif(_DREX_ISA_LC STREQUAL "neon")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8-a)
-    elseif(DREX_NATIVE_ARCH AND NOT CMAKE_CROSSCOMPILING AND NOT ANDROID)
-        list(APPEND DREX_COMPILE_FLAGS -march=native -mtune=native)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
-        list(APPEND DREX_COMPILE_FLAGS -march=armv8-a)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
-        list(APPEND DREX_COMPILE_FLAGS -mavx2 -mfma -mf16c)
-    endif()
-endif()
+include(DrexIsa)   # -> DREX_COMPILE_FLAGS / DREX_LINK_LIBS for the selected ISA
 
 find_package(Threads REQUIRED)
 list(APPEND DREX_LINK_LIBS Threads::Threads)
@@ -149,32 +72,9 @@ elseif(ANDROID)
     list(APPEND DREX_LINK_LIBS m dl)
 endif()
 
-set(DREX_CORE_SOURCES
-    src/hw_profile.cpp
-    src/parallel.cpp
-    src/models/qwen2.cpp
-    src/models/qwen_image.cpp
-    src/runtime.cpp
-    src/strategy_store.cpp
-    src/strategy_manager.cpp
-    src/backends/backend_registry.cpp
-    src/backends/opencl/opencl_backend.cpp
-    src/backends/vulkan/vulkan_backend.cpp
-    src/backends/npu/qnn_htp_backend.cpp
-)
-if(NOT ANDROID AND NOT APPLE)
-    list(APPEND DREX_CORE_SOURCES
-        src/backends/cuda/cuda_backend.cpp
-        src/backends/rocm/rocm_backend.cpp
-        src/backends/npu/openvino_backend.cpp
-    )
-endif()
-if(WIN32)
-    list(APPEND DREX_CORE_SOURCES src/backends/npu/directml_backend.cpp)
-endif()
-if(NOT ANDROID)
-    list(APPEND DREX_CORE_SOURCES src/backends/npu/hailo_backend.cpp)
-endif()
+
+include(DrexSources)
+drex_engine_sources(DREX_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Auto-detect HailoRT C++ SDK (e.g. `sudo apt install hailo-all` on Raspberry Pi OS)
 find_path(DREX_HAILORT_INCLUDE_DIR NAMES hailo/hailort.hpp PATHS /usr/include /usr/local/include)
@@ -188,8 +88,7 @@ else()
     message(STATUS "[DREX Hailo NPU] HailoRT headers not installed — using zero-dependency dynamic probe fallback.")
 endif()
 if(APPLE)
-    list(APPEND DREX_CORE_SOURCES src/backends/metal/metal_backend.mm)
-    set_source_files_properties(src/backends/metal/metal_backend.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    set_source_files_properties(drex/kernels/gpu/metal/metal_backend.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     list(APPEND DREX_LINK_LIBS "-framework Metal" "-framework Foundation")
 endif()
 
@@ -202,7 +101,7 @@ set_target_properties(drex_static PROPERTIES
     POSITION_INDEPENDENT_CODE ON
 )
 target_include_directories(drex_static PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<BUILD_INTERFACE:${DREX_GENERATED_DIR}>
     $<INSTALL_INTERFACE:include>
 )
@@ -237,7 +136,7 @@ if(DREX_BUILD_SHARED)
     )
     target_compile_definitions(drex_lib PRIVATE DREX_BUILDING_DLL)
     target_include_directories(drex_lib PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<BUILD_INTERFACE:${DREX_GENERATED_DIR}>
         $<INSTALL_INTERFACE:include>
     )

@@ -2,8 +2,8 @@
 
 > **Source Files Covered:**
 > - HAL Core: `include/drex/hal/{device.hpp,buffer.hpp,backend.hpp,resident_engine.hpp,hetero_planner.hpp,dispatcher.hpp,online_calibrator.hpp}`
-> - Backend Registry: `src/backends/backend_registry.cpp`
-> - Runtime Wiring: `src/runtime.cpp`, `include/drex/runtime/runtime.hpp`, `include/drex/core/planner.hpp`, `src/models/qwen2.cpp`
+> - Backend Registry: `drex/hal/backend_registry.cpp`
+> - Runtime Wiring: `drex/execution/runtime.cpp`, `drex/execution/runtime.hpp`, `drex/planner/planner.hpp`, `drex/models/decoder.cpp`
 > - All 7 Accelerator Backends: `src/backends/{opencl,vulkan,cuda,metal,npu}/*`
 > - Verification Suites: `tests/test_drex_v4_hetero.cpp`, `tests/hardware/test_v6_profile.cpp`
 
@@ -21,7 +21,7 @@ DREX v4.0 transforms dreX_AI from a CPU-only engine into a **zero-dependency, tr
 
 ---
 
-## 2. Transfer-Aware Multi-Device Roofline Math (`include/drex/hal/hetero_planner.hpp`)
+## 2. Transfer-Aware Multi-Device Roofline Math (`drex/planner/hetero_planner.hpp`)
 
 For any linear layer $Y_{[M, N]} = X_{[M, K]} W_{[N, K]}^T + b_{[N]}$ with weight format $\text{fmt}$, let $\mathcal{S} \subseteq \{\text{CPU}, \text{GPU}, \text{NPU}\}$ be one of the 7 non-empty device subsets (`mask = 1..7`).
 
@@ -44,7 +44,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
 - Across all 7 subsets, the planner selects $\arg\min_{\mathcal{S}} T^*(\mathcal{S})$, rounds row counts to 16-row boundaries, and records `speedup_est = T_CPU / T_best`.
 
 ### 2.4 Closed-Loop Runtime Adaptation (`OnlineCalibrator`, `record_timing` & `set_thermal_headroom`)
-- **`OnlineCalibrator` (`include/drex/hal/online_calibrator.hpp`):** Lock-free, allocation-free EMA (alpha 0.4, < 50 ns per update) holding a separate `compute_scale` and `bw_scale` for each of {CPU, GPU, NPU}, plus a `Phase` channel for whole-prefill timings. A step change is 87 % absorbed after 4 samples and 92 % after 5, so thermal throttling or background CPU load re-balances the per-op row split (`alpha_cpu / alpha_gpu / alpha_npu`) and re-solves `prefill_gpu_min_seq` within about 5 steps.
+- **`OnlineCalibrator` (`drex/planner/online_calibrator.hpp`):** Lock-free, allocation-free EMA (alpha 0.4, < 50 ns per update) holding a separate `compute_scale` and `bw_scale` for each of {CPU, GPU, NPU}, plus a `Phase` channel for whole-prefill timings. A step change is 87 % absorbed after 4 samples and 92 % after 5, so thermal throttling or background CPU load re-balances the per-op row split (`alpha_cpu / alpha_gpu / alpha_npu`) and re-solves `prefill_gpu_min_seq` within about 5 steps.
 - **`record_timing(DeviceClass, predicted_us, actual_us)`:** Feeds the calibrator; compute-bound and bandwidth-bound ops update their own scale, so a slow DRAM phase does not distort the compute prediction.
 - **Inspection:** `DrexRuntime::calibration_summary()` and the `/peak` command in `drex_cli` print the live scales and the current crossover.
 - **`set_thermal_headroom(float headroom)`:** Wired to Android `PowerManager.getThermalHeadroom(10)` (`0.0` = cool → `1.0` = throttling). Smoothly scales down GPU/NPU thermal derate factors before the SoC hits hard frequency throttling.
@@ -67,7 +67,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
   - **OpenCL / Vulkan / ROCm / Metal:** OpenCL compiles `kOpenClKernelsSrcPart5`; Vulkan runs **33 AOT SPIR-V shaders** (incl. the resident shaders) recorded into one `VkCommandBuffer` per forward call; ROCm compiles `kHipResidentSrc1`/`kHipResidentSrc2` with wave32/64 portable reductions; Metal encodes `kMetalResidentKernelsSrc` into one `MTLCommandBuffer`.
 - **Server Serving Layer (`paged_kv_cache.hpp`, `continuous_scheduler.hpp`, `tools/drex_serve.cpp`):** `PagedKVCache` manages 16-token KV blocks with Copy-on-Write prefix sharing (`fork_sequence`); `ContinuousBatchScheduler::paged_worker_loop` drives **True PagedAttention** directly inside `GqaAttention::forward_paged()` (CPU) and `CudaResidentTransformer::forward_paged_greedy()` (GPU) with `--kv-dtype <bf16|int8|fp8|q4_0>` compression and Split-KV FlashDecoding; `drex_serve` serves OpenAI SSE streaming & Prometheus `/metrics`.
 - **Hexagon HTP Fused VTCM Resident Blocks (`QnnHtpResidentTransformer`) & Zero-Compile Cache (`npu_cache.hpp`):** On Android Snapdragon SoCs (`v73`/`v75`/`v79`/`v81`), `QnnHtpBackend` fuses `RMSNorm -> QKV` (`drex_qkv_l{l}`) and `Residual -> RMSNorm -> SwiGLU -> Residual` (`drex_ffn_l{l}`) into compiled `QnnGraph` blocks pinned inside **8 MB VTCM SRAM**, running `W4A16` (`SFIXED_POINT_4`) / `W8A16` (`SFIXED_POINT_8`) with native `FLOAT_16`/`UFIXED_POINT_16` activations (`DREX_QNN_ACT`) and caching compiled binaries to `<DREX_NPU_CACHE_DIR>/*.qnnbin` via `contextGetBinary` / `contextCreateFromBinary`.
-- **Universal Architectures & Partial Prefix Offload (`src/models/qwen2.cpp`, `mla_attention.hpp`):** Supports Qwen 2–3.8 (+ VL, MoE, Gated DeltaNet), Qwen-Image DiT + VAE (`conv2d_bf16_f32` GPU offload), Llama 3/4, Mistral/Mixtral, Gemma 1/2/3 (GeGLU, dual RoPE, sliding window, soft-capping, 4-norm sandwich), Phi-3/4 (`QuantLinearWeight::slice_rows`), and DeepSeek-V2/V3/R1 (`MlaAttention` + compressed `MlaCache`). Hybrid/MoE models cleanly offload their contiguous dense prefix to `IResidentTransformer` and execute MoE/DeltaNet/MLA blocks via `MultiDeviceDispatcher`.
+- **Universal Architectures & Partial Prefix Offload (`drex/models/decoder.cpp`, `mla_attention.hpp`):** Supports Qwen 2–3.8 (+ VL, MoE, Gated DeltaNet), Qwen-Image DiT + VAE (`conv2d_bf16_f32` GPU offload), Llama 3/4, Mistral/Mixtral, Gemma 1/2/3 (GeGLU, dual RoPE, sliding window, soft-capping, 4-norm sandwich), Phi-3/4 (`QuantLinearWeight::slice_rows`), and DeepSeek-V2/V3/R1 (`MlaAttention` + compressed `MlaCache`). Hybrid/MoE models cleanly offload their contiguous dense prefix to `IResidentTransformer` and execute MoE/DeltaNet/MLA blocks via `MultiDeviceDispatcher`.
 
 ---
 
@@ -101,7 +101,7 @@ Verified directly on Windows host (Intel Core + Iris Xe Graphics) and synthetic 
    - **OpenCL:** `170.3–184.4 GF/s`, `23.1 GB/s`, `is_image2d = true` — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**, **GPU FlashAttention-2**: **`max_err = 4.77e-7`**.
    - **Vulkan Compute:** `128.8–132.4 GF/s`, `18.6 GB/s`, 16×16 shared-tiled — `M=16` GEMM: **`max_err = 0`**, `M=1` Decode GEMV: **`max_err = 0`**, `Q4_K`/`Q5_K`/`Q6_K`: **`max_err = 0`**, **GPU FlashAttention-2**: **`max_err = 4.77e-7`**.
    - **DirectML FP16:** `is_fp16 = true` — `M=16` & `M=1`: `max_err = 0.00195`, `Q4_K`/`Q5_K`/`Q6_K`: `rel_err = 0.0078–0.0176`.
-   - **Profile-Guided FlashAttention-2 Dispatch (`src/runtime.cpp`):** Compares profiled `T_gpu_us` (launch + sync + transfer + compute/BW roofline) vs `T_cpu_us`; uses the probe's measured CPU FlashGQA and GPU FlashAttention-2 GFLOP/s at the op's `head_dim`, scaled by the `OnlineCalibrator`, plus the measured KV round-trip cost; offloads when the GPU wins by the probe's 3 % noise margin. Unprobed machines keep the legacy rule (GPU must be ≥ 25 % faster, fixed 150 µs staging cost).
+   - **Profile-Guided FlashAttention-2 Dispatch (`drex/execution/runtime.cpp`):** Compares profiled `T_gpu_us` (launch + sync + transfer + compute/BW roofline) vs `T_cpu_us`; uses the probe's measured CPU FlashGQA and GPU FlashAttention-2 GFLOP/s at the op's `head_dim`, scaled by the `OnlineCalibrator`, plus the measured KV round-trip cost; offloads when the GPU wins by the probe's 3 % noise margin. Unprobed machines keep the legacy rule (GPU must be ≥ 25 % faster, fixed 150 µs staging cost).
    - **Live `chat_win.bat --bench` (`qwen2.5-0.5b-q4_0.gguf`, zero-Python native BPE):** `0.03 s` load, **`190.30 tok/s`** prefill (`TTFT 236.5 ms`), **`85.25 tok/s`** decode (`ITL avg 11.73 ms`, `p95 12.92 ms`).
 4. **Live RTX 5050 Laptop GPU (`sm_120`, 8,150 MB VRAM) + `i7-13700HX` (`avx2_vnni`, 16C 8P/8E) Benchmarks (`Qwen2.5-0.5B-Instruct Q4_K_M`):**
    - **Hardware Probe (`drex_probe`):** RTX 5050 CUDA `BF16 = 2,247.26 GF/s`, `Q8 = 750.10 GOPS`, `Q4 = 815.09 GOPS`, `BW = 258.83 GB/s`, `launch = 17.50 µs`; CPU `608.84 GF/s` BF16 / `1,780.08 GF/s` VNNI4 / `45.58 GB/s` DDR5; Aggregate `[CPU+GPU]` `2,622.82 GF/s | 241.35 GB/s`.

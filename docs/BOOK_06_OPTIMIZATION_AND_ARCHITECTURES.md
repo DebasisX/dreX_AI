@@ -1,8 +1,8 @@
 # Book 6: Optimization, Execution Paths & Silicon Architectures
 
 > **Source Files Covered:**
-> - Planner & Dispatch: `include/drex/hal/hetero_planner.hpp`, `include/drex/hal/dispatcher.hpp`, `include/drex/core/planner.hpp`, `src/runtime.cpp`
-> - Threading & Affinity: `include/drex/core/parallel.hpp`, `src/parallel.cpp`
+> - Planner & Dispatch: `drex/planner/hetero_planner.hpp`, `drex/execution/dispatcher.hpp`, `drex/planner/planner.hpp`, `drex/execution/runtime.cpp`
+> - Threading & Affinity: `drex/common/parallel.hpp`, `drex/common/parallel.cpp`
 > - Platform Builds: `CMakeLists.txt`, `android/app/src/main/cpp/CMakeLists.txt`, `android/app/build.gradle.kts`, `android/app/src/main/java/com/drex/ai/MainActivity.kt`
 
 This book explains **every execution path** inside DREX v4.1 and how each hardware platform — **Windows Laptops**, **macOS Apple Silicon**, **Android Flagships (Snapdragon 8 Elite)**, **Raspberry Pi 4/5 + Hailo AI HAT+**, and **x86/ARM Servers** — is optimized down to the silicon level.
@@ -67,8 +67,8 @@ Because $Y_{m, n} = \sum_{k=0}^{K-1} X_{m, k} W_{n, k} + b_n$ is completely inde
 Mobile SoCs require extreme care around **heterogeneous clusters, thermal throttling, packaging, SELinux device probing, and GPU/DSP driver loading**:
 1. **CPU (Oryon Gen2 / Cortex Prime + Performance + Efficiency):**
    - Compiled with `-O3 -ffast-math -fno-math-errno -funroll-loops -fomit-frame-pointer -DNDEBUG -march=armv8.6-a+dotprod+i8mm+bf16` (`android/app/src/main/cpp/CMakeLists.txt`).
-   - **Prime Core Recovery:** Fixed Qualcomm `core_id == 0` collision bug in `src/hw_profile.cpp` so all 8 cores (including both 4.32 GHz Prime cores!) are discovered and scheduled.
-   - **Caller-Thread Affinity Pinning (`src/parallel.cpp`):** `thread_local` pinning keeps the JNI caller thread on `workers_[0]` (Prime Core 0) so the main dispatch thread never bounces onto slower cores.
+   - **Prime Core Recovery:** Fixed Qualcomm `core_id == 0` collision bug in `drex/profiler/hw_profile.cpp` so all 8 cores (including both 4.32 GHz Prime cores!) are discovered and scheduled.
+   - **Caller-Thread Affinity Pinning (`drex/common/parallel.cpp`):** `thread_local` pinning keeps the JNI caller thread on `workers_[0]` (Prime Core 0) so the main dispatch thread never bounces onto slower cores.
    - **Android Spin-Then-Park (`no_sleep = false` forced on `__ANDROID__`):** Spins for `kSpinIterations = 40000` (~100 µs) during active token generation for instant barrier wakeup, then parks cleanly on a condition variable at **0% CPU** between user messages so the phone stays cool and never hits thermal throttling!
 2. **Adreno 830 / 825 / Mali / Xclipse GPU:**
    - `AndroidManifest.xml` declares `<uses-native-library>` (`required="false"`) for `libOpenCL.so`, `libOpenCL-pixel.so`, and `libcdsprpc.so` so Android 12+ linker namespaces allow dynamic loading.

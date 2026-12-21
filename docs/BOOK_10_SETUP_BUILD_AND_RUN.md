@@ -73,7 +73,7 @@ Once setup completes, build the Android APK anytime (no system Gradle required �
 
 ## 2. One-Click Interactive Chat, Benchmark & Peak Mode Launchers (Windows & Linux)
 
-The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspberry Pi is via the unified one-click launchers — which auto-build `drex_probe` + `drex_cli` (with Auto-ISA), auto-profile your CPU + GPU + NPU into `drex_hw_profile.json`, and launch a **zero-Python native C++ streaming TUI** (`include/drex/loader/bpe_tokenizer.hpp`) with full mobile-app parity:
+The fastest way to launch **dreX_AI** on any laptop, desktop, server, or Raspberry Pi is via the unified one-click launchers — which auto-build `drex_probe` + `drex_cli` (with Auto-ISA), auto-profile your CPU + GPU + NPU into `drex_hw_profile.json`, and launch a **zero-Python native C++ streaming TUI** (`drex/loader/tokenizer/bpe_tokenizer.hpp`) with full mobile-app parity:
 
 **Windows (`chat_win.bat`):**
 ```powershell
@@ -151,7 +151,7 @@ chmod +x profile.sh build_lib.sh build.sh bench.sh chat_linux.sh
 ./profile.sh && ./build_lib.sh
 ```
 What happens automatically on macOS:
-1. `CMakeLists.txt` detects `APPLE`, compiles `src/backends/metal/metal_backend.mm`, and links `-framework Metal -framework Foundation`.
+1. `CMakeLists.txt` detects `APPLE`, compiles `drex/kernels/gpu/metal/metal_backend.mm`, and links `-framework Metal -framework Foundation`.
 2. `drex_probe` detects Apple Silicon `neon_i8mm` + Metal UMA GPU (zero-copy `MTLResourceStorageModeShared`), writes `drex_hw_profile.json`, and `build.sh` re-configures with `-march=armv8.6-a+dotprod+i8mm+bf16`.
 3. Verify & run:
 ```bash

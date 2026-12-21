@@ -1,7 +1,7 @@
 #pragma once
 
-#include "drex/core/hw_autotuner.hpp"
-#include "drex/core/hw_profile.hpp"
+#include "drex/tuner/autotuner.hpp"
+#include "drex/profiler/hw_profile.hpp"
 
 #include <filesystem>
 #include <fstream>

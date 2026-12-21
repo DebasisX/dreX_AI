@@ -9,11 +9,11 @@
 //                       synthetic phone / Pi+Hailo / RTX laptop / multi-GPU server / CPU-only profiles.
 #include "common/drex_test.hpp"
 
-#include "drex/core/hw_profile.hpp"
+#include "drex/profiler/hw_profile.hpp"
 #include "drex/hal/backend.hpp"
-#include "drex/hal/hetero_planner.hpp"
+#include "drex/planner/hetero_planner.hpp"
 #include "drex/loader/gguf.hpp"
-#include "drex/runtime/runtime.hpp"
+#include "drex/execution/runtime.hpp"
 
 #include <cmath>
 #include <cstdlib>

@@ -1,7 +1,7 @@
 // StrategyManager end to end on a mock model: one operator whose speed depends only on its kernel policy.
 // The good kernel is twice as fast, so timing noise on a busy test machine cannot change the outcome.
 #include "common/drex_test.hpp"
-#include "drex/runtime/strategy_manager.hpp"
+#include "drex/tuner/strategy_manager.hpp"
 
 #include <chrono>
 #include <filesystem>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate include/drex/loader/unicode_tables.hpp: Unicode general-category ranges for the tokenizer.
+"""Generate drex/loader/tokenizer/unicode_tables.hpp: Unicode general-category ranges for the tokenizer.
 
 The BPE pre-tokenizer regexes (Qwen2/3.5, Llama 3, GPT-4o/Phi-4, Tekken, DeepSeek-V3, GPT-2) use \\p{L}, \\p{N},
 \\p{M}, \\p{P}, \\p{S}, \\p{Lu}/\\p{Ll}/\\p{Lt}/\\p{Lm}/\\p{Lo} and \\s. This emits a sorted run-length table

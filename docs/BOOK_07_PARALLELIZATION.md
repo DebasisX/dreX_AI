@@ -1,6 +1,6 @@
 # Book 7: Parallelization — ThreadPool, P/E Cores, Work-Stealing & NUMA
 
-This book documents `include/drex/core/parallel.hpp` and `src/parallel.cpp`.
+This book documents `drex/common/parallel.hpp` and `drex/common/parallel.cpp`.
 
 ---
 

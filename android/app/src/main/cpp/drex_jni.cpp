@@ -1,7 +1,7 @@
-#include "drex/loader/bpe_tokenizer.hpp"
+#include "drex/loader/tokenizer/bpe_tokenizer.hpp"
 #include "hw_profiler_bridge.hpp"
 #include "drex/hal/backend.hpp"
-#include "drex/runtime/runtime.hpp"
+#include "drex/execution/runtime.hpp"
 
 #include <android/log.h>
 #include <jni.h>

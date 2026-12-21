@@ -13,7 +13,7 @@ This book documents `include/drex/loader/`, `include/drex/runtime/`, and `androi
 
 ---
 
-## 2. `DrexRuntime` (`include/drex/runtime/runtime.hpp` & `src/runtime.cpp`)
+## 2. `DrexRuntime` (`drex/execution/runtime.hpp` & `drex/execution/runtime.cpp`)
 
 - `load_model(path)` / `load_draft_model(path)`
 - `prefill(tokens, sampling)` / `prefill_batch(sequences, sampling)`
@@ -22,7 +22,7 @@ This book documents `include/drex/loader/`, `include/drex/runtime/`, and `androi
 
 ---
 
-## 3. C ABI (`include/drex/runtime/c_api.h`)
+## 3. C ABI (`drex/execution/c_api.h`)
 
 Exports `drex_create`, `drex_create_ex`, `drex_destroy`, `drex_load_model`, `drex_prefill`, `drex_decode_next`, `drex_prefill_batch`, `drex_decode_batch`, `drex_generate_batch`, `drex_reset`, `drex_is_eos`, `drex_get_stats`, `drex_get_compiled_config`, and `drex_last_error`, plus `drex_image_*` for `QwenImagePipeline`.
 

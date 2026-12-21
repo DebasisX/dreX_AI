@@ -1,6 +1,6 @@
 # 4. Hardware profile, probe/autotuner, planner, thread pool, NUMA, roofline
 
-## 4.1 `HardwareProfile` (`core/hw_profile.hpp`, `src/hw_profile.cpp`)
+## 4.1 `HardwareProfile` (`core/hw_profile.hpp`, `drex/profiler/hw_profile.cpp`)
 
 A plain struct describing the machine and the tuned parameters:
 
@@ -78,7 +78,7 @@ Pure function of (shape, hardware profile) -> `OpPlan {num_threads, mc, nc, kc, 
 * Prefill GEMM with `M` large: AI ∝ M -> crosses ridge near `ridge_batch_bf16` rows -> **compute-bound**.
 * Batching / speculative decoding move decode to the right on the plot.
 
-## 4.6 `ThreadPool` (`core/parallel.hpp`, `src/parallel.cpp`)
+## 4.6 `ThreadPool` (`core/parallel.hpp`, `drex/common/parallel.cpp`)
 
 ### Why a custom pool?
 A token requires ~150 tiny parallel regions. A standard pool (mutex + condition variable) pays 5–50 µs wake-up per region. A custom spin pool pays ~100 ns.

@@ -1,15 +1,15 @@
 // Joint kernel search and workload descriptors on synthetic cost models with a known optimum.
 // Time is simulated, so results do not depend on the machine running the tests.
 #include "common/drex_test.hpp"
-#include "drex/core/joint_tuner.hpp"
-#include "drex/components/lm_head.hpp"
-#include "drex/core/roofline.hpp"
-#include "drex/core/strategy.hpp"
-#include "drex/core/strategy_optimizer.hpp"
-#include "drex/core/workload.hpp"
-#include "drex/loader/json_write.hpp"
-#include "drex/runtime/perf_monitor.hpp"
-#include "drex/runtime/strategy_store.hpp"
+#include "drex/tuner/joint_tuner.hpp"
+#include "drex/models/layers/lm_head.hpp"
+#include "drex/profiler/roofline.hpp"
+#include "drex/tuner/strategy.hpp"
+#include "drex/tuner/strategy_optimizer.hpp"
+#include "drex/profiler/workload.hpp"
+#include "drex/common/json_write.hpp"
+#include "drex/execution/perf_monitor.hpp"
+#include "drex/tuner/strategy_store.hpp"
 
 #include <cmath>
 #include <cstdint>

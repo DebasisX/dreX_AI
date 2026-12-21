@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate include/drex/core/iq_grids_ext.hpp: codebook grids for the GGUF i-quants IQ2_XS, IQ2_S, IQ3_S, IQ1_S
+"""Generate drex/kernels/cpu/iq_grids_ext.hpp: codebook grids for the GGUF i-quants IQ2_XS, IQ2_S, IQ3_S, IQ1_S
 and IQ1_M (shared with IQ1_S), taken from the `gguf` Python package (llama.cpp's reference tables, MIT).
 
 llama.cpp's IQ2_XXS / IQ3_XXS / IQ2_S / IQ2_M / IQ1_* quantisation mixes store some tensors (attention Q/K/O,

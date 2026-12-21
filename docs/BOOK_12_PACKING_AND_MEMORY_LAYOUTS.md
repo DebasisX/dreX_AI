@@ -1,8 +1,8 @@
 # Book 12: Weight Packing, Memory Layouts & Zero-Overhead Caching
 
 > **Source Files Covered:**
-> - CPU Packing: `include/drex/core/pack_b.hpp`, `include/drex/core/quant_weights.hpp`
-> - Unified Buffers & Shard Cache: `include/drex/hal/buffer.hpp`, `include/drex/hal/dispatcher.hpp` (`WeightShardCache`)
+> - CPU Packing: `drex/kernels/cpu/pack_b.hpp`, `drex/kernels/cpu/quant_weights.hpp`
+> - Unified Buffers & Shard Cache: `drex/hal/buffer.hpp`, `drex/execution/dispatcher.hpp` (`WeightShardCache`)
 > - GPU/NPU Shard Uploaders: `opencl_backend.cpp`, `vulkan_backend.cpp`, `metal_backend.mm`, `cuda_backend.cpp`, `directml_backend.cpp`, `qnn_htp_backend.cpp`, `hailo_backend.cpp`
 > - Load-Time Pre-Warm: `android/app/src/main/cpp/drex_jni.cpp` (`nativeRunBenchmark`)
 
@@ -36,7 +36,7 @@ DREX v4.0 solves this cleanly with **per-device, per-shard lazy packing and cach
 
 ---
 
-## 2. Deep Dive: CPU `Pack-B`, `BF16_VNNI2` & `Q8_VNNI4` (`include/drex/core/pack_b.hpp`)
+## 2. Deep Dive: CPU `Pack-B`, `BF16_VNNI2` & `Q8_VNNI4` (`drex/kernels/cpu/pack_b.hpp`)
 
 ### 2.1 Why Standard Row-Major Weights Bottleneck CPUs
 In row-major storage, weight matrix $W$ has shape `[N, K]`. When a GEMM microkernel computes `NR = 8` output rows simultaneously at step `k`:
@@ -69,7 +69,7 @@ Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps
 
 ### 2.4 Per-Shard CPU Packing in Heterogeneous Mode (`WeightShardCache`)
 When DREX splits a `4096`-row weight matrix across NPU (`[0..2048)`), GPU (`[2048..3584)`), and CPU (`[3584..4096)`), the CPU only ever touches rows `[3584..4096)`.
-Inside `WeightShardCache` (`include/drex/hal/dispatcher.hpp`):
+Inside `WeightShardCache` (`drex/execution/dispatcher.hpp`):
 - Key: `(weight_ptr, backend_kind, row_begin, row_count)`.
 - For `BackendKind::CPU`: `get_or_pack_cpu_shard(...)` packs **only the CPU's disjoint row slice `[row_begin .. row_begin + row_count)`** into a `Pack-B` or `VNNI` micro-weight buffer, saving RAM and keeping the CPU's L2/L3 footprint razor-thin!
 
@@ -79,7 +79,7 @@ Inside `WeightShardCache` (`include/drex/hal/dispatcher.hpp`):
 
 On mobile GPUs like **Qualcomm Adreno 830** and integrated GPUs like **Intel Iris Xe**, the texture sampler (`TP`) has a dedicated, high-bandwidth **L1 texture cache** separate from the general load/store unit.
 
-In `OpenCLBackend::upload_weight_shard()` (`src/backends/opencl/opencl_backend.cpp`):
+In `OpenCLBackend::upload_weight_shard()` (`drex/kernels/gpu/opencl/opencl_backend.cpp`):
 - If `use_image2d_` won autotuning and `W.format == WeightFormat::BF16` and `(K % 4) == 0`:
   - `cl_image_format fmt{CL_RGBA, CL_UNSIGNED_INT16};`
     - **Critical ABI detail:** `CL_UNSIGNED_INT16` is `0x10DB` (8 bytes per RGBA pixel = 4 `bf16` values). Using `0x10D9` (`CL_SIGNED_INT32`, 16 bytes/pixel) would cause a 2× out-of-bounds read!
@@ -93,13 +93,13 @@ In `OpenCLBackend::upload_weight_shard()` (`src/backends/opencl/opencl_backend.c
 
 DirectML's `DML_OPERATOR_GEMM` does **not** natively accept `BF16` (`bfloat16`) across all D3D12 drivers and MCDM NPUs — it universally accelerates **IEEE `FP16` (`binary16`)** on Tensor Cores, XMX, RDNA WMMA, and NPU MAC arrays.
 
-In `DirectMLBackend::upload_weight_shard()` (`src/backends/npu/directml_backend.cpp`):
+In `DirectMLBackend::upload_weight_shard()` (`drex/kernels/npu/directml/directml_backend.cpp`):
 - Converts each `bf16` weight in `[row_begin .. row_begin + row_count)` once via exact software `f32_to_f16()` (IEEE-754 round-to-nearest-even with subnormal/overflow clamping) into a resident D3D12 buffer (`db.is_fp16 = true`).
 - At runtime, only the tiny input activation vector `X[M, K]` is converted to `FP16`, dispatched via `IDMLCommandRecorder::RecordDispatch`, and output `Y[M, N_slice]` is read back as `FP16` → `BF16`.
 
 ---
 
-## 5. Unified Zero-Copy Memory (`DeviceBuffer` in `include/drex/hal/buffer.hpp`)
+## 5. Unified Zero-Copy Memory (`DeviceBuffer` in `drex/hal/buffer.hpp`)
 
 On Unified Memory Architecture (UMA) devices — **Android SoCs (Snapdragon 8 Elite)**, **Apple Silicon (M1–M4)**, **Intel/AMD iGPUs**, and **Raspberry Pi 4/5** — CPU, GPU, and NPU share the same physical LPDDR5X/LPDDR4X RAM. Copying tensors back and forth wastes 50%+ of available memory bandwidth!
 

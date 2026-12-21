@@ -1,16 +1,16 @@
-#include "drex/core/workload.hpp"
+#include "drex/profiler/workload.hpp"
 // Adaptive strategy foundations: JSON writer, per-shape kernel policies and the promotion rules.
 // Everything here is synthetic and deterministic (no timing, no devices, no model files).
 #include "common/drex_test.hpp"
-#include "drex/hal/backend_select.hpp"
-#include "../../src/backends/cuda/cuda_tuning.hpp"
-#include "drex/core/hw_profile.hpp"
-#include "drex/core/planner.hpp"
-#include "drex/core/promotion.hpp"
-#include "drex/core/strategy_optimizer.hpp"
-#include "drex/loader/json_write.hpp"
-#include "drex/runtime/perf_monitor.hpp"
-#include "drex/runtime/strategy_store.hpp"
+#include "drex/planner/backend_select.hpp"
+#include "drex/kernels/gpu/cuda/cuda_tuning.hpp"
+#include "drex/profiler/hw_profile.hpp"
+#include "drex/planner/planner.hpp"
+#include "drex/tuner/promotion.hpp"
+#include "drex/tuner/strategy_optimizer.hpp"
+#include "drex/common/json_write.hpp"
+#include "drex/execution/perf_monitor.hpp"
+#include "drex/tuner/strategy_store.hpp"
 
 #include <atomic>
 #include <cmath>

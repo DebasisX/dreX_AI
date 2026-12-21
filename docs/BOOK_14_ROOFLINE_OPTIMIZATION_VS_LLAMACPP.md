@@ -53,33 +53,33 @@ Before this optimization pass, `dreX_AI` (`dtype=auto`, `--hw all`) showed three
 Every change below is **100% profile-guided and dynamic** (zero model-specific hardcoding):
 
 ### A. Backend Tiering & OpenCL Q4_0 Kernels
-- **[`include/drex/hal/device.hpp`](../include/drex/hal/device.hpp)**: Added `gpu_backend_tier(const AcceleratorCaps&)` ranking native resident backends (`CUDA > ROCm > discrete native > integrated UMA native > OpenVINO/DirectML wrappers`) across all 5 GPU selection sites (`hetero_planner.hpp`, `hw_autotuner.hpp`, `hw_profile.cpp`, `runtime.cpp`, `qwen_image.cpp`).
-- **[`src/backends/npu/openvino_backend.cpp`](../src/backends/npu/openvino_backend.cpp)**: Queried OpenVINO `DEVICE_TYPE` / `FULL_DEVICE_NAME` so Intel iGPUs accurately report `is_uma = true` and `MemoryDomain::UnifiedZeroCopy`, eliminating the hang and `kernel.errors.txt`.
-- **[`src/backends/opencl/opencl_backend.cpp`](../src/backends/opencl/opencl_backend.cpp)**: Added `drex_gemm_q4_0_tiled` (`16×16×32` `__local` tile) and coalesced 4-row × 16-lane `drex_gemv_q4_0_wg` (OpenCL raw Q4 GEMM jumped `35.5 → 153.1 GOPS`; GPU decode `6.7 → 32.8 tok/s`).
+- **[`drex/hal/device.hpp`](../drex/hal/device.hpp)**: Added `gpu_backend_tier(const AcceleratorCaps&)` ranking native resident backends (`CUDA > ROCm > discrete native > integrated UMA native > OpenVINO/DirectML wrappers`) across all 5 GPU selection sites (`hetero_planner.hpp`, `hw_autotuner.hpp`, `hw_profile.cpp`, `runtime.cpp`, `qwen_image.cpp`).
+- **[`drex/kernels/npu/openvino/openvino_backend.cpp`](../drex/kernels/npu/openvino/openvino_backend.cpp)**: Queried OpenVINO `DEVICE_TYPE` / `FULL_DEVICE_NAME` so Intel iGPUs accurately report `is_uma = true` and `MemoryDomain::UnifiedZeroCopy`, eliminating the hang and `kernel.errors.txt`.
+- **[`drex/kernels/gpu/opencl/opencl_backend.cpp`](../drex/kernels/gpu/opencl/opencl_backend.cpp)**: Added `drex_gemm_q4_0_tiled` (`16×16×32` `__local` tile) and coalesced 4-row × 16-lane `drex_gemv_q4_0_wg` (OpenCL raw Q4 GEMM jumped `35.5 → 153.1 GOPS`; GPU decode `6.7 → 32.8 tok/s`).
 
 ### B. `MR = 12` AVX-512 VNNI-4 Microkernels + Exact INT32 Zero-Point Cancellation + L1d K-Tiling
-- **[`include/drex/core/pack_b.hpp`](../include/drex/core/pack_b.hpp)**:
+- **[`drex/kernels/cpu/pack_b.hpp`](../drex/kernels/cpu/pack_b.hpp)**:
   - Placed `std::int32_t sum8` (`8 * isum`) and `std::int32_t sum128` (`128 * isum`) inside the existing 20-byte tail padding of `alignas(64) VnniActBlockQ8` (keeps `sizeof == 64 B`, zero extra memory).
   - Upgraded `gemm_q4_vnni4_panel<16>` and `gemm_q8_vnni4_panel<16>` from `MR = 4` → **`MR = 12` + `MR = 8`** (`28/32` ZMM registers, zero spills) with direct `_mm512_storeu_ps` output (eliminating stack bounce).
   - Added compile-time `SYM_Q4_0 = true` specialization (tagged on `QuantLinearWeight` when packed from `GGUF_Q4_0`): cancels `-8 * isum` in exact INT32 (`_mm512_sub_epi32`) before FP32 conversion, skipping `mins[16]` loads entirely and cutting FP512 dequant FMAs in half.
   - Added L1d-resident **`KB = 64` block K-tiling** (`24.5 KB` of `b_panel` in `48 KB` L1d) for wide-`K` matrices (`nb > 80`, e.g., `W_down` `K = 4864`), eliminating L1d weight evictions across `MR = 12` sweeps.
 
 ### C. Direct Parallel AVX-512 `BF16 → ActBlockQ8` & Outer-`N` / Inner-`M` Single-Pass DRAM Streaming
-- **[`include/drex/core/quant_weights.hpp`](../include/drex/core/quant_weights.hpp)**:
+- **[`drex/kernels/cpu/quant_weights.hpp`](../drex/kernels/cpu/quant_weights.hpp)**:
   - Added `vnni::quantize_bf16_row_act_q8` (AVX-512 `_mm512_cvtsepi32_epi8` + AVX2 fallback) and `vnni::quantize_bf16_act_q8_parallel` across `ThreadPool`.
   - Skipped allocating/writing `a_wide` completely whenever all weights satisfy `format_only_needs_act_q8` (`Q4_VNNI4`, `Q8_VNNI4`, and unpacked `GGUF_Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K` on AVX2/AVX-512/NEON) — speeding up both prefill and `M = 1` decode (`tg128`).
   - Added profile-guided `pick_vnni_mc_tile(M, K, hw.l2_bytes)` (since profile schema v6 the probed per-dtype `gemm_mc` / `gemm_kb_blocks` override this heuristic, and the L1d K-tile is `kb_blocks` instead of the fixed `KB = 48 / 64`) (multiples of 12 on AVX-512, keeping `a_q8` strictly L2-resident) with **outer-`N` / inner-`M`** loop order and 64-byte full-cache-line column steps (`panel_step = 32` BF16s), so every cold weight panel is streamed from DRAM **exactly once** while `c_tile` / `gu_buf` stays `8–16 KB` inside L1d.
 
 ### D. Restored Fused QKV, Fused SwiGLU, Full `NR = 16` Packing, & Zero-Bounce `LmHead`
-- **[`include/drex/hal/dispatcher.hpp`](../include/drex/hal/dispatcher.hpp)**: Fixed `get_or_pack_cpu_shard()` to always pass `req_nr = 0` for `Q4_VNNI4` / `Q8_VNNI4` so AVX-512 always packs at native `NR = 16`.
-- **[`include/drex/core/planner.hpp`](../include/drex/core/planner.hpp)**, **[`src/runtime.cpp`](../src/runtime.cpp)**, **[`include/drex/components/gqa_attention.hpp`](../include/drex/components/gqa_attention.hpp)**, **[`include/drex/components/swiglu_ffn.hpp`](../include/drex/components/swiglu_ffn.hpp)**, **[`include/drex/components/lm_head.hpp`](../include/drex/components/lm_head.hpp)**:
+- **[`drex/execution/dispatcher.hpp`](../drex/execution/dispatcher.hpp)**: Fixed `get_or_pack_cpu_shard()` to always pass `req_nr = 0` for `Q4_VNNI4` / `Q8_VNNI4` so AVX-512 always packs at native `NR = 16`.
+- **[`drex/planner/planner.hpp`](../drex/planner/planner.hpp)**, **[`drex/execution/runtime.cpp`](../drex/execution/runtime.cpp)**, **[`drex/models/layers/gqa_attention.hpp`](../drex/models/layers/gqa_attention.hpp)**, **[`drex/models/layers/swiglu_ffn.hpp`](../drex/models/layers/swiglu_ffn.hpp)**, **[`drex/models/layers/lm_head.hpp`](../drex/models/layers/lm_head.hpp)**:
   - Added `CpuVnniResolveFn` (dynamic `Q4_VNNI4` for `M >= 4` prefill, raw `GGUF_Q4_0` for `M < 4` decode, `Q8_VNNI4` for `Q8_0`) and `PreferFusedCpuFn` (queries `HeterogeneousPlanner::plan_linear` so whenever GPU/NPU does not participate in an op, fused CPU QKV, fused Gate+Up+SwiGLU, and direct FP32/argmax `LmHead` execute with zero indirection — while still automatically dispatching to GPU/NPU whenever `drex_probe` says the accelerator is faster).
 
 ### E. Multi-Head GQA L1d KV Tile Reuse + 4-Way Transpose Reduction
-- **[`include/drex/core/kernels.hpp`](../include/drex/core/kernels.hpp)**: Added an AVX-512 4-query × GQA-group blocked fast path (`kAvxTileBc = 64`) in `flash_gqa_bf16` that unpacks each `K`/`V` BF16 tile **once** into L1d (`16 KB`) for all `4 × kv_group` query vectors (`28×` fewer BF16 unpacks on Qwen2.5-0.5B) and replaces 4 serial horizontal reductions with a single 4×4 SSE/AVX transpose-sum.
+- **[`drex/kernels/cpu/kernels.hpp`](../drex/kernels/cpu/kernels.hpp)**: Added an AVX-512 4-query × GQA-group blocked fast path (`kAvxTileBc = 64`) in `flash_gqa_bf16` that unpacks each `K`/`V` BF16 tile **once** into L1d (`16 KB`) for all `4 × kv_group` query vectors (`28×` fewer BF16 unpacks on Qwen2.5-0.5B) and replaces 4 serial horizontal reductions with a single 4×4 SSE/AVX transpose-sum.
 
 ### F. Jitter-Free Roofline Profiler & Interactive Chat Polish
-- **[`include/drex/core/hw_autotuner.hpp`](../include/drex/core/hw_autotuner.hpp)**: Added `Q4_VNNI4` to Stage 6 VNNI sweep and switched Stage 6 / Stage 8 timing to best-of-N (`q4_vnni4` moved from a jitter-corrupted `56.7 GOPS` to **`967.7–969.8 GOPS`, 108% of baseline VNNI roofline**).
+- **[`drex/tuner/autotuner.hpp`](../drex/tuner/autotuner.hpp)**: Added `Q4_VNNI4` to Stage 6 VNNI sweep and switched Stage 6 / Stage 8 timing to best-of-N (`q4_vnni4` moved from a jitter-corrupted `56.7 GOPS` to **`967.7–969.8 GOPS`, 108% of baseline VNNI roofline**).
 - **[`tools/drex_cli.cpp`](../tools/drex_cli.cpp)**:
   - Dynamic default reply length (runs until EOS or remaining `--max-seq`; capped only when `--max-tokens <N>` or `/max <N>` is explicitly set).
   - Excluded hidden dot-directories (`.cache/`, `.git/`, etc.) from `discover_local_models()`.

@@ -1,9 +1,9 @@
 # Book 13: Supported Models, Dtypes & Hardware Execution Path Matrix
 
 > **Source Files Covered:**
-> - Model Registry & Architectures: `src/models/qwen2.cpp`, `include/drex/models/{qwen2.hpp,qwen_image.hpp,model_base.hpp}`, `src/models/qwen_image.cpp`
+> - Model Registry & Architectures: `drex/models/decoder.cpp`, `include/drex/models/{qwen2.hpp,qwen_image.hpp,model_base.hpp}`, `drex/models/qwen_image.cpp`
 > - Attention, MoE, DeltaNet & Vision Components: `include/drex/components/{model_config.hpp,gqa_attention.hpp,mla_attention.hpp,gated_deltanet.hpp,moe_ffn.hpp,swiglu_ffn.hpp,gelu_ffn.hpp,vision_encoder.hpp,vae_qwen_image.hpp,kv_cache.hpp,rope.hpp}`
-> - Quantization & Pack-B Formats: `include/drex/core/quant_weights.hpp`, `include/drex/loader/{gguf.hpp,safetensors.hpp}`, `include/drex/core/pack_b.hpp`
+> - Quantization & Pack-B Formats: `drex/kernels/cpu/quant_weights.hpp`, `include/drex/loader/{gguf.hpp,safetensors.hpp}`, `drex/kernels/cpu/pack_b.hpp`
 > - Hardware Execution Planners & Backends: `include/drex/hal/{device.hpp,hetero_planner.hpp,resident_engine.hpp,npu_cache.hpp}`, `src/backends/{cuda,rocm,opencl,vulkan,metal,npu}/*`
 
 This reference book catalogs **every model family**, **every weight / KV-cache / activation dtype**, and the **exact runtime execution path** taken on **Mobiles, Laptops, Servers, and Raspberry Pi / Edge** hardware.
@@ -12,7 +12,7 @@ This reference book catalogs **every model family**, **every weight / KV-cache /
 
 ## 1. Supported Model Families & Architectures (`ModelRegistry`)
 
-All decoder LLMs and VLMs register through `register_qwen2_model()` (`src/models/qwen2.cpp`) and support both **GGUF** (`create_from_gguf`) and **SafeTensors** (`create`), while multimodal image diffusion registers via `QwenImagePipeline` (`src/models/qwen_image.cpp`). Check availability at runtime with `ModelRegistry::instance().supports(model_type)`.
+All decoder LLMs and VLMs register through `register_qwen2_model()` (`drex/models/decoder.cpp`) and support both **GGUF** (`create_from_gguf`) and **SafeTensors** (`create`), while multimodal image diffusion registers via `QwenImagePipeline` (`drex/models/qwen_image.cpp`). Check availability at runtime with `ModelRegistry::instance().supports(model_type)`.
 
 ### 1.1 Registered `model_type` Matrix
 
@@ -36,7 +36,7 @@ All decoder LLMs and VLMs register through `register_qwen2_model()` (`src/models
 
 ## 2. Complete Dtype & Quantization Matrix
 
-### 2.1 Weight Formats (`WeightFormat` in `include/drex/core/quant_weights.hpp`)
+### 2.1 Weight Formats (`WeightFormat` in `drex/kernels/cpu/quant_weights.hpp`)
 
 DREX zero-copy memory-maps SafeTensors and GGUF files and preserves native quantized blocks whenever a device has a native kernel.
 

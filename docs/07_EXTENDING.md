@@ -6,13 +6,13 @@ General workflow for **any** change: (1) write a scalar reference, (2) add the f
 
 ## 7.1 Add a new model architecture (e.g. Falcon / Mamba / RWKV)
 
-(Note: **Qwen 2–3.8 / MoE / VL**, **Llama 3–4**, **Mistral / Mixtral**, **Gemma 1–3**, **Phi-3/4**, and **DeepSeek-V2/V3/R1 MLA** are already implemented in `src/models/qwen2.cpp` and `include/drex/components/`.)
+(Note: **Qwen 2–3.8 / MoE / VL**, **Llama 3–4**, **Mistral / Mixtral**, **Gemma 1–3**, **Phi-3/4**, and **DeepSeek-V2/V3/R1 MLA** are already implemented in `drex/models/decoder.cpp` and `include/drex/components/`.)
 
 1. **Config**: in `components/model_config.hpp` add any new fields you need and parse them in `from_json_file` and `from_gguf`. Map the architecture string in `ModelConfig`.
 2. **Weight names**: HF: `model.layers.N.self_attn.q_proj.weight`...; GGUF: `blk.N.attn_q.weight`, `token_embd.weight`, `output_norm.weight`, `output.weight`. Copy the dual-lookup pattern from `Qwen2Model::create_from_gguf`.
 3. **Model class**: implement `IModel` (`models/model_base.hpp`) or extend `Qwen2Model` / `register_qwen2_model()` if the architecture shares RMSNorm + GQA + SwiGLU/GeGLU/MoE building blocks.
-4. **Register**: `ModelRegistry::instance().register_model("my_arch", factory, gguf_factory);` (see bottom of `src/models/qwen2.cpp`).
-5. **Tokenizer**: `BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) already handles both Byte-Level BPE (Qwen, Llama 3–4, DeepSeek, Phi-4) and SentencePiece `▁` + `<0xXX>` (Gemma 1–3, Mistral, Phi-3). Add any new family-specific special/stop tokens or pre-tokenization rules there if needed.
+4. **Register**: `ModelRegistry::instance().register_model("my_arch", factory, gguf_factory);` (see bottom of `drex/models/decoder.cpp`).
+5. **Tokenizer**: `BpeTokenizer` (`drex/loader/tokenizer/bpe_tokenizer.hpp`) already handles both Byte-Level BPE (Qwen, Llama 3–4, DeepSeek, Phi-4) and SentencePiece `▁` + `<0xXX>` (Gemma 1–3, Mistral, Phi-3). Add any new family-specific special/stop tokens or pre-tokenization rules there if needed.
 6. **Test**: add a tiny synthetic checkpoint generator in `scripts/synth_models.py` and a C++ test (compare prefill+decode vs full forward; `max_diff == 0`).
 
 ## 7.2 Add a new quantization format (e.g. IQ2_S / custom 3-bit)
@@ -43,7 +43,7 @@ General workflow for **any** change: (1) write a scalar reference, (2) add the f
 `LmHead::sample_from_logits` already implements `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty` (`repeat_last_n`), and `seed`. Add new constraints/masks inside `sample_from_logits` before softmax/selection. Note that the greedy fast path (`linear_argmax_*`) skips materializing full logits — stateful sampling requires the logits path.
 
 ## 7.6 Improve tokenization/chat templates
-* Edit `include/drex/loader/bpe_tokenizer.hpp` for Byte-Level BPE or SentencePiece rules; validate against HuggingFace `tokenizers` on a reference corpus in `tests/test_drex_v3.cpp`.
+* Edit `drex/loader/tokenizer/bpe_tokenizer.hpp` for Byte-Level BPE or SentencePiece rules; validate against HuggingFace `tokenizers` on a reference corpus in `tests/test_drex_v3.cpp`.
 * Android chat formatting lives in Kotlin `ChatRepository.buildChatMlPrompt`. Adding per-architecture prompt templates (Llama 3 header tags, Gemma `<start_of_turn>`) keyed by `arch` returned by `nativeLoadModel` is a great open improvement.
 
 ## 7.7 Add models to the Android catalog
@@ -62,7 +62,7 @@ Make sure the engine supports the architecture (7.1) and a RAM check (`ramMb`) p
 
 ## 7.9 Add a C-ABI function
 1. Declare in `runtime/c_api.h` with `DREX_API`.
-2. Implement in `src/runtime.cpp` inside the `extern "C"` block; catch all exceptions, store message for `drex_last_error`.
+2. Implement in `drex/execution/runtime.cpp` inside the `extern "C"` block; catch all exceptions, store message for `drex_last_error`.
 3. Mirror in `python/drex.py` (`argtypes/restype`).
 4. Add to `tests/test_python_shared.py`.
 
@@ -70,7 +70,7 @@ Make sure the engine supports the architecture (7.1) and a RAM check (`ramMb`) p
 
 DREX loads `libcuda`, `libnvrtc`, `libcublas`, and `libcublasLt` dynamically via `dlopen` (zero compile-time CUDA SDK headers). When adding a new CUDA kernel or FA2/GEMV/dequant variant:
 
-1. **Place the kernel in `src/backends/cuda/cuda_fast_kernels.hpp`** inside one of the `R"CU(...)CU"` raw string literals — **every raw string literal MUST stay strictly under 16,380 bytes** (`MSVC C2026`). Split into a new `static const char*` literal and append it to the NVRTC source list in `cuda_backend.cpp` if it grows past ~15,500 bytes.
+1. **Place the kernel in `drex/kernels/gpu/cuda/cuda_fast_kernels.hpp`** inside one of the `R"CU(...)CU"` raw string literals — **every raw string literal MUST stay strictly under 16,380 bytes** (`MSVC C2026`). Split into a new `static const char*` literal and append it to the NVRTC source list in `cuda_backend.cpp` if it grows past ~15,500 bytes.
 2. **Load & configure the `CUfunction` in `cuda_backend.cpp`**: resolve with `cuModuleGetFunction_`, and for shared-memory heavy kernels (>48 KB smem) set `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` and `CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 100`.
 3. **Register it as an autotuner candidate** instead of hardcoding a threshold: add it to `autotune_decode_locked()` (for `M=1` GEMV / Split-KV) or `ensure_tuned_for_seq_locked(seq_len)` (for `M > 1` GEMM / FA2) so DREX empirically picks it only on the shapes & GPUs where it wins. Inspect live picks with `DREX_CUDA_TUNE_LOG=1`.
 4. **Verify correctness & real TDP performance**:

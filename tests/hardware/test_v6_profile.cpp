@@ -1,10 +1,10 @@
 // Profile schema v6, stale-fingerprint detection, the closed-loop OnlineCalibrator and the zero-static
 // heterogeneous placement solver, checked on six synthetic machines (no real accelerator needed).
 #include "common/drex_test.hpp"
-#include "drex/core/hw_profile.hpp"
-#include "drex/core/planner.hpp"
-#include "drex/hal/hetero_planner.hpp"
-#include "drex/hal/online_calibrator.hpp"
+#include "drex/profiler/hw_profile.hpp"
+#include "drex/planner/planner.hpp"
+#include "drex/planner/hetero_planner.hpp"
+#include "drex/planner/online_calibrator.hpp"
 
 #include <cmath>
 #include <filesystem>

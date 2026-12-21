@@ -5,11 +5,11 @@
 // tests/core/fetch_vocabs.sh (or point DREX_VOCAB_DIR at a llama.cpp checkout's models/ directory).
 #include "common/drex_test.hpp"
 
-#include "drex/components/model_config.hpp"
-#include "drex/loader/bpe_tokenizer.hpp"
+#include "drex/models/model_config.hpp"
+#include "drex/loader/tokenizer/bpe_tokenizer.hpp"
 #include "drex/loader/gguf.hpp"
-#include "drex/loader/json_lite.hpp"
-#include "drex/loader/pretokenizer.hpp"
+#include "drex/common/json_lite.hpp"
+#include "drex/loader/tokenizer/pretokenizer.hpp"
 
 #include <cstdlib>
 #include <filesystem>

@@ -25,7 +25,7 @@ android/
 ```
 
 ## 6.2 Native build (CMake)
-`cpp/CMakeLists.txt`: C++23, includes `<repo>/include`, compiles `drex_jni.cpp` + `src/hw_profile.cpp, parallel.cpp, models/qwen2.cpp, models/qwen_image.cpp, runtime.cpp`, flags `-O3 -ffast-math -fno-math-errno -funroll-loops -march=armv8.6-a+dotprod+i8mm+bf16`, links `log, android, m, Threads`. Gradle passes `-DANDROID_STL=c++_shared` (so `libc++_shared.so` is packaged).
+`cpp/CMakeLists.txt`: C++23, includes `<repo>/include`, compiles `drex_jni.cpp` + `drex/profiler/hw_profile.cpp, parallel.cpp, models/qwen2.cpp, models/qwen_image.cpp, runtime.cpp`, flags `-O3 -ffast-math -fno-math-errno -funroll-loops -march=armv8.6-a+dotprod+i8mm+bf16`, links `log, android, m, Threads`. Gradle passes `-DANDROID_STL=c++_shared` (so `libc++_shared.so` is packaged).
 
 Because the NDK path is explicit, `ndkVersion` must match the folder's `source.properties` (`27.2.12479018` for r27c) or AGP raises `[CXX1100]`.
 
@@ -62,7 +62,7 @@ JNI "modified UTF-8" cannot encode 4-byte characters (emoji) and would abort. Th
 ### Benchmark flow (`nativeRunBenchmark`)
 Builds a prompt of **exactly `inputTokens`** by cycling a base ChatML prompt, runs greedy prefill (TTFT), then `outputTokens-1` decode steps timing each (ITL list). EOS during the benchmark is replaced with a filler token so the requested output length is honoured. Percentiles from the sorted ITL list.
 
-## 6.4 Tokenizer (`include/drex/loader/bpe_tokenizer.hpp`)
+## 6.4 Tokenizer (`drex/loader/tokenizer/bpe_tokenizer.hpp`)
 
 * Shared single canonical header across Desktop, CLI, HTTP Server, and Android JNI. Loads from GGUF arrays (`tokenizer.ggml.tokens` / `merges` / `model`) or HF `tokenizer.json` (`model.vocab`, `model.merges`, `added_tokens`).
 * Supports both **Byte-Level BPE** (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4 — GPT-2 byte tables + Qwen2 regex `encode_plain_chunk`) and **SentencePiece (`▁` + `<0xXX>`)** (Gemma 1–3, Mistral, Phi-3 — auto-detected from vocab or `tokenizer.ggml.model == "llama"`, supporting both merged BPE and greedy longest-prefix matching with `<0xXX>` byte fallback).
@@ -74,7 +74,7 @@ Builds a prompt of **exactly `inputTokens`** by cycling a base ChatML prompt, ru
 
 Known limitation: on Byte-Level BPE, letters are approximated as ASCII letters or any byte ≥0x80 (fine for English and major UTF-8 scripts).
 
-## 6.5 In-app profiler (`hw_profiler_bridge.hpp` -> `include/drex/core/hw_autotuner.hpp`)
+## 6.5 In-app profiler (`hw_profiler_bridge.hpp` -> `drex/tuner/autotuner.hpp`)
 `run_device_profiler(out_json, on_progress)` mirrors `tools/drex_probe.cpp` for mobile:
 - **CPU Sweep (5%–84%):** GEMM tiles, K-unroll, cache blocks (`MC x KC`), P/E speed ratio, cold-DRAM GEMV (`threads`/`NR`/`prefetch`), Pack-B, and VNNI-2/4 microkernels.
 - **Schema v6 CPU stages (85–86%):** thread-pool barrier latency and steal sub-chunks, a kernel policy per weight format (GEMV rows/unroll/prefetch on aliased and unaliased strides, GEMM tiles, VNNI crossover), and the attention profile (Flash-GQA `B_c`, Split-KV thresholds, prefill chunk).

@@ -1,9 +1,9 @@
 # Book 15: Dynamic Per-Input-Size CUDA Engine vs. vLLM 0.19.1 (NVIDIA A100 Case Study)
 
 > **Target Files:**
-> - Embedded NVRTC Kernel Suite: `src/backends/cuda/cuda_fast_kernels.hpp`
-> - Dynamic Autotuner, `cuBLASLt` Loader & Resident Engine: `src/backends/cuda/cuda_backend.cpp`
-> - Zero-Copy GPU Embedding Interface & Wiring: `include/drex/hal/resident_engine.hpp`, `src/models/qwen2.cpp`
+> - Embedded NVRTC Kernel Suite: `drex/kernels/gpu/cuda/cuda_fast_kernels.hpp`
+> - Dynamic Autotuner, `cuBLASLt` Loader & Resident Engine: `drex/kernels/gpu/cuda/cuda_backend.cpp`
+> - Zero-Copy GPU Embedding Interface & Wiring: `drex/hal/resident_engine.hpp`, `drex/models/decoder.cpp`
 > - A100 Hardware Profile: `drex_A100_profile.json`
 > - Reproducible Benchmark & Vector PDF Report: `scripts/bench_vs_vllm.py`, `benchmark_report_vs_vllm.pdf`, `benchmark_report_vs_vllm.json`
 
@@ -30,11 +30,11 @@ All CUDA runtime components are loaded dynamically at runtime with zero `#includ
 3. **cuBLAS (`libcublas.so` / `cublas64_*.dll`)**: Standard `cublasGemmEx` with algorithm sweep (`CUBLAS_GEMM_DEFAULT_TENSOR_OP` and `CUBLAS_GEMM_ALGO0_TENSOR_OP..23`).
 4. **cuBLASLt (`libcublasLt.so.13` / `.12` / `cublasLt64_*.dll`)**: Dynamically loaded with a persistent **32 MB workspace** and `cublasLtMatmulAlgoGetHeuristic` returning the **top 32 candidate Tensor Core algorithms** per `(M, N, K)`. Each candidate is live-timed on the GPU to pick the true fastest kernel (reaching **270.7 TFLOP/s** BF16 GEMM on A100).
 
-> **MSVC Portability Rule (`C2026`):** MSVC enforces a strict **16,380-byte** maximum per string literal. `src/backends/cuda/cuda_fast_kernels.hpp` splits all embedded CUDA sources across **12 separate raw string literals** (`R"CU(...)CU"`), each verified `< 16,000` bytes. Always run the literal-size check in Section 7 before committing kernel additions.
+> **MSVC Portability Rule (`C2026`):** MSVC enforces a strict **16,380-byte** maximum per string literal. `drex/kernels/gpu/cuda/cuda_fast_kernels.hpp` splits all embedded CUDA sources across **12 separate raw string literals** (`R"CU(...)CU"`), each verified `< 16,000` bytes. Always run the literal-size check in Section 7 before committing kernel additions.
 
 ---
 
-## 3. Kernel Suite Deep Dive (`src/backends/cuda/cuda_fast_kernels.hpp`)
+## 3. Kernel Suite Deep Dive (`drex/kernels/gpu/cuda/cuda_fast_kernels.hpp`)
 
 ### 3.1 Ampere BF16 FlashAttention-2 (`162.4 TFLOP/s` at `S = 8192`)
 
@@ -81,7 +81,7 @@ Key micro-architectural optimizations inside `drex_fa2_tc_d128_128x64_4w_causal`
 2. **Single-Pass Register-Cached Residual + RMSNorm (`drex_fused_res_rmsnorm_bf16_vec4`)**:
    - Keeps `uint4` hidden values in registers for `D <= 2048` so the normalized store never re-reads the residual from HBM.
 3. **Zero-Copy GPU Token Embedding (`forward_tokens_greedy`)**:
-   - Added `embed_tied_with_lm_head`, `embed_scale`, `supports_gpu_embedding()`, and `forward_tokens_greedy()` to `IResidentTransformer` (`include/drex/hal/resident_engine.hpp`) and `src/models/qwen2.cpp`.
+   - Added `embed_tied_with_lm_head`, `embed_scale`, `supports_gpu_embedding()`, and `forward_tokens_greedy()` to `IResidentTransformer` (`drex/hal/resident_engine.hpp`) and `drex/models/decoder.cpp`.
    - When `embedding_.weight()` and `lm_head_.weight()` share exact pointer + format (BF16, Q8_0, or Q6_K), DREX uploads only 4-byte token IDs (`32 KB` for 8,192 tokens vs. `25 MB` BF16 hidden states!) and runs `drex_embed_lookup_{bf16,q8a,q6ka}` directly on the resident `lm_head_` weights (`16 µs` for 8,192 tokens, **0 extra VRAM**).
 4. **End-to-End CUDA Graph Capture (Prefill + Decode)**:
    - Captures full prefill passes (`past_len == 0 && seq_len >= 16 && seq_len <= 8192`) and full decode passes (including GPU token embedding lookup + Split-KV attention + argmax) into single-launch CUDA Graphs.
@@ -135,7 +135,7 @@ Full 45-workload tables, scaling plots, and dynamic kernel matrices are archived
 
 ## 6. Hard-Won CUDA Kernel Engineering Lessons & Anti-Patterns
 
-Read these empirical findings before modifying `src/backends/cuda/cuda_fast_kernels.hpp` or `cuda_backend.cpp`:
+Read these empirical findings before modifying `drex/kernels/gpu/cuda/cuda_fast_kernels.hpp` or `cuda_backend.cpp`:
 
 1. **Keep `asm volatile` on `ldmatrix` and `mma.sync` in `128x64_4w` FA2:**
    Removing `volatile` lets `ptxas` hoist loads aggressively, raising local-memory register spills from `16 B` → `32 B` and regressing `S=8192` FA2 from `1,554 µs` → `1,872 µs`.
@@ -161,7 +161,7 @@ Read these empirical findings before modifying `src/backends/cuda/cuda_fast_kern
 # 1. Verify MSVC 16,380-byte raw string literal limit in cuda_fast_kernels.hpp
 python3 -c '
 import re
-s = open("src/backends/cuda/cuda_fast_kernels.hpp").read()
+s = open("drex/kernels/gpu/cuda/cuda_fast_kernels.hpp").read()
 for m in re.finditer(r"static const char\*\s+(\w+)\s*=\s*R\"CU\((.*?)\)CU\";", s, re.S):
     n = len(m.group(2))
     assert n < 16380, f"{m.group(1)} exceeds MSVC limit: {n}"

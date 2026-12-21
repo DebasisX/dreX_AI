@@ -2,10 +2,10 @@
 #include <sstream>
 #include "drex/loader/image_io.hpp"
 #include "drex/hal/backend.hpp"
-#include "drex/loader/bpe_tokenizer.hpp"
+#include "drex/loader/tokenizer/bpe_tokenizer.hpp"
 #include "drex/loader/gguf.hpp"
 #include "drex/models/qwen_image.hpp"
-#include "drex/runtime/runtime.hpp"
+#include "drex/execution/runtime.hpp"
 
 #include <algorithm>
 #include <chrono>

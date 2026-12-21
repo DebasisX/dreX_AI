@@ -20,7 +20,7 @@ Computers cannot do math on letters, so text is chopped into **tokens**: frequen
 * **Tokenizer encode**: `"Hello world"` -> `[9707, 1879]`
 * **Tokenizer decode**: ids -> text
 
-DREX's native `BpeTokenizer` (`include/drex/loader/bpe_tokenizer.hpp`) supports both major tokenizer families directly from GGUF or HuggingFace `tokenizer.json`:
+DREX's native `BpeTokenizer` (`drex/loader/tokenizer/bpe_tokenizer.hpp`) supports both major tokenizer families directly from GGUF or HuggingFace `tokenizer.json`:
 1. **Byte-Level BPE (Qwen 2–3.8, Llama 3–4, DeepSeek, Phi-4):** Splits text into pieces (words, digits, punctuation, whitespace), maps raw bytes to GPT-2 Unicode codepoints, and greedily merges adjacent pairs using the ranked `merges` list.
 2. **SentencePiece (`▁` + `<0xXX>`) (Gemma 1–3, Mistral, Phi-3):** Replaces spaces with the metaspace prefix `▁` (`U+2581`), splits using `merges` or greedy longest-prefix vocabulary matching, and encodes rare/control bytes via `<0xXX>` byte tokens.
 

@@ -83,7 +83,7 @@ Rule of thumb: **upper layers never include lower-layer internals they don't nee
 ## 2.4 Life of one request (end-to-end)
 
 ### A. Startup / load
-1. **Create runtime**: `DrexRuntime(RuntimeOptions)` (`src/runtime.cpp`).
+1. **Create runtime**: `DrexRuntime(RuntimeOptions)` (`drex/execution/runtime.cpp`).
    * Calls `register_qwen2_model()` (puts Qwen factories in `ModelRegistry`).
    * Loads `HardwareProfile` from JSON if a path was given, else `HardwareProfile::probe_live()` (CPUID / `getauxval` / sysfs).
    * Resolves runtime weight format (`opts.runtime_quant` -> hw profile `target_dtype` -> compiled default).
@@ -159,7 +159,7 @@ C (`runtime/c_api.h`): `drex_create_ex`, `drex_load_model`, `drex_prefill/decode
 
 ## 2.10 Supported models & formats (verified)
 
-Registered across 35+ `model_type` keys in `ModelRegistry` (`src/models/qwen2.cpp`) plus `QwenImagePipeline`:
+Registered across 35+ `model_type` keys in `ModelRegistry` (`drex/models/decoder.cpp`) plus `QwenImagePipeline`:
 - **Qwen 2 / 2.5 / 3 / MoE**, **Qwen 3.5 / 3.6 / 3.8 Hybrid DeltaNet**, and **Qwen 2 / 2.5 / 3 VL** (multimodal).
 - **Llama 3 / 3.1 / 3.2 / 3.3 / 4**, **Mistral / Mixtral**, **Gemma 1 / 2 / 3** (GeGLU, sliding-window, logit soft-capping), **Phi-3 / Phi-4** (`slice_rows` fused QKV/GateUp), and **DeepSeek-V2 / V3 / R1** (MLA latent KV).
 - **Qwen-Image-2.1** (Diffusion DiT + AutoencoderKL VAE: T2I, I2I, OmniEdit).

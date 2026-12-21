@@ -323,7 +323,7 @@ def simulate_act_q8(model: torch.nn.Module, fmt_by_param: Dict[str, str]) -> lis
 def onload_oracle(model, model_type: str, qn: str):
     """Oracle for DREX's on-load conversion of the BF16 checkpoint to `qn` (bit-exact with llama.cpp's reference
     quantiser): every 2-D linear weight -> qn, except embeddings / LM head which DREX keeps at Q8_0 when Q4_0 is
-    requested (src/models/qwen2.cpp `emb_q`). Activations of act-Q8 formats are fake-quantised like DREX does."""
+    requested (drex/models/decoder.cpp `emb_q`). Activations of act-Q8 formats are fake-quantised like DREX does."""
     import gguf
     qm = copy.deepcopy(model)
     fmt = {}

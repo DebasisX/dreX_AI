@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile DREX Vulkan GLSL compute shaders (.comp) to validated SPIR-V C++ header.
 
-Emits src/backends/vulkan/vulkan_spirv.hpp with all arrays & byte-size constants
+Emits drex/kernels/gpu/vulkan/vulkan_spirv.hpp with all arrays & byte-size constants
 in namespace drex::hal::vkspirv.
 """
 

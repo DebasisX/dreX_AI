@@ -7,15 +7,15 @@
 //   * everything else is checked against straightforward FP64 loops written here.
 #include "common/drex_test.hpp"
 
-#include "drex/components/lm_head.hpp"
-#include "drex/components/model_config.hpp"
-#include "drex/components/rope.hpp"
-#include "drex/core/gemm.hpp"
-#include "drex/core/hw_profile.hpp"
-#include "drex/core/kernels.hpp"
-#include "drex/core/parallel.hpp"
-#include "drex/core/planner.hpp"
-#include "drex/core/quant_weights.hpp"
+#include "drex/models/layers/lm_head.hpp"
+#include "drex/models/model_config.hpp"
+#include "drex/models/layers/rope.hpp"
+#include "drex/kernels/cpu/gemm.hpp"
+#include "drex/profiler/hw_profile.hpp"
+#include "drex/kernels/cpu/kernels.hpp"
+#include "drex/common/parallel.hpp"
+#include "drex/planner/planner.hpp"
+#include "drex/kernels/cpu/quant_weights.hpp"
 #include "drex/loader/gguf.hpp"
 
 #include <algorithm>

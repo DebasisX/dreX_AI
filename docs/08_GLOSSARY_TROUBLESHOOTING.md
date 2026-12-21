@@ -117,7 +117,7 @@
 4. `core/microkernels.hpp` (one ISA branch only, e.g. NEON or AVX2)
 5. `core/gemm.hpp` → `core/planner.hpp` → `core/parallel.hpp`
 6. `components/gqa_attention.hpp`, `components/kv_cache.hpp`, `components/swiglu_ffn.hpp`
-7. `models/qwen2.hpp` + `src/models/qwen2.cpp` (`run_layers`)
-8. `src/runtime.cpp` (`generate`, `generate_speculative`)
+7. `models/qwen2.hpp` + `drex/models/decoder.cpp` (`run_layers`)
+8. `drex/execution/runtime.cpp` (`generate`, `generate_speculative`)
 9. `tools/drex_probe.cpp`
 10. `android/.../drex_jni.cpp` and `DrexViewModel.kt`

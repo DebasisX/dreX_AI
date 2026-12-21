@@ -1,9 +1,9 @@
 # Book 5: Kernels — CPU SIMD/AMX, GPU OpenCL/Vulkan/Metal/CUDA & NPU Execution
 
 > **Source Files Covered:**
-> - CPU Core: `include/drex/core/gemm.hpp`, `include/drex/core/microkernels.hpp`, `include/drex/core/pack_b.hpp`, `include/drex/core/quant_weights.hpp`, `include/drex/core/simd_ops.hpp`, `include/drex/core/amx_kernels.hpp`
-> - GPU Backends: `src/backends/opencl/opencl_backend.cpp`, `src/backends/vulkan/vulkan_backend.cpp`, `src/backends/vulkan/shaders/*.comp`, `src/backends/vulkan/vulkan_spirv.hpp`, `src/backends/metal/metal_backend.mm`, `src/backends/cuda/cuda_backend.cpp`, `src/backends/rocm/rocm_backend.cpp`
-> - NPU Backends: `src/backends/npu/directml_backend.cpp`, `src/backends/npu/qnn_htp_backend.cpp`, `src/backends/npu/hailo_backend.cpp`
+> - CPU Core: `drex/kernels/cpu/gemm.hpp`, `drex/kernels/cpu/microkernels.hpp`, `drex/kernels/cpu/pack_b.hpp`, `drex/kernels/cpu/quant_weights.hpp`, `drex/kernels/cpu/simd_ops.hpp`, `drex/kernels/cpu/amx_kernels.hpp`
+> - GPU Backends: `drex/kernels/gpu/opencl/opencl_backend.cpp`, `drex/kernels/gpu/vulkan/vulkan_backend.cpp`, `src/backends/vulkan/shaders/*.comp`, `drex/kernels/gpu/vulkan/vulkan_spirv.hpp`, `drex/kernels/gpu/metal/metal_backend.mm`, `drex/kernels/gpu/cuda/cuda_backend.cpp`, `drex/kernels/gpu/rocm/rocm_backend.cpp`
+> - NPU Backends: `drex/kernels/npu/directml/directml_backend.cpp`, `drex/kernels/npu/qnn_htp/qnn_htp_backend.cpp`, `drex/kernels/npu/hailo/hailo_backend.cpp`
 > - Transformer Ops: `include/drex/components/{rms_norm.hpp,rope.hpp,swiglu_ffn.hpp,gqa_attention.hpp,gated_deltanet.hpp,moe_layer.hpp}`
 
 In an LLM or Diffusion Transformer, **90%–98% of all floating-point operations and memory traffic** occur inside linear projections:
@@ -12,7 +12,7 @@ DREX v4.0 treats this single equation as a multi-backend, hardware-specialized p
 
 ---
 
-## 1. Unified Dispatch Entry Point (`include/drex/core/quant_weights.hpp`)
+## 1. Unified Dispatch Entry Point (`drex/kernels/cpu/quant_weights.hpp`)
 
 Every quantized or `BF16` linear projection in `Qwen2Model`, `Qwen3MoE`, `Qwen3.5 Hybrid`, `Qwen2-VL`, and `Qwen-Image-2.1` flows through:
 ```cpp
@@ -22,7 +22,7 @@ drex::ops::linear_quant_bf16_out(Y, X, weight, bias, planner, pool);
 Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**:
 
 1. **Tier 0 — Heterogeneous Multi-Device Hook (`planner.has_hetero_hook()`):**
-   - If `DrexRuntime` registered a `HeterogeneousPlanner` + `WeightShardCache` hook (default in v4.0 whenever any GPU or NPU is discovered), control enters `MultiDeviceDispatcher::execute_linear_bf16_out(...)` (`include/drex/hal/dispatcher.hpp`).
+   - If `DrexRuntime` registered a `HeterogeneousPlanner` + `WeightShardCache` hook (default in v4.0 whenever any GPU or NPU is discovered), control enters `MultiDeviceDispatcher::execute_linear_bf16_out(...)` (`drex/execution/dispatcher.hpp`).
    - The Roofline solver evaluates all 7 non-empty subsets of `{CPU, GPU, NPU}` in $O(1)$ time.
    - If the optimal plan is **CPU-only** (e.g., small decode layers where GPU/NPU launch latency $c_d$ exceeds CPU runtime), it immediately falls straight through to Tier 1/2/3 with zero allocation overhead.
    - If the optimal plan splits across GPU and/or NPU, it launches async GPU/NPU tickets on disjoint row ranges `[0 .. npu_rows)`, `[npu_rows .. npu_rows + gpu_rows)`, runs the CPU's disjoint shard `[cpu_begin .. N)` immediately on the local `ThreadPool` (using cached per-shard `Pack-B`/`VNNI` weights!), and then calls `wait()` on each accelerator ticket. If any accelerator returns an error (`DeviceLost`, `UnsupportedDtype`, etc.), the CPU transparently computes the failed shard so inference **never fails or loses accuracy**.
@@ -43,7 +43,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 
 ## 2. CPU SIMD & Matrix Microkernels
 
-### 2.1 Register-Blocked GEMM (`include/drex/core/microkernels.hpp`)
+### 2.1 Register-Blocked GEMM (`drex/kernels/cpu/microkernels.hpp`)
 `gemm_nt_micro_f32_bf16<MR, NR, UNROLL, PREFETCH_BYTES>` keeps an entire `MR × NR` tile of `float32` accumulators live in vector registers across the `K` loop:
 - **AVX-512 (`zmm0`–`zmm31`, 32 × 512-bit regs):** 16 `f32` lanes per register; supports `MR = 6..16`, `NR = 16..32`.
 - **AVX2 (`ymm0`–`ymm15`, 16 × 256-bit regs):** 8 `f32` lanes per register; typically `MR = 6`, `NR = 16` (12 accumulator regs + 4 scratch regs, zero register spills!).
@@ -56,7 +56,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 - **Prefill / batches (`gemm_f16_mr_nr4<MR>`):** `MR ∈ {6, 4, 2, 1}` × `NR = 4` register tiles, with `MC` from the policy.
 - Every combination is checked against an FP64 reference in `drex_test_kernels` (`f16_gemv_gemm_all_policy_variants_vs_fp64`).
 
-### 2.2 Intel AMX Tile Kernels (`include/drex/core/amx_kernels.hpp`)
+### 2.2 Intel AMX Tile Kernels (`drex/kernels/cpu/amx_kernels.hpp`)
 On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile registers (`tmm0`–`tmm7`, each 1 KB = `16 × 64` bytes):
 - `AMX-BF16`: `_tile_loadd` + `_tile_dpbf16ps` computes `16 × 16` output `f32` tiles from `16 × 32` `bf16` inputs per instruction (1024 FLOPs per cycle per core).
 - `AMX-INT8`: `_tile_dpbssd` computes `16 × 16` `int32` tiles from `16 × 64` `int8` inputs (2048 INT8 OPs per cycle per core).
@@ -88,7 +88,7 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 
 ## 3. GPU Compute Kernels (Mobile & Desktop)
 
-### 3.1 OpenCL Backend (`src/backends/opencl/opencl_backend.cpp`)
+### 3.1 OpenCL Backend (`drex/kernels/gpu/opencl/opencl_backend.cpp`)
 Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compiles embedded 5-part OpenCL C kernels once and caches the driver-compiled machine binary (`CL_PROGRAM_BINARIES`) on disk keyed by `(device_name, driver_version, source_length)` for near-instant subsequent startups. The workgroup size (`wg_x`/`wg_y`) and `image2d_t` choice that `drex_probe` measures are re-applied in every process through `apply_tuned_profile()` (before schema v6 a fresh process reset them to `16` and buffers).
 
 **Embedded Kernels & Resident Engine (`OpenCLResidentTransformer`):**
@@ -99,7 +99,7 @@ Loaded dynamically via `OpenCL.dll` / `libOpenCL.so` (zero SDK required). Compil
 5. **Zero-Host-Sync Resident Engine (`kOpenClKernelsSrcPart5` → `OpenCLResidentTransformer`):** Keeps hidden states and KV cache (`[B, L, nkv, max_seq, hd]`) resident on the OpenCL command queue with `drex_res_rmsnorm`, `drex_res_fused_res_norm`, `drex_res_add_bf16`, `drex_res_swiglu_bf16`, `drex_res_rope_kv`, `drex_res_flash_gqa`, `drex_res_gather_rows`, `drex_argmax_stage1_bf16` / `drex_argmax_stage2`, and `drex_res_bf16_to_f32` — single `clEnqueueReadBuffer` only for final tokens/logits (`prefill_max_err = 0.00098 BF16 / 0.00586 Q4_0` live on Intel Iris Xe).
 
 ### 3.2 Vulkan Compute Backend (`src/backends/vulkan/`)
-Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android Mali/Adreno/Xclipse, Raspberry Pi 4/5 Mesa `v3dv`, Windows, and Linux). All 33 GLSL 450 shaders in `src/backends/vulkan/shaders/` are AOT-compiled with `glslc -O` into `src/backends/vulkan/vulkan_spirv.hpp` (zero runtime GLSL compiler dependency!).
+Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android Mali/Adreno/Xclipse, Raspberry Pi 4/5 Mesa `v3dv`, Windows, and Linux). All 33 GLSL 450 shaders in `src/backends/vulkan/shaders/` are AOT-compiled with `glslc -O` into `drex/kernels/gpu/vulkan/vulkan_spirv.hpp` (zero runtime GLSL compiler dependency!).
 
 `select_linear_pipe()` picks the shader per weight format from the profiled `GpuDtypeKernelPolicy`: GEMV while `M <= gemv_max_m` (the probed GEMV→GEMM crossover, `4` when unprobed), then the profiled prefill variant first and DP4A > FP16 > FP32 only as the fallback order. The old fixed `M <= 4` / `Tile64x64` / DP4A-first rules are now just the defaults.
 
@@ -120,13 +120,13 @@ Loaded dynamically via `vulkan-1.dll` / `libvulkan.so` (universal across Android
 
 > Upgrading `drex_gemm_bf16.comp` to 16×16 `shared` tiling more than doubled live Vulkan throughput on Intel Iris Xe (from ~50 GF/s to **132.4 GF/s**), and `VulkanResidentTransformer` runs prefill, greedy decode, batched decode, and speculative verify in **one `vkQueueSubmit` per forward pass** (`prefill_max_err = 0.00083 BF16 / 0.00572 Q4_0` live verified).
 
-### 3.3 Apple Metal Backend (`src/backends/metal/metal_backend.mm`)
+### 3.3 Apple Metal Backend (`drex/kernels/gpu/metal/metal_backend.mm`)
 Compiled on macOS/iOS with `-framework Metal -framework Foundation`:
 - Uses `MTLResourceStorageModeShared` so Apple Silicon's Unified Memory Architecture (M1/M2/M3/M4) shares physical pages between CPU and GPU with **zero H2D/D2H copies**.
 - **Full Format & FlashGQA MSL Coverage:** `drex_nop`, `drex_bw_stream`, `drex_gemm_bf16`, `drex_gemm_f16`, `drex_gemm_fp8_e4m3`, `drex_gemm_int8_scaled`, `drex_gemm_q8_0`, `drex_gemm_q4_0`, `drex_gemm_q5_0`, `drex_gemm_q4_k`, `drex_gemm_q5_k`, `drex_gemm_q6_k`, and `drex_flash_gqa_bf16`.
 - **Single-CommandBuffer Resident Engine (`MetalResidentTransformer`):** Encodes all layer RMSNorms, linears, RoPE+KV scatter, FlashGQA, SwiGLU, residual adds, last-row gather, and 2-stage argmax (`kMetalResidentKernelsSrc`) into **one serial `MTLComputeCommandEncoder` inside one `MTLCommandBuffer`**.
 
-### 3.4 NVIDIA CUDA Backend (`src/backends/cuda/cuda_backend.cpp`, `src/backends/cuda/cuda_fast_kernels.hpp`)
+### 3.4 NVIDIA CUDA Backend (`drex/kernels/gpu/cuda/cuda_backend.cpp`, `drex/kernels/gpu/cuda/cuda_fast_kernels.hpp`)
 Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_120_0.dll` / `libnvrtc.so`) + `cuBLAS` + `cuBLASLt` (`libcublasLt.so.13`/`.12` / `cublasLt64_*.dll`, zero compile-time CUDA SDK headers required; all 12 raw string literals in `cuda_fast_kernels.hpp` are kept `< 16,000` bytes for MSVC compatibility):
 - **PTX Compilation + Disk Cache:** Embedded CUDA C++ kernels compile once and cache PTX under the OS temp cache (`drex_ptx_cache`) keyed by `(device_ordinal, sm_arch, source_hash)` across `compute_80` (Ampere A100) / `compute_89` (Ada) / `sm_120` (Blackwell).
 - **Dynamic Per-Input-Size Runtime Autotuner (`DREX_CUDA_TUNE_LOG=1`):** Empirically benchmarks candidate kernels on the live GPU with CUDA events at startup (`M=1` decode & `kv = 64..8192`) and per prefill input-length bucket (`M = 128..8192`):
@@ -141,7 +141,7 @@ Loaded dynamically via `nvcuda.dll` / `libcuda.so.1` + NVRTC (`nvrtc64_120_0.dll
   - **Multi-GPU Tensor-Parallel Resident Engine (`MultiGpuCudaResidentTransformer`):** Shards column-parallel / row-parallel projections and KV heads across `G >= 2` CUDA GPUs with P2P/NVLink `cuMemcpyPeerAsync`.
   - See [Book 15](BOOK_15_DYNAMIC_CUDA_ENGINE_VS_VLLM.md) for the full A100 dynamic tuning analysis and 45/45 benchmark vs. vLLM 0.19.1.
 
-### 3.5 AMD ROCm / HIP Backend (`src/backends/rocm/rocm_backend.cpp`)
+### 3.5 AMD ROCm / HIP Backend (`drex/kernels/gpu/rocm/rocm_backend.cpp`)
 Loaded dynamically via `libamdhip64.so` / `amdhip64.dll` + `libhiprtc.so` + `librocblas.so` (zero compile-time ROCm SDK required, caches HSACO on disk keyed by `(dev_ordinal, FNV-1a(source))`):
 - Supports `BF16` (`16×16` LDS tiled GEMM + `rocblas_gemm_ex` Matrix Core fast path for `M >= 8`), `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, plus `drex_flash_gqa_bf16`.
 - **`RocmResidentTransformer` (`kHipResidentSrc1` / `kHipResidentSrc2`):** Runs portable shared-memory reductions (`warpSize` 32 RDNA3/4 & 64 Instinct CDNA safe) for `drex_res_rmsnorm`, `drex_res_fused_res_norm`, `drex_res_add_bf16`, `drex_res_swiglu_bf16`, `drex_res_rope_kv`, `drex_res_flash_gqa`, `drex_res_gather_rows`, and 2-stage argmax completely inside device VRAM.
@@ -150,18 +150,18 @@ Loaded dynamically via `libamdhip64.so` / `amdhip64.dll` + `libhiprtc.so` + `lib
 
 ## 4. NPU Accelerator Backends
 
-### 4.1 Windows DirectML Backend (`src/backends/npu/directml_backend.cpp`)
+### 4.1 Windows DirectML Backend (`drex/kernels/npu/directml/directml_backend.cpp`)
 Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows SDK / DirectML NuGet required at runtime):
 - Enumerates both **MCDM Compute-Only NPUs** (Intel Core Ultra AI Boost, Qualcomm Snapdragon X Elite Hexagon, AMD Ryzen AI XDNA — via `DXCore` / `DXGI` adapter discovery) and **D3D12 hardware GPUs**.
 - Packs `BF16` weights once into **IEEE `FP16` (`DML_TENSOR_DATA_TYPE_FLOAT16`)** inside `upload_weight_shard()` (`cached_shard->is_fp16 = true`).
 - Compiles a persistent **`DML_OPERATOR_GEMM`** (`TransB = DML_MATRIX_TRANSFORM_TRANSPOSE`) with `DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION`, executes asynchronously on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue, and synchronizes via `ID3D12Fence` (`max_err = 0.00195` live verified on Windows).
 
-### 4.2 Qualcomm Hexagon HTP NPU (`src/backends/npu/qnn_htp_backend.cpp`)
+### 4.2 Qualcomm Hexagon HTP NPU (`drex/kernels/npu/qnn_htp/qnn_htp_backend.cpp`)
 - Detects Snapdragon 8 Elite (Hexagon HTP **v79**, 8 MB VTCM, 75 TOPS INT4 / 45 TOPS INT8), 8 Gen 3 (**v75**), and 8 Gen 2 (**v73**) via Android `ro.soc.model` / `/sys/devices/soc0/soc_id` and `libcdsprpc.so`.
 - Official `com.qualcomm.qti:qnn-runtime:2.53.0` AAR is bundled directly inside `dreX_AI.apk`, shipping `libQnnHtp.so`, `libQnnHtpPrepare.so`, `libQnnHtpV79Skel.so`/`Stub.so`, and setting `ADSP_LIBRARY_PATH` in `MainActivity.kt`.
 - Under `#if defined(DREX_HAS_QNN_SDK)` (activated by passing `-DDREX_QNN_SDK_ROOT=<path-to-qairt>` to CMake/Gradle), wires full QNN Graph execution: `QnnBackend_create` → `QnnDevice_create` → `QnnContext_create` → `QnnGraph_create` → W8A16 static weight quantization → `QnnGraph_addNode("MatMul", transpose_in1=1)` → `QnnGraph_finalize` → `QnnGraph_execute`. Without QAIRT headers, safely validates `libQnnHtp.so` + `QnnInterface_getProviders` and falls back cleanly to CPU+Adreno GPU.
 
-### 4.3 Hailo-8 / Hailo-8L / Hailo-10H NPU (`src/backends/npu/hailo_backend.cpp`)
+### 4.3 Hailo-8 / Hailo-8L / Hailo-10H NPU (`drex/kernels/npu/hailo/hailo_backend.cpp`)
 - Built for **Raspberry Pi 5 + AI HAT+ (Hailo-8L 13 TOPS / Hailo-8 26 TOPS)**, **AI HAT+ 2 (Hailo-10H 40 TOPS GenAI NPU)**, and Linux/Windows PCIe Hailo cards.
 - **Native HailoRT Mode (`DREX_HAS_HAILORT=1`):** Auto-detected by `CMakeLists.txt` when `sudo apt install hailo-all` is present. Uses `hailort::VDevice::create()`, loads precompiled `.hef` linear tiles from `DREX_HAILO_HEF_DIR` (`linear_<N_slice>x<K>.hef` or `linear_<M>x<N_slice>x<K>.hef`), configures `HAILO_FORMAT_TYPE_FLOAT32` input/output bindings, and dispatches **`ConfiguredInferModel::run_async()`** asynchronously over PCIe DMA.
 - **Zero-Dependency Portable Mode:** Dynamically probes `libhailort.so` / `hailort.dll` and `/dev/hailo*` PCIe sysfs (`device`, `current_link_speed`, `current_link_width`) so `drex_probe` accurately models PCIe Gen2/Gen3 DMA bandwidth even without SDK headers.

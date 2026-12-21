@@ -1,10 +1,10 @@
 # Book 4: Hardware Profiling, Auto-ISA & Compile-Time Specialization
 
 > **Source Files Covered:**
-> - `include/drex/core/hw_profile.hpp`, `src/hw_profile.cpp`
-> - `tools/drex_probe.cpp`, `include/drex/core/hw_autotuner.hpp`, `include/drex/core/hw_autotuner_v6.hpp`, `include/drex/core/hw_autotuner_v7.hpp`
-> - `include/drex/hal/online_calibrator.hpp`
-> - `include/drex/hal/device.hpp`, `include/drex/hal/hetero_planner.hpp`
+> - `drex/profiler/hw_profile.hpp`, `drex/profiler/hw_profile.cpp`
+> - `tools/drex_probe.cpp`, `drex/tuner/autotuner.hpp`, `drex/tuner/autotuner_stages.hpp`, `drex/tuner/autotuner_rooflines.hpp`
+> - `drex/planner/online_calibrator.hpp`
+> - `drex/hal/device.hpp`, `drex/planner/hetero_planner.hpp`
 > - `CMakeLists.txt`, `build.sh`, `build.bat`
 
 A core philosophy of **dreX_AI** is **Measure Once, Specialize Statically, Adapt Dynamically**:
@@ -14,7 +14,7 @@ A core philosophy of **dreX_AI** is **Measure Once, Specialize Statically, Adapt
 
 ---
 
-## 1. The Heterogeneous Hardware Profiler (`src/hw_profile.cpp` & `tools/drex_probe.cpp`)
+## 1. The Heterogeneous Hardware Profiler (`drex/profiler/hw_profile.cpp` & `tools/drex_probe.cpp`)
 
 `drex_probe` runs the original eight-step sweep (`[1/8]`–`[8/8]` in its output) described in this section, with the **schema v6** (§1.6) and **v7** (§1.9) stages interleaved. The stage names below group that work by purpose.
 
@@ -105,7 +105,7 @@ Schema v7 adds two lists to the profile. Everything in v6 is unchanged, and v4�
 
 ---
 
-## 1b. Execution Strategies (`include/drex/core/strategy*.hpp`, `src/strategy_manager.cpp`)
+## 1b. Execution Strategies (`include/drex/core/strategy*.hpp`, `drex/tuner/strategy_manager.cpp`)
 
 The profile describes the machine. A **strategy** is the plan for one model on that machine: where prefill and decode run, where the LM head runs, which kernel each weight-matrix shape uses, and how many threads. DREX finds it by measuring the loaded model, stores it, and reuses it.
 
@@ -145,7 +145,7 @@ During generation nothing is searched or read from disk. The runtime only record
 
 ### Screened LM head
 
-Decode speed with F16 weights is limited by memory bandwidth, so the LM head can only get faster by reading fewer bytes. For greedy decoding on the CPU, the tuner can add an 8-bit copy of the LM head (`include/drex/core/head_screen.hpp`):
+Decode speed with F16 weights is limited by memory bandwidth, so the LM head can only get faster by reading fewer bytes. For greedy decoding on the CPU, the tuner can add an 8-bit copy of the LM head (`drex/kernels/cpu/head_screen.hpp`):
 
 1. The 8-bit copy gives every token an approximate score and a proven upper limit for its error.
 2. Tokens that cannot reach the best score even with that error are ruled out.
@@ -177,7 +177,7 @@ Strategies are tuned for single text requests and for batched serving. Speculati
 
 ---
 
-## 2. Online Calibration (`include/drex/hal/online_calibrator.hpp`)
+## 2. Online Calibration (`drex/planner/online_calibrator.hpp`)
 
 The profile is measured once, on an idle machine. At runtime, `MultiDeviceDispatcher` reports the wall time of every slice it ran, and `OnlineCalibrator` keeps two multiplicative corrections per device class (CPU, GPU, NPU): `compute_scale` for compute-bound slices and `bw_scale` for memory-bound ones, plus a separate whole-phase channel for resident GPU prefill vs CPU chunked prefill. Each update is an EMA with weight 0.4 (a step change is 87 % absorbed after 4 samples, 92 % after 5), so the row splits `alpha_cpu` / `alpha_gpu` / `alpha_npu` and the GPU-prefill crossover `prefill_gpu_min_seq` follow thermal throttling or a background process within 3–5 steps. Updates are lock-free and allocation-free (one relaxed CAS loop, < 50 ns). `DrexRuntime::calibration_summary()` and `/peak` in `drex_cli` print the current scales.
 
