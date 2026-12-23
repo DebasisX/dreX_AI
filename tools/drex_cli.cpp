@@ -354,9 +354,8 @@ void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOption
 }
 
 void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
-                         std::size_t gen_tokens, const drex::SamplingParams& sp_in) {
-    std::vector<std::size_t> prompt;
-    if (tok.is_loaded()) {
+                         std::size_t gen_tokens, const drex::SamplingParams& sp_in, std::vector<std::size_t> prompt = {}) {
+    if (prompt.empty() && tok.is_loaded()) {
         std::string p = tok.format_chat(
             "Explain the Roofline performance model and how CPU, GPU, and NPU work together to accelerate large language model inference.",
             "You are a helpful AI assistant.");
@@ -920,7 +919,7 @@ int main(int argc, char** argv) {
 
         if (mode == "bench") {
             const std::size_t bench_tok = (max_new_explicit && max_new > 0) ? max_new : 64;
-            run_benchmark_suite(*rt, tok, bench_tok, sp_cli);
+            run_benchmark_suite(*rt, tok, bench_tok, sp_cli, parse_tokens_csv(tokens_csv)); // --tokens replaces the default prompt
             return 0;
         }
 
