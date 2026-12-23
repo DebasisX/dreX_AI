@@ -560,7 +560,7 @@ Result<std::vector<std::size_t>> DrexRuntime::forward_paged_batch(
     std::span<const std::uint32_t> block_tables,
     std::size_t max_blocks_per_seq,
     PagedKVCache& paged_kv,
-    const SamplingParams& sampling)
+    std::span<const SamplingParams> sampling)
 {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     // Plans change only when no sequence is in flight

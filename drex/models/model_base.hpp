@@ -142,6 +142,12 @@ public:
     virtual KvCacheDtype kv_dtype() const noexcept { return KvCacheDtype::BF16; }
     virtual bool supports_paged_attention() const noexcept { return false; }
 
+    // True while the running paged sequences live on a device that can only pick tokens greedily. A request with other
+    // sampling settings must then wait until they have finished.
+    virtual bool paged_batch_is_greedy_only() const noexcept { return false; }
+
+    // One step for a mixed batch of prompts and running sequences. `sampling` holds one entry per sequence, one
+    // entry for all of them, or nothing (greedy).
     virtual Result<std::vector<std::size_t>> forward_paged_batch(
         std::span<const std::size_t> tokens_packed,
         std::span<const std::size_t> seq_lens,
@@ -149,7 +155,7 @@ public:
         std::span<const std::uint32_t> block_tables,
         std::size_t max_blocks_per_seq,
         PagedKVCache& paged_kv,
-        const SamplingParams& sampling,
+        std::span<const SamplingParams> sampling,
         const RuntimePlanner& planner,
         ThreadPool& pool)
     {

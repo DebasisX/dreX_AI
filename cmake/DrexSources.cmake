@@ -10,6 +10,11 @@
 function(drex_engine_sources out_var root)
     set(_s
         ${root}/drex/profiler/hw_profile.cpp
+        ${root}/drex/profiler/probes/cpu_peak.cpp
+        ${root}/drex/kernels/cpu/tile/tile_registry.cpp
+        ${root}/drex/kernels/cpu/tile/tile_amx.cpp
+        ${root}/drex/kernels/cpu/tile/tile_avx512.cpp
+        ${root}/drex/kernels/cpu/tile/tile_avx2.cpp
         ${root}/drex/common/parallel.cpp
         ${root}/drex/models/decoder.cpp
         ${root}/drex/models/qwen_image.cpp

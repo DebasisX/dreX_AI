@@ -28,6 +28,8 @@ struct SamplingParams {
     float frequency_penalty   = 0.0f; // 0.0 = disabled. logit -= frequency * (times generated so far).
     std::uint64_t seed        = 42;
 
+    bool operator==(const SamplingParams&) const = default;
+
     bool has_penalties() const noexcept {
         return repeat_penalty > 1.0001f || presence_penalty != 0.0f || frequency_penalty != 0.0f;
     }

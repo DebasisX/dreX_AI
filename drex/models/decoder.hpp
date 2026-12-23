@@ -167,6 +167,7 @@ public:
         cpu_kv_len_         = 0;
         paged_recent_tokens_.clear();
         paged_generated_tokens_.clear();
+        paged_rng_.clear();
         placement_ = hal::ModelPlacementPlan{};
     }
     void set_kv_dtype(KvCacheDtype dt) override {
@@ -177,6 +178,7 @@ public:
     KvCacheDtype kv_dtype() const noexcept override { return kv_cache_.dtype(); }
     bool supports_paged_attention() const noexcept override { return dn_states_.empty() && num_mla_layers_ == 0; }
 
+    bool paged_batch_is_greedy_only() const noexcept override { return paged_kv_on_gpu_; }
     Result<std::vector<std::size_t>> forward_paged_batch(
         std::span<const std::size_t> tokens_packed,
         std::span<const std::size_t> seq_lens,
@@ -184,7 +186,7 @@ public:
         std::span<const std::uint32_t> block_tables,
         std::size_t max_blocks_per_seq,
         PagedKVCache& paged_kv,
-        const SamplingParams& sampling,
+        std::span<const SamplingParams> sampling,
         const RuntimePlanner& planner,
         ThreadPool& pool) override;
     bool is_eos(std::size_t token_id) const noexcept override {
@@ -262,6 +264,8 @@ private:
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_recent_tokens_;
     std::vector<std::size_t> recent_gen_start_;  // per slot: index in recent_tokens_[slot] where output begins
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_generated_tokens_;
+    // Each paged sequence draws from its own generator, so its output does not depend on the rest of the batch
+    std::unordered_map<std::uint32_t, std::mt19937_64> paged_rng_;
 
     std::unique_ptr<hal::IResidentTransformer> resident_;
     std::unique_ptr<RuntimePlanner>            cpu_decode_planner_;

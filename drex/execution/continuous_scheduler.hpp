@@ -198,7 +198,9 @@ private:
                 const std::size_t cap = (runtime_ && runtime_->model())
                     ? std::min(max_active_seqs_, std::max<std::size_t>(1, runtime_->model()->batch_size()))
                     : 1;
-                while (!queue_.empty() && cohort.size() < cap) {
+                // prefill_batch / decode_batch take one set of sampling settings for the whole group
+                while (!queue_.empty() && cohort.size() < cap &&
+                       (cohort.empty() || queue_.front().sampling == cohort[0].sampling)) {
                     cohort.push_back(std::move(queue_.front()));
                     queue_.pop_front();
                 }
@@ -247,7 +249,7 @@ private:
             std::vector<bool> step_is_prefill;
             std::vector<PendingNotice> notices;
             PagedKVCache::PagedBatchView view;
-            SamplingParams step_sampling{};
+            std::vector<SamplingParams> step_sampling;   // one per sequence
             bool should_break = false;
 
             {
@@ -271,6 +273,8 @@ private:
                     should_break = true;
                 } else {
                     while (!queue_.empty() && active.size() < max_active_seqs_) {
+                        // The device holding the running sequences cannot sample: let them finish first
+                        if (!active.empty() && !queue_.front().sampling.is_plain_greedy() && runtime_->model()->paged_batch_is_greedy_only()) break;
                         GenerationRequest qreq = std::move(queue_.front());
                         queue_.pop_front();
 
@@ -308,7 +312,6 @@ private:
                     }
 
                     if (!active.empty()) {
-                        step_sampling = active[0].req.sampling;
                         for (std::size_t i = 0; i < active.size();) {
                             auto& s = active[i];
                             if (!s.is_prefill && !paged_kv_.append_token_slot(s.req.id)) {
@@ -320,6 +323,7 @@ private:
                                 continue;
                             }
                             seq_ids.push_back(s.req.id);
+                            step_sampling.push_back(s.req.sampling);
                             if (s.is_prefill) {
                                 past_lens.push_back(0);
                                 seq_lens.push_back(s.prompt.size());

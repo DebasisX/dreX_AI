@@ -23,7 +23,7 @@ DREX solves this cleanly with **per-device, per-shard lazy packing and caching (
 |---|---|---|---|---|
 | **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `F16`, `F32`, `GGUF_*`, `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4` | None (direct mmap read) | Yes (100% mmap) |
 | **CPU — `Pack-B` (`BF16`/`FP32`)** | **Yes** | `NR`-wide contiguous row panels (`[N/NR, K, NR]`) | `pack_b.hpp` (`convert_and_pack_weight`) & `WeightShardCache::get_or_pack_cpu_shard` | No (1× load-time reorder) |
-| **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` / `vbfmmlaq_f32` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
+| **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
 | **CPU — `Q8_VNNI4` & `Q4_VNNI4`** | **Yes** | 4-elem interleaved quads along `K` (`Q8_VNNI4`: `int8` + scales; `Q4_VNNI4`: 24B/32-elem packed 4-bit `(d, m, quad nibbles)` from `Q4_0`/`Q4_K`) | `pack_b.hpp` (`pack_b_q4_vnni4_from_q4_0`) & `WeightShardCache` | No (1× load-time reorder) |
 | **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q5_0`/`Q*_K`/`F16`/`FP8`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` & `OpenCLResidentTransformer` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
 | **Vulkan Compute GPU** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in 16B-aligned `STORAGE_BUFFER`; 16×16 `shared` tiling runs on-chip inside the shader | `VulkanBackend::upload_weight_shard` & `VulkanResidentTransformer` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
@@ -58,12 +58,12 @@ Pack-B (NR = 4):
 ```
 
 ### How `BF16_VNNI2`, `Q8_VNNI4` & `Q4_VNNI4` Unlock Single-Instruction Dot Products
-Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps` on AVX-512 BF16, `vbfmmlaq_f32` on ARM64) or **4 `int8` elements** (`vpdpbusd` on x86 VNNI, `vdotq_s32` / `vmmlaq_s32` on ARM64 DotProd/I8MM) per lane in a single instruction:
+Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps` on AVX-512 BF16) or **4 `int8` elements** (`vpdpbusd` on x86 VNNI, `vdotq_s32` on ARM64 DotProd/I8MM) per lane in a single instruction:
 - **`BF16_VNNI2` Layout:** Interleaves pairs `(k, k+1)` across `NR` rows so one 512-bit load fills 16 lanes of `[bf16_a, bf16_b]` pairs ready for `_mm512_dpbf16_ps`.
 - **`Q8_VNNI4` Layout & The `XOR 0x80` Trick:**
   - On x86, `vpdpbusd` multiplies **unsigned `uint8` activations** by **signed `int8` weights** (`u8 × s8 → s32`).
   - Rather than forcing unsigned quantization on activations (which hurts accuracy), DREX dynamically quantizes activations to signed `int8` (`VnniActBlockQ8`), flips bit 7 (`x ^ 0x80` = `x + 128`, converting `[-128, 127]` → `[0, 255]`), runs `vpdpbusd`, and subtracts the precomputed `128 * sum(w_row)` bias stored inside each packed weight block!
-  - On ARM64 (`sdot` / `smmla`), hardware supports native `s8 × s8 → s32`, so no `XOR 0x80` bias correction is required.
+  - On ARM64 (`sdot`), hardware supports native `s8 × s8 → s32`, so no `XOR 0x80` bias correction is required.
 - **`Q4_VNNI4` (`[ceil(N/NR), K/32, NR*24B]`):** Packs `GGUF_Q4_0` weights online (`pack_b_q4_vnni4_from_q4_0`) into interleaved `(d, m, quad nibbles)` `NR`-wide panels (`WeightFormat::Q4_VNNI4`), eliminating runtime nibble-unpack shuffles during prefill and GEMV.
 - **Stage 8 Roofline Coverage (`drex_probe`):** Benchmarks all CPU packed/quantized formats alongside all GPU resident formats **including `GGUF_Q5_K`** so hardware subset rooflines accurately capture every dtype.
 

@@ -4561,6 +4561,24 @@ inline void compute_quant_rows_bf16(
 
 } // namespace detail
 
+} // namespace ops
+} // namespace drex
+
+#include "drex/kernels/cpu/tile/tile_linear.hpp"
+
+namespace drex::ops {
+
+// The weight to run M rows with. AMX tiles read any storage format directly; otherwise a VNNI-packed copy, when the
+// profile asks for one, is the faster source.
+inline const QuantLinearWeight& cpu_weight_for(const RuntimePlanner& planner, const QuantLinearWeight& W, std::size_t M, ThreadPool& pool) {
+    if (const tile::TileKernel* k = tile::kernel_for(W, M); k != nullptr && k->panel == tile::PanelType::Bf16Pairs) return W;
+    return *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
+}
+
+inline std::size_t tile_threads(const RuntimePlanner& planner, const QuantLinearWeight& W, std::size_t M) {
+    return planner.plan_linear_for_format(M, W.rows, W.cols, W.format, W.row_bytes()).num_threads;
+}
+
 // ============================================================================
 // Parallel Unified Linear (dispatches directly to peak BF16 cache-blocked GEMM
 // when format == BF16, or streams quantized FP8/INT8/Q8_0/Q4_0/Q4_K/Q6_K zero-copy!)
@@ -4585,7 +4603,8 @@ inline void linear_quant_bf16_out(
 
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
-    const QuantLinearWeight& W_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
+    const QuantLinearWeight& W_eff = cpu_weight_for(planner, W, M, pool);
+    if (tile::linear(C.data_handle(), A.data_handle(), M, K, W_eff, bias, planner.hw().l2_bytes, pool, tile_threads(planner, W_eff, M))) return;
     if (W_eff.is_pure_bf16()) {
         linear_bf16_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_eff.ptr), W_eff.rows, W_eff.cols),
                         bias, planner, pool);
@@ -4638,7 +4657,8 @@ inline void linear_quant_f32_out(
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
-    const QuantLinearWeight& W_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
+    const QuantLinearWeight& W_eff = cpu_weight_for(planner, W, M, pool);
+    if (tile::linear(C.data_handle(), A.data_handle(), M, K, W_eff, bias, planner.hw().l2_bytes, pool, tile_threads(planner, W_eff, M))) return;
     if (W_eff.is_pure_bf16()) {
         linear_f32_out(C, A, mdspan2d<const bf16>(reinterpret_cast<const bf16*>(W_eff.ptr), W_eff.rows, W_eff.cols),
                        bias, planner, pool);
@@ -4769,9 +4789,11 @@ inline void fused_qkv_quant_bf16_out(
 {
     const std::size_t M  = A.extent(0);
     const std::size_t K  = A.extent(1);
-    const QuantLinearWeight& Wq_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&Wq, M, &pool));
-    const QuantLinearWeight& Wk_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&Wk, M, &pool));
-    const QuantLinearWeight& Wv_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&Wv, M, &pool));
+    const QuantLinearWeight& Wq_eff = cpu_weight_for(planner, Wq, M, pool);
+    const QuantLinearWeight& Wk_eff = cpu_weight_for(planner, Wk, M, pool);
+    const QuantLinearWeight& Wv_eff = cpu_weight_for(planner, Wv, M, pool);
+    if (tile::qkv({Q_out.data_handle(), K_out.data_handle(), V_out.data_handle()}, A.data_handle(), M, K, {&Wq_eff, &Wk_eff, &Wv_eff},
+                  {bq, bk, bv}, planner.hw().l2_bytes, pool, tile_threads(planner, Wq_eff, M))) return;
     const std::size_t Nq = Wq_eff.rows;
     const std::size_t Nk = Wk_eff.rows;
     const std::size_t Nv = Wv_eff.rows;
@@ -4847,8 +4869,10 @@ inline void fused_gate_up_swiglu_quant_bf16(
 {
     const std::size_t M = A.extent(0);
     const std::size_t K = A.extent(1);
-    const QuantLinearWeight& Wg_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W_gate, M, &pool));
-    const QuantLinearWeight& Wu_eff = *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W_up,   M, &pool));
+    const QuantLinearWeight& Wg_eff = cpu_weight_for(planner, W_gate, M, pool);
+    const QuantLinearWeight& Wu_eff = cpu_weight_for(planner, W_up,   M, pool);
+    if (tile::gate_up(out.data_handle(), A.data_handle(), M, K, Wg_eff, Wu_eff, planner.hw().l2_bytes, pool, tile_threads(planner, Wg_eff, M),
+                      use_geglu ? detail::apply_geglu_f32_to_bf16 : detail::apply_swiglu_f32_to_bf16)) return;
 
     if (Wg_eff.is_pure_bf16() && Wu_eff.is_pure_bf16()) {
         fused_gate_up_swiglu_bf16(
@@ -5285,5 +5309,4 @@ inline void linear_batch_argmax_quant(
     }
 }
 
-} // namespace ops
-} // namespace drex
+} // namespace drex::ops

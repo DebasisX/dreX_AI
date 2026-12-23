@@ -890,6 +890,8 @@ DREX_TEST(f16_gemv_gemm_all_policy_variants_vs_fp64, "core,gemv,gemm,v6") {
 }
 
 DREX_TEST(vnni4_kb_blocks_and_mc_variants_vs_fp64, "core,gemm,vnni,v6") {
+    // Blocking knobs of the row kernels only: tile kernels (test_tile.cpp) take over larger batches and have none of them
+    struct RowKernels { RowKernels() { (void)tile::select_kernel("off"); } ~RowKernels() { (void)tile::select_kernel(""); } } row_kernels;
     auto& e = env();
     std::mt19937 rng(62);
     std::normal_distribution<float> nd(0.f, 1.f);

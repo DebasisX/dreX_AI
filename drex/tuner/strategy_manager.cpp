@@ -474,7 +474,6 @@ TrialOutcome StrategyManager::trial(const StrategyPlan& plan, std::uint32_t wind
 // The prompt is shared out between them, so a trial costs about as much as one for a single request.
 TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
     TrialOutcome out;
-    const SamplingParams greedy{};
     const bool is_reference = reference_.tokens.empty();
     const bool changed = !applied_ || !(*applied_ == plan);
     const std::size_t B = std::min(opts_.server_batch, kServerTrialBatch), len = std::max<std::size_t>(1, prompt_.size() / B);
@@ -504,7 +503,7 @@ TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
             if (!kv.build_batch_view(ids, lens, past, view)) { out.error = "paged KV view failed"; return false; }
             const double t0 = wall_s();
             auto next = model_.forward_paged_batch(tokens, view.seq_lens, view.past_lens, view.block_tables,
-                                                   view.max_blocks_per_seq, kv, greedy, planner_, pool_);
+                                                   view.max_blocks_per_seq, kv, {}, planner_, pool_);
             const double ms = (wall_s() - t0) * 1e3;
             if (!next) { out.error = next.error().message; return false; }
             if (next->size() != B) { out.error = "wrong number of tokens"; return false; }

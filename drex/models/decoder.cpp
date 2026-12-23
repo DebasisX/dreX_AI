@@ -2600,7 +2600,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     std::span<const std::uint32_t> block_tables,
     std::size_t max_blocks_per_seq,
     PagedKVCache& paged_kv,
-    const SamplingParams& sampling,
+    std::span<const SamplingParams> sampling,
     const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
@@ -2624,9 +2624,18 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
         return fail(ErrorCode::InvalidDimension, "block_tables truncated in forward_paged_batch");
     }
 
+    if (sampling.size() > 1 && sampling.size() != B) {
+        return fail(ErrorCode::InvalidArgument, "sampling must hold one entry per sequence in forward_paged_batch");
+    }
+    static const SamplingParams kGreedy{};
+    const auto sampling_of = [&](std::size_t b) -> const SamplingParams& {
+        return sampling.empty() ? kGreedy : sampling[sampling.size() == 1 ? 0 : b];
+    };
+
     auto seq_key_for = [&](std::size_t b) noexcept -> std::uint32_t {
         return (max_blocks_per_seq > 0) ? block_tables[b * max_blocks_per_seq] : static_cast<std::uint32_t>(b);
     };
+    // Every token is recorded once, when it is fed to the model
     auto push_paged_recent = [&](std::uint32_t skey, std::size_t tok) {
         auto& v = paged_recent_tokens_[skey];
         v.push_back(tok);
@@ -2642,6 +2651,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
             if (past_lens[b] == 0) {
                 paged_recent_tokens_[skey].clear();
                 paged_generated_tokens_[skey].clear();
+                paged_rng_[skey].seed(sampling_of(b).seed);
             }
             for (std::size_t j = 0; j < seq_lens[b]; ++j) {
                 push_paged_recent(skey, tokens_packed[tok_off + j]);
@@ -2652,7 +2662,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     embedding_.lookup(tokens_packed, mdspan2d<bf16>(hidden_.data(), total_tok, H));
     maybe_scale_embeddings(total_tok);
 
-    const bool is_greedy = (sampling.is_plain_greedy());
+    const bool is_greedy = std::all_of(sampling.begin(), sampling.end(), [](const SamplingParams& s) { return s.is_plain_greedy(); });
     bool any_past = false;
     for (std::size_t p : past_lens) if (p > 0) { any_past = true; break; }
     if (!is_greedy && !any_past) paged_kv_on_gpu_ = false;
@@ -2682,9 +2692,6 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
                 executed_ = strategy::Placement::GpuResident;
                 if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr())) {
                     hp->record_resident_forward(ops, rows);
-                }
-                for (std::size_t b = 0; b < r->size(); ++b) {
-                    push_paged_recent(seq_key_for(b), (*r)[b]);
                 }
                 return *r;
             }
@@ -2734,7 +2741,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     }
 
     std::vector<std::size_t> next_tokens(B);
-    if (sampling.is_plain_greedy()) {
+    if (is_greedy) {
         lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
         return next_tokens;
     }
@@ -2748,9 +2755,8 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     for (std::size_t b = 0; b < B; ++b) {
         const std::uint32_t skey = seq_key_for(b);
         next_tokens[b] = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data() + b * V, V), sampling, rng_, paged_recent_tokens_[skey],
-            paged_generated_tokens_[skey]);
-        push_paged_recent(skey, next_tokens[b]);
+            std::span<const float>(logits_scratch_.data() + b * V, V), sampling_of(b), paged_rng_[skey],
+            paged_recent_tokens_[skey], paged_generated_tokens_[skey]);
         // Sampled tokens are this sequence's output (a sample taken at the end of a non-final prefill chunk is
         // discarded by the scheduler but still counted here; at most one token per chunk).
         auto& gen = paged_generated_tokens_[skey];

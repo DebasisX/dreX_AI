@@ -1,0 +1,223 @@
+// Weight rows -> 16-lane panels with AVX-512. Included by tile_amx.cpp and tile_avx512.cpp inside an
+// anonymous namespace; each defines `Elem` and `put32` (32 floats -> 32 stored elements) first.
+
+inline std::uint16_t read_u16(const std::uint8_t* p) { std::uint16_t v; std::memcpy(&v, p, 2); return v; }
+inline float read_half(const std::uint8_t* p) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(read_u16(p)))); }
+
+inline void transpose16(__m512i r[16]) {
+    __m512i t[16];
+    for (int i = 0; i < 16; i += 2) {
+        t[i]     = _mm512_unpacklo_epi32(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_epi32(r[i], r[i + 1]);
+    }
+    for (int i = 0; i < 16; i += 4) {
+        r[i]     = _mm512_unpacklo_epi64(t[i], t[i + 2]);
+        r[i + 1] = _mm512_unpackhi_epi64(t[i], t[i + 2]);
+        r[i + 2] = _mm512_unpacklo_epi64(t[i + 1], t[i + 3]);
+        r[i + 3] = _mm512_unpackhi_epi64(t[i + 1], t[i + 3]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        t[i]      = _mm512_shuffle_i32x4(r[i], r[i + 4], 0x88);
+        t[i + 4]  = _mm512_shuffle_i32x4(r[i], r[i + 4], 0xdd);
+        t[i + 8]  = _mm512_shuffle_i32x4(r[i + 8], r[i + 12], 0x88);
+        t[i + 12] = _mm512_shuffle_i32x4(r[i + 8], r[i + 12], 0xdd);
+    }
+    for (int i = 0; i < 4; ++i) {
+        r[i]      = _mm512_shuffle_i32x4(t[i], t[i + 8], 0x88);
+        r[i + 8]  = _mm512_shuffle_i32x4(t[i], t[i + 8], 0xdd);
+        r[i + 4]  = _mm512_shuffle_i32x4(t[i + 4], t[i + 12], 0x88);
+        r[i + 12] = _mm512_shuffle_i32x4(t[i + 4], t[i + 12], 0xdd);
+    }
+}
+
+// value = q * d + m, 32 values
+inline void put_linear(Elem* out, __m256i q_u8, __m512 d0, __m512 m0, __m512 d1, __m512 m1) {
+    const __m512 a = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_castsi256_si128(q_u8)));
+    const __m512 b = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm256_extracti128_si256(q_u8, 1)));
+    put32(out, _mm512_fmadd_ps(a, d0, m0), _mm512_fmadd_ps(b, d1, m1));
+}
+inline void put_linear(Elem* out, __m256i q_u8, float d, float m) {
+    const __m512 dv = _mm512_set1_ps(d), mv = _mm512_set1_ps(m);
+    put_linear(out, q_u8, dv, mv, dv, mv);
+}
+inline __m256i nibbles_split(const std::uint8_t* p) { // low nibbles of 16 bytes, then high nibbles
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(v, 4), v), _mm256_set1_epi8(0x0F));
+}
+inline __m256i load32(const std::uint8_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); }
+inline __m256i bits_to_16(std::uint32_t bits) { return _mm256_maskz_set1_epi8(static_cast<__mmask32>(bits), 16); }
+inline void k_scale_min(const std::uint8_t* s, int i, int& sc, int& mn) { // 6-bit scales and minimums of Q4_K / Q5_K
+    if (i < 4) { sc = s[i] & 63; mn = s[i + 4] & 63; }
+    else {
+        sc = (s[i + 4] & 15) | ((s[i - 4] >> 6) << 4);
+        mn = (s[i + 4] >> 4) | ((s[i] >> 6) << 4);
+    }
+}
+
+// Values [k0, k0 + n) of one row; n is a multiple of 32 and, for K-quants, k0 and n of 256
+inline bool decode_row(WeightFormat f, const std::uint8_t* row, std::size_t k0, std::size_t n, Elem* out) {
+    switch (f) {
+        case WeightFormat::F32: {
+            const float* s = reinterpret_cast<const float*>(row) + k0;
+            for (std::size_t k = 0; k < n; k += 32) put32(out + k, _mm512_loadu_ps(s + k), _mm512_loadu_ps(s + k + 16));
+            return true;
+        }
+        case WeightFormat::F16: {
+            const std::uint8_t* s = row + k0 * 2;
+            for (std::size_t k = 0; k < n; k += 32)
+                put32(out + k, _mm512_cvtph_ps(load32(s + 2 * k)), _mm512_cvtph_ps(load32(s + 2 * k + 32)));
+            return true;
+        }
+        case WeightFormat::GGUF_Q8_0: {
+            const std::uint8_t* b = row + k0 / 32 * 34;
+            for (std::size_t k = 0; k < n; k += 32, b += 34) {
+                const float d = read_half(b); // signed bytes: flip the sign bit and take 128 off through the offset
+                put_linear(out + k, _mm256_xor_si256(load32(b + 2), _mm256_set1_epi8(static_cast<char>(0x80))), d, -128.0f * d);
+            }
+            return true;
+        }
+        case WeightFormat::GGUF_Q4_0: {
+            const std::uint8_t* b = row + k0 / 32 * 18;
+            for (std::size_t k = 0; k < n; k += 32, b += 18) { const float d = read_half(b); put_linear(out + k, nibbles_split(b + 2), d, -8.0f * d); }
+            return true;
+        }
+        case WeightFormat::GGUF_Q4_1: {
+            const std::uint8_t* b = row + k0 / 32 * 20;
+            for (std::size_t k = 0; k < n; k += 32, b += 20) put_linear(out + k, nibbles_split(b + 4), read_half(b), read_half(b + 2));
+            return true;
+        }
+        case WeightFormat::GGUF_Q5_0:
+        case WeightFormat::GGUF_Q5_1: {
+            const bool sym = f == WeightFormat::GGUF_Q5_0;
+            const std::size_t head = sym ? 2 : 4, bytes = head + 20;
+            const std::uint8_t* b = row + k0 / 32 * bytes;
+            for (std::size_t k = 0; k < n; k += 32, b += bytes) {
+                std::uint32_t hi; std::memcpy(&hi, b + head, 4);
+                const float d = read_half(b);
+                put_linear(out + k, _mm256_or_si256(nibbles_split(b + head + 4), bits_to_16(hi)), d, sym ? -16.0f * d : read_half(b + 2));
+            }
+            return true;
+        }
+        case WeightFormat::GGUF_Q4_K:
+        case WeightFormat::GGUF_Q5_K: {
+            const bool five = f == WeightFormat::GGUF_Q5_K;
+            const std::size_t bytes = five ? 176 : 144;
+            const std::uint8_t* b = row + k0 / 256 * bytes;
+            const __m256i nib = _mm256_set1_epi8(0x0F);
+            for (std::size_t k = 0; k < n; k += 256, b += bytes, out += 256) {
+                const float d = read_half(b), dm = read_half(b + 2);
+                const __m256i hb = five ? load32(b + 16) : _mm256_setzero_si256();
+                const std::uint8_t* qs = b + (five ? 48 : 16);
+                for (int g = 0; g < 4; ++g) {
+                    int s0, m0, s1, m1;
+                    k_scale_min(b + 4, 2 * g, s0, m0);
+                    k_scale_min(b + 4, 2 * g + 1, s1, m1);
+                    const __m256i q = load32(qs + 32 * g);
+                    __m256i lo = _mm256_and_si256(q, nib), hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), nib);
+                    if (five) {
+                        lo = _mm256_or_si256(lo, bits_to_16(_mm256_test_epi8_mask(hb, _mm256_set1_epi8(static_cast<char>(1 << (2 * g))))));
+                        hi = _mm256_or_si256(hi, bits_to_16(_mm256_test_epi8_mask(hb, _mm256_set1_epi8(static_cast<char>(2 << (2 * g))))));
+                    }
+                    put_linear(out + 64 * g, lo, d * static_cast<float>(s0), -dm * static_cast<float>(m0));
+                    put_linear(out + 64 * g + 32, hi, d * static_cast<float>(s1), -dm * static_cast<float>(m1));
+                }
+            }
+            return true;
+        }
+        case WeightFormat::GGUF_Q6_K: {
+            const std::uint8_t* b = row + k0 / 256 * 210;
+            const __m256i nib = _mm256_set1_epi8(0x0F), two = _mm256_set1_epi8(0x30);
+            for (std::size_t k = 0; k < n; k += 256, b += 210, out += 256) {
+                const __m512 sc = _mm512_mul_ps(_mm512_set1_ps(read_half(b + 208)),
+                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(b + 192)))));
+                alignas(64) float s[16];
+                _mm512_store_ps(s, sc);
+                for (int h = 0; h < 2; ++h) {
+                    const __m256i l0 = load32(b + 64 * h), l1 = load32(b + 64 * h + 32), hb = load32(b + 128 + 32 * h);
+                    const __m256i q[4] = {
+                        _mm256_or_si256(_mm256_and_si256(l0, nib), _mm256_and_si256(_mm256_slli_epi16(hb, 4), two)),
+                        _mm256_or_si256(_mm256_and_si256(l1, nib), _mm256_and_si256(_mm256_slli_epi16(hb, 2), two)),
+                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l0, 4), nib), _mm256_and_si256(hb, two)),
+                        _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(l1, 4), nib), _mm256_and_si256(_mm256_srli_epi16(hb, 2), two))};
+                    for (int g = 0; g < 4; ++g) {
+                        const float a = s[8 * h + 2 * g], c = s[8 * h + 2 * g + 1];
+                        put_linear(out + 128 * h + 32 * g, q[g], _mm512_set1_ps(a), _mm512_set1_ps(-32.0f * a), _mm512_set1_ps(c), _mm512_set1_ps(-32.0f * c));
+                    }
+                }
+            }
+            return true;
+        }
+        default: return false;
+    }
+}
+
+inline bool has_row_decoder(WeightFormat f) {
+    switch (f) {
+        case WeightFormat::F32: case WeightFormat::F16: case WeightFormat::GGUF_Q8_0: case WeightFormat::GGUF_Q4_0:
+        case WeightFormat::GGUF_Q4_1: case WeightFormat::GGUF_Q5_0: case WeightFormat::GGUF_Q5_1:
+        case WeightFormat::GGUF_Q4_K: case WeightFormat::GGUF_Q5_K: case WeightFormat::GGUF_Q6_K: return true;
+        default: return false;
+    }
+}
+
+// 16 staged rows of `n` elements -> panel rows. A panel row is 64 bytes in both panel types.
+inline void stage_to_panel(const Elem* stage, std::size_t stage_ld, std::size_t n, Elem* dst) {
+    constexpr std::size_t step = 64 / sizeof(Elem);
+    __m512i r[16];
+    for (std::size_t k = 0; k < n; k += step) {
+        for (std::size_t i = 0; i < 16; ++i) r[i] = _mm512_loadu_si512(stage + i * stage_ld + k);
+        transpose16(r);
+        for (std::size_t i = 0; i < 16; ++i) _mm512_store_si512(dst + k * 16 + i * step, r[i]);
+    }
+}
+
+inline bool decode_rows_to_panel(const PanelSource& src, std::size_t padded_k, Elem* dst) {
+    if (!has_row_decoder(src.format)) return false;
+    constexpr std::size_t kChunk = 256; // block size of the K-quants
+    alignas(64) Elem stage[16 * kChunk];
+    if (src.rows < 16) std::memset(stage, 0, sizeof(stage));
+    for (std::size_t k = 0; k < padded_k; k += kChunk) {
+        const std::size_t n = padded_k - k < kChunk ? padded_k - k : kChunk;
+        const std::size_t have = src.cols - k < n ? src.cols - k : n;
+        for (std::size_t r = 0; r < src.rows; ++r) {
+            const std::uint8_t* row = src.data + r * src.row_bytes;
+            const std::size_t next = src.row_bytes * (k + kChunk) / src.cols;
+            for (std::size_t p = 0; p < src.row_bytes * kChunk / src.cols; p += 64)
+                _mm_prefetch(reinterpret_cast<const char*>(row + next + p), _MM_HINT_T0);
+            if (have % 32 == 0) {
+                decode_row(src.format, row, k, have, stage + r * kChunk);
+            } else { // only F32 / F16 can end inside a group of 32
+                const std::size_t es = src.format == WeightFormat::F32 ? 4 : 2;
+                alignas(64) std::uint8_t tail[kChunk * 4] = {};
+                std::memcpy(tail, row + k * es, have * es);
+                decode_row(src.format, tail, 0, n, stage + r * kChunk);
+            }
+        }
+        stage_to_panel(stage, kChunk, n, dst + k * 16);
+    }
+    return true;
+}
+
+// Q8_VNNI4 / Q4_VNNI4 blocks already hold 16 lanes of 4 consecutive values: no transpose needed.
+// `emit(k, v0, v1, v2, v3)` stores panel columns k..k+3.
+template <typename Emit>
+inline bool decode_vnni4_panel(const PanelSource& src, Emit&& emit) {
+    const bool q8 = src.format == WeightFormat::Q8_VNNI4;
+    if (!q8 && src.format != WeightFormat::Q4_VNNI4) return false;
+    const std::size_t nb = src.cols / 32, bytes = q8 ? 576 : 384;
+    const __m512i low = _mm512_set1_epi32(q8 ? 0xFF : 0x0F);
+    for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* p = src.data + b * bytes;
+        const __m512 d = _mm512_loadu_ps(p);
+        const __m512 m = q8 ? _mm512_mul_ps(d, _mm512_set1_ps(-128.0f)) : _mm512_loadu_ps(p + 64);
+        const std::uint8_t* qs = p + (q8 ? 64 : 128);
+        _mm_prefetch(reinterpret_cast<const char*>(p + 8 * bytes), _MM_HINT_T0);
+        for (std::size_t q = 0; q < 8; ++q) {
+            __m512i w = _mm512_loadu_si512(qs + 64 * (q8 ? q : q % 4));
+            if (!q8 && q >= 4) w = _mm512_srli_epi32(w, 4);
+            const auto val = [&](__m512i x) { return _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_and_si512(x, low)), d, m); };
+            emit(b * 32 + q * 4, val(w), val(_mm512_srli_epi32(w, 8)), val(_mm512_srli_epi32(w, 16)), val(_mm512_srli_epi32(w, 24)));
+        }
+    }
+    return true;
+}

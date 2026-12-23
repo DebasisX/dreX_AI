@@ -1022,6 +1022,7 @@ inline void eval_bf16_vnni2_rows(
     std::size_t n0, std::size_t n1,
     const bf16* __restrict a_bf16 = nullptr, std::size_t lda_bf16 = 0) noexcept
 {
+    const tile::AmxRelease release_on_exit;
     const std::size_t nr = (pack_nr == 16 || pack_nr == 8) ? pack_nr : 8;
     const std::size_t k_pairs = (K + 1) / 2;
     const std::size_t panel_elems = k_pairs * nr * 2;

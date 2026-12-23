@@ -418,3 +418,90 @@ DREX_TEST(batched_b3_matches_b1_and_c_api, "execution,batching,c_api") {
 
     std::filesystem::remove_all(tmp_dir);
 }
+
+// Requests that share a batch keep their own sampling settings and seed, and get the tokens they get alone
+DREX_TEST(paged_batch_uses_each_requests_sampling, "execution,batching,sampling") {
+    const auto dir = std::filesystem::temp_directory_path() / "drex_test_paged_sampling";
+    std::filesystem::create_directories(dir);
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << R"({"model_type": "qwen2", "vocab_size": 64, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 1,
+                 "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 16, "max_position_embeddings": 128, "eos_token_id": 999999})";
+    }
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<float> dist(-0.3f, 0.3f);
+    std::vector<std::tuple<std::string, std::string, std::vector<std::size_t>, std::vector<std::uint8_t>>> tensors;
+    const auto add = [&](const std::string& name, std::vector<std::size_t> shape, bool ones = false) {
+        std::size_t n = 1;
+        for (const std::size_t d : shape) n *= d;
+        std::vector<float> v(n, 1.0f);
+        if (!ones) for (auto& x : v) x = dist(rng);
+        std::vector<std::uint8_t> raw(n * 4);
+        std::memcpy(raw.data(), v.data(), raw.size());
+        tensors.emplace_back(name, "F32", std::move(shape), std::move(raw));
+    };
+    add("model.embed_tokens.weight", {64, 32});
+    add("lm_head.weight", {64, 32});
+    add("model.norm.weight", {32}, true);
+    const std::string l = "model.layers.0.";
+    add(l + "input_layernorm.weight", {32}, true);
+    add(l + "post_attention_layernorm.weight", {32}, true);
+    for (const char* w : {"q_proj", "o_proj"}) add(l + "self_attn." + w + ".weight", {32, 32});
+    for (const char* w : {"k_proj", "v_proj"}) add(l + "self_attn." + w + ".weight", {16, 32});
+    for (const char* w : {"gate_proj", "up_proj"}) add(l + "mlp." + w + ".weight", {64, 32});
+    add(l + "mlp.down_proj.weight", {32, 64});
+    write_safetensors(dir / "model.safetensors", tensors);
+
+    RuntimeOptions o;
+    o.max_seq_len = 64;
+    DrexRuntime rt(o);
+    CHECK(rt.load_model(dir).has_value(), "load mini model");
+
+    std::vector<SamplingParams> sampling(4);
+    sampling[1].temperature = 5.0f; sampling[1].top_k = 64; sampling[1].top_p = 1.0f; sampling[1].seed = 7;
+    sampling[2] = sampling[1]; sampling[2].seed = 8;
+    sampling[3].repeat_penalty = 5.0f;
+    const std::vector<std::vector<std::size_t>> prompts{{1, 5, 9}, {2, 11, 17, 23}, {2, 11, 17, 23}, {7, 14}};
+    const std::size_t steps = 12;
+    const auto run = [&](const std::vector<std::size_t>& who) {
+        PagedKVCache kv(1, 1, 16, 32, 8);
+        std::vector<std::uint64_t> ids;
+        std::vector<std::size_t> tokens, lens, past(who.size(), 0);
+        std::vector<SamplingParams> sp;
+        for (const std::size_t i : who) {
+            ids.push_back(i + 1);
+            t.expect(kv.allocate_sequence(i + 1) && kv.reserve_tokens(i + 1, prompts[i].size()), "KV blocks");
+            tokens.insert(tokens.end(), prompts[i].begin(), prompts[i].end());
+            lens.push_back(prompts[i].size());
+            sp.push_back(sampling[i]);
+        }
+        std::vector<std::vector<std::size_t>> out(who.size());
+        for (std::size_t s = 0; s < steps; ++s) {
+            PagedKVCache::PagedBatchView view;
+            t.expect(kv.build_batch_view(ids, lens, past, view), "batch view");
+            auto next = rt.forward_paged_batch(tokens, view.seq_lens, view.past_lens, view.block_tables, view.max_blocks_per_seq, kv, sp);
+            t.expect(next.has_value() && next->size() == who.size(), "paged step");
+            if (!next || next->size() != who.size()) return out;
+            tokens = *next;
+            for (std::size_t b = 0; b < who.size(); ++b) {
+                out[b].push_back(tokens[b]);
+                past[b] += lens[b];
+                lens[b] = 1;
+                t.expect(kv.append_token_slot(ids[b]), "KV slot");
+            }
+        }
+        return out;
+    };
+    const auto together = run({0, 1, 2, 3});
+    for (std::size_t i = 0; i < 4; ++i) t.expect(run({i})[0] == together[i], "request " + std::to_string(i) + " gets the same tokens alone and in the batch");
+    t.expect(together[1] != together[2], "different seeds give different samples");
+    auto unique = together[3];
+    std::sort(unique.begin(), unique.end());
+    t.expect(std::unique(unique.begin(), unique.end()) == unique.end(), "the repeat penalty of one request is applied");
+
+    std::vector<SamplingParams> wrong(3);
+    PagedKVCache kv(1, 1, 16, 32, 8);
+    const std::vector<std::size_t> tok{1, 2}, len{1, 1}, past{0, 0};
+    t.expect(!rt.forward_paged_batch(tok, len, past, {}, 0, kv, wrong).has_value(), "a sampling list of the wrong length is refused");
+    std::filesystem::remove_all(dir);
+}

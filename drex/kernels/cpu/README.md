@@ -6,7 +6,8 @@
 | `gemm.hpp` | GEMM/GEMV drivers (blocking, threading through the planner) |
 | `pack_b.hpp` | load-time weight re-layout: Pack-B panels, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4` |
 | `quant_weights.hpp` | `QuantLinearWeight`, `convert_and_pack_weight`, dequantization, quantized dot kernels, fused ops (`ops::linear_*`) |
-| `amx_kernels.hpp` | Intel AMX BF16/INT8 tile kernels |
+| `amx_kernels.hpp` | Intel AMX BF16 row kernels for `BF16_VNNI2` (up to 16 rows × 16 outputs) |
+| [`tile/`](tile/README.md) | tile kernels for prompts and large batches, any weight format, chosen from CPUID at run time |
 | `kernels.hpp` | RMSNorm, RoPE, softmax, Flash-GQA attention, elementwise ops |
 | `simd_ops.hpp` | portable SIMD helpers |
 | `head_screen.hpp` | screened LM head (8-bit screen, exact F16 rescoring) |
@@ -16,7 +17,7 @@
 hal (host reference ops), tuner (variants to time), NPU backends (host packing).
 
 **Extend:** [docs/extending/add-cpu-kernel.md](../../../docs/extending/add-cpu-kernel.md). Every kernel has a scalar
-path; batched and single-row results must stay bit-identical. **Tests:**
+path; a decode batch and a single row must stay bit-identical (`tile/` starts at 32 rows for that reason). **Tests:**
 [`tests/kernels/cpu/`](../../../tests/kernels/cpu/) (22 GGUF formats vs gguf-py, every probe-selectable variant vs
 FP64, batch invariance for M ∈ {1,2,3,4,5,8,17}). Memory layouts are described in
 [docs/memory-layouts.md](../../../docs/memory-layouts.md).
@@ -139,7 +140,7 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 `gemm_nt_micro_f32_bf16<MR, NR, UNROLL, PREFETCH_BYTES>` keeps an entire `MR × NR` tile of `float32` accumulators live in vector registers across the `K` loop:
 - **AVX-512 (`zmm0`–`zmm31`, 32 × 512-bit regs):** 16 `f32` lanes per register; supports `MR = 6..16`, `NR = 16..32`.
 - **AVX2 (`ymm0`–`ymm15`, 16 × 256-bit regs):** 8 `f32` lanes per register; typically `MR = 6`, `NR = 16` (12 accumulator regs + 4 scratch regs, zero register spills!).
-- **ARM64 NEON (`v0`–`v31`, 32 × 128-bit regs):** 4 `f32` lanes per register; `MR = 4..8`, `NR = 8..16` with `vdotq_s32` (DotProd), `vmmlaq_s32` (I8MM 2×8 × 8×2 matrix-multiply-accumulate), and `vbfmmlaq_f32` (BF16).
+- **ARM64 NEON (`v0`–`v31`, 32 × 128-bit regs):** 4 `f32` lanes per register; `MR = 4..8`, `NR = 8..16` with `vdotq_s32` (DotProd). The matrix instructions of I8MM (`smmla`) and BF16 (`bfmmla`) are not used by any kernel yet; `drex_kbench` measures their ceiling.
 - **ARM64 SVE / SVE2:** Vector-length-agnostic `svfloat32_t` predicated loops (`svwhilelt_b32`) handling arbitrary tail sizes without scalar cleanup code.
 
 ### Native F16 Kernels (`quant_weights.hpp`)
@@ -151,7 +152,7 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 ### Intel AMX Tile Kernels (`drex/kernels/cpu/amx_kernels.hpp`)
 On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile registers (`tmm0`–`tmm7`, each 1 KB = `16 × 64` bytes):
 - `AMX-BF16`: `_tile_loadd` + `_tile_dpbf16ps` computes `16 × 16` output `f32` tiles from `16 × 32` `bf16` inputs per instruction (1024 FLOPs per cycle per core).
-- `AMX-INT8`: `_tile_dpbssd` computes `16 × 16` `int32` tiles from `16 × 64` `int8` inputs (2048 INT8 OPs per cycle per core).
+- `AMX-INT8`: no kernel yet. INT8 weights are decoded to BF16 panels and run on the BF16 tiles (see [`tile/`](tile/README.md)).
 - When AMX is available, all BF16 VNNI-2 rows (including `M = 1` decode) run through AMX tiles, so single and batched decode stay bit-identical.
 
 ### Quantized Block Layouts Supported Natively (CPU + GPU)

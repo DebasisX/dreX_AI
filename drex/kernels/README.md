@@ -49,7 +49,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
    - Compute-bound prefill and batched decode ($B \ge 2$).
    - Tiles the loop nest into `MC × K` (activation panel, capped at ~1 MiB), `NC` weight panels, and `MR × NR` (register-resident FMA accumulator tile). BF16 GEMMs do not split K, so each output is summed in the same order as in the GEMV.
    - `MC`/`MR` for F16, the L2-resident M-tile for VNNI-4, and the VNNI-4 L1d K-tile (`kb_blocks`, previously fixed at 48 blocks for `Q8_VNNI4` and 64 for `Q4_VNNI4`) all come from the format's profiled policy, as does whether a raw `Q8_0`/`Q4_0`/`Q4_K` weight is repacked to VNNI-4 for this `M` (`vnni_pack_min_m`).
-   - Uses `BF16_VNNI2` (`vdpbf16ps` / `vbfmmlaq_f32`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32` / `vmmlaq_s32`), `AMX` (`_tile_dpbf16ps` / `_tile_dpbssd`), or `Pack-B` contiguous panels when enabled.
+   - Uses `BF16_VNNI2` (`vdpbf16ps`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32`), `AMX` (`_tile_dpbf16ps`), or `Pack-B` contiguous panels when enabled.
 4. **Tier 3 — Zero-Copy Direct Dequant-on-the-Fly Microkernels:**
    - When weights stay untouched in mmap (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, plus zero-copy Safetensors `ST_AWQ_INT4`, `ST_GPTQ_INT4`, and OCP `ST_MXFP4`), DREX dequantizes directly inside SIMD registers (`AVX-512`, `AVX2`, `ARM64 NEON/DotProd/I8MM/SVE2`) without ever materializing an unpacked `FP32` or `BF16` matrix in RAM.
 

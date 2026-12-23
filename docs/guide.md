@@ -1231,7 +1231,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
    - Compute-bound prefill and batched decode ($B \ge 2$).
    - Tiles the loop nest into `MC × K` (activation panel, capped at ~1 MiB), `NC` weight panels, and `MR × NR` (register-resident FMA accumulator tile). BF16 GEMMs do not split K, so each output is summed in the same order as in the GEMV.
    - `MC`/`MR` for F16, the L2-resident M-tile for VNNI-4, and the VNNI-4 L1d K-tile (`kb_blocks`, previously fixed at 48 blocks for `Q8_VNNI4` and 64 for `Q4_VNNI4`) all come from the format's profiled policy, as does whether a raw `Q8_0`/`Q4_0`/`Q4_K` weight is repacked to VNNI-4 for this `M` (`vnni_pack_min_m`).
-   - Uses `BF16_VNNI2` (`vdpbf16ps` / `vbfmmlaq_f32`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32` / `vmmlaq_s32`), `AMX` (`_tile_dpbf16ps` / `_tile_dpbssd`), or `Pack-B` contiguous panels when enabled.
+   - Uses `BF16_VNNI2` (`vdpbf16ps`), `Q8_VNNI4` (`vpdpbusd` / `vdotq_s32`), `AMX` (`_tile_dpbf16ps`), or `Pack-B` contiguous panels when enabled.
 4. **Tier 3 — Zero-Copy Direct Dequant-on-the-Fly Microkernels:**
    - When weights stay untouched in mmap (`Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ2_XXS`, plus zero-copy Safetensors `ST_AWQ_INT4`, `ST_GPTQ_INT4`, and OCP `ST_MXFP4`), DREX dequantizes directly inside SIMD registers (`AVX-512`, `AVX2`, `ARM64 NEON/DotProd/I8MM/SVE2`) without ever materializing an unpacked `FP32` or `BF16` matrix in RAM.
 
@@ -1271,7 +1271,8 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 | `gemm.hpp` | GEMM/GEMV drivers (blocking, threading through the planner) |
 | `pack_b.hpp` | load-time weight re-layout: Pack-B panels, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4` |
 | `quant_weights.hpp` | `QuantLinearWeight`, `convert_and_pack_weight`, dequantization, quantized dot kernels, fused ops (`ops::linear_*`) |
-| `amx_kernels.hpp` | Intel AMX BF16/INT8 tile kernels |
+| `amx_kernels.hpp` | Intel AMX BF16 row kernels for `BF16_VNNI2` (up to 16 rows × 16 outputs) |
+| [`tile/`](../drex/kernels/cpu/tile/README.md) | tile kernels for prompts and large batches, any weight format, chosen from CPUID at run time |
 | `kernels.hpp` | RMSNorm, RoPE, softmax, Flash-GQA attention, elementwise ops |
 | `simd_ops.hpp` | portable SIMD helpers |
 | `head_screen.hpp` | screened LM head (8-bit screen, exact F16 rescoring) |
@@ -1281,7 +1282,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 hal (host reference ops), tuner (variants to time), NPU backends (host packing).
 
 **Extend:** [docs/extending/add-cpu-kernel.md](#guide-docs-extending-add-cpu-kernel-md). Every kernel has a scalar
-path; batched and single-row results must stay bit-identical. **Tests:**
+path; a decode batch and a single row must stay bit-identical (`tile/` starts at 32 rows for that reason). **Tests:**
 [`tests/kernels/cpu/`](../tests/kernels/cpu) (22 GGUF formats vs gguf-py, every probe-selectable variant vs
 FP64, batch invariance for M ∈ {1,2,3,4,5,8,17}). Memory layouts are described in
 [docs/memory-layouts.md](#guide-docs-memory-layouts-md).
@@ -1404,7 +1405,7 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 `gemm_nt_micro_f32_bf16<MR, NR, UNROLL, PREFETCH_BYTES>` keeps an entire `MR × NR` tile of `float32` accumulators live in vector registers across the `K` loop:
 - **AVX-512 (`zmm0`–`zmm31`, 32 × 512-bit regs):** 16 `f32` lanes per register; supports `MR = 6..16`, `NR = 16..32`.
 - **AVX2 (`ymm0`–`ymm15`, 16 × 256-bit regs):** 8 `f32` lanes per register; typically `MR = 6`, `NR = 16` (12 accumulator regs + 4 scratch regs, zero register spills!).
-- **ARM64 NEON (`v0`–`v31`, 32 × 128-bit regs):** 4 `f32` lanes per register; `MR = 4..8`, `NR = 8..16` with `vdotq_s32` (DotProd), `vmmlaq_s32` (I8MM 2×8 × 8×2 matrix-multiply-accumulate), and `vbfmmlaq_f32` (BF16).
+- **ARM64 NEON (`v0`–`v31`, 32 × 128-bit regs):** 4 `f32` lanes per register; `MR = 4..8`, `NR = 8..16` with `vdotq_s32` (DotProd). The matrix instructions of I8MM (`smmla`) and BF16 (`bfmmla`) are not used by any kernel yet; `drex_kbench` measures their ceiling.
 - **ARM64 SVE / SVE2:** Vector-length-agnostic `svfloat32_t` predicated loops (`svwhilelt_b32`) handling arbitrary tail sizes without scalar cleanup code.
 
 #### Native F16 Kernels (`quant_weights.hpp`)
@@ -1416,7 +1417,7 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 #### Intel AMX Tile Kernels (`drex/kernels/cpu/amx_kernels.hpp`)
 On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile registers (`tmm0`–`tmm7`, each 1 KB = `16 × 64` bytes):
 - `AMX-BF16`: `_tile_loadd` + `_tile_dpbf16ps` computes `16 × 16` output `f32` tiles from `16 × 32` `bf16` inputs per instruction (1024 FLOPs per cycle per core).
-- `AMX-INT8`: `_tile_dpbssd` computes `16 × 16` `int32` tiles from `16 × 64` `int8` inputs (2048 INT8 OPs per cycle per core).
+- `AMX-INT8`: no kernel yet. INT8 weights are decoded to BF16 panels and run on the BF16 tiles (see [`tile/`](../drex/kernels/cpu/tile/README.md)).
 - When AMX is available, all BF16 VNNI-2 rows (including `M = 1` decode) run through AMX tiles, so single and batched decode stay bit-identical.
 
 #### Quantized Block Layouts Supported Natively (CPU + GPU)
@@ -1985,7 +1986,7 @@ DREX solves this cleanly with **per-device, per-shard lazy packing and caching (
 |---|---|---|---|---|
 | **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `F16`, `F32`, `GGUF_*`, `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4` | None (direct mmap read) | Yes (100% mmap) |
 | **CPU — `Pack-B` (`BF16`/`FP32`)** | **Yes** | `NR`-wide contiguous row panels (`[N/NR, K, NR]`) | `pack_b.hpp` (`convert_and_pack_weight`) & `WeightShardCache::get_or_pack_cpu_shard` | No (1× load-time reorder) |
-| **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` / `vbfmmlaq_f32` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
+| **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
 | **CPU — `Q8_VNNI4` & `Q4_VNNI4`** | **Yes** | 4-elem interleaved quads along `K` (`Q8_VNNI4`: `int8` + scales; `Q4_VNNI4`: 24B/32-elem packed 4-bit `(d, m, quad nibbles)` from `Q4_0`/`Q4_K`) | `pack_b.hpp` (`pack_b_q4_vnni4_from_q4_0`) & `WeightShardCache` | No (1× load-time reorder) |
 | **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q5_0`/`Q*_K`/`F16`/`FP8`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` & `OpenCLResidentTransformer` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
 | **Vulkan Compute GPU** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in 16B-aligned `STORAGE_BUFFER`; 16×16 `shared` tiling runs on-chip inside the shader | `VulkanBackend::upload_weight_shard` & `VulkanResidentTransformer` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
@@ -2020,12 +2021,12 @@ Pack-B (NR = 4):
 ```
 
 #### How `BF16_VNNI2`, `Q8_VNNI4` & `Q4_VNNI4` Unlock Single-Instruction Dot Products
-Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps` on AVX-512 BF16, `vbfmmlaq_f32` on ARM64) or **4 `int8` elements** (`vpdpbusd` on x86 VNNI, `vdotq_s32` / `vmmlaq_s32` on ARM64 DotProd/I8MM) per lane in a single instruction:
+Modern vector dot-product instructions consume **2 `bf16` elements** (`vdpbf16ps` on AVX-512 BF16) or **4 `int8` elements** (`vpdpbusd` on x86 VNNI, `vdotq_s32` on ARM64 DotProd/I8MM) per lane in a single instruction:
 - **`BF16_VNNI2` Layout:** Interleaves pairs `(k, k+1)` across `NR` rows so one 512-bit load fills 16 lanes of `[bf16_a, bf16_b]` pairs ready for `_mm512_dpbf16_ps`.
 - **`Q8_VNNI4` Layout & The `XOR 0x80` Trick:**
   - On x86, `vpdpbusd` multiplies **unsigned `uint8` activations** by **signed `int8` weights** (`u8 × s8 → s32`).
   - Rather than forcing unsigned quantization on activations (which hurts accuracy), DREX dynamically quantizes activations to signed `int8` (`VnniActBlockQ8`), flips bit 7 (`x ^ 0x80` = `x + 128`, converting `[-128, 127]` → `[0, 255]`), runs `vpdpbusd`, and subtracts the precomputed `128 * sum(w_row)` bias stored inside each packed weight block!
-  - On ARM64 (`sdot` / `smmla`), hardware supports native `s8 × s8 → s32`, so no `XOR 0x80` bias correction is required.
+  - On ARM64 (`sdot`), hardware supports native `s8 × s8 → s32`, so no `XOR 0x80` bias correction is required.
 - **`Q4_VNNI4` (`[ceil(N/NR), K/32, NR*24B]`):** Packs `GGUF_Q4_0` weights online (`pack_b_q4_vnni4_from_q4_0`) into interleaved `(d, m, quad nibbles)` `NR`-wide panels (`WeightFormat::Q4_VNNI4`), eliminating runtime nibble-unpack shuffles during prefill and GEMV.
 - **Stage 8 Roofline Coverage (`drex_probe`):** Benchmarks all CPU packed/quantized formats alongside all GPU resident formats **including `GGUF_Q5_K`** so hardware subset rooflines accurately capture every dtype.
 
@@ -2146,7 +2147,7 @@ Because $Y_{m, n} = \sum_{k=0}^{K-1} X_{m, k} W_{n, k} + b_n$ is completely inde
   - Discovers MCDM Compute-Only NPUs (Intel AI Boost, Snapdragon X Elite, AMD XDNA) via `DXGI` / `D3D12` + `DirectML.dll`, packs weights once to `FP16`, and executes `DML_OPERATOR_GEMM` asynchronously on a compute queue.
 
 #### macOS Apple Silicon (M1 / M2 / M3 / M4)
-- **CPU:** Auto-ISA selects `neon_i8mm` (`-march=armv8.6-a+dotprod+i8mm+bf16`), activating hardware `smmla` (INT8 matrix multiply) and `bfmmla` (BF16 matrix multiply) on Firestorm/Avalanche/Everest P-cores plus `dot4_*` NEON DotProd kernels for `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`.
+- **CPU:** Auto-ISA selects `neon_i8mm` (`-march=armv8.6-a+dotprod+i8mm+bf16`), which enables the `dot4_*` NEON DotProd kernels for `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`.
 - **GPU (`MetalBackend` & `MetalResidentTransformer`):** Uses `MTLResourceStorageModeShared` directly over Apple's high-bandwidth Unified Memory (100–546 GB/s!), eliminating H2D/D2H transfers completely. Compiles MSL kernels across `BF16`, `F16`, `FP8_E4M3`, `INT8_SCALED`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, plus `drex_flash_gqa_bf16`, and encodes the full transformer layer stack into a single `MTLCommandBuffer` via `MetalResidentTransformer`.
 
 #### Android Flagships (Samsung Galaxy S25 Ultra — Snapdragon 8 Elite, Snapdragon 8s Gen 4, Mali, Xclipse)
@@ -2177,7 +2178,7 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
   - Transfer-Aware Roofline models Pi 5's PCIe Gen3 x1 link (`~0.85 GB/s`, `180 µs` launch latency): tiny decode (`M = 1`) stays on Cortex-A76 CPU (avoiding PCIe tax), while compute-bound prefill (`M = 64, N = 2048, K = 1024`) automatically achieves a **3-way split (NPU 1168 rows + VideoCore VII GPU 336 rows + Cortex-A76 CPU 544 rows → 3.72× estimated speedup)**!
 
 #### x86_64 & ARM64 Servers ("The Final Boss")
-- **CPU ISAs:** Intel AMX (`_tile_dpbf16ps` / `_tile_dpbssd`), AVX-512 BF16/VNNI, AMD Zen 4/5 AVX-512, ARMv9 SVE2 (`-march=armv9-a+sve2+bf16+i8mm`).
+- **CPU ISAs:** Intel AMX (`_tile_dpbf16ps`), AVX-512 BF16/VNNI, AMD Zen 4/5 AVX-512, ARMv9 SVE2 (`-march=armv9-a+sve2+bf16+i8mm`).
 - **NUMA Awareness (`DREX_HAS_LIBNUMA`):** Multi-socket Linux servers bind weight slices (`row-mbind`) and `KVCache` pages (`commit_by_kv_head`) to local NUMA nodes via `NumaBuffer` deferred commit, preventing cross-socket UPI/Infinity Fabric stalls.
 - **Zero-Sleep Server ThreadPool (`DREX_NO_SLEEP=1`):** Keeps worker threads spinning between operators and tokens for sub-microsecond barrier latency. They park after 200 ms without work.
 - **Supercharged NVIDIA CUDA & Zero-Ping-Pong VRAM Residency:** `CudaBackend` adds full GGUF/IQ/FP8/F16 coverage (`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ4_XS`, `F16`, `FP8_E4M3`, `INT8_SCALED`), pinned host DMA staging (`cuMemHostAlloc`/`cuMemFreeHost`), on-disk NVRTC PTX caching (`drex_ptx_cache`), fused decode kernels (`drex_fused_qkv_*`, `drex_fused_gate_up_swiglu_*`), and `CudaResidentTransformer` **bucketed CUDA Graphs (`B in {1, 2, 4, 8, 16, 32}` + speculative `forward_verify_greedy`)**.
@@ -2199,6 +2200,7 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
 | Program | Stage | What it does |
 |---|---|---|
 | `drex_probe.cpp` | profiler (+ tuner sweeps) | measures the machine and writes `drex_hw_profile.json` and the compiled-config headers |
+| `drex_kbench.cpp` | profiler | runs each CPU operator and reports it as a percentage of the measured instruction and memory ceilings |
 | `drex_cli.cpp` | execution | chat, one-shot generation, benchmarks, Qwen-Image generation |
 | `drex_serve.cpp` | execution | OpenAI-compatible HTTP server with continuous batching and paged KV |
 
@@ -3448,10 +3450,10 @@ DREX zero-copy memory-maps SafeTensors and GGUF files and preserves native quant
 
 | Category | `WeightFormat` | Block / Bits per Weight | CPU Fast Path (`quant_weights.hpp`) | CUDA | ROCm | OpenCL / Vulkan / Metal | DirectML / OpenVINO | Hexagon QNN HTP (`qnn_htp_backend.cpp`) |
 |---|---|---|---|---|---|---|---|---|
-| **Dense Float** | `BF16`, `F16`, `F32` | 16–32 bpw | AMX (`_tile_dpbf16ps`), AVX-512 BF16, NEON BFMMLA, Pack-B; native `F16` GEMV/GEMM (AVX-512, AVX2+F16C, ARM64 NEON FP16) without BF16 conversion | cuBLAS / `cublasLt` Tensor Cores + `mma.sync` (`BF16`/`F16`) + NVRTC | `rocblas_gemm_ex` + HIP kernels | Native (`image2d_t` BF16 OpenCL, FP16/BF16 SPIR-V & MSL) | Packs to resident `FP16` | Native `W8A16` / `W4A16` shard packing (`FP16`/`UFIXED16` acts) |
+| **Dense Float** | `BF16`, `F16`, `F32` | 16–32 bpw | AMX (`_tile_dpbf16ps`), AVX-512 BF16, NEON widening `fmla`, Pack-B; native `F16` GEMV/GEMM (AVX-512, AVX2+F16C, ARM64 NEON FP16) without BF16 conversion | cuBLAS / `cublasLt` Tensor Cores + `mma.sync` (`BF16`/`F16`) + NVRTC | `rocblas_gemm_ex` + HIP kernels | Native (`image2d_t` BF16 OpenCL, FP16/BF16 SPIR-V & MSL) | Packs to resident `FP16` | Native `W8A16` / `W4A16` shard packing (`FP16`/`UFIXED16` acts) |
 | **Scaled 8-bit Dense** | `FP8_E4M3`, `INT8_SCALED` | 8 bpw (+ scalar/row scale) | LUT-in-L1 (`fp8_e4m3_lut`, AVX2/NEON) / `vpdpbusd` / `sdot` | `cublasLtMatmul` E4M3 Tensor Cores (Ada/Hopper/Blackwell) + custom `FP8`/`INT8` NVRTC kernels | Native HIP `f_fp8_` / `f_int8_` | Native `FP8_E4M3` & scalar `INT8_SCALED` OpenCL/SPIR-V/MSL kernels | Packs to resident `FP16` | Packs to `W8A16` (`SFIXED_POINT_8`) |
-| **CPU Packed Panels** | `BF16_PACKED`, `BF16_VNNI2`, `F32_PACKED`, `Q8_VNNI4`, `Q4_VNNI4` | `NR`-wide interleaved strips | **Fastest CPU Prefill/GEMM** (zero stride thrashing, XOR `0x80` on x86 `vpdpbusd`, native `sdot`/`smmla` on ARM) | N/A (CPU `WeightShardCache` only) | N/A (CPU only) | N/A (CPU only) | N/A (CPU only) | N/A (CPU only) |
-| **GGUF Legacy 4/5/8-bit** | `GGUF_Q8_0` (34B/32), `Q4_0` (18B/32), `Q4_1` (20B/32), `Q5_0` (22B/32), `Q5_1` (24B/32) | 4.5–8.5 bpw | **AVX-512 VNNI, AVX2-VNNI, ARM NEON `sdot`/`smmla` integer `dot4` kernels** (`Q8_0`, `Q4_0`, `Q5_0`) + vectorized dequant (`Q4_1`, `Q5_1`) | Native **`dp4a` GEMV** + **`mma.sync` prefill** (all 5 formats) | Native **wave32/wave64 HIP** (all 5 formats) | Native OpenCL/SPIR-V/MSL (`Q8_0`, `Q4_0`, `Q5_0`); dequant->BF16 fallback for `Q4_1`/`Q5_1` | Dequantizes row shards -> resident `FP16` | Packs `Q4_0`/`Q4_1` -> **`W4A16` (`SFIXED_POINT_4`)**; `Q8_0`/`Q5_*` -> **`W8A16` (`SFIXED_POINT_8`)** |
+| **CPU Packed Panels** | `BF16_PACKED`, `BF16_VNNI2`, `F32_PACKED`, `Q8_VNNI4`, `Q4_VNNI4` | `NR`-wide interleaved strips | **Fastest CPU Prefill/GEMM** (zero stride thrashing, XOR `0x80` on x86 `vpdpbusd`, native `sdot` on ARM) | N/A (CPU `WeightShardCache` only) | N/A (CPU only) | N/A (CPU only) | N/A (CPU only) | N/A (CPU only) |
+| **GGUF Legacy 4/5/8-bit** | `GGUF_Q8_0` (34B/32), `Q4_0` (18B/32), `Q4_1` (20B/32), `Q5_0` (22B/32), `Q5_1` (24B/32) | 4.5–8.5 bpw | **AVX-512 VNNI, AVX2-VNNI, ARM NEON `sdot` integer `dot4` kernels** (`Q8_0`, `Q4_0`, `Q5_0`) + vectorized dequant (`Q4_1`, `Q5_1`) | Native **`dp4a` GEMV** + **`mma.sync` prefill** (all 5 formats) | Native **wave32/wave64 HIP** (all 5 formats) | Native OpenCL/SPIR-V/MSL (`Q8_0`, `Q4_0`, `Q5_0`); dequant->BF16 fallback for `Q4_1`/`Q5_1` | Dequantizes row shards -> resident `FP16` | Packs `Q4_0`/`Q4_1` -> **`W4A16` (`SFIXED_POINT_4`)**; `Q8_0`/`Q5_*` -> **`W8A16` (`SFIXED_POINT_8`)** |
 | **GGUF K-Quants** | `GGUF_Q2_K` (84B/256), `Q3_K` (110B/256), `Q4_K` (144B/256), `Q5_K` (176B/256), `Q6_K` (210B/256) | 2.6–6.6 bpw | **Integer `dot4` AVX2-VNNI + ARM NEON `sdot`** for **`Q4_K`, `Q5_K`, `Q6_K`**; vectorized dequant for `Q2_K`, `Q3_K` | Native NVRTC **`Q2_K`–`Q6_K`** + Fused `M=1` Decode for `Q4_K`, `Q5_K`, `Q6_K` | Native HIP **`Q2_K`–`Q6_K`** | Native OpenCL/SPIR-V/MSL for **`Q4_K`, `Q5_K`, `Q6_K`**; CPU or BF16 fallback for `Q2_K`/`Q3_K` | Dequantizes row shards -> resident `FP16` | Packs `Q4_K` -> **`W4A16`**; `Q2_K`/`Q3_K`/`Q5_K`/`Q6_K` -> **`W8A16`** |
 | **GGUF IQ (Importance)** | `GGUF_IQ4_NL` (18B/32), `IQ4_XS` (136B/256), `IQ3_XXS` (98B/256), `IQ2_XXS` (66B/256) | 2.1–4.5 bpw | Table-assisted dequant (`kIq4NlValues`, grid LUTs) + SIMD FMA | Native NVRTC (`IQ4_NL`, `IQ4_XS`) + dequant fallback (`IQ3_XXS`/`IQ2_XXS`) | Native HIP (`IQ4_NL`, `IQ4_XS`) | CPU fallback or dequant->FP16 | Dequantizes row shards -> resident `FP16` | Packs `IQ4_NL`/`IQ4_XS` -> **`W4A16`**; `IQ3_XXS`/`IQ2_XXS` -> **`W8A16`** |
 | **SafeTensors 4-bit** | `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4` | 4.25–4.5 bpw | Vectorized group scale/qzero (`AWQ`/`GPTQ`) & OCP E2M1×E8M0 LUT (`MXFP4`) | Dequantized / group-kernel path | CPU fallback | CPU fallback | Dequantizes row shards -> resident `FP16` | Packs to **`W4A16` (`SFIXED_POINT_4`)** |
@@ -3502,7 +3504,7 @@ DREX never hardcodes device rules at coding time; at load time `HeterogeneousPla
 
 | Device / Silicon | CPU Path | GPU Path | NPU Path | Typical End-to-End Execution Flow |
 |---|---|---|---|---|
-| **Snapdragon 8 Elite** (`SM8750`, S25 Ultra) | **2× Oryon Prime + 6× Perf** (`armv8.6-a+dotprod+i8mm+bf16`): `Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` `sdot`/`smmla` kernels; caller pinned to Core 0; Spin-Then-Park (`0%` idle) | **Adreno 830 (`OpenCLBackend` preferred vs Vulkan)**: `image2d_t` BF16 L1 texture + 64-thread GEMV + K-quants + **`OpenCLResidentTransformer`** with zero-copy UMA `DeviceBuffer`s | **Hexagon HTP `v79` (8 MB VTCM)**: QAIRT `2.44.0` + `qnn-runtime:2.53.0` (`ADSP_LIBRARY_PATH` via `dladdr`); W4A16/W8A16 `FP16`/`UFIXED16` fused `QnnGraph`s + `.qnnbin` disk cache | Model ≤ ~4–6 GB runs **100% `OpenCLResidentTransformer`** or **`QnnHtpResidentTransformer` + Per-Op GPU+NPU split** (whichever profiles faster on-device in Peak Mode); `PowerManager.getThermalHeadroom(10)` smoothly derates before throttling |
+| **Snapdragon 8 Elite** (`SM8750`, S25 Ultra) | **2× Oryon Prime + 6× Perf** (`armv8.6-a+dotprod+i8mm+bf16`): `Q4_0`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`/`Q5_0` `sdot` kernels; caller pinned to Core 0; Spin-Then-Park (`0%` idle) | **Adreno 830 (`OpenCLBackend` preferred vs Vulkan)**: `image2d_t` BF16 L1 texture + 64-thread GEMV + K-quants + **`OpenCLResidentTransformer`** with zero-copy UMA `DeviceBuffer`s | **Hexagon HTP `v79` (8 MB VTCM)**: QAIRT `2.44.0` + `qnn-runtime:2.53.0` (`ADSP_LIBRARY_PATH` via `dladdr`); W4A16/W8A16 `FP16`/`UFIXED16` fused `QnnGraph`s + `.qnnbin` disk cache | Model ≤ ~4–6 GB runs **100% `OpenCLResidentTransformer`** or **`QnnHtpResidentTransformer` + Per-Op GPU+NPU split** (whichever profiles faster on-device in Peak Mode); `PowerManager.getThermalHeadroom(10)` smoothly derates before throttling |
 | **Snapdragon 8s Gen 4 / 8 Gen 3 / 8 Gen 2** (`SM8735`/`SM8650`/`SM8550`) | ARMv8.6 `dotprod+i8mm` + `Q4_K`/`Q5_K`/`Q6_K` NEON | **Adreno GPU (`OpenCLResidentTransformer` or `VulkanResidentTransformer`)** | **Hexagon HTP `v73` (8s Gen 4) / `v75` (8 Gen 3) / `v69`**: Bundled skels (`libQnnHtpV73Skel.so`, etc.) discovered cleanly via `__system_property_get` + `libcdsprpc.so` | Identical tiered logic: small models go full-resident GPU/NPU; large prefill ops water-fill CPU+GPU+NPU dynamically; tiny M=1 small-K ops guard onto Prime/Perf CPU cores |
 | **MediaTek Dimensity / Exynos / Pixel** | ARMv8.2+ `dotprod`/`i8mm` NEON | **Mali / Immortalis / Xclipse / Adreno (`VulkanResidentTransformer` 33 AOT SPIR-V shaders)** | None (`QnnHtp` disabled cleanly on non-Qualcomm SoCs) | Full **`VulkanResidentTransformer`** single-`VkCommandBuffer` forward pass when fitting UMA budget, or CPU+Vulkan N-row sharding |
 
@@ -3512,7 +3514,7 @@ DREX never hardcodes device rules at coding time; at load time `HeterogeneousPla
 |---|---|---|---|---|
 | **Windows + NVIDIA RTX Laptop** (`RTX 4050–5090`) | `avx2_vnni` / `avx512_vnni` + P/E-core weighted `ThreadPool` + `Pack-B` (`BF16_VNNI2` / `Q8_VNNI4` / `Q4_VNNI4`) | **`CudaBackend` + `CudaResidentTransformer`** (`sm_80..sm_120`): `mma.sync` prefill, fused M=1 QKV & Gate+Up+SwiGLU, **`dp4a` GEMV**, Split-KV FlashDecoding, **bucketed CUDA Graphs (`B=1..32`)** | Optional Intel AI Boost / AMD XDNA (`DirectMLBackend`) | **99% of ≤8B GGUF models fit in 8–16 GB VRAM -> `GpuResidentFull`** with zero CPU sync per token (`2000–3500+ tok/s` prefill, `250–725 tok/s` decode). Models exceeding VRAM cascade overflow layers to DirectML NPU + AVX2-VNNI CPU (`TieredGpuNpuCpu`) |
 | **Windows Thin & Light / Copilot+ PC** (Intel Core Ultra / AMD Ryzen AI / Snapdragon X) | `avx512_vnni` / `avx2_vnni` (Intel/AMD) or NEON (Snapdragon X) + `Pack-B` | **Intel Iris Xe/Arc or Radeon iGPU (`OpenCLResidentTransformer` / `VulkanResidentTransformer`)** (`drex_probe` Stage 8 picks winner!) | **`DirectMLBackend` (`D3D12` + `DirectML.dll` MCDM NPU)**: FP16 GEMM on Intel AI Boost / XDNA / Hexagon via DXCore | Resident iGPU (`OpenCL`/`Vulkan` single-command-buffer pass) handles most dense GGUFs; compute-heavy prefills split across **iGPU + DirectML NPU + CPU** concurrently |
-| **macOS Apple Silicon** (`M1 / M2 / M3 / M4`) | `neon_i8mm` (`-march=armv8.6-a+dotprod+i8mm+bf16`) `smmla` / `bfmmla` + `dot4_*` K-quants | **`MetalBackend` + `MetalResidentTransformer`**: MSL compute kernels (`BF16`, `F16`, `FP8`, `INT8`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA) over zero-copy `MTLResourceStorageModeShared` | Apple Metal GPU handles compute directly (100–546 GB/s UMA) | **Zero-copy `MetalResidentTransformer`** encodes the whole layer stack into 1 `MTLCommandBuffer` per forward pass with no H2D/D2H memory copy ever |
+| **macOS Apple Silicon** (`M1 / M2 / M3 / M4`) | `neon_i8mm` (`-march=armv8.6-a+dotprod+i8mm+bf16`) `dot4_*` K-quants | **`MetalBackend` + `MetalResidentTransformer`**: MSL compute kernels (`BF16`, `F16`, `FP8`, `INT8`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q5_K`, `Q6_K`, FlashGQA) over zero-copy `MTLResourceStorageModeShared` | Apple Metal GPU handles compute directly (100–546 GB/s UMA) | **Zero-copy `MetalResidentTransformer`** encodes the whole layer stack into 1 `MTLCommandBuffer` per forward pass with no H2D/D2H memory copy ever |
 
 #### Linux & Windows Servers
 
@@ -3521,8 +3523,8 @@ DREX never hardcodes device rules at coding time; at load time `HeterogeneousPla
 | **Single-GPU NVIDIA Server** (`H100`, `B200`, `L40S`, `RTX 4090/5090`) | AVX-512 BF16/VNNI or Intel AMX (`DREX_NO_SLEEP=1` spinning pool) | **`CudaResidentTransformer`**: `cublasLt` BF16/FP8 Tensor Cores + `mma.sync` + `dp4a` + **Split-KV FlashDecoding** (`8K–128K` ctx saturating all SMs) + **KV quant (`--kv-dtype int8\|fp8\|q4_0`)** + **Bucketed CUDA Graphs** + **GPU `PagedKVCache`** | `drex_serve` runs **True Iteration-Level PagedAttention** inside `CudaResidentTransformer` (`forward_paged_greedy`), Copy-on-Write prefix sharing, SSE streaming & Prometheus `/metrics` |
 | **Multi-GPU NVIDIA Server** (`2×–8× H100 / A100 / 4090`, even **Mixed GPUs** e.g. `4090 + 3090`) | NUMA-bound AMX / AVX-512 / SVE2 (`libnuma`) | **`MultiGpuCudaResidentTransformer` (`NVLink/P2P`)** OR **`HeterogeneousPlanner` N-way water-filling** | For uniform `2×/4×/8×` GPUs: **Resident Tensor Parallelism** shards QKV/Gate/Up/KV-heads column-parallel & O/Down row-parallel with direct **`cuMemcpyPeerAsync` AllReduce**. For heterogeneous mixed GPUs / overflow: exact $O(1)$ water-filling across GPUs + CPU! |
 | **AMD Instinct / Radeon Server** (`MI250X`, `MI300X`, `MI325X`, `RDNA3/4`) | Zen 4/5 AVX-512 VNNI/BF16 + `NumaBuffer` | **`RocmBackend` + `RocmResidentTransformer`** (`libamdhip64.so` + `libhiprtc.so` + `librocblas.so` + HSACO disk cache, wave32/wave64, MFMA/`rocblas_gemm_ex`, full GGUF/IQ/FP8) | Multi-GPU enumeration (`0..G-1`), zero-host-sync `RocmResidentTransformer` for resident models, or HIP+AVX-512 water-filling |
-| **Intel Server / Xeon + GPU Max / Core Ultra Linux** | **Intel AMX** (`_tile_dpbf16ps` / `_tile_dpbssd`) + AVX-512 + `libnuma` `commit_by_kv_head` | **`OpenVinoBackend`** (`libopenvino_c.so` dynamic IR + `"CACHE_DIR"` disk cache) + `VulkanBackend` / `OpenCLBackend` | Offloads dense layers to Intel Data Center GPU Max / NPU while dual-socket AMX Xeon runs NUMA-local shards & continuous `PagedKVCache` batching |
-| **ARMv9 Cloud Server** (`NVIDIA Grace / AWS Graviton4 / Neoverse V2`) | **`sve2`** (`-march=armv9-a+sve2+bf16+i8mm`) + NEON `sdot`/`smmla` + `libnuma` | Paired with Grace-Hopper/Blackwell CUDA GPUs or CPU-only NUMA execution | NUMA-local weight sharding + `DREX_NO_SLEEP=1` spinning pool + full CUDA Resident when paired with NVIDIA Hopper/Blackwell |
+| **Intel Server / Xeon + GPU Max / Core Ultra Linux** | **Intel AMX** (`_tile_dpbf16ps`) + AVX-512 + `libnuma` `commit_by_kv_head` | **`OpenVinoBackend`** (`libopenvino_c.so` dynamic IR + `"CACHE_DIR"` disk cache) + `VulkanBackend` / `OpenCLBackend` | Offloads dense layers to Intel Data Center GPU Max / NPU while dual-socket AMX Xeon runs NUMA-local shards & continuous `PagedKVCache` batching |
+| **ARMv9 Cloud Server** (`NVIDIA Grace / AWS Graviton4 / Neoverse V2`) | **`sve2`** (`-march=armv9-a+sve2+bf16+i8mm`) + NEON `sdot` + `libnuma` | Paired with Grace-Hopper/Blackwell CUDA GPUs or CPU-only NUMA execution | NUMA-local weight sharding + `DREX_NO_SLEEP=1` spinning pool + full CUDA Resident when paired with NVIDIA Hopper/Blackwell |
 
 #### Raspberry Pi 4 / 5 & Edge SBCs
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drex/kernels/cpu/tile/tile_kernel.hpp"
+
 #include "drex/common/types.hpp"
 
 #include <cstddef>
@@ -69,11 +71,9 @@ inline bool os_amx_available() noexcept {
 inline void ensure_thread_amx_tile_cfg(std::uint8_t rows_a, std::uint16_t colsb_a,
                                        std::uint16_t colsb_c) noexcept {
 #if defined(__AMX_TILE__)
-    static thread_local bool configured = false;
-    static thread_local std::uint8_t  last_ra = 0;
-    static thread_local std::uint16_t last_ca = 0;
-    static thread_local std::uint16_t last_cc = 0;
-    if (configured && last_ra == rows_a && last_ca == colsb_a && last_cc == colsb_c) return;
+    // The configuration register is shared with the tile kernels, so "what is loaded" is tracked in one place
+    const std::uint64_t key = (std::uint64_t{1} << 40) | (std::uint64_t{rows_a} << 32) | (std::uint64_t{colsb_a} << 16) | colsb_c;
+    if (tile::tls_amx_config_key == key) return;
     TileConfig cfg{};
     cfg.palette_id = 1;
     // Tile 0: C accumulator (FP32)
@@ -86,10 +86,7 @@ inline void ensure_thread_amx_tile_cfg(std::uint8_t rows_a, std::uint16_t colsb_
     cfg.rows[2] = static_cast<std::uint8_t>(colsb_a / 4);
     cfg.colsb[2] = colsb_c;
     _tile_loadconfig(&cfg);
-    configured = true;
-    last_ra = rows_a;
-    last_ca = colsb_a;
-    last_cc = colsb_c;
+    tile::tls_amx_config_key = key;
 #else
     (void)rows_a; (void)colsb_a; (void)colsb_c;
 #endif

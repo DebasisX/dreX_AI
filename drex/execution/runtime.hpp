@@ -112,7 +112,7 @@ public:
         std::span<const std::uint32_t> block_tables,
         std::size_t max_blocks_per_seq,
         PagedKVCache& paged_kv,
-        const SamplingParams& sampling = {});
+        std::span<const SamplingParams> sampling = {});
 
     // Standard generation loop (automatically uses draft_model_ if loaded!)
     Result<std::vector<std::size_t>> generate(

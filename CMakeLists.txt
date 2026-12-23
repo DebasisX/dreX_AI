@@ -154,6 +154,9 @@ if(DREX_BUILD_TOOLS)
     add_executable(drex_probe tools/drex_probe.cpp)
     target_link_libraries(drex_probe PRIVATE drex_static)
 
+    add_executable(drex_kbench tools/drex_kbench.cpp)
+    target_link_libraries(drex_kbench PRIVATE drex_static)
+
     add_executable(drex_cli tools/drex_cli.cpp)
     target_link_libraries(drex_cli PRIVATE drex_static)
 
