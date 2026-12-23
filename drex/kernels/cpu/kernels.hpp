@@ -3,6 +3,7 @@
 #include "drex/common/parallel.hpp"
 #include "drex/planner/planner.hpp"
 #include "drex/kernels/cpu/simd_ops.hpp"
+#include "drex/kernels/cpu/tile/tile_attention.hpp"
 #include "drex/common/types.hpp"
 
 #include <algorithm>
@@ -655,6 +656,12 @@ inline void flash_gqa_bf16(
     const bf16* v_base = V_cache.data_handle();
     bf16* o_base = Out.data_handle();
 
+    // Prompts: two matrix products with the tile kernels
+    if (past_len + seq_q <= max_seq &&
+        tile::attention({q_base, o_base, seq_q, past_len, num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap},
+                        [=](bool values, std::size_t kvh, std::size_t t, std::size_t, bf16*) { return (values ? v_base : k_base) + (kvh * max_seq + t) * head_dim; },
+                        pool, planner.plan_attention(num_heads * seq_q, past_len + seq_q).num_threads)) return;
+
     // CPU Split-KV FlashDecoding: partition active KV window across threads when single-token decode has spare cores!
     const std::size_t kv_len_dec = std::min(past_len + 1, max_seq);
     const std::size_t win_start_dec = (sliding_window > 0 && kv_len_dec > sliding_window) ? (kv_len_dec - sliding_window) : 0;
@@ -1289,6 +1296,19 @@ inline void flash_gqa_quant_kv(
     const bf16* q_base = Q.data_handle();
     bf16* o_base = Out.data_handle();
 
+    const auto decode = [=](bool values, std::size_t kvh, std::size_t at, std::size_t n, bf16* stage) -> const bf16* {
+        float row[1024];
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t slot = kvh * max_seq + at + i;
+            std::fill(row, row + head_dim, 0.0f);
+            kv_detail::axpy_f32_quant_kv(row, 1.0f, (values ? v_q_layer : k_q_layer) + slot * q_row_bytes, (values ? v_scales : k_scales)[slot], head_dim, kv_mode);
+            simd::f32_to_bf16_row(row, stage + i * head_dim, head_dim);
+        }
+        return stage;
+    };
+    if (past_len + seq_q <= max_seq && head_dim <= 1024 &&
+        tile::attention({q_base, o_base, seq_q, past_len, num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap}, decode, pool, plan.num_threads)) return;
+
     pool.parallel_for(total_work, 1, plan.num_threads,
         [=](std::size_t w0, std::size_t w1, std::size_t) {
             static thread_local aligned_vector<float> q_f32;
@@ -1375,29 +1395,51 @@ inline void flash_gqa_paged_bf16(
     const std::size_t total_tok = Q.extent(0);
     if (B == 0 || total_tok == 0 || block_size == 0 || num_heads == 0 || num_kv_heads == 0 || head_dim == 0 || max_blocks_per_seq == 0) return;
 
-    std::vector<std::size_t> tok_b(total_tok), tok_qi(total_tok);
+    const std::size_t kv_group = num_heads / num_kv_heads;
+    const float scale = (scale_override > 0.0f) ? scale_override : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const bf16* q_base = Q.data_handle();
+    bf16* o_base = Out.data_handle();
+    const std::size_t head_block_stride = block_size * head_dim;
+    const auto slot_of = [=](const std::uint32_t* seq_bt, const bf16* pool_p, std::size_t kvh, std::size_t pos) -> const bf16* {
+        const std::size_t blk = seq_bt[pos / block_size];
+        return pool_p + ((blk * num_layers + layer_idx) * num_kv_heads + kvh) * head_block_stride + pos % block_size * head_dim;
+    };
+
+    // Rows left for the row kernels: sequence, position in it, and row in Q and Out
+    std::vector<std::size_t> tok_b, tok_qi, tok_row;
     std::size_t off = 0;
     std::size_t max_kv_len = 1;
     for (std::size_t b = 0; b < B; ++b) {
         if (seq_lens[b] > 0) {
             max_kv_len = std::max(max_kv_len, past_lens[b] + seq_lens[b]);
         }
+        const std::uint32_t* bt = block_tables.data() + b * max_blocks_per_seq;
+        const std::size_t kv_len = past_lens[b] + seq_lens[b], width = num_heads * head_dim;
+        if (kv_len <= max_blocks_per_seq * block_size && off + seq_lens[b] <= total_tok &&
+            tile::attention({q_base + off * width, o_base + off * width, seq_lens[b], past_lens[b], num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap},
+                            [&](bool values, std::size_t kvh, std::size_t t, std::size_t n, bf16* stage) -> const bf16* {
+                                const bf16* p = values ? v_pool : k_pool;
+                                if (t % block_size + n <= block_size) return slot_of(bt, p, kvh, t);
+                                for (std::size_t i = 0; i < n; ++i) std::copy_n(slot_of(bt, p, kvh, t + i), head_dim, stage + i * head_dim);
+                                return stage;
+                            }, pool, planner.plan_attention(num_heads * seq_lens[b], kv_len).num_threads)) {
+            off += seq_lens[b];
+            continue;
+        }
         for (std::size_t q = 0; q < seq_lens[b] && off < total_tok; ++q, ++off) {
-            tok_b[off]  = b;
-            tok_qi[off] = q;
+            tok_b.push_back(b);
+            tok_qi.push_back(q);
+            tok_row.push_back(off);
         }
     }
 
-    const std::size_t kv_group = num_heads / num_kv_heads;
-    const float scale = (scale_override > 0.0f) ? scale_override : (1.0f / std::sqrt(static_cast<float>(head_dim)));
-    const std::size_t total_work = num_heads * total_tok;
+    const std::size_t num_rows = tok_row.size(), total_work = num_heads * num_rows;
+    if (num_rows == 0) return;
+    const std::size_t* row_ptr = tok_row.data();
     const std::size_t* tb_ptr  = tok_b.data();
     const std::size_t* tqi_ptr = tok_qi.data();
     const std::size_t* pl_ptr  = past_lens.data();
     const std::uint32_t* bt_ptr = block_tables.data();
-    const bf16* q_base = Q.data_handle();
-    bf16* o_base = Out.data_handle();
-    const std::size_t head_block_stride = block_size * head_dim;
 
     pool.parallel_for(total_work, 1, planner.plan_attention(total_work, max_kv_len).num_threads,
         [=](std::size_t w0, std::size_t w1, std::size_t) {
@@ -1409,10 +1451,10 @@ inline void flash_gqa_paged_bf16(
             alignas(64) float probs[kMaxTileBc];
 
             for (std::size_t wi = w0; wi < w1; ++wi) {
-                const std::size_t h   = wi / total_tok;
-                const std::size_t gt  = wi % total_tok;
-                const std::size_t b   = tb_ptr[gt];
-                const std::size_t qi  = tqi_ptr[gt];
+                const std::size_t h   = wi / num_rows;
+                const std::size_t gt  = row_ptr[wi % num_rows];
+                const std::size_t b   = tb_ptr[wi % num_rows];
+                const std::size_t qi  = tqi_ptr[wi % num_rows];
                 const std::size_t kvh = h / kv_group;
                 const std::size_t max_blk_kv = max_blocks_per_seq * block_size;
                 const std::size_t kv_len = std::min(pl_ptr[b] + qi + 1, max_blk_kv);
@@ -1424,13 +1466,7 @@ inline void flash_gqa_paged_bf16(
                 float m_max = -std::numeric_limits<float>::max();
                 float l_sum = 0.0f;
 
-                auto slot_ptr = [&](const bf16* pool_p, std::size_t pos) -> const bf16* {
-                    const std::uint32_t blk = seq_bt[pos / block_size];
-                    const std::size_t boff  = pos % block_size;
-                    const std::size_t idx   = ((static_cast<std::size_t>(blk) * num_layers + layer_idx) * num_kv_heads + kvh)
-                                              * head_block_stride + boff * head_dim;
-                    return pool_p + idx;
-                };
+                const auto slot_ptr = [&](const bf16* pool_p, std::size_t pos) { return slot_of(seq_bt, pool_p, kvh, pos); };
 
                 for (std::size_t t0 = t_start; t0 < kv_len; t0 += kTileBc) {
                     const std::size_t tile_len = std::min(kTileBc, kv_len - t0);

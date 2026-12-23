@@ -3,6 +3,7 @@
 #include "drex/common/parallel.hpp"
 #include "drex/kernels/cpu/simd_ops.hpp"
 #include "drex/kernels/cpu/tile/tile_kernel.hpp"
+#include "drex/kernels/cpu/tile/tile_scratch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,16 +26,6 @@ namespace drex::tile {
 //   K            processed in passes of `kc` in ascending order, always at the same boundaries: a result does
 //                not depend on the batch size or the number of threads
 // ============================================================================
-
-inline std::size_t padded_k(std::size_t k) noexcept { return (k + kKUnit - 1) / kKUnit * kKUnit; }
-
-// 64-byte aligned per-thread scratch that only grows
-template <int Slot>
-inline void* scratch(std::size_t bytes) {
-    static thread_local aligned_vector<std::uint8_t> buf;
-    if (buf.size() < bytes) buf.resize(bytes + 4096);
-    return buf.data();
-}
 
 inline bool readable_format(const QuantLinearWeight& W) noexcept {
     if (!W.valid()) return false;

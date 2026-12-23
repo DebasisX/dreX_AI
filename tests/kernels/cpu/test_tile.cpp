@@ -175,3 +175,97 @@ DREX_TEST(tile_fused_operators_match_separate_ones, "kernels,cpu,tile") {
         t.expect(worst < 0.03, std::string(kern->name) + ": SwiGLU error " + std::to_string(worst));
     }
 }
+
+DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile,attention") {
+    if (tile::available_kernels().empty()) t.skip("no tile kernel for this CPU");
+    KernelScope scope;
+    ThreadPool pool(hw());
+    const RuntimePlanner planner(hw());
+    std::mt19937 rng(5);
+    struct Case { std::size_t queries, past, H, G, D, window; float softcap; };
+    const Case cases[] = {
+        {16, 0, 4, 2, 64, 0, 0.0f},   {77, 0, 4, 1, 48, 0, 0.0f},    {200, 0, 2, 2, 128, 0, 0.0f}, {33, 611, 4, 2, 64, 0, 0.0f},
+        {130, 300, 2, 1, 32, 97, 0.0f}, {50, 0, 2, 2, 30, 7, 0.0f},  {64, 40, 2, 1, 256, 0, 5.0f}, {19, 500, 3, 3, 64, 256, 3.0f}};
+    for (const Case& c : cases) {
+        const std::size_t T = c.past + c.queries, cap = T + 5, W = c.H * c.D, block = 24, pages = (cap + block - 1) / block, layers = 2;
+        std::normal_distribution<float> nd(0.0f, 0.6f);
+        // int8 cache; the bf16 caches hold the same values, so all three stores must give the same bits
+        std::vector<std::uint8_t> k8(c.G * cap * c.D), v8(k8.size());
+        std::vector<float> ks(c.G * cap), vs(ks.size());
+        std::vector<bf16> k(k8.size()), v(k8.size()), q(c.queries * W);
+        for (auto& x : q) x = bf16::from_float(nd(rng));
+        for (std::size_t r = 0; r < ks.size(); ++r) {
+            ks[r] = 0.01f + 0.001f * static_cast<float>(rng() % 9);
+            vs[r] = 0.01f + 0.001f * static_cast<float>(rng() % 9);
+            for (std::size_t d = 0; d < c.D; ++d) {
+                const auto a = static_cast<std::int8_t>(rng() % 255 - 127), b = static_cast<std::int8_t>(rng() % 255 - 127);
+                k8[r * c.D + d] = static_cast<std::uint8_t>(a); v8[r * c.D + d] = static_cast<std::uint8_t>(b);
+                k[r * c.D + d] = bf16::from_float(static_cast<float>(a) * ks[r]); v[r * c.D + d] = bf16::from_float(static_cast<float>(b) * vs[r]);
+            }
+        }
+        std::vector<std::uint32_t> table(pages);
+        for (std::size_t i = 0; i < pages; ++i) table[i] = static_cast<std::uint32_t>(pages - 1 - i);
+        std::vector<bf16> kp(pages * layers * c.G * block * c.D), vp(kp.size());
+        for (std::size_t g = 0; g < c.G; ++g)
+            for (std::size_t p = 0; p < cap; ++p) {
+                const std::size_t at = ((table[p / block] * layers + 1) * c.G + g) * block * c.D + p % block * c.D;
+                std::copy_n(k.data() + (g * cap + p) * c.D, c.D, kp.data() + at);
+                std::copy_n(v.data() + (g * cap + p) * c.D, c.D, vp.data() + at);
+            }
+
+        const double scale = 1.0 / std::sqrt(static_cast<double>(c.D));
+        std::vector<double> ref(c.queries * W);
+        for (std::size_t i = 0; i < c.queries; ++i)
+            for (std::size_t h = 0; h < c.H; ++h) {
+                const std::size_t g = h / (c.H / c.G), hi = c.past + i + 1, lo = c.window > 0 && hi > c.window ? hi - c.window : 0;
+                std::vector<double> s(hi, 0.0);
+                double top = -1e300, sum = 0.0;
+                for (std::size_t p = lo; p < hi; ++p) {
+                    for (std::size_t d = 0; d < c.D; ++d) s[p] += static_cast<double>(q[i * W + h * c.D + d].to_float()) * k[(g * cap + p) * c.D + d].to_float();
+                    s[p] *= scale;
+                    if (c.softcap > 0.0f) s[p] = c.softcap * std::tanh(s[p] / c.softcap);
+                    top = std::max(top, s[p]);
+                }
+                for (std::size_t p = lo; p < hi; ++p) sum += s[p] = std::exp(s[p] - top);
+                for (std::size_t p = lo; p < hi; ++p)
+                    for (std::size_t d = 0; d < c.D; ++d) ref[i * W + h * c.D + d] += s[p] / sum * v[(g * cap + p) * c.D + d].to_float();
+            }
+
+        const auto dense = [&](std::size_t from, std::size_t n, ThreadPool& pl, bf16* out) {
+            ops::flash_gqa_bf16(mdspan2d<bf16>(out, n, W), mdspan2d<const bf16>(q.data() + from * W, n, W), mdspan3d<const bf16>(k.data(), c.G, cap, c.D),
+                                mdspan3d<const bf16>(v.data(), c.G, cap, c.D), c.past + from, c.H, c.G, c.D, planner, pl, c.window, c.softcap);
+        };
+        const auto same = [](const std::vector<bf16>& a, const std::vector<bf16>& b) {
+            return std::equal(a.begin(), a.end(), b.begin(), [](bf16 x, bf16 y) { return x.bits == y.bits; });
+        };
+        for (const tile::TileKernel* kern : tile::available_kernels()) {
+            (void)tile::select_kernel(kern->name);
+            const std::string what = std::string(kern->name) + " q=" + std::to_string(c.queries) + " past=" + std::to_string(c.past) + " D=" + std::to_string(c.D) + ": ";
+            std::vector<bf16> out(q.size()), other(q.size());
+            dense(0, c.queries, pool, out.data());
+            double err = 0.0, norm = 0.0;
+            for (std::size_t i = 0; i < out.size(); ++i) { const double d = out[i].to_float() - ref[i]; err += d * d; norm += ref[i] * ref[i]; }
+            t.expect(std::sqrt(err / norm) < 4e-3, what + "relative error " + std::to_string(std::sqrt(err / norm)));
+
+            HardwareProfile one = hw();
+            one.physical_cores = 1;
+            one.cores.resize(std::min<std::size_t>(1, one.cores.size()));
+            ThreadPool single(one);
+            dense(0, c.queries, single, other.data());
+            t.expect(same(out, other), what + "one thread gives the same bits");
+            if (c.queries >= 2 * tile::kMinQueries) {
+                const std::size_t cut = c.queries - tile::kMinQueries;
+                dense(0, cut, pool, other.data());
+                dense(cut, tile::kMinQueries, pool, other.data() + cut * W);
+                t.expect(same(out, other), what + "a prompt in two parts gives the same bits");
+            }
+            const std::size_t lens[] = {c.queries}, past[] = {c.past};
+            ops::flash_gqa_paged_bf16(mdspan2d<bf16>(other.data(), c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), kp.data(), vp.data(), 1, layers, block,
+                                      lens, past, table, pages, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
+            t.expect(same(out, other), what + "paged cache gives the same bits");
+            ops::flash_gqa_quant_kv(mdspan2d<bf16>(other.data(), c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), k8.data(), v8.data(), ks.data(), vs.data(),
+                                    c.D, 1, cap, c.past, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
+            t.expect(same(out, other), what + "int8 cache gives the same bits");
+        }
+    }
+}

@@ -221,3 +221,51 @@ inline bool decode_vnni4_panel(const PanelSource& src, Emit&& emit) {
     }
     return true;
 }
+
+// ---- attention ----
+
+inline __m512 exp_ps(__m512 x) { // x <= 0
+    const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.6931471805599453f), x);
+    __m512 p = _mm512_set1_ps(0.008333334f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.041666668f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.16666667f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    return _mm512_scalef_ps(p, n);
+}
+
+float probabilities(const float* s, std::size_t n, float scale, std::uint16_t* p) {
+    const auto mask_at = [n](std::size_t i) { return static_cast<__mmask16>(n - i >= 16 ? 0xFFFFu : (1u << (n - i)) - 1u); };
+    const __m512 lowest = _mm512_set1_ps(-3.0e38f), sc = _mm512_set1_ps(scale);
+    __m512 m0 = lowest, m1 = lowest;
+    std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        m0 = _mm512_max_ps(m0, _mm512_loadu_ps(s + i));
+        m1 = _mm512_max_ps(m1, _mm512_loadu_ps(s + i + 16));
+    }
+    for (; i < n; i += 16) m0 = _mm512_max_ps(m0, _mm512_mask_loadu_ps(lowest, mask_at(i), s + i));
+    const __m512 top = _mm512_set1_ps(_mm512_reduce_max_ps(_mm512_max_ps(m0, m1)));
+    // Round to nearest (ties up) with integers: the same result with and without AVX512-BF16
+    const auto store = [&](std::size_t at, __mmask16 mask) {
+        const __m512 e = exp_ps(_mm512_mul_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(mask, s + at), top), sc));
+        const __m512i hi = _mm512_srli_epi32(_mm512_add_epi32(_mm512_castps_si512(e), _mm512_set1_epi32(0x8000)), 16);
+        _mm512_mask_cvtepi32_storeu_epi16(p + at, mask, hi);
+        return _mm512_maskz_mov_ps(mask, _mm512_castsi512_ps(_mm512_slli_epi32(hi, 16)));
+    };
+    __m512 s0 = _mm512_setzero_ps(), s1 = _mm512_setzero_ps();
+    for (i = 0; i + 32 <= n; i += 32) {
+        s0 = _mm512_add_ps(s0, store(i, 0xFFFF));
+        s1 = _mm512_add_ps(s1, store(i + 16, 0xFFFF));
+    }
+    for (; i < n; i += 16) s0 = _mm512_add_ps(s0, store(i, mask_at(i)));
+    return _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+}
+
+// Column group [c, c + 16) of row t, or zeros
+inline __m512i column_group(const std::uint16_t* rows, std::size_t n, std::size_t cols, std::size_t t, std::size_t c) {
+    if (t >= n || c >= cols) return _mm512_setzero_si512();
+    const __mmask16 mask = static_cast<__mmask16>(cols - c >= 16 ? 0xFFFFu : (1u << (cols - c)) - 1u);
+    return _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(mask, rows + t * cols + c));
+}

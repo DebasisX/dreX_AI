@@ -107,7 +107,14 @@ bool decode_panel(const PanelSource& src, std::size_t padded_k, void* dst) {
 
 void pack_panel(const float* rows16, std::size_t padded_k, void* dst) { stage_to_panel(rows16, padded_k, padded_k, static_cast<float*>(dst)); }
 
-constexpr TileKernel kKernel{"avx512_f32_14x32", PanelType::F32, MR, 32, 192, strip_bytes, pack_strip, run, decode_panel, pack_panel};
+void pack_columns(const std::uint16_t* rows, std::size_t n, std::size_t cols, std::size_t padded_cols, std::size_t panel_stride, void* dst) {
+    for (std::size_t c = 0; c < padded_cols; c += 16) {
+        auto* d = reinterpret_cast<float*>(static_cast<std::uint8_t*>(dst) + c / 16 * panel_stride);
+        for (std::size_t t = 0; t < 16; ++t) _mm512_store_si512(d + t * 16, _mm512_slli_epi32(column_group(rows, n, cols, t, c), 16));
+    }
+}
+
+constexpr TileKernel kKernel{"avx512_f32_14x32", PanelType::F32, MR, 32, 192, strip_bytes, pack_strip, run, decode_panel, pack_panel, pack_columns, probabilities};
 
 } // namespace
 } // namespace drex::tile

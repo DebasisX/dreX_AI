@@ -4,11 +4,13 @@
 
 - **Tile kernels** (`drex/kernels/cpu/tile`): prompts and batches of 32 or more rows run on AMX BF16 or AVX-512 tiles
   for every weight format, chosen at run time. Last bits differ from the row kernels, see the folder README.
+- **Prompt attention** runs as two matrix products on the same tile kernels, for contiguous, paged and quantized KV.
 - **True ceilings**: `drex/profiler/probes` measures instruction and memory peaks with bare loops, and `drex_kbench`
   reports each CPU kernel as a percentage of them.
 - **Fixed:** requests served in one batch all used the sampling settings of the first request. Each request now has
   its own settings and its own random generator. `forward_paged_batch` takes one `SamplingParams` per sequence.
 - **Fixed:** the paged path counted every sampled token twice in the repeat-penalty window.
+- **Fixed:** 16-wide `BF16_VNNI2` weights on AVX2 builds gave different bits for one row than for a batch.
 - **Docs:** removed claims about AMX-INT8, `smmla` and `bfmmla` kernels, which did not exist.
 
 ## v5.0.0: pipeline-stage layout (2026-12)

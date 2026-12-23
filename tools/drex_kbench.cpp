@@ -213,7 +213,7 @@ int main(int argc, char** argv) {
 
     if (a.attention) {
         const std::size_t D = a.head_dim, H = a.heads, G = a.kv_heads;
-        std::printf("\nAttention: %zu heads, %zu KV heads, head_dim %zu (BF16 KV)\n%-9s %8s %8s %11s %11s %7s %6s\n", H, G, D, "phase", "queries", "context", "Gop/s", "limit", "% peak", "+-%");
+        std::printf("\nAttention: %zu heads, %zu KV heads, head_dim %zu (BF16 KV)\n%-9s %8s %8s %-18s %11s %8s %11s %7s %6s\n", H, G, D, "phase", "queries", "context", "kernel", "Gop/s", "vs row", "limit", "% peak", "+-%");
         const double peak = compute_ceiling(cp, "bf16", nt > 1);
         bool first = true;
         for (const std::size_t ctx : a.context) {
@@ -227,18 +227,29 @@ int main(int argc, char** argv) {
             const mdspan3d<const bf16> kv(k.data(), G, ctx, D), vv(v.data(), G, ctx, D);
             for (const bool prefill : {true, false}) {
                 const std::size_t sq = prefill ? ctx : 1, past = ctx - sq;
-                const Timing time = measure({[&] {
-                    ops::flash_gqa_bf16(mdspan2d<bf16>(out.data(), sq, H * D), mdspan2d<const bf16>(q.data(), sq, H * D), kv, vv, past, H, G, D, planner, pool);
-                }}, a)[0];
-                const double s = time.seconds;
+                std::vector<std::string> names{"off"};
+                if (prefill) for (const tile::TileKernel* tk : tile::available_kernels()) names.push_back(tk->name);
+                std::vector<std::function<void()>> variants;
+                for (const auto& kernel : names)
+                    variants.push_back([&, kernel] {
+                        (void)tile::select_kernel(kernel);
+                        ops::flash_gqa_bf16(mdspan2d<bf16>(out.data(), sq, H * D), mdspan2d<const bf16>(q.data(), sq, H * D), kv, vv, past, H, G, D, planner, pool);
+                    });
+                const auto times = measure(variants, a);
+                (void)tile::select_kernel("");
                 // Causal: 4 * D operations per (query, key) pair and head
                 const double pairs = prefill ? 0.5 * static_cast<double>(ctx) * static_cast<double>(ctx + 1) : static_cast<double>(ctx);
                 const double gops  = 4.0 * static_cast<double>(D * H) * pairs / 1e9;
                 const double bytes = static_cast<double>(2 * G * ctx * D * sizeof(bf16));
                 const double floor = std::max(gops / peak, bytes / 1e9 / memory_ceiling(mp, hw, bytes, nt));
-                std::printf("%-9s %8zu %8zu %11.1f %11.1f %7.1f %6.1f\n", prefill ? "prefill" : "decode", sq, ctx, gops / s, gops / floor, 100.0 * floor / s, 100 * time.spread);
-                js << (first ? "" : ",") << "{\"queries\":" << sq << ",\"context\":" << ctx << ",\"gops\":" << gops / s << ",\"limit\":" << gops / floor << "}";
-                first = false;
+                for (std::size_t v = 0; v < names.size(); ++v) {
+                    const double s = times[v].seconds;
+                    const char* kernel = v == 0 ? "row" : names[v].c_str();
+                    std::printf("%-9s %8zu %8zu %-18s %11.1f %7.2fx %11.1f %7.1f %6.1f\n", prefill ? "prefill" : "decode", sq, ctx, kernel, gops / s,
+                                times[0].seconds / s, gops / floor, 100.0 * floor / s, 100 * times[v].spread);
+                    js << (first ? "" : ",") << "{\"queries\":" << sq << ",\"context\":" << ctx << ",\"kernel\":\"" << kernel << "\",\"gops\":" << gops / s << ",\"limit\":" << gops / floor << "}";
+                    first = false;
+                }
             }
         }
     }

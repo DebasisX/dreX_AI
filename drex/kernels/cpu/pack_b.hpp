@@ -1033,6 +1033,11 @@ inline void eval_bf16_vnni2_rows(
         if (nr == 16) gemm_bf16_vnni2_panel<16>(c, ld, a_ptr, K, a_bf16, lda_bf16, bp, M, vn, K, bias);
         else          gemm_bf16_vnni2_panel<8>(c, ld, a_ptr, K, a_bf16, lda_bf16, bp, M, vn, K, bias);
     };
+#if defined(__AVX2__) && !defined(__AVX512F__)
+    const bool gemv = nr == 8;   // the 16-wide one is AVX-512 code; its fallback adds in another order than the panel kernel
+#else
+    const bool gemv = !amx_rows;
+#endif
     std::size_t n = n0;
     while (n < n1) {
         const std::size_t p       = n / nr;
@@ -1042,7 +1047,7 @@ inline void eval_bf16_vnni2_rows(
         const bf16* b_panel = packed_b + p * panel_elems;
         const float* bptr   = bias_full ? (bias_full + n) : nullptr;
 
-        if (off == 0 && valid_n == nr && M == 1 && !amx_rows) {
+        if (off == 0 && valid_n == nr && M == 1 && gemv) {
             alignas(64) float tmp[16];
             if (nr == 16) gemv_bf16_vnni2_micro<16>(tmp, a_ptr, b_panel, K, bptr);
             else          gemv_bf16_vnni2_micro<8>(tmp, a_ptr, b_panel, K, bptr);

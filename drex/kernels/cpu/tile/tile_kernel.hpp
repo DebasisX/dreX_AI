@@ -54,6 +54,12 @@ struct TileKernel {
     // Same from plain floats [16][padded_k]: the path for formats without a vector decoder
     void (*pack_panel)(const float* rows16, std::size_t padded_k, void* dst);
 
+    // Attention. Rows t..t+16 of a [T][cols] bf16 matrix become columns t.. of the panels holding its transpose, one
+    // panel per 16 of `cols` (zero-padded to `padded_cols`) at `panel_stride` bytes; missing rows are zero.
+    void (*pack_columns)(const std::uint16_t* rows, std::size_t n, std::size_t cols, std::size_t padded_cols, std::size_t panel_stride, void* dst);
+    // p[i] = bf16(exp(s[i] * scale - max)); returns the sum of the rounded values
+    float (*probabilities)(const float* s, std::size_t n, float scale, std::uint16_t* p);
+
     std::size_t panel_bytes(std::size_t k) const noexcept { return k * kPanelLanes * (panel == PanelType::F32 ? 4 : 2); }
 };
 
