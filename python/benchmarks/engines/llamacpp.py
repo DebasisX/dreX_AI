@@ -3,8 +3,12 @@
   batch 1   llama-bench          -p / -n / -pg in one process per configuration, samples_ts per run
   batch > 1 llama-batched-bench  -npp / -ntg / -npl, one process per repetition
 
-Configurations: "cpu" (-ngl 0) and "gpu" (-ngl 99 -fa 1, whichever GPU backend the build has: CUDA, Vulkan,
+Configurations: "cpu" (-ngl 0 -dev none) and "gpu" (-ngl 99 -fa 1, whichever GPU backend the build has: CUDA, Vulkan,
 Metal, ...). "auto" picks cpu plus gpu when llama-bench lists a GPU device.
+
+"-dev none" matters: with -ngl 0 alone, a build with a GPU backend still computes large products on the GPU, and its "CPU"
+prompts come out many times too fast. Unless --threads is given, the CPU runs use the thread counts and the attention mode that
+a short trial finds fastest, for prompts and generation apart.
 
 The binaries come from --llama-bin (a directory or the llama-bench path), PATH, or the official GitHub
 release for this OS / CPU (downloaded once into the cache directory).
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import platform
 import shutil
 import subprocess
@@ -133,22 +138,51 @@ class LlamaCppEngine(Engine):
         super().__init__(f"llamacpp-{config}", label)
         self.config, self.tools = config, tools
         self.ngl, self.fa = (0, 0) if config == "cpu" else (99, 1)
+        self.device = ["-dev", "none"] if config == "cpu" else []
         self._model: Optional[Path] = None
+        self._best: Dict[str, int] = {}     # threads by kind of work, from _tune()
 
     def setup(self, model: Path, workloads: List[Workload], cfg: RunConfig, log: Log) -> None:
         self._model = ensure_llamacpp_compatible_gguf(model, cfg.cache_dir / "gguf")
 
-    def _threads(self, cfg: RunConfig) -> int:
-        return cfg.threads or max(1, (__import__("os").cpu_count() or 2) // 2)
+    def _threads(self, cfg: RunConfig, kind: str = "tg") -> int:
+        return cfg.threads or self._best.get(kind) or max(1, (os.cpu_count() or 2) // 2)
+
+    def _tune(self, cfg: RunConfig, log: Log) -> None:
+        """Best thread counts and attention mode of the CPU runs."""
+        if self.config != "cpu" or cfg.threads or self._best:
+            return
+        n = os.cpu_count() or 2
+        counts = sorted({max(1, n * k // 24) for k in (4, 6, 8, 12, 16, 24)})
+
+        def trial(*args: str) -> List[Dict[str, Any]]:
+            cmd = [str(self.tools / _exe("llama-bench")), "-m", str(self._model), "-ngl", "0", *self.device, "-r", "2", "-o", "json", *args]
+            return _json_rows(subprocess.run(cmd, capture_output=True, text=True, timeout=3600).stdout)
+
+        rates: Dict[str, Dict[int, float]] = {"pp": {}, "tg": {}}
+        for row in trial("-fa", "0", "-p", "512", "-n", "32", "-t", ",".join(map(str, counts))):
+            rates["tg" if row.get("n_gen") else "pp"][int(row["n_threads"])] = float(row["avg_ts"])
+        both = {t: 1.0 / (512 / rates["pp"][t] + 128 / rates["tg"][t]) for t in rates["pp"] if t in rates["tg"]}
+        if not both:
+            return
+        self._best = {k: max(v, key=v.__getitem__) for k, v in {**rates, "pg": both}.items()}
+        fa = {int(row["flash_attn"]): float(row["avg_ts"]) for row in trial("-fa", "0,1", "-p", "1024", "-n", "0", "-t", str(self._best["pp"]))}
+        self.fa = int(fa.get(1, 0.0) > fa.get(0, 0.0))
+        log(f"[llama.cpp] {self.label}: threads {self._best}, flash attention {self.fa}")
 
     def run_suite(self, workloads: List[Workload], cfg: RunConfig, log: Log) -> Tuple[Dict[str, List[float]], Dict[str, str]]:
         samples: Dict[str, List[float]] = {}
         errors: Dict[str, str] = {}
+        self._tune(cfg, log)
         single = [w for w in workloads if w.batch == 1]
         batched = [w for w in workloads if w.batch > 1]
         if single:
             try:
-                samples.update(self._bench(single, cfg, log))
+                groups: Dict[int, List[Workload]] = {}
+                for w in single:
+                    groups.setdefault(self._threads(cfg, w.kind), []).append(w)
+                for threads, ws in groups.items():
+                    samples.update(self._bench(ws, threads, cfg, log))
             except Exception as exc:  # noqa: BLE001
                 errors.update({w.name: str(exc) for w in single})
         if batched:
@@ -167,12 +201,12 @@ class LlamaCppEngine(Engine):
                 log(f"  {self.label:<22} {w.name:<16} {sum(samples[w.name]) / len(samples[w.name]):>12,.2f} tok/s")
         return samples, errors
 
-    def _bench(self, ws: List[Workload], cfg: RunConfig, log: Log) -> Dict[str, List[float]]:
+    def _bench(self, ws: List[Workload], threads: int, cfg: RunConfig, log: Log) -> Dict[str, List[float]]:
         pps = sorted({w.input_len for w in ws if w.kind == "pp"})
         tgs = sorted({w.output_len for w in ws if w.kind == "tg"})
         pgs = [(w.input_len, w.output_len) for w in ws if w.kind == "pg"]
-        cmd = [str(self.tools / _exe("llama-bench")), "-m", str(self._model), "-ngl", str(self.ngl),
-               "-t", str(self._threads(cfg)), "-fa", str(self.fa),
+        cmd = [str(self.tools / _exe("llama-bench")), "-m", str(self._model), "-ngl", str(self.ngl), *self.device,
+               "-t", str(threads), "-fa", str(self.fa),
                "-p", ",".join(map(str, pps)) if pps else "0", "-n", ",".join(map(str, tgs)) if tgs else "0"]
         for p, n in pgs:
             cmd += ["-pg", f"{p},{n}"]
@@ -202,7 +236,8 @@ class LlamaCppEngine(Engine):
         npl = sorted({w.batch for w in ws})
         ctx = max(npl) * (max(npp) + max(ntg)) + 64
         cmd = [str(self.tools / _exe("llama-batched-bench")), "-m", str(self._model), "-c", str(ctx),
-               "-ngl", str(self.ngl), "-t", str(self._threads(cfg)), "-fa", "on" if self.fa else "off",
+               "-ngl", str(self.ngl), *self.device, "-t", str(self._threads(cfg)), "-tb", str(self._threads(cfg, "pp")),
+               "-fa", "on" if self.fa else "off",
                "-npp", ",".join(map(str, npp)), "-ntg", ",".join(map(str, ntg)), "-npl", ",".join(map(str, npl)),
                "--output-format", "jsonl"]
         out: Dict[str, List[float]] = {}

@@ -152,6 +152,14 @@ jobs:
       - name: Starters and every engine this CPU runs
         if: matrix.build == 'all-cpus'
         run: ctest --test-dir build-portable -C Release -V
+      - name: Keep the folder as a download
+        if: matrix.build == 'all-cpus'
+        uses: actions/upload-artifact@v4
+        with:
+          name: drex-windows-x64
+          path: build-portable/dist
+          retention-days: 14
+          if-no-files-found: error
       - name: Tokenizer reference vocabularies (their tests skip without them)
         if: matrix.build == 'suites'
         continue-on-error: true

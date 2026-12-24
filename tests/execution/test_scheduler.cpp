@@ -7,6 +7,7 @@
 #include "drex/execution/continuous_scheduler.hpp"
 #include "drex/execution/runtime.hpp"
 
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
@@ -209,6 +210,52 @@ DREX_TEST(no_request_waits_for_a_gpu_kernel_to_be_chosen, "execution,scheduler,h
         t.expect(server.runtime().model()->kernel_search->trials == trials, std::to_string(n) + " clients: kernels were measured while they waited");
     }
     sched.stop();
+}
+
+// llama.cpp writes a few Q4_1 matrices into Q4_0 files. A GPU without kernels for them must still run the whole model by itself.
+DREX_TEST(a_rare_weight_format_keeps_the_model_on_the_gpu, "execution,hardware") {
+    const Files files;
+    const std::vector<std::size_t> prompt = tokens(40, 3);
+    aligned_vector<float> expected;
+    {
+        RuntimeOptions o;
+        o.max_seq_len = 256;
+        o.hw_mask = hal::kMaskCPU;
+        o.enable_hetero = false;
+        o.tune = strategy::TuneMode::Off;
+        DrexRuntime rt(o);
+        CHECK(rt.load_model(files.rare).has_value(), "load on the CPU");
+        auto r = rt.forward_logits(prompt);
+        CHECK(r.has_value(), "logits of the CPU");
+        expected = std::move(*r);
+    }
+    std::size_t gpus = 0;
+    hal::BackendRegistry::instance().discover_all();
+    for (const auto* b : hal::BackendRegistry::instance().available_backends()) {
+        if (b->device_class() != hal::DeviceClass::GPU || !hal::has_resident_engine(b->kind())) continue;
+        const std::string name(hal::backend_kind_name(b->kind()));
+        RuntimeOptions o;
+        o.max_seq_len = 256;
+        o.hw_mask = hal::kMaskCPU | hal::kMaskGPU;
+        o.tune = strategy::TuneMode::Quick;
+        o.tuning.cache_dir = files.dir / name;
+        o.tuning.benchmark_pin = name + ":" + std::to_string(b->caps().device_index) + ":gpu_resident";
+        DrexRuntime rt(o);
+        const auto st = rt.load_model(files.rare);
+        CHECK(st.has_value(), name + ": " + (st ? "" : st.error().message));
+        const auto got = rt.forward_logits(prompt);
+        CHECK(got && got->size() == expected.size(), name + ": logits");
+        double diff = 0.0, size = 0.0;
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            diff += std::pow(static_cast<double>((*got)[i]) - expected[i], 2);
+            size += std::pow(static_cast<double>(expected[i]), 2);
+        }
+        t.expect(rt.placement_summary().find("Resident") != std::string::npos, name + " runs " + rt.placement_summary());
+        t.expect(diff < 0.05 * 0.05 * size, name + ": the logits differ by " + std::to_string(100.0 * std::sqrt(diff / size)) + "%");
+        std::printf("  %s: %.2f%%, %s\n", name.c_str(), 100.0 * std::sqrt(diff / size), rt.placement_summary().c_str());
+        ++gpus;
+    }
+    if (gpus == 0) t.skip("no GPU here");
 }
 
 DREX_TEST(a_gpu_serves_every_kind_of_request, "execution,scheduler,hardware") {

@@ -1042,7 +1042,10 @@ PlanningInput StrategyManager::planning_input(bool deep, const StrategyPlan& ref
         d.free_bytes   = b->free_memory_bytes();
         d.supports_weights = hal::has_resident_engine(b->kind()) && !workload_.ops.empty();
         for (const OperatorShape& o : workload_.ops) {
-            const bool ok = hal::resident_format_supported(b->kind(), o.fmt, o.K);
+            const bool decoded = hal::resident_format_decoded(b->kind(), o.fmt, o.K);
+            const bool ok = decoded || hal::resident_format_supported(b->kind(), o.fmt, o.K);
+            if (decoded && !o.last_token_only && o.row_bytes > 0)
+                d.decoded_bytes += static_cast<std::size_t>(o.bytes_per_forward() * (2.0 * static_cast<double>(o.K) / static_cast<double>(o.row_bytes) - 1.0));
             if (o.last_token_only) d.supports_lm_head = ok;
             else d.supports_weights = d.supports_weights && ok;
         }

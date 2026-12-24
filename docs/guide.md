@@ -269,6 +269,8 @@ An ordinary build is for the machine that compiles it. To copy drex to other mac
 scripts/build/build.sh portable        # Windows: scripts\build\build.bat portable
 ```
 
+Every CI run on GitHub keeps this folder for Windows as the download `drex-windows-x64` for 14 days (sign-in needed).
+
 `build-portable/dist` then holds small starters (`drex_cli`, `drex_serve`, ...), `drex_lib` for C and Python, and one engine per CPU level.
 A starter loads the best engine its CPU runs. Copy the whole folder; it needs no C++ runtime and no other files. On Linux the target
 needs a glibc at least as new as the one it was built with, so build on the oldest system you want to support. Six engines take about 70 MB and
@@ -1658,6 +1660,11 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 After editing a shader run `python3 scripts/codegen/compile_vulkan_shaders.py` (needs `glslc`, optional `spirv-val`) and commit the regenerated `vulkan_spirv.hpp`. Runs on Mesa lavapipe for CI parity tests.
 
+**Serving:** `forward_slots()` runs a batch with one contiguous KV cache per request. The shaders look the sequence of a row up in a table of
+offsets and lengths, so the batch index is the slot and a request that sits out a step has length 0. A step of one request binds only its
+part of the cache and takes the faster prompt shaders. Long steps are cut into several submissions, because Windows resets a GPU that works
+on one for two seconds. `reserve_slots()` never asks for more memory than the device has or a shader can see.
+
 Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTransformer`; registered in
 `drex/hal/backend_registry.cpp`. Overview and kernel details: [`../README.md`](#guide-drex-kernels-gpu-readme-md). Tests: `tests/hal/`.
 
@@ -1849,7 +1856,9 @@ Reference: [docs/reference/c-api.md](#guide-docs-reference-c-api-md), [docs/refe
   longest goes first. At least 32 tokens of every prompt are computed, so a reused prefix gives the same bits.
 * **Guesses.** Rows for guessed tokens join a decode step while they raise the expected tokens per second over all running requests
   (`speculation.hpp`). They never take the last cache blocks and never change an answer.
-* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache or guesses.
+* **On CUDA and Vulkan GPUs** every running sequence owns a slot, one contiguous cache in GPU memory (`IResidentTransformer::reserve_slots`),
+  and all of the above applies. Another number of rows can take another GPU kernel there, whose last bits differ. Other accelerators run the
+  older scheme: whole prompts in one step with the running sequences, without prefix cache or guesses.
 
 `drex_servebench` measures all of this without HTTP.
 
@@ -1973,7 +1982,7 @@ $$T^*(\mathcal{S}) = \frac{N + \sum_{d \in \mathcal{S}} \dfrac{c_d}{s_d}}{\sum_{
   - **CUDA Fused Decode & Bucketed Graphs (`cuda_backend.cpp`):** `kCudaFusedDecodeSrc1`/`kCudaFusedDecodeSrc2` fuse `wq + wk + wv` and `w_gate + w_up + swiglu` for `M == 1` across `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, while `graph_cache_` captures single decode, bucketed batch decode (`B in {1, 2, 4, 8, 16, 32}`), and speculative verification (`forward_verify_greedy`, `seq_len <= 16`).
   - **Multi-GPU Tensor Parallelism (`create_multi_gpu_resident_transformer`):** Shards column-parallel QKV/Gate/Up + KV heads and K-sliced row-parallel O/Down across 2–8 CUDA GPUs with direct `cuMemcpyPeerAsync` AllReduce (and host-staged fallback), wired automatically into `Qwen2Model::ensure_resident_ready()`.
   - **OpenCL / Vulkan / ROCm / Metal:** OpenCL compiles `kOpenClKernelsSrcPart5`; Vulkan runs **33 AOT SPIR-V shaders** (incl. the resident shaders) recorded into one `VkCommandBuffer` per forward call; ROCm compiles `kHipResidentSrc1`/`kHipResidentSrc2` with wave32/64 portable reductions; Metal encodes `kMetalResidentKernelsSrc` into one `MTLCommandBuffer`.
-- **Server Serving Layer (`paged_kv_cache.hpp`, `continuous_scheduler.hpp`, `tools/drex_serve.cpp`):** `PagedKVCache` manages 16-token KV blocks with Copy-on-Write prefix sharing (`fork_sequence`); `ContinuousBatchScheduler::paged_worker_loop` drives **True PagedAttention** directly inside `GqaAttention::forward_paged()` (CPU) and `CudaResidentTransformer::forward_paged_greedy()` (GPU) with `--kv-dtype <bf16|int8|fp8|q4_0>` compression and Split-KV FlashDecoding; `drex_serve` serves OpenAI SSE streaming & Prometheus `/metrics`.
+- **Server Serving Layer (`paged_kv_cache.hpp`, `continuous_scheduler.hpp`, `tools/drex_serve.cpp`):** `PagedKVCache` manages 16-token KV blocks with Copy-on-Write prefix sharing (`fork_sequence`); `ContinuousBatchScheduler::paged_worker_loop` drives **True PagedAttention** directly inside `GqaAttention::forward_paged()` (CPU) and `IResidentTransformer::forward_slots()` (CUDA and Vulkan GPUs, one contiguous cache per request) with `--kv-dtype <bf16|int8|fp8|q4_0>` compression and Split-KV FlashDecoding; `drex_serve` serves OpenAI SSE streaming & Prometheus `/metrics`.
 - **Hexagon HTP Fused VTCM Resident Blocks (`QnnHtpResidentTransformer`) & Zero-Compile Cache (`npu_cache.hpp`):** On Android Snapdragon SoCs (`v73`/`v75`/`v79`/`v81`), `QnnHtpBackend` fuses `RMSNorm -> QKV` (`drex_qkv_l{l}`) and `Residual -> RMSNorm -> SwiGLU -> Residual` (`drex_ffn_l{l}`) into compiled `QnnGraph` blocks pinned inside **8 MB VTCM SRAM**, running `W4A16` (`SFIXED_POINT_4`) / `W8A16` (`SFIXED_POINT_8`) with native `FLOAT_16`/`UFIXED_POINT_16` activations (`DREX_QNN_ACT`) and caching compiled binaries to `<DREX_NPU_CACHE_DIR>/*.qnnbin` via `contextGetBinary` / `contextCreateFromBinary`.
 - **Universal Architectures & Partial Prefix Offload (`drex/models/decoder.cpp`, `mla_attention.hpp`):** Supports Qwen 2–3.8 (+ VL, MoE, Gated DeltaNet), Qwen-Image DiT + VAE (`conv2d_bf16_f32` GPU offload), Llama 3/4, Mistral/Mixtral, Gemma 1/2/3 (GeGLU, dual RoPE, sliding window, soft-capping, 4-norm sandwich), Phi-3/4 (`QuantLinearWeight::slice_rows`), and DeepSeek-V2/V3/R1 (`MlaAttention` + compressed `MlaCache`). Hybrid/MoE models cleanly offload their contiguous dense prefix to `IResidentTransformer` and execute MoE/DeltaNet/MLA blocks via `MultiDeviceDispatcher`.
 
@@ -2271,7 +2280,7 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
   - **Resident TP (`MultiGpuCudaResidentTransformer` via `create_multi_gpu_resident_transformer`):** When a model spans 2–8 NVIDIA GPUs cleanly, `Qwen2Model::ensure_resident_ready()` shards `wq`/`wk`/`wv`/`w_gate`/`w_up` + KV heads column-parallel and `wo`/`w_down` row-parallel across GPUs, synchronizing via direct NVLink/P2P `cuMemcpyPeerAsync` AllReduce without host bounce.
   - **Heterogeneous Water-Filling (`HeterogeneousPlanner`):** For spill/mixed setups, solves closed-form water-filling across all $G$ GPUs + NPU + CPU — e.g., `RTX 4090 (5312 rows) + RTX 3090 (2784 rows) + CPU (96 rows)` (`80.77×` predicted speedup).
 - **AMD Datacenter (`BackendKind::ROCm` & `RocmResidentTransformer`) & Intel Server (`BackendKind::OpenVino`):** Zero-SDK `libamdhip64.so` + `libhiprtc.so` + `librocblas.so` (HSACO disk cache, MFMA/`rocblas_gemm_ex`, portable wave32/wave64 `RocmResidentTransformer`, full GGUF/IQ/FP8/F16 formats, FlashAttention-2) and `libopenvino_c.so` (Intel Data Center GPU Max / Core Ultra Linux NPU).
-- **Production Serving (`PagedKVCache`, `ContinuousBatchScheduler`, `drex_serve`):** Dynamic 16-token block allocation + Copy-on-Write prefix sharing (`fork_sequence`), **True PagedAttention** wired directly into `GqaAttention::forward_paged()` (CPU) and `CudaResidentTransformer::forward_paged_greedy()` (GPU) inside `ContinuousBatchScheduler::paged_worker_loop`, **Split-KV FlashDecoding** (`kv_len >= 256` on CPU, `drex_flash_decoding_split_kv` + `drex_flash_decoding_reduce` on CUDA), **KV-Cache Quantization** (`--kv-dtype bf16|int8|fp8|q4_0`), and a zero-dependency C++23 OpenAI SSE streaming + Prometheus `/metrics` HTTP server (`tools/drex_serve.cpp`).
+- **Production Serving (`PagedKVCache`, `ContinuousBatchScheduler`, `drex_serve`):** Dynamic 16-token block allocation + Copy-on-Write prefix sharing (`fork_sequence`), **True PagedAttention** wired directly into `GqaAttention::forward_paged()` (CPU) and `IResidentTransformer::forward_slots()` (CUDA and Vulkan GPUs, one contiguous cache per request) inside `ContinuousBatchScheduler::paged_worker_loop`, **Split-KV FlashDecoding** (`kv_len >= 256` on CPU, `drex_flash_decoding_split_kv` + `drex_flash_decoding_reduce` on CUDA), **KV-Cache Quantization** (`--kv-dtype bf16|int8|fp8|q4_0`), and a zero-dependency C++23 OpenAI SSE streaming + Prometheus `/metrics` HTTP server (`tools/drex_serve.cpp`).
 - **Full Model Coverage:** Beyond Qwen 2/2.5/3/3.5/3.6/3.8 (+ VL, MoE, Gated DeltaNet, and Qwen-Image DiT+VAE), DREX natively runs Llama 3/4, Mistral/Mixtral, Gemma 1/2/3 (GeGLU, dual RoPE, sliding window, soft-capping), Phi-3/4 (zero-copy `slice_rows`), and DeepSeek-V2/V3/R1 (`MlaAttention` + compressed `MlaCache`). For exact per-model, per-dtype, and per-hardware paths, see the [models, formats and hardware matrix](#guide-docs-reference-models-formats-hardware-md).
 
 # Tools, Python, scripts, tests and benchmarks
@@ -2902,7 +2911,8 @@ python -m python.benchmarks next --reports <folder with the reports>
 ```
 
 The first command needs no Python. It measures the machine, prompts, generation and serving for `cpu`, `gpu` and `all`, and runs
-llama.cpp in turns with dreX, so heat meets both alike. `report.json` names the CPU, the GPUs and the model, and holds no user name or
+llama.cpp in turns with dreX, so heat meets both alike. Before that it measures which thread counts and which attention mode llama.cpp is
+fastest with on this CPU, for prompts and generation apart, and uses those. `report.json` names the CPU, the GPUs and the model, and holds no user name or
 folder. The second one reads every report, updates `benchmarks/win_matrix.json` and ranks what to improve next. A case where dreX loses,
 to another engine or to one of its own single-device modes, comes before making a win larger; a difference inside the spread is a tie.
 
@@ -4560,7 +4570,7 @@ Same laptop, `llama.cpp` build and protocol; `--hw all` vs the better of `llama.
 
 - **Configuration.** Each strategy was found by the engine's own measurements (`--deep`) before the benchmark started: GPU prefill + CPU decode for all three models, with different kernels. A normal start finds one within its 10 s budget and validates it over the next starts.
 - **Close results.** In 87 of the 90 comparisons (15 workloads, 2 `llama.cpp` backends, 3 models) the slowest `dreX_AI` run also beat the fastest `llama.cpp` run. The other three are Gemma `pp128` vs Vulkan, `pg128,128` vs CPU and `pg256,128` vs CPU, where single runs overlap.
-- **CPU only.** Without the GPU, `dreX_AI` is slower than `llama.cpp` CPU on 13 of 15 Llama F16 workloads (all but `tg128` and `pg128,128`) and on 5 of 15 Qwen workloads (`pp2048`–`pp8192`, `pg4096,128`, `pg8192,128`).
+- **CPU only.** Without the GPU, `dreX_AI` is slower than `llama.cpp` CPU on 13 of 15 Llama F16 workloads (all but `tg128` and `pg128,128`) and on 5 of 15 Qwen workloads (`pp2048`–`pp8192`, `pg4096,128`, `pg8192,128`). **These `llama.cpp` CPU numbers are probably too high.** They come from a build with Vulkan, which computes large products on the GPU even with `-ngl 0`. On an i7-13700HX the same build ran prompts 8 to 9 times faster than with `-dev none`, which keeps it on the CPU. They will be measured again with that flag. The `--hw all` comparisons stand: `llama.cpp` had the GPU in both columns.
 - **F16 decode.** The Llama strategy uses the [screened LM head](../drex/tuner/README.md#screened-lm-head): an 8-bit copy of the LM head rules out tokens that cannot win, and the rest are evaluated in F16. The chosen token is the F16 argmax. This applies to greedy decoding only.
 
 Full sweeps: [`llama32_1b_f16.pdf`](../benchmarks/reports/2026-12-19_i7-1165g7_vs_llamacpp/llama32_1b_f16.pdf) and [`gemma3_1b_q8_0.pdf`](../benchmarks/reports/2026-12-19_i7-1165g7_vs_llamacpp/gemma3_1b_q8_0.pdf).

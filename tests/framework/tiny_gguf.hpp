@@ -38,7 +38,17 @@ inline std::vector<std::uint8_t> k_quant(GgmlType type, std::size_t rows, std::s
     return out;
 }
 
-inline void write_model(const fs::path& path, bool tied, unsigned seed) {
+// Blocks of 32 columns: scale, smallest value, 4-bit steps
+inline std::vector<std::uint8_t> q4_1(std::size_t rows, std::size_t cols, std::mt19937& rng) {
+    std::vector<std::uint8_t> out(rows * cols / 32 * 20);
+    for (auto& b : out) b = static_cast<std::uint8_t>(rng());
+    const std::uint16_t d = 0x1C00, lowest = 0xABC0; // about 0.004 and -0.03
+    for (std::size_t p = 0; p < out.size(); p += 20) { std::memcpy(out.data() + p, &d, 2); std::memcpy(out.data() + p + 2, &lowest, 2); }
+    return out;
+}
+
+// `rare`: one matrix is Q4_1, as in the Q4_0 files of llama.cpp
+inline void write_model(const fs::path& path, bool tied, unsigned seed, bool rare = false) {
     std::mt19937 rng(seed);
     std::vector<Tensor> tensors;
     const auto ones = [&](const std::string& name) {
@@ -64,7 +74,8 @@ inline void write_model(const fs::path& path, bool tied, unsigned seed) {
         matrix(b + "attn_output.weight", GgmlType::Q4_K, kHidden, kHidden);
         matrix(b + "ffn_gate.weight", GgmlType::Q4_K, kHidden, kFfn);
         matrix(b + "ffn_up.weight", GgmlType::Q4_K, kHidden, kFfn);
-        matrix(b + "ffn_down.weight", GgmlType::Q6_K, kFfn, kHidden);
+        if (rare && l == 0) tensors.push_back({b + "ffn_down.weight", {kFfn, kHidden}, GgmlType::Q4_1, q4_1(kHidden, kFfn, rng)});
+        else matrix(b + "ffn_down.weight", GgmlType::Q6_K, kFfn, kHidden);
     }
 
     std::ofstream f(path, std::ios::binary);
@@ -107,8 +118,8 @@ inline void write_model(const fs::path& path, bool tied, unsigned seed) {
 
 struct Files {
     fs::path dir = fs::temp_directory_path() / ("drex_weight_prep_" + std::to_string(std::random_device{}()));
-    fs::path untied = dir / "untied.gguf", tied = dir / "tied.gguf", draft = dir / "draft.gguf";
-    Files() { fs::create_directories(dir); write_model(untied, false, 1); write_model(tied, true, 2); write_model(draft, true, 3); }
+    fs::path untied = dir / "untied.gguf", tied = dir / "tied.gguf", draft = dir / "draft.gguf", rare = dir / "rare.gguf";
+    Files() { fs::create_directories(dir); write_model(untied, false, 1); write_model(tied, true, 2); write_model(draft, true, 3); write_model(rare, false, 4, true); }
     ~Files() { std::error_code ec; fs::remove_all(dir, ec); }
 };
 

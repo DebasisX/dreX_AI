@@ -40,7 +40,9 @@ Reference: [docs/reference/c-api.md](../../docs/reference/c-api.md), [docs/refer
   longest goes first. At least 32 tokens of every prompt are computed, so a reused prefix gives the same bits.
 * **Guesses.** Rows for guessed tokens join a decode step while they raise the expected tokens per second over all running requests
   (`speculation.hpp`). They never take the last cache blocks and never change an answer.
-* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache or guesses.
+* **On CUDA and Vulkan GPUs** every running sequence owns a slot, one contiguous cache in GPU memory (`IResidentTransformer::reserve_slots`),
+  and all of the above applies. Another number of rows can take another GPU kernel there, whose last bits differ. Other accelerators run the
+  older scheme: whole prompts in one step with the running sequences, without prefix cache or guesses.
 
 `drex_servebench` measures all of this without HTTP.
 

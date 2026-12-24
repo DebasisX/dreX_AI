@@ -38,7 +38,8 @@ python -m python.benchmarks next --reports <folder with the reports>
 ```
 
 The first command needs no Python. It measures the machine, prompts, generation and serving for `cpu`, `gpu` and `all`, and runs
-llama.cpp in turns with dreX, so heat meets both alike. `report.json` names the CPU, the GPUs and the model, and holds no user name or
+llama.cpp in turns with dreX, so heat meets both alike. Before that it measures which thread counts and which attention mode llama.cpp is
+fastest with on this CPU, for prompts and generation apart, and uses those. `report.json` names the CPU, the GPUs and the model, and holds no user name or
 folder. The second one reads every report, updates `benchmarks/win_matrix.json` and ranks what to improve next. A case where dreX loses,
 to another engine or to one of its own single-device modes, comes before making a win larger; a difference inside the spread is a tie.
 

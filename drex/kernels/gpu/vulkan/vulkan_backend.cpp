@@ -364,6 +364,15 @@ public:
             best_heap = std::max<std::size_t>(best_heap, static_cast<std::size_t>(mem_props_.memoryHeaps[i].size / (1024ULL * 1024ULL)));
         }
         caps_.global_mem_mb = best_heap;
+        {
+            // VkPhysicalDeviceLimits holds 64-bit values, so it starts at a multiple of 8; maxStorageBufferRange is its eighth number
+            static_assert(offsetof(VkPhysicalDeviceProperties, limits_and_sparse) % 8 == 4);
+            VkPhysicalDeviceProperties props{};
+            vk_.vkGetPhysicalDeviceProperties(phys_, &props);
+            std::uint32_t range = 0;
+            std::memcpy(&range, props.limits_and_sparse + 4 + 7 * sizeof(std::uint32_t), sizeof(range));
+            if (range >= (128u << 20)) max_storage_range_ = range; // every device has at least 128 MB
+        }
         caps_.available     = true;
         available_          = true;
         return {};
@@ -1716,6 +1725,7 @@ private:
     std::mutex mu_;
     VulkanLib vk_;
     AcceleratorCaps caps_;
+    std::size_t max_storage_range_ = 128u << 20; // largest part of a buffer a shader can see
     bool available_ = false;
     bool has_fp16_compute_ = false;
     bool has_dp4a_ = false;
@@ -1894,10 +1904,7 @@ public:
         std::memset(d_k_cache_.mapped, 0, d_k_cache_.sz);
         std::memset(d_v_cache_.mapped, 0, d_v_cache_.sz);
 
-        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * 44 + 48));
-        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets * 8u};
-        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, max_sets, 1, &dps};
-        if (backend_.vk_.vkCreateDescriptorPool(backend_.dev_, &dpci, nullptr, &res_desc_pool_) != VK_SUCCESS) {
+        if (!make_desc_pool_locked(0)) {
             destroy_locked();
             return fail(ErrorCode::InternalError, "Vulkan resident descriptor pool failed");
         }
@@ -2041,6 +2048,92 @@ public:
         return {};
     }
 
+    // ---- Serving: the batch index of the shaders is the slot, and a slot that sits out a step has length 0 there ----
+    std::size_t reserve_slots(std::size_t wanted) override {
+        if (!has_lm_head_ || wanted == 0) return 0;
+        std::lock_guard<std::mutex> lk(backend_.mu_);
+        if (wanted > desc_B_max_) {
+            std::size_t weights = d_lm_head_.sz;
+            for (const auto& l : layers_)
+                for (const VkBufAlloc* b : {&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down}) weights += b->sz;
+            // Memory shared with the CPU has other users too
+            const std::size_t total = backend_.caps_.global_mem_mb << 20;
+            const std::size_t used  = weights + (backend_.caps_.is_uma ? total / 2 : std::max<std::size_t>(total / 6, 512u << 20));
+            std::size_t fit = total == 0 ? wanted : (std::max(total, used) - used) / (2 * slot_bytes());
+            fit = std::min(fit, backend_.max_storage_range_ / slot_bytes()); // all slots are one buffer
+            const std::size_t n = std::min(wanted, std::max(fit, desc_B_max_));
+            if (n < std::min<std::size_t>(wanted, 4)) return 0;
+            if (n > desc_B_max_ && !resize_kv_locked(n)) return 0;
+        }
+        const std::size_t n = std::min(wanted, desc_B_max_);
+        if (n != num_slots_) {
+            num_slots_ = 0;
+            free_scratch_locked();
+            if (!make_desc_pool_locked(n)) return 0;
+            num_slots_ = n;
+        }
+        if (!ensure_scratch_locked(std::max<std::size_t>(step_tokens(), tok_cap_), num_slots_, 4 * num_slots_)) num_slots_ = 0;
+        return num_slots_;
+    }
+
+    Status copy_slot(std::size_t from, std::size_t to, std::size_t tokens) override {
+        if (from >= num_slots_ || to >= num_slots_ || tokens > desc_max_) return fail(ErrorCode::InvalidArgument, "Invalid Vulkan slot copy");
+        if (from == to || tokens == 0) return {};
+        std::lock_guard<std::mutex> lk(backend_.mu_);
+        const std::size_t heads = desc_layers_ * desc_nkv_, stride = desc_max_ * desc_hd_ * sizeof(bf16);
+        std::vector<VkBufferCopy> parts(heads);
+        for (std::size_t h = 0; h < heads; ++h)
+            parts[h] = {static_cast<VkDeviceSize>((from * heads + h) * stride), static_cast<VkDeviceSize>((to * heads + h) * stride),
+                        static_cast<VkDeviceSize>(tokens * desc_hd_ * sizeof(bf16))};
+        if (!begin_locked()) return fail(ErrorCode::InternalError, "Vulkan slot copy failed");
+        for (const VkBufAlloc* b : {&d_k_cache_, &d_v_cache_})
+            backend_.vk_.vkCmdCopyBuffer(res_cmd_, b->buf, b->buf, static_cast<std::uint32_t>(parts.size()), parts.data());
+        backend_.vk_.vkEndCommandBuffer(res_cmd_);
+        if (!submit_locked()) return fail(ErrorCode::DeviceLost, "Vulkan slot copy failed");
+        return {};
+    }
+
+    Result<SlotOutput> forward_slots(const SlotStep& step, std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) override {
+        const std::size_t n = step.slots.size(), outputs = step.out_rows.size();
+        if (!has_lm_head_ || n == 0 || step.seq_lens.size() != n || step.past_lens.size() != n || !step.hidden)
+            return fail(ErrorCode::InvalidArgument, "Invalid Vulkan forward_slots args");
+        std::size_t total = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (step.slots[i] >= num_slots_ || step.seq_lens[i] == 0 || step.past_lens[i] + step.seq_lens[i] > desc_max_)
+                return fail(ErrorCode::InvalidArgument, "Invalid slot or length in Vulkan forward_slots");
+            total += step.seq_lens[i];
+        }
+        if (total != step.tokens.size() || outputs > total || (outputs > 0 && step.out_rows.back() >= total))
+            return fail(ErrorCode::InvalidArgument, "Invalid tokens in Vulkan forward_slots");
+
+        // Windows resets a GPU that works on one submission for two seconds, so a long step becomes several
+        SlotOutput out;
+        out.best.reserve(outputs);
+        const std::size_t limit = step_tokens();
+        const bool whole = total <= limit;
+        if (!whole && step.want_logits) slot_logits_.resize(outputs * desc_V_);
+        std::vector<std::size_t> slots, lens, pasts, rows;
+        for (std::size_t seq = 0, done = 0, at = 0, row = 0; at < total;) { // `done`: tokens of sequence `seq` that already ran
+            slots.clear(); lens.clear(); pasts.clear(); rows.clear();
+            std::size_t count = 0;
+            while (seq < n && count < limit) {
+                const std::size_t take = std::min(limit - count, step.seq_lens[seq] - done);
+                slots.push_back(step.slots[seq]); lens.push_back(take); pasts.push_back(step.past_lens[seq] + done);
+                count += take;
+                done  += take;
+                if (done == step.seq_lens[seq]) { ++seq; done = 0; }
+            }
+            const std::size_t first = row;
+            for (; row < outputs && step.out_rows[row] < at + count; ++row) rows.push_back(step.out_rows[row] - at);
+            const SlotRun run{slots, rows, step.want_logits && whole ? &out.logits : nullptr};
+            if (auto st = run_impl(step.hidden + at * desc_H_, nullptr, lens, pasts, step.want_logits && !whole ? slot_logits_.data() + first * desc_V_ : nullptr,
+                                   &out.best, false, out_linear_ops, out_linear_rows, &run); !st) return std::unexpected(st.error());
+            at += count;
+        }
+        if (step.want_logits && !whole) out.logits = slot_logits_.data();
+        return out;
+    }
+
     Status ensure_batch_capacity(std::size_t batch_size) override {
         if (batch_size <= desc_B_max_) return {};
         std::lock_guard<std::mutex> lk(backend_.mu_);
@@ -2125,6 +2218,60 @@ public:
     }
 
 private:
+    // One submission of a serving step
+    struct SlotRun {
+        std::span<const std::size_t> slots, out_rows;
+        const float**                mapped_logits = nullptr; // set to the logits in the device's own buffer
+    };
+
+    std::size_t slot_bytes() const noexcept { return desc_layers_ * desc_nkv_ * desc_max_ * desc_hd_ * sizeof(bf16); } // of keys, and again of values
+
+    // Tokens that one submission takes. Large models on small GPUs need much longer for each.
+    std::size_t step_tokens() const noexcept {
+        const double lin_flops_per_tok = 2.0 * static_cast<double>(desc_layers_) * (
+            static_cast<double>(desc_H_) * static_cast<double>(desc_nh_ + 2 * desc_nkv_) * static_cast<double>(desc_hd_) +
+            static_cast<double>(desc_H_) * static_cast<double>(desc_H_) +
+            3.0 * static_cast<double>(desc_H_) * static_cast<double>(desc_I_));
+        const auto n = static_cast<std::size_t>(750e9 / std::max(1.0, lin_flops_per_tok));
+        return std::clamp<std::size_t>((n / 64) * 64, 256, 1024);
+    }
+
+    bool make_desc_pool_locked(std::size_t slots) {
+        if (res_desc_pool_) backend_.vk_.vkDestroyDescriptorPool(backend_.dev_, res_desc_pool_, nullptr);
+        res_desc_pool_ = 0;
+        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * (44 + 2 * slots) + 48));
+        VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets * 8u};
+        VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, max_sets, 1, &dps};
+        return backend_.vk_.vkCreateDescriptorPool(backend_.dev_, &dpci, nullptr, &res_desc_pool_) == VK_SUCCESS;
+    }
+
+    // Another number of sequences; what the cache held is lost
+    bool resize_kv_locked(std::size_t sequences) {
+        free_scratch_locked(); // its descriptor sets name the old buffers
+        const std::size_t before = desc_B_max_;
+        for (const std::size_t n : {sequences, before}) {
+            backend_.free_buf(d_k_cache_);
+            backend_.free_buf(d_v_cache_);
+            d_k_cache_ = backend_.alloc_buf(n * slot_bytes(), false);
+            d_v_cache_ = backend_.alloc_buf(n * slot_bytes(), false);
+            if (d_k_cache_.mapped && d_v_cache_.mapped) { desc_B_max_ = n; return n == sequences; }
+        }
+        return false;
+    }
+
+    bool begin_locked() {
+        if (backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) != VK_SUCCESS || backend_.vk_.vkResetFences(backend_.dev_, 1, &res_fence_) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        return backend_.vk_.vkBeginCommandBuffer(res_cmd_, &cbbi) == VK_SUCCESS;
+    }
+    bool submit_locked() {
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &res_cmd_, 0, nullptr};
+        return backend_.vk_.vkQueueSubmit(backend_.queue_, 1, &si, res_fence_) == VK_SUCCESS &&
+               backend_.vk_.vkWaitForFences(backend_.dev_, 1, &res_fence_, 1, UINT64_MAX) == VK_SUCCESS;
+    }
+
+    struct SlotDescSets { VkDescriptorSet rope_kv = 0, flash_gqa = 0; };
+
     struct LayerDescSets {
         VkDescriptorSet rmsnorm_in = 0;
         VkDescriptorSet wq_f32 = 0, wq_bf16 = 0, wq_q8_f32 = 0, wq_q8_bf16 = 0;
@@ -2240,6 +2387,29 @@ private:
             }
         }
 
+        // A step of one sequence runs as a batch of one on its own part of the cache, which the faster prompt shaders need
+        slot_dsets_.clear();
+        if (num_slots_ > 0 && slot_bytes() % 256 == 0) { // no device asks for more than 256 aligned bytes
+            slot_dsets_.resize(num_slots_ * desc_layers_);
+            for (std::size_t i = 0; i < slot_dsets_.size(); ++i) {
+                const std::size_t li = i % desc_layers_;
+                const VkDeviceSize at = static_cast<VkDeviceSize>(i / desc_layers_ * slot_bytes());
+                VkBufAlloc rope[8] = {d_q_, d_k_, d_v_, d_k_cache_, d_v_cache_, layers_[li].qk_norm,
+                                      layers_[li].sliding_window > 0u && d_rope_local_tbl_.buf ? d_rope_local_tbl_ : d_rope_tbl_, d_meta_u32_};
+                VkBufAlloc attn[8] = {d_q_, d_k_cache_, d_v_cache_, d_attn_, d_meta_u32_, d_dummy_, d_dummy_, d_dummy_};
+                auto& ds = slot_dsets_[i];
+                ds.rope_kv   = alloc_update(backend_.dsl_8_, rope, 8);
+                ds.flash_gqa = alloc_update(backend_.dsl_8_, attn, 8);
+                if (!ds.rope_kv || !ds.flash_gqa) return false;
+                const VkDescriptorBufferInfo keys{d_k_cache_.buf, at, static_cast<VkDeviceSize>(slot_bytes())}, values{d_v_cache_.buf, at, static_cast<VkDeviceSize>(slot_bytes())};
+                const auto part = [](VkDescriptorSet set, std::uint32_t binding, const VkDescriptorBufferInfo& info) {
+                    return VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, binding, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &info, nullptr};
+                };
+                const VkWriteDescriptorSet w[] = {part(ds.rope_kv, 3, keys), part(ds.rope_kv, 4, values), part(ds.flash_gqa, 1, keys), part(ds.flash_gqa, 2, values)};
+                backend_.vk_.vkUpdateDescriptorSets(backend_.dev_, 4, w, 0, nullptr);
+            }
+        }
+
         ds_quant_normed_ = mk2(d_normed_, d_xq8_);
         ds_quant_attn_   = mk2(d_attn_,   d_xq8_);
         ds_quant_gate_   = mk2(d_gate_,   d_xq8_);
@@ -2297,10 +2467,10 @@ private:
         d_attn_     = backend_.alloc_buf(max_tok * desc_nh_ * desc_hd_ * sizeof(bf16), false);
         d_gate_     = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16), false);
         d_up_       = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16), false);
-        d_gather_   = backend_.alloc_buf(max_b * desc_H_ * sizeof(bf16), false);
+        d_gather_   = backend_.alloc_buf(min_logits_tok * desc_H_ * sizeof(bf16), false);
         d_tmp_f32_  = backend_.alloc_buf(tmp_elems * sizeof(float), true);
         d_meta_u32_ = backend_.alloc_buf(max_b * 3 * sizeof(std::uint32_t), true);
-        d_last_idx_ = backend_.alloc_buf(max_b * sizeof(std::uint32_t), true);
+        d_last_idx_ = backend_.alloc_buf(min_logits_tok * sizeof(std::uint32_t), true);
         if (has_lm_head_) {
             d_logits_ = backend_.alloc_buf(min_logits_tok * desc_V_ * sizeof(bf16), false);
             d_argmax_ = backend_.alloc_buf(min_logits_tok * sizeof(std::uint32_t), true);
@@ -2377,12 +2547,13 @@ private:
         const bf16* hidden_in, bf16* hidden_out,
         std::span<const std::size_t> seq_lens, std::span<const std::size_t> past_lens,
         float* logits_out, std::vector<std::size_t>* tokens_out, bool verify_all,
-        std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows)
+        std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows, const SlotRun* run = nullptr)
     {
         if (!hidden_in || seq_lens.empty() || seq_lens.size() != past_lens.size()) {
             return fail(ErrorCode::InvalidArgument, "Invalid Vulkan resident forward args");
         }
-        const std::size_t B = seq_lens.size();
+        const bool alone = run && run->slots.size() == 1 && !slot_dsets_.empty();
+        const std::size_t B = !run ? seq_lens.size() : alone ? 1 : num_slots_;
         if (B > desc_B_max_) {
             auto st = ensure_batch_capacity(B);
             if (!st) return st;
@@ -2395,13 +2566,8 @@ private:
 
         // FLOP-aware chunked prefill for B=1 prevents Windows 2s WDDM TDR on long prompts (2048..8192)
         // and keeps peak transient activation buffers bounded.
-        if (B == 1 && !verify_all) {
-            const double lin_flops_per_tok = 2.0 * static_cast<double>(desc_layers_) * (
-                static_cast<double>(desc_H_) * static_cast<double>(desc_nh_ + 2 * desc_nkv_) * static_cast<double>(desc_hd_) +
-                static_cast<double>(desc_H_) * static_cast<double>(desc_H_) +
-                3.0 * static_cast<double>(desc_H_) * static_cast<double>(desc_I_));
-            std::size_t chunk_tok = static_cast<std::size_t>(750e9 / std::max(1.0, lin_flops_per_tok));
-            chunk_tok = std::clamp<std::size_t>((chunk_tok / 64) * 64, 256, 1024);
+        if (B == 1 && !verify_all && !run) {
+            const std::size_t chunk_tok = step_tokens();
             if (total_tok > chunk_tok) {
                 std::size_t off_tok = 0;
                 std::uint64_t sum_ops = 0, sum_rows = 0;
@@ -2430,7 +2596,8 @@ private:
         }
 
         std::lock_guard<std::mutex> lk(backend_.mu_);
-        if (!ensure_scratch_locked(total_tok, B, verify_all ? total_tok : B)) {
+        const std::size_t n_out = run ? run->out_rows.size() : verify_all ? total_tok : B;
+        if (!ensure_scratch_locked(total_tok, B, std::max<std::size_t>(1, n_out))) {
             return fail(ErrorCode::OutOfDeviceMemory, "Vulkan resident scratch expansion failed");
         }
 
@@ -2438,21 +2605,18 @@ private:
         auto* meta = static_cast<std::uint32_t*>(d_meta_u32_.mapped);
         auto* lidx = static_cast<std::uint32_t*>(d_last_idx_.mapped);
         std::uint32_t off = 0;
-        for (std::size_t b = 0; b < B; ++b) {
-            meta[b]         = static_cast<std::uint32_t>(past_lens[b]);
+        if (run) std::fill(meta, meta + 3 * B, 0u);
+        for (std::size_t i = 0; i < seq_lens.size(); ++i) {
+            const std::size_t b = run && !alone ? run->slots[i] : i;
+            meta[b]         = static_cast<std::uint32_t>(past_lens[i]);
             meta[B + b]     = off;
-            meta[2 * B + b] = static_cast<std::uint32_t>(seq_lens[b]);
-            lidx[b]         = off + static_cast<std::uint32_t>(seq_lens[b]) - 1u;
-            off += static_cast<std::uint32_t>(seq_lens[b]);
+            meta[2 * B + b] = static_cast<std::uint32_t>(seq_lens[i]);
+            off += static_cast<std::uint32_t>(seq_lens[i]);
+            if (!run) lidx[i] = off - 1u;
         }
+        for (std::size_t i = 0; run && i < n_out; ++i) lidx[i] = static_cast<std::uint32_t>(run->out_rows[i]);
 
-        if (backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) != VK_SUCCESS ||
-            backend_.vk_.vkResetFences(backend_.dev_, 1, &res_fence_) != VK_SUCCESS) {
-            return fail(ErrorCode::InternalError, "Vulkan resident reset failed");
-        }
-
-        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-        backend_.vk_.vkBeginCommandBuffer(res_cmd_, &cbbi);
+        if (!begin_locked()) return fail(ErrorCode::InternalError, "Vulkan resident reset failed");
 
         auto barrier = [&]() {
             VkMemoryBarrier mb{
@@ -2563,7 +2727,7 @@ private:
 
             {
                 backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_rope_kv_);
-                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_rope_8_, 0, 1, &dsl.rope_kv, 0, nullptr);
+                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_rope_8_, 0, 1, alone ? &slot_dsets_[run->slots[0] * desc_layers_ + li].rope_kv : &dsl.rope_kv, 0, nullptr);
                 VkResRopePC pc{
                     static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(total_tok),
                     static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
@@ -2593,7 +2757,7 @@ private:
                         ? static_cast<std::uint32_t>((total_tok + 31u) / 32u)
                         : static_cast<std::uint32_t>(use_tiled_prefill ? ((total_tok + 15u) / 16u) : total_tok));
                 backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, flash_pipe);
-                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_flash_8_, 0, 1, &dsl.flash_gqa, 0, nullptr);
+                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_flash_8_, 0, 1, alone ? &slot_dsets_[run->slots[0] * desc_layers_ + li].flash_gqa : &dsl.flash_gqa, 0, nullptr);
                 VkResFlashPC pc{
                     static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(total_tok),
                     static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
@@ -2640,13 +2804,13 @@ private:
             }
         }
 
-        const std::size_t n_out = verify_all ? total_tok : B;
-        const bool run_lm_head = has_lm_head_ && (logits_out != nullptr || tokens_out != nullptr);
+        const bool want_logits = logits_out != nullptr || (run && run->mapped_logits);
+        const bool run_lm_head = has_lm_head_ && n_out > 0 && (want_logits || tokens_out != nullptr);
         if (run_lm_head && rec_ok) {
             if (!verify_all) {
                 const std::uint32_t hp = static_cast<std::uint32_t>(desc_H_ / 2);
-                rec_elem(ds_gather_last_, static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(desc_H_),
-                         2u, (hp + 63u) / 64u, static_cast<std::uint32_t>(B));
+                rec_elem(ds_gather_last_, static_cast<std::uint32_t>(n_out), static_cast<std::uint32_t>(desc_H_),
+                         2u, (hp + 63u) / 64u, static_cast<std::uint32_t>(n_out));
                 rec_rmsnorm(ds_final_norm_gather_, n_out, final_eps_, final_zc_, 0u);
             } else {
                 rec_rmsnorm(ds_final_norm_all_, n_out, final_eps_, final_zc_, 0u);
@@ -2654,7 +2818,7 @@ private:
             if (op_needs_q8(lm_head_meta_, n_out)) {
                 rec_quant_q8(ds_quant_normed_, n_out, lm_head_meta_.cols);
             }
-            const bool want_bf16_logits = (logits_out == nullptr);
+            const bool want_bf16_logits = !want_logits;
             rec_linear(lm_head_meta_, d_dummy_, ds_lm_head_bf16_, ds_lm_head_f32_,
                        ds_lm_head_q8_bf16_, ds_lm_head_q8_f32_, ds_cvt_logits_,
                        want_bf16_logits, n_out, true);
@@ -2672,11 +2836,7 @@ private:
             return fail(ErrorCode::InternalError, "Vulkan resident command recording failed");
         }
 
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &res_cmd_, 0, nullptr};
-        if (backend_.vk_.vkQueueSubmit(backend_.queue_, 1, &si, res_fence_) != VK_SUCCESS ||
-            backend_.vk_.vkWaitForFences(backend_.dev_, 1, &res_fence_, 1, UINT64_MAX) != VK_SUCCESS) {
-            return fail(ErrorCode::DeviceLost, "Vulkan resident queue submit/wait failed");
-        }
+        if (!submit_locked()) return fail(ErrorCode::DeviceLost, "Vulkan resident queue submit/wait failed");
 
         if (hidden_out) {
             std::memcpy(hidden_out, d_hidden_.mapped, total_tok * desc_H_ * sizeof(bf16));
@@ -2684,7 +2844,13 @@ private:
         if (logits_out) {
             std::memcpy(logits_out, d_tmp_f32_.mapped, n_out * desc_V_ * sizeof(float));
         }
-        if (tokens_out) {
+        if (run) {
+            const auto* logits = static_cast<const float*>(d_tmp_f32_.mapped);
+            const auto* ids    = static_cast<const std::uint32_t*>(d_argmax_.mapped);
+            if (run->mapped_logits) *run->mapped_logits = logits;
+            for (std::size_t i = 0; i < n_out; ++i)
+                tokens_out->push_back(want_logits ? static_cast<std::size_t>(std::max_element(logits + i * desc_V_, logits + (i + 1) * desc_V_) - (logits + i * desc_V_)) : ids[i]);
+        } else if (tokens_out) {
             tokens_out->resize(n_out);
             const auto* ids = static_cast<const std::uint32_t*>(d_argmax_.mapped);
             for (std::size_t i = 0; i < n_out; ++i) (*tokens_out)[i] = static_cast<std::size_t>(ids[i]);
@@ -2715,6 +2881,9 @@ private:
 
     QuantLinearWeight lm_head_meta_{};
     std::vector<LayerDescSets> layer_dsets_;
+    std::vector<SlotDescSets>  slot_dsets_;    // [slots, layers]; empty = every step runs as a batch of all slots
+    std::size_t                num_slots_ = 0;
+    std::vector<float>         slot_logits_;   // of steps that take several submissions
     VkDescriptorSet ds_quant_normed_ = 0, ds_quant_attn_ = 0, ds_quant_gate_ = 0;
     VkDescriptorSet ds_cvt_q_ = 0, ds_cvt_k_ = 0, ds_cvt_v_ = 0;
     VkDescriptorSet ds_cvt_delta_ = 0, ds_cvt_gate_ = 0, ds_cvt_up_ = 0;

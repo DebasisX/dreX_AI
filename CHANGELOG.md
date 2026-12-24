@@ -9,6 +9,15 @@
     can still win with the original weights, so the chosen token is the same.
   - The number of threads for single tokens is measured on whole layers and tries parts of the fast cores. Before, operators were timed one
     by one, and the gain was lost in the noise.
+- **Vulkan runs Q4_0 files of llama.cpp on its fast engine:** these files hold a few Q4_1 matrices, which have no shader, and the whole model
+  fell back to single operators. Such matrices are decoded to F16 for the device now (OpenCL too). Qwen2.5-0.5B Q4_0 on an RTX 5050
+  through Vulkan: 353 instead of 16 tokens/s.
+- **Serving on Vulkan GPUs** works like on CUDA: a place in GPU memory for every request, sampled requests, prompt pieces, shared prefixes,
+  pausing and guesses. Total speed with 1 to 8 clients is 2.2 to 5 times that of the old path (three models, one run each). With several
+  clients llama.cpp's Vulkan server still generates faster in most cases: dreX needs better shaders for 2 to 64 rows.
+- **Fixed (benchmarks):** llama.cpp's "CPU" runs used the GPU when its build had one, `-ngl 0` or not. They run with `-dev none` now, and with
+  the thread counts and attention mode that a short trial finds fastest. Earlier CPU-only comparisons are marked in the README.
+- **CI** keeps the Windows folder for every CPU as a download for 14 days.
 - **Tuning of large models:** what gains most is searched first when time is short, and a better plan that clearly leads replaces a default
   that was never validated at once. Before, a model with 90 ms per token could stay on the slower default for several starts.
 - **Fixed (CUDA):** choosing attention kernels for batches with more rows than the context length read and wrote outside of the KV cache.

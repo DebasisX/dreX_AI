@@ -1443,7 +1443,10 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
 
     auto gpu_supports_wt = [gpu_kind](const QuantLinearWeight& W) noexcept {
         return W.ptr && W.rows > 0 && W.cols > 0 && W.row_scales == nullptr &&
-               hal::resident_format_supported(gpu_kind, W.format, W.cols);
+               (hal::resident_format_supported(gpu_kind, W.format, W.cols) || hal::resident_format_decoded(gpu_kind, W.format, W.cols));
+    };
+    const auto device_bytes = [gpu_kind](const QuantLinearWeight& W) noexcept {
+        return W.rows * (hal::resident_format_decoded(gpu_kind, W.format, W.cols) ? W.cols * sizeof(std::uint16_t) : W.row_bytes());
     };
 
     hal::ModelMemoryFootprint fp;
@@ -1472,12 +1475,8 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
             !gpu_supports_wt(fw.w_gate) || !gpu_supports_wt(fw.w_up) || !gpu_supports_wt(fw.w_down)) {
             break;
         }
-        std::size_t lb =
-            gw.wq.rows * gw.wq.row_bytes() + gw.wk.rows * gw.wk.row_bytes() +
-            gw.wv.rows * gw.wv.row_bytes() + gw.wo.rows * gw.wo.row_bytes() +
-            fw.w_gate.rows * fw.w_gate.row_bytes() + fw.w_up.rows * fw.w_up.row_bytes() +
-            fw.w_down.rows * fw.w_down.row_bytes();
-        fp.layer_weight_bytes.push_back(lb);
+        fp.layer_weight_bytes.push_back(device_bytes(gw.wq) + device_bytes(gw.wk) + device_bytes(gw.wv) + device_bytes(gw.wo) +
+                                        device_bytes(fw.w_gate) + device_bytes(fw.w_up) + device_bytes(fw.w_down));
     }
     const std::size_t prefix_len = fp.layer_weight_bytes.size();
     const bool full_model_resident = (prefix_len == layers_.size());
@@ -1487,7 +1486,7 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
 
     const auto& lmw = lm_head_.weight();
     fp.lm_head_gpu_supported = full_model_resident && gpu_supports_wt(lmw);
-    fp.lm_head_bytes = full_model_resident ? (lmw.rows * lmw.row_bytes()) : 0ull;
+    fp.lm_head_bytes = full_model_resident ? device_bytes(lmw) : 0ull;
     fp.all_layers_gpu_supported = true;
 
     std::size_t avail_vram = gpu->free_memory_bytes();
@@ -1614,7 +1613,22 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
         }
     }
     if (!resident_) {
+        device_weights_.clear();
+        const auto decode = [&](QuantLinearWeight& w) {
+            if (!w.ptr || !hal::resident_format_decoded(gpu_kind, w.format, w.cols)) return;
+            auto& f16 = device_weights_.emplace_back(w.rows * w.cols);
+            std::vector<float> row(w.cols);
+            for (std::size_t n = 0; n < w.rows; ++n) {
+                ops::dequantize_row_to_f32(w, n, row.data());
+                for (std::size_t k = 0; k < w.cols; ++k) f16[n * w.cols + k] = f32_to_fp16(row[k]);
+            }
+            w = QuantLinearWeight(WeightFormat::F16, reinterpret_cast<const std::uint8_t*>(f16.data()), w.rows, w.cols);
+        };
+        for (auto& l : desc.layers)
+            for (auto* w : {&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down}) decode(*w);
+        if (desc.has_lm_head) decode(desc.lm_head_w);
         auto res = gpu->create_resident_transformer(desc);
+        if (gpu_kind == hal::BackendKind::Vulkan) device_weights_.clear(); // it made copies; OpenCL may read them in place
         if (!res || (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode && !(*res)->supports_kv_sync())) {
             fallback_reason_ = res ? "backend cannot export its KV cache" : res.error().message;
             placement_ = hal::ModelPlacementPlan{};

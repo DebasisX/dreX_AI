@@ -174,9 +174,53 @@ inline double num(const Value& v, const char* key) {
     return x ? x->as_double(0.0) : 0.0;
 }
 
-inline void run_llama(Engine& e, const Options& o, const std::vector<Workload>& ws, std::size_t threads) {
+inline std::vector<Value> llama_bench(const Options& o, const std::string& args) {
+    const std::string txt = run_program(llama_program(o.llama_dir, "llama-bench"), "-m \"" + o.model.string() + "\" " + args + " --delay 0 -o json");
+    const auto at = txt.find('[');
+    auto rows = drex::json::Parser(at == std::string::npos ? std::string_view{} : std::string_view(txt).substr(at)).parse();
+    if (!rows || !rows->is_array()) return {};
+    return {rows->as_array().begin(), rows->as_array().end()};
+}
+
+// What llama.cpp runs with. On the CPU its best thread count differs between prompts and generation and from machine to machine,
+// so it is measured: a rival with a poor setting would make dreX look better than it is.
+// "-dev none": without it a llama.cpp built for a GPU sends large products there even with no layer on the GPU.
+struct LlamaSetup {
+    std::size_t prompt = 0, decode = 0, both = 0; // threads for pp, tg and pg
+    bool        flash  = false;
+};
+
+inline LlamaSetup tune_llama_cpu(const Options& o, const drex::HardwareProfile& hw) {
+    const std::size_t all = std::max<std::size_t>(1, hw.physical_cores);
+    const std::size_t fast = hw.p_core_count > 0 && hw.e_core_count > 0 ? hw.p_core_count : all;
+    std::vector<std::size_t> counts{(fast + 1) / 2, (3 * fast + 3) / 4, fast, all, std::max<std::size_t>(all, hw.logical_cores)};
+    std::sort(counts.begin(), counts.end());
+    counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+    std::string csv;
+    for (const auto c : counts) csv += (csv.empty() ? "" : ",") + std::to_string(c);
+    std::map<std::size_t, double> pp, tg;
+    for (const auto& r : llama_bench(o, "-ngl 0 -dev none -fa 0 -p 512 -n 32 -r 2 -t " + csv))
+        (num(r, "n_gen") > 0.0 ? tg : pp)[static_cast<std::size_t>(num(r, "n_threads"))] = num(r, "avg_ts");
+    LlamaSetup s{fast, fast, fast, false};
+    double best_pp = 0.0, best_tg = 0.0, best_both = 0.0;
+    for (const auto c : counts) {
+        if (!(pp[c] > 0.0 && tg[c] > 0.0)) continue;
+        const double both = 1.0 / (512.0 / pp[c] + 64.0 / tg[c]);
+        if (pp[c] > best_pp) { best_pp = pp[c]; s.prompt = c; }
+        if (tg[c] > best_tg) { best_tg = tg[c]; s.decode = c; }
+        if (both > best_both) { best_both = both; s.both = c; }
+    }
+    double fa[2] = {};
+    for (const auto& r : llama_bench(o, "-ngl 0 -dev none -fa 0,1 -p 1024 -n 0 -r 2 -t " + std::to_string(s.prompt))) {
+        const Value* v = r.get("flash_attn");
+        fa[v && (v->is_bool() ? v->as_bool(false) : v->as_double(0.0) > 0.0)] = num(r, "avg_ts");
+    }
+    s.flash = fa[1] > fa[0];
+    return s;
+}
+
+inline void run_llama(Engine& e, const Options& o, const std::vector<Workload>& ws, const LlamaSetup& s) {
     const bool gpu = e.id != "llamacpp-cpu";
-    const std::string common = "-m \"" + o.model.string() + "\" -ngl " + (gpu ? "99" : "0") + " -t " + std::to_string(threads) + (gpu ? " -fa 1" : " -fa 0");
     std::string pp, tg, pg;
     std::size_t max_ctx = 0;
     std::string npl;
@@ -191,12 +235,20 @@ inline void run_llama(Engine& e, const Options& o, const std::vector<Workload>& 
             max_ctx = std::max(max_ctx, w.clients * (w.prompt + w.output));
         }
     }
-    const std::string txt = run_program(llama_program(o.llama_dir, "llama-bench"),
-                                        common + " -p " + (pp.empty() ? "0" : pp) + " -n " + (tg.empty() ? "0" : tg) + pg + " -r 1 --delay 0 -o json");
-    const auto at = txt.find('[');
-    auto rows = drex::json::Parser(at == std::string::npos ? std::string_view{} : std::string_view(txt).substr(at)).parse();
-    if (!rows || !rows->is_array()) { for (const auto& w : ws) e.errors[w.name()] = "llama-bench gave no result"; return; }
-    for (const auto& r : rows->as_array()) {
+    const std::string flags = gpu ? "-ngl 99 -fa 1 -r 1 -t " : s.flash ? "-ngl 0 -dev none -fa 1 -r 1 -t " : "-ngl 0 -dev none -fa 0 -r 1 -t ";
+    std::vector<Value> rows;
+    const auto bench = [&](std::size_t threads, const std::string& what) {
+        const auto got = llama_bench(o, flags + std::to_string(threads) + what);
+        rows.insert(rows.end(), got.begin(), got.end());
+    };
+    if (gpu) bench(s.decode, " -p " + (pp.empty() ? "0" : pp) + " -n " + (tg.empty() ? "0" : tg) + pg);
+    else {
+        if (!pp.empty()) bench(s.prompt, " -p " + pp + " -n 0");
+        if (!tg.empty()) bench(s.decode, " -p 0 -n " + tg);
+        if (!pg.empty()) bench(s.both, " -p 0 -n 0" + pg);
+    }
+    if (rows.empty()) { for (const auto& w : ws) e.errors[w.name()] = "llama-bench gave no result"; return; }
+    for (const auto& r : rows) {
         const auto p = static_cast<std::size_t>(num(r, "n_prompt")), n = static_cast<std::size_t>(num(r, "n_gen"));
         e.add(Workload{n == 0 ? "pp" : p == 0 ? "tg" : "pg", std::max<std::size_t>(1, p), n, 1}.name(), num(r, "avg_ts"));
         if (e.version.empty())
@@ -205,7 +257,8 @@ inline void run_llama(Engine& e, const Options& o, const std::vector<Workload>& 
     }
     if (!serve) return;
     const std::string jl = run_program(llama_program(o.llama_dir, "llama-batched-bench"),
-                                       common.substr(0, common.rfind(" -fa")) + (gpu ? " -fa on" : " -fa off") + " -c " + std::to_string(max_ctx + 64) + " -npp " +
+                                       "-m \"" + o.model.string() + "\" -ngl " + (gpu ? "99" : "0 -dev none") + " -t " + std::to_string(s.decode) + " -tb " +
+                                           std::to_string(s.prompt) + (gpu || s.flash ? " -fa on" : " -fa off") + " -c " + std::to_string(max_ctx + 64) + " -npp " +
                                            std::to_string(serve->prompt) + " -ntg " + std::to_string(serve->output) + " -npl " + npl + " --output-format jsonl");
     std::istringstream lines(jl);
     for (std::string line; std::getline(lines, line);) {
@@ -375,15 +428,20 @@ inline int run(const Options& o) {
         if (llama && m == "gpu") engines.push_back({"llamacpp-gpu", "llama.cpp GPU", "llama.cpp", "", {}, {}, {}, {}});
     }
     const int rounds = o.rounds > 0 ? o.rounds : o.quick ? 2 : 3;
-    // llama.cpp with the fast cores only: on CPUs with two kinds of cores that is its better choice
-    const std::size_t threads = hw.p_core_count > 0 && hw.e_core_count > 0 ? hw.p_core_count : hw.physical_cores;
+    const std::size_t fast = hw.p_core_count > 0 && hw.e_core_count > 0 ? hw.p_core_count : hw.physical_cores;
+    LlamaSetup on_gpu{fast, fast, fast, true}, on_cpu = on_gpu;
+    if (std::any_of(engines.begin(), engines.end(), [](const Engine& e) { return e.id == "llamacpp-cpu"; })) {
+        on_cpu = tune_llama_cpu(o, hw);
+        std::printf("      llama.cpp on the CPU is fastest with %zu threads for prompts and %zu for generation, flash attention %s\n",
+                    on_cpu.prompt, on_cpu.decode, on_cpu.flash ? "on" : "off");
+    }
     std::cout << "[2/3] Measuring " << engines.size() << " engines, " << rounds << " rounds...\n" << std::flush;
     for (int r = 0; r < rounds; ++r)
         for (std::size_t k = 0; k < engines.size(); ++k) {
             Engine& e = engines[r % 2 ? engines.size() - 1 - k : k];
             const auto t = std::chrono::steady_clock::now();
             if (e.family == "drex") run_drex(e, o, ws, r == 0);
-            else run_llama(e, o, ws, threads);
+            else run_llama(e, o, ws, e.id == "llamacpp-cpu" ? on_cpu : on_gpu);
             std::printf("  round %d  %-14s %5.0f s\n", r + 1, e.label.c_str(), seconds_since(t));
             std::fflush(stdout);
         }
@@ -391,7 +449,9 @@ inline int run(const Options& o) {
     Object eng, config;
     for (const auto& e : engines) eng[e.id] = results_json(e);
     config["rounds"] = Value{static_cast<double>(rounds)};
-    config["llama_threads"] = Value{static_cast<double>(threads)};
+    config["llama_threads"] = Value{static_cast<double>(on_cpu.decode)};
+    config["llama_prompt_threads"] = Value{static_cast<double>(on_cpu.prompt)};
+    config["llama_flash_attention"] = Value{on_cpu.flash};
     char created[32];
     const std::time_t now = std::time(nullptr);
     std::strftime(created, sizeof(created), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&now));

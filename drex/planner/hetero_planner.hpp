@@ -71,8 +71,6 @@ struct ModelPlacementPlan {
     std::size_t   gpu_used_bytes       = 0;
     std::size_t   npu_budget_bytes     = 0;
     std::size_t   npu_used_bytes       = 0;
-    double        predicted_decode_ms  = 0.0;
-    double        predicted_prefill_ms = 0.0;
     BackendKind   gpu_backend          = BackendKind::CPU;
     BackendKind   npu_backend          = BackendKind::CPU;
 
@@ -495,7 +493,6 @@ public:
 
         std::size_t total_layer_bytes = 0;
         for (std::size_t b : fp.layer_weight_bytes) total_layer_bytes += b;
-        const std::size_t total_model_bytes = fp.lm_head_bytes + total_layer_bytes;
 
         const double gpu_derate = use_gpu_hw ? std::clamp(gpu_prof_.thermal_derate, 0.4, 1.0) : 1.0;
         const double gpu_bw = use_gpu_hw ? std::max(1.0, gpu_prof_.mem_bw_gbps * gpu_derate) : 0.0;
@@ -547,8 +544,6 @@ public:
         const bool npu_faster_than_cpu = use_npu_hw && (!use_cpu_hw || (npu_bw > cpu_decode_bw * 1.15) || (npu_gf > cpu_prefill_gf * 1.15));
 
         if (!gpu_faster_than_cpu && !npu_faster_than_cpu) {
-            plan.predicted_decode_ms  = (static_cast<double>(total_model_bytes) / (cpu_bw_raw * 1e9)) * 1e3;
-            plan.predicted_prefill_ms = plan.predicted_decode_ms;
             return plan;
         }
 
@@ -637,8 +632,6 @@ public:
                         ModelPlacementPlan cpu_plan;
                         cpu_plan.num_layers = L;
                         cpu_plan.cpu_layers = L;
-                        cpu_plan.predicted_decode_ms  = (static_cast<double>(total_model_bytes) / (cpu_decode_bw * 1e9)) * 1e3;
-                        cpu_plan.predicted_prefill_ms = cpu_plan.predicted_decode_ms;
                         return cpu_plan;
                     }
                     plan.mode                = PlacementMode::GpuPrefillCpuDecode;
@@ -647,8 +640,6 @@ public:
                     plan.lm_head_on_gpu      = false;
                     plan.gpu_used_bytes      = used;
                     plan.prefill_gpu_min_seq = min_seq;
-                    plan.predicted_decode_ms = (static_cast<double>(total_model_bytes) / (cpu_decode_bw * 1e9)) * 1e3;
-                    plan.predicted_prefill_ms = (lin_flops_per_tok * 45.0 / (gpu_gf * 1e9)) * 1e3;
                     return plan;
                 }
             }
@@ -709,31 +700,6 @@ public:
             plan.mode = PlacementMode::CpuOnly;
         }
 
-        // Roofline decode / prefill latency estimate
-        std::size_t gpu_wt = plan.lm_head_on_gpu ? fp.lm_head_bytes : 0;
-        std::size_t npu_wt = 0;
-        if (prefer_npu_first) {
-            for (std::size_t i = 0; i < plan.npu_layers; ++i) npu_wt += fp.layer_weight_bytes[i];
-            for (std::size_t i = plan.npu_layers; i < plan.npu_layers + plan.gpu_layers; ++i) gpu_wt += fp.layer_weight_bytes[i];
-        } else {
-            for (std::size_t i = 0; i < plan.gpu_layers; ++i) gpu_wt += fp.layer_weight_bytes[i];
-            for (std::size_t i = plan.gpu_layers; i < plan.gpu_layers + plan.npu_layers; ++i) npu_wt += fp.layer_weight_bytes[i];
-        }
-        std::size_t cpu_wt = plan.lm_head_on_gpu ? 0 : fp.lm_head_bytes;
-        for (std::size_t i = plan.gpu_layers + plan.npu_layers; i < L; ++i) cpu_wt += fp.layer_weight_bytes[i];
-
-        const double eff_npu_bw = (npu_bw > 0.0) ? npu_bw : cpu_bw_raw;
-        const double t_gpu_dec_ms = (gpu_wt > 0 && gpu_bw > 0.0) ? (static_cast<double>(gpu_wt) / (gpu_bw * 1e9)) * 1e3 : 0.0;
-        const double t_npu_dec_ms = (npu_wt > 0) ? (static_cast<double>(npu_wt) / (eff_npu_bw * 1e9)) * 1e3 : 0.0;
-        const double t_cpu_dec_ms = (cpu_wt > 0) ? (static_cast<double>(cpu_wt) / (cpu_bw_raw * 1e9)) * 1e3 : 0.0;
-        plan.predicted_decode_ms  = t_gpu_dec_ms + t_npu_dec_ms + t_cpu_dec_ms;
-
-        const double gpu_pref_gf = (gpu_gf > 0.0) ? gpu_gf : cpu_prefill_gf;
-        const double npu_pref_gf = (npu_gf > 0.0) ? npu_gf : cpu_prefill_gf;
-        plan.predicted_prefill_ms = std::max(plan.predicted_decode_ms,
-            (gpu_wt > 0 ? (static_cast<double>(gpu_wt) * 2.0 * 45.0 / (gpu_pref_gf * 1e9)) * 1e3 : 0.0)
-            + (npu_wt > 0 ? (static_cast<double>(npu_wt) * 2.0 * 45.0 / (npu_pref_gf * 1e9)) * 1e3 : 0.0)
-            + (cpu_wt > 0 ? (static_cast<double>(cpu_wt) * 2.0 * 45.0 / (cpu_prefill_gf * 1e9)) * 1e3 : 0.0));
         return plan;
     }
 

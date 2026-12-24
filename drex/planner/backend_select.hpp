@@ -37,8 +37,8 @@ inline bool has_resident_engine(BackendKind k) noexcept {
 // Resident engines whose supports_kv_sync() is true: required for accelerator prefill + CPU decode
 inline bool resident_exports_kv(BackendKind k) noexcept { return k == BackendKind::Vulkan; }
 
-// Resident engines whose supports_paged_kv() can be true: required to serve batches from device memory
-inline bool resident_serves_batches(BackendKind k) noexcept { return k == BackendKind::CUDA; }
+// Resident engines with reserve_slots(): required to serve batches from device memory
+inline bool resident_serves_batches(BackendKind k) noexcept { return k == BackendKind::CUDA || k == BackendKind::Vulkan; }
 
 // Weight formats the resident engines run in their stored precision (unscaled rows only)
 inline bool resident_format_supported(BackendKind k, WeightFormat f, std::size_t cols) noexcept {
@@ -64,6 +64,23 @@ inline bool resident_format_supported(BackendKind k, WeightFormat f, std::size_t
         case WeightFormat::GGUF_Q3_K:
         case WeightFormat::GGUF_IQ4_XS:
             return native && cols % 256 == 0;
+        default:
+            return false;
+    }
+}
+
+// Formats without a shader are decoded to F16 when the model moves to the device. llama.cpp writes a few Q4_1 matrices into Q4_0
+// files, and those must not cost the whole model the resident engine. The largest rounding error of a weight is 0.05%.
+inline bool resident_format_decoded(BackendKind k, WeightFormat f, std::size_t cols) noexcept {
+    if ((k != BackendKind::Vulkan && k != BackendKind::OpenCL) || resident_format_supported(k, f, cols)) return false;
+    switch (f) {
+        case WeightFormat::GGUF_Q4_1:
+        case WeightFormat::GGUF_Q5_1:
+        case WeightFormat::GGUF_IQ4_NL:
+        case WeightFormat::GGUF_IQ4_XS:
+        case WeightFormat::GGUF_Q2_K:
+        case WeightFormat::GGUF_Q3_K:
+            return true;
         default:
             return false;
     }

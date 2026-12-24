@@ -4,5 +4,10 @@
 
 After editing a shader run `python3 scripts/codegen/compile_vulkan_shaders.py` (needs `glslc`, optional `spirv-val`) and commit the regenerated `vulkan_spirv.hpp`. Runs on Mesa lavapipe for CI parity tests.
 
+**Serving:** `forward_slots()` runs a batch with one contiguous KV cache per request. The shaders look the sequence of a row up in a table of
+offsets and lengths, so the batch index is the slot and a request that sits out a step has length 0. A step of one request binds only its
+part of the cache and takes the faster prompt shaders. Long steps are cut into several submissions, because Windows resets a GPU that works
+on one for two seconds. `reserve_slots()` never asks for more memory than the device has or a shader can see.
+
 Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTransformer`; registered in
 `drex/hal/backend_registry.cpp`. Overview and kernel details: [`../README.md`](../README.md). Tests: `tests/hal/`.

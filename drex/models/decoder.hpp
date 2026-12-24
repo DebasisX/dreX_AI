@@ -285,6 +285,7 @@ private:
     // Each paged sequence draws from its own generator, so its output does not depend on the rest of the batch
     std::unordered_map<std::uint32_t, std::mt19937_64> paged_rng_;
 
+    std::vector<std::vector<std::uint16_t>>    device_weights_;                // decoded for the device, see hal::resident_format_decoded
     std::unique_ptr<hal::IResidentTransformer> resident_;
     std::unique_ptr<RuntimePlanner>            cpu_decode_planner_;
     std::uint64_t                              cpu_decode_rows_ = 0;

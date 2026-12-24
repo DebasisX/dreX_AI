@@ -50,6 +50,8 @@ An ordinary build is for the machine that compiles it. To copy drex to other mac
 scripts/build/build.sh portable        # Windows: scripts\build\build.bat portable
 ```
 
+Every CI run on GitHub keeps this folder for Windows as the download `drex-windows-x64` for 14 days (sign-in needed).
+
 `build-portable/dist` then holds small starters (`drex_cli`, `drex_serve`, ...), `drex_lib` for C and Python, and one engine per CPU level.
 A starter loads the best engine its CPU runs. Copy the whole folder; it needs no C++ runtime and no other files. On Linux the target
 needs a glibc at least as new as the one it was built with, so build on the oldest system you want to support. Six engines take about 70 MB and

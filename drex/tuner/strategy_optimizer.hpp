@@ -24,6 +24,7 @@ struct AcceleratorOption {
     std::uint32_t device_index       = 0;
     std::uint8_t  device_bit         = kGpuBit;
     std::size_t   free_bytes         = 0;     // 0 = unknown
+    std::size_t   decoded_bytes      = 0;     // extra bytes of layer weights this device keeps as F16 (hal::resident_format_decoded)
     bool          supports_weights   = false; // every layer weight in its requested precision
     bool          supports_lm_head   = false;
     bool          supports_kv_dtype  = false;
@@ -91,7 +92,7 @@ inline CandidateSet generate_candidates(const PlanningInput& in) {
         base.backend      = d.backend;
         base.device_index = d.device_index;
         base.gpu_layers   = in.layers;
-        const std::size_t body  = in.layers * in.layer_bytes + in.kv_bytes + in.workspace_bytes;
+        const std::size_t body  = in.layers * in.layer_bytes + d.decoded_bytes + in.kv_bytes + in.workspace_bytes;
         const auto fits = [&](std::size_t bytes) { return d.free_bytes == 0 || bytes <= d.free_bytes; };
 
         StrategyPlan resident = base;
@@ -115,7 +116,7 @@ inline CandidateSet generate_candidates(const PlanningInput& in) {
 
         // Only when the whole model does not fit: keep as many leading layers as possible on the GPU
         if (!fits(body) && in.layers > 0) {
-            const std::size_t per_layer = in.layer_bytes + in.kv_bytes / in.layers;
+            const std::size_t per_layer = in.layer_bytes + (d.decoded_bytes + in.kv_bytes) / in.layers;
             const std::size_t room = d.free_bytes > in.workspace_bytes ? d.free_bytes - in.workspace_bytes : 0;
             StrategyPlan tiered = base;
             tiered.placement  = Placement::Tiered;
