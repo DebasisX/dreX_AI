@@ -322,6 +322,25 @@ DREX_TEST(compact_panels_match_reference_and_single_rows, "kernels,cpu,tile,quan
     }
 }
 
+DREX_TEST(int8_cache_rows_decode_to_the_exact_product, "kernels,cpu,attention") {
+    std::vector<std::uint8_t> row(255);
+    for (std::size_t i = 0; i < row.size(); ++i) row[i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(static_cast<int>(i) - 127));
+    for (const float scale : {0.01f, 0.013f, 0.0179f, 1.0f, 3.3e-5f}) {
+        std::vector<float> f(row.size(), 0.0f);
+        ops::kv_detail::axpy_f32_quant_kv(f.data(), 1.0f, row.data(), scale, row.size(), 1);
+        std::vector<bf16> b(row.size());
+        simd::f32_to_bf16_row(f.data(), b.data(), b.size());
+        for (std::size_t i = 0; i < row.size(); ++i) {
+            const float want = static_cast<float>(static_cast<int>(i) - 127) * scale;
+            if (f[i] == want && b[i].bits == bf16::from_float(want).bits) continue;
+            t.expect(false, "scale " + std::to_string(scale) + ", " + std::to_string(static_cast<int>(i) - 127) + ": " + std::to_string(f[i]) + " and bits " + std::to_string(b[i].bits) +
+                                ", not " + std::to_string(want) + " and " + std::to_string(bf16::from_float(want).bits));
+            break;
+        }
+    }
+    t.expect(true, "255 values at five scales");
+}
+
 DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile,attention") {
     if (tile::available_kernels().empty()) t.skip("no tile kernel for this CPU");
     KernelScope scope;
@@ -429,7 +448,11 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
             t.expect(same(out, other), what + "paged cache gives the same bits");
             ops::flash_gqa_quant_kv(mdspan2d<bf16>(other.data(), c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), k8.data(), v8.data(), ks.data(), vs.data(),
                                     c.D, 1, cap, c.past, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
-            t.expect(same(out, other), what + "int8 cache gives the same bits");
+            std::size_t differ = 0;
+            double most = 0.0;
+            for (std::size_t i = 0; i < out.size(); ++i)
+                if (out[i].bits != other[i].bits) { ++differ; most = std::max(most, std::abs(static_cast<double>(out[i].to_float()) - other[i].to_float())); }
+            t.expect(differ == 0, what + "int8 cache gives the same bits (" + std::to_string(differ) + " of " + std::to_string(out.size()) + " differ, by up to " + std::to_string(most) + ")");
         }
     }
 }
