@@ -405,14 +405,28 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
         const auto same = [](const std::vector<bf16>& a, const std::vector<bf16>& b) {
             return std::equal(a.begin(), a.end(), b.begin(), [](bf16 x, bf16 y) { return x.bits == y.bits; });
         };
+        const auto int8 = [&](bf16* out) {
+            ops::flash_gqa_quant_kv(mdspan2d<bf16>(out, c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), k8.data(), v8.data(), ks.data(), vs.data(),
+                                    c.D, 1, cap, c.past, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
+        };
+        const auto error = [&](const std::vector<bf16>& a) {
+            double err = 0.0, norm = 0.0;
+            for (std::size_t i = 0; i < a.size(); ++i) { const double d = a[i].to_float() - ref[i]; err += d * d; norm += ref[i] * ref[i]; }
+            return std::sqrt(err / norm);
+        };
+        { // The code for CPUs without a tile kernel
+            (void)tile::select_kernel("off");
+            std::vector<bf16> a(q.size()), b(q.size());
+            dense(0, c.queries, pool, a.data());
+            int8(b.data());
+            t.expect(error(a) < 1e-2 && error(b) < 1e-2, "no tile kernel, q=" + std::to_string(c.queries) + ": relative errors " + std::to_string(error(a)) + " and, int8 cache, " + std::to_string(error(b)));
+        }
         for (const tile::TileKernel* kern : tile::available_kernels()) {
             (void)tile::select_kernel(kern->name);
             const std::string what = std::string(kern->name) + " q=" + std::to_string(c.queries) + " past=" + std::to_string(c.past) + " D=" + std::to_string(c.D) + ": ";
             std::vector<bf16> out(q.size()), other(q.size());
             dense(0, c.queries, pool, out.data());
-            double err = 0.0, norm = 0.0;
-            for (std::size_t i = 0; i < out.size(); ++i) { const double d = out[i].to_float() - ref[i]; err += d * d; norm += ref[i] * ref[i]; }
-            t.expect(std::sqrt(err / norm) < 4e-3, what + "relative error " + std::to_string(std::sqrt(err / norm)));
+            t.expect(error(out) < 4e-3, what + "relative error " + std::to_string(error(out)));
 
             HardwareProfile one = hw();
             one.physical_cores = 1;
@@ -446,8 +460,7 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
             ops::flash_gqa_paged_bf16(mdspan2d<bf16>(other.data(), c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), kp.data(), vp.data(), 1, layers, block,
                                       lens, past, table, pages, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
             t.expect(same(out, other), what + "paged cache gives the same bits");
-            ops::flash_gqa_quant_kv(mdspan2d<bf16>(other.data(), c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), k8.data(), v8.data(), ks.data(), vs.data(),
-                                    c.D, 1, cap, c.past, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
+            int8(other.data());
             std::size_t differ = 0;
             double most = 0.0;
             for (std::size_t i = 0; i < out.size(); ++i)

@@ -27,6 +27,7 @@
 - Stored tuning results also depend on the instruction set the engine was compiled for, so they are measured again once.
 - **Fixed:** builds with Microsoft's compiler read the UTF-8 sources in the Windows code page. The `deepseek-llm` tokenizer lost most of its
   letters that way. CI now builds and tests on Windows.
+- **Fixed:** wrong attention results with the int8, fp8 and q4_0 KV caches in builds with Microsoft's compiler.
 - **Speculative decoding decides for itself** how many guesses to check, from measured step costs and hit rates, and stops when they do not
   pay off. On by default on the CPU, in `generate` and `drex_serve` (`--no-speculative`, `DREX_SPECULATE=off`). `draft_k` is now an upper
   limit, 0 by default. A draft model says how sure it is and is skipped when reading a long prompt costs more than it brings.

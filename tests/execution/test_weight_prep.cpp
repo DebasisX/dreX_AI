@@ -40,6 +40,11 @@ bool can_pack() {
     return k != nullptr && k->run(WeightFormat::Q4_K_PANELS) != nullptr;
 }
 
+bool can_pack(WeightFormat file) {
+    const WeightFormat packed = tile::compact_format(file);
+    return can_pack() && packed != WeightFormat::Empty && tile::compact_kernel()->run(packed) != nullptr;
+}
+
 std::vector<std::size_t> prompt(std::size_t n, std::size_t seed) {
     std::vector<std::size_t> p(n);
     for (std::size_t i = 0; i < n; ++i) p[i] = (i * 37 + seed * 11 + 5) % kVocab;
@@ -159,7 +164,8 @@ DREX_TEST(too_little_memory_uses_the_file_layout, "execution,weights") {
     t.expect(!all.empty() && all.report().note.empty(), "with enough memory everything is packed");
     model.for_each_weight([&](const QuantLinearWeight& w, std::size_t, WeightUse use) {
         t.expect(&none.resolve(w) == &w, "the file layout is used");
-        if (use == WeightUse::Multiply) t.expect(tile::is_compact(all.resolve(w).format), "the packed copy is found");
+        // Which formats have a packed kernel depends on the CPU: plain AVX2 has none for Q6_K
+        if (use == WeightUse::Multiply) t.expect(all.resolve(w).format == (can_pack(w.format) ? tile::compact_format(w.format) : w.format), "the packed copy is found where there is a kernel");
     });
 }
 
@@ -174,11 +180,12 @@ DREX_TEST(measured_layout_is_stored, "execution,weights") {
     for (int start = 0; start < 2; ++start) {
         DrexRuntime rt(o);
         CHECK(rt.load_model(files.untied).has_value(), "load");
-        CHECK(rt.weight_report().choices.size() == 2, "one choice for each of the two formats");
+        const std::size_t formats = can_pack(WeightFormat::GGUF_Q6_K) ? 2 : 1; // of Q4_K and Q6_K
+        CHECK(rt.weight_report().choices.size() == formats, "one choice for each format with a packed kernel");
         for (const auto& c : rt.weight_report().choices) {
             if (start == 1 && c.why != "stored") t.skip("the first start had no time to measure");
             packed.push_back(c.layout != c.format);
         }
     }
-    t.expect(packed[0] == packed[2] && packed[1] == packed[3], "the second start uses the stored answer");
+    for (std::size_t i = 0; i < packed.size() / 2; ++i) t.expect(packed[i] == packed[i + packed.size() / 2], "the second start uses the stored answer");
 }

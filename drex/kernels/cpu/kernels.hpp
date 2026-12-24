@@ -615,6 +615,18 @@ inline void axpy_f32_quant_kv(float* __restrict acc, float weight, const std::ui
     }
 }
 
+// One row of a quantized cache as floats. Assigns, instead of adding to a cleared row: with that, inlined in a loop, Microsoft's compiler
+// returned wrong rows.
+inline void decode_quant_kv_row(float* out, const std::uint8_t* row, float scale, std::size_t head_dim, int kv_mode) noexcept {
+    if (kv_mode == 1) { // INT8
+        for (std::size_t d = 0; d < head_dim; ++d) out[d] = scale * static_cast<float>(static_cast<std::int8_t>(row[d]));
+    } else if (kv_mode == 2) { // FP8_E4M3
+        for (std::size_t d = 0; d < head_dim; ++d) out[d] = scale * simd::fp8_e4m3_to_f32(row[d]);
+    } else { // Q4_0: low half first
+        for (std::size_t d = 0; d < head_dim; ++d) out[d] = scale * static_cast<float>(static_cast<int>(d % 2 == 0 ? row[d / 2] & 0x0Fu : row[d / 2] >> 4) - 8);
+    }
+}
+
 } // namespace kv_detail
 
 inline void flash_gqa_bf16(
@@ -1303,8 +1315,7 @@ inline void flash_gqa_quant_kv(
         float row[1024];
         for (std::size_t i = 0; i < n; ++i) {
             const std::size_t slot = kvh * max_seq + at + i;
-            std::fill(row, row + head_dim, 0.0f);
-            kv_detail::axpy_f32_quant_kv(row, 1.0f, (values ? v_q_layer : k_q_layer) + slot * q_row_bytes, (values ? v_scales : k_scales)[slot], head_dim, kv_mode);
+            kv_detail::decode_quant_kv_row(row, (values ? v_q_layer : k_q_layer) + slot * q_row_bytes, (values ? v_scales : k_scales)[slot], head_dim, kv_mode);
             simd::f32_to_bf16_row(row, stage + i * head_dim, head_dim);
         }
         return stage;
