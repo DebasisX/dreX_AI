@@ -1801,7 +1801,7 @@ Reference: [docs/reference/c-api.md](#guide-docs-reference-c-api-md), [docs/refe
 
 * **A step** is one token for every running sequence, then a piece of prompt. A piece takes about `prompt_step_ms`, or longer when
   more requests wait for their first token than run (at most 4 times), and is never so small that the fixed cost of a pass over
-  the weights (measured on decode steps) is more than a quarter of it..
+  the weights (measured on decode steps) is more than a quarter of it.
 * **The load does not change an answer.** Kernels are chosen by the length of a request's own prompt, not by the piece or its
   neighbours, and prompts of different kernel classes do not share a step. (Batches of 32 or more running sequences and prompts
   that had to be computed again after a pause can differ in the last bits.)
