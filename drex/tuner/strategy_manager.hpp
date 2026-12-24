@@ -107,6 +107,8 @@ public:
     std::string prepared_key() const;
     // The same for a paged batch in which no sequence is in flight yet
     void on_server_batch();
+    // Keep the device kernels that batches of every size were found to need, so the next start of a server measures none of them
+    void save_server_kernels();
 
     // Stop a running start() from another thread after the current trial
     void cancel() noexcept { cancel_.store(true, std::memory_order_relaxed); }
@@ -141,6 +143,8 @@ private:
     void   load_table();
     void   load_server();
     Status start_server(TuneMode mode);
+    std::string server_kernels_key();
+    void load_server_kernels();
     StrategyPlan server_reference() const;
     CandidateSet server_candidates(CandidateSet text, const StrategyPlan& reference, bool deep) const;
     TrialOutcome paged_trial(const StrategyPlan& plan);
@@ -196,6 +200,8 @@ private:
     std::vector<aligned_vector<float>> cpu_logits_;
     std::vector<std::vector<std::size_t>> validation_prompts_;
     double                      best_request_ms_ = 0;
+    std::size_t saved_server_trials_ = 0;       // kernel measurements in the stored choices of the server
+    double best_batch_ms_ = 0;                  // the same for a trial of batches
     PromotionRules text_rules() const noexcept;
     double                      trial_cost_s_ = 0.0; // slowest trial so far
     double                      trial_deadline_s_ = 0.0; // a running trial stops here

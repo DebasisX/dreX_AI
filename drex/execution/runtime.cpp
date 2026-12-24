@@ -618,6 +618,7 @@ Result<std::vector<std::size_t>> DrexRuntime::forward_paged_batch(
 }
 
 void DrexRuntime::begin_server_batch() { if (strategy_) strategy_->on_server_batch(); }
+void DrexRuntime::serving_is_ready() { if (strategy_) strategy_->save_server_kernels(); }
 
 Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
     std::span<const std::span<const std::size_t>> prompt_sequences,

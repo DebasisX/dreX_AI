@@ -126,6 +126,8 @@ public:
         std::span<ServedSequence* const> sequences = {});
     // For callers that pass `sequences`: no sequence is in flight, so the plan for serving may be applied now
     void begin_server_batch();
+    bool prepares() const noexcept; // get everything ready before the first request (RuntimeOptions::prepare)
+    void serving_is_ready();      // the scheduler has met every batch size: store what was learned
     std::size_t prompt_class(std::size_t prompt_tokens) const { return model_ ? model_->prompt_class(prompt_tokens, *planner_) : 0; }
     // Sequences the device of the current plan can serve, at most `wanted` (IModel::reserve_slots); keeps slots that are still intact
     std::size_t reserve_slots(std::size_t wanted) {
@@ -216,7 +218,6 @@ private:
     strategy::TuneMode tune_mode() const;    // option, else DREX_TUNE, else auto
     Status start_strategy();
     Status start_draft(std::unique_ptr<IModel> model);
-    bool   prepares() const noexcept;
     void   prepare_weights(IModel& model, PreparedWeights& weights, const strategy::TuneOptions& tuning, strategy::TuneMode mode);
     void   warm_up(IModel& model);
     Status begin_request(std::size_t prompt_tokens, std::size_t outputs = 0); // selects the plan of this prompt length

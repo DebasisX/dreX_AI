@@ -28,6 +28,7 @@ struct ServingOptions {
     bool   prefix_cache   = true;  // keep computed prompts for requests that start the same way
     bool   speculate      = true;  // check guesses from earlier text next to the running sequences when it pays off
     bool   device_slots   = true;  // give every running sequence its own part of device memory instead of pages
+    bool   rehearse       = true;  // on a device with slots, start() runs hidden requests, so that no client waits for a kernel to be chosen
 };
 
 // ============================================================================
@@ -97,12 +98,16 @@ public:
 
     ~ContinuousBatchScheduler() { stop(); }
 
+    // Returns when the first request can be served at full speed
     void start() {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (running_) return;
-        stop_flag_ = false;
-        running_   = true;
-        worker_    = std::thread([this]() { worker_loop(); });
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (running_) return;
+            stop_flag_ = false;
+            running_   = true;
+            worker_    = std::thread([this]() { worker_loop(); });
+        }
+        if (options_.rehearse) rehearse();
     }
 
     void stop() {
@@ -203,6 +208,52 @@ public:
     }
 
 private:
+    // A device chooses its kernels and records its command lists for every number of rows when it first meets it. Requests that nobody
+    // sees go through the same queue as real ones, 1, 2, 4, ... at a time, greedy and sampled; then their traces are removed.
+    void rehearse() {
+        if (!runtime_ || !runtime_->prepares() || !tokenizer_ || !options_.device_slots || !runtime_->model() || runtime_->serves_on_cpu()) return;
+        const std::size_t vocab = runtime_->vocab_size(), len = std::min<std::size_t>(128, max_seq_len_ / 4);
+        if (vocab < 2) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (std::size_t n = 1;; n = std::min(2 * n, max_active_seqs_)) {
+            for (const float temperature : {0.0f, 1.0f}) {
+                std::mutex mu;
+                std::condition_variable cv;
+                std::size_t left = n;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    for (std::size_t c = 0; c < n; ++c) {
+                        GenerationRequest r;
+                        r.id = next_id_.fetch_add(1, std::memory_order_relaxed);
+                        for (std::size_t i = 0; i < len; ++i) r.prompt_tokens.push_back(((c * len + i) * 7919 + 1) % vocab);
+                        r.max_new_tokens       = 6;
+                        r.sampling.temperature = temperature;
+                        r.on_delta = [&](std::string_view, bool finished, std::string_view, std::size_t, std::size_t) {
+                            if (!finished) return;
+                            std::lock_guard<std::mutex> done(mu);
+                            if (--left == 0) cv.notify_one();
+                        };
+                        queue_.push_back(std::move(r));
+                    }
+                }
+                cv_.notify_one();
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return left == 0; });
+            }
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (n == max_active_seqs_ || s > 5.0) break;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        idle_cv_.wait_for(lk, std::chrono::seconds(5), [&] { return active_requests_ == 0 && queue_.empty(); });
+        for (Slot& s : slots_)
+            if (!s.used) s.tokens.clear();
+        step_cost_ = {};
+        prompt_tokens_per_s_ = decode_step_s_ = last_prefill_tps_ = last_decode_tps_ = 0.0;
+        completed_requests_ = total_prompt_tokens_ = total_gen_tokens_ = guessed_tokens_ = right_guesses_ = reused_tokens_ = paused_requests_ = 0;
+        next_id_ = 1;
+        runtime_->serving_is_ready();
+    }
+
     void worker_loop() {
         const bool can_paged = (runtime_ && runtime_->model() && runtime_->model()->supports_paged_attention() &&
                                 paged_kv_.total_blocks() > 0 && tokenizer_ != nullptr);
@@ -603,6 +654,10 @@ private:
             std::size_t queued = 0;
             {
                 std::unique_lock<std::mutex> lk(mu_);
+                if (active.empty() && paused.empty()) {
+                    active_requests_ = 0;
+                    idle_cv_.notify_all();
+                }
                 cv_.wait(lk, [&]() { return stop_flag_ || !queue_.empty() || !active.empty() || !paused.empty(); });
                 stopping = stop_flag_;
                 if (!stopping) {
@@ -888,7 +943,7 @@ private:
     std::size_t                   max_active_seqs_ = 8;
     std::size_t                   max_seq_len_     = 2048;
     mutable std::mutex            mu_;
-    std::condition_variable       cv_;
+    std::condition_variable       cv_, idle_cv_;
     std::deque<GenerationRequest> queue_;
     PagedKVCache                  paged_kv_;
     ServingOptions                options_;

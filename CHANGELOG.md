@@ -15,6 +15,10 @@
 - **Serving on CUDA GPUs:** every running request has its own place in the resident engine ("slot"), so a batch uses the same kernels and
   graphs as a single request, serves sampled requests too, and gets prompt pieces, shared prefixes, pausing and guesses like the CPU.
   Before, only greedy requests ran on the GPU, through a slower path. `drex_servebench --slots off` measures the old one.
+- **Fixed:** a server that may use every device never tried the GPU's own engine for batches and served from the CPU. Single requests are
+  tuned first now, and batches start from their verified plan.
+- **No client waits for the GPU to get ready:** the scheduler runs hidden requests for every batch size before it accepts the first one, and
+  the kernels it chose are stored for the next start. Before, the first request of every start waited more than a second.
 - **CUDA kernels for 2 to 64 rows** (few requests, short prompts, guesses): integer dot products for up to 16 rows and int8 tensor cores for
   16 to 64. Short kernels are timed inside a graph on a warm GPU, because the time of a launch hid the differences between them.
 - `drex_cli --mode report`: one command that measures a machine, all its device modes and, with `--llama-bin`, llama.cpp in turns, and

@@ -69,6 +69,8 @@ public:
     }
     bool ok = false;
     std::size_t device_slots(std::size_t n) { return rt_->reserve_slots(n); }
+    DrexRuntime& runtime() { return *rt_; }
+    const BpeTokenizer& tokenizer() const { return tok_; }
 
 private:
     std::unique_ptr<DrexRuntime> rt_;
@@ -188,6 +190,27 @@ DREX_TEST(prefix_cache_evicts_what_was_used_longest_ago, "execution,kv") {
 // The same scheduler on a GPU that gives every sequence its own part of its memory (hal::IResidentTransformer::reserve_slots).
 // Another number of rows takes another kernel there, whose last bits differ. So texts are only compared for requests that run alone
 // and without guesses, which add rows whenever that seems to pay off.
+DREX_TEST(no_request_waits_for_a_gpu_kernel_to_be_chosen, "execution,scheduler,hardware") {
+    const Files files;
+    Server server(files.untied, hal::kMaskGPU);
+    CHECK(server.ok, "load");
+    if (server.device_slots(8) != 8) { t.skip("no GPU here has serving slots"); return; }
+    ContinuousBatchScheduler sched(&server.runtime(), &server.tokenizer(), 8, 256, 256, 16, {});
+    sched.start();
+    const auto fresh = sched.metrics();
+    t.expect(fresh.completed_requests == 0 && fresh.total_prompt_tokens == 0 && fresh.total_gen_tokens == 0 && fresh.kv_blocks_used == 0 && fresh.active_requests == 0,
+             "the hidden requests of start() leave no trace");
+    const std::size_t trials = server.runtime().model()->kernel_search->trials;
+    for (const std::size_t n : {1, 2, 4, 8}) {
+        std::vector<std::thread> clients;
+        for (std::size_t c = 0; c < n; ++c)
+            clients.emplace_back([&, c] { (void)sched.submit_and_wait(tokens(60, 10 * n + c), 8, SamplingParams{}); });
+        for (auto& c : clients) c.join();
+        t.expect(server.runtime().model()->kernel_search->trials == trials, std::to_string(n) + " clients: kernels were measured while they waited");
+    }
+    sched.stop();
+}
+
 DREX_TEST(a_gpu_serves_every_kind_of_request, "execution,scheduler,hardware") {
     const Files files;
     Server server(files.untied, hal::kMaskGPU);

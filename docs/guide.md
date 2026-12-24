@@ -3738,7 +3738,8 @@ drex_serve --model <path.gguf|hf_dir> [options]
 
 ### drex_servebench
 
-Load generator for the same scheduler, without HTTP. `drex_servebench --help` lists all options.
+Load generator for the same scheduler, without HTTP. `drex_servebench --help` lists all options. `--strategy-report <file>` writes what the
+tuner tried for single requests and for batches.
 
 ```
 drex_servebench --model <file> --hw cpu --clients 1,4,16 --prompt 128 --gen 64

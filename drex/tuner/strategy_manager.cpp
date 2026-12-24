@@ -292,6 +292,38 @@ void StrategyManager::load_server() {
     server_ = std::move(*rec);
 }
 
+// Batches of a server meet other shapes than single requests, and the snapshot of prepared prompt lengths does not cover them.
+std::string StrategyManager::server_kernels_key() {
+    const bool was = std::exchange(serving_, true);
+    std::string key = key_for(opts_.prompt_tokens) + "-kernels";
+    serving_ = was;
+    return key;
+}
+
+void StrategyManager::load_server_kernels() {
+    const auto doc = store_.load_document("models", server_kernels_key());
+    if (!doc || !doc->is_object()) return;
+    const auto *rev = doc->get("kernel_revision"), *fp = doc->get("hardware_fp"), *all = doc->get("choices");
+    if (!rev || !rev->is_int() || rev->as_int() != kKernelRevision || !fp || !fp->is_string() || fp->as_string() != hardware_fp_ ||
+        !all || !all->is_object()) return;
+    auto& search = *model_.kernel_search;
+    for (const auto& [name, v] : all->as_object())
+        if (v.is_int() && v.as_int() >= 0 && v.as_int() <= 65535) search.choices[name] = static_cast<int>(v.as_int());
+    saved_server_trials_ = search.trials;
+}
+
+void StrategyManager::save_server_kernels() {
+    const auto& search = *model_.kernel_search;
+    if (!serves_batches() || store_.root().empty() || search.choices.empty() || search.trials == saved_server_trials_ || search.interrupted) return;
+    if (report_.mode == TuneMode::Off || report_.mode == TuneMode::Verify || report_.mode == TuneMode::Offline) return;
+    json::Object doc, all;
+    for (const auto& [name, choice] : search.choices) all[name] = json::Value(choice);
+    doc["kernel_revision"] = json::Value(kKernelRevision);
+    doc["hardware_fp"]     = json::Value(hardware_fp_);
+    doc["choices"]         = json::Value(std::move(all));
+    if (store_.save_document("models", server_kernels_key(), json::Value(std::move(doc)))) saved_server_trials_ = search.trials;
+}
+
 // Batches run the server plan. A batch of one uses single-token kernels, which the text strategy tuned.
 void StrategyManager::on_server_batch() {
     if (!server_ || server_applied_) return;
@@ -508,6 +540,7 @@ TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
 
     std::vector<double> steps;
     std::size_t agree = 0, seen = 0;
+    double last_ms = 0.0;
     const auto pass = [&](std::size_t decode_steps, bool timed) {
         constexpr std::size_t kBlock = 16;
         PagedKVCache kv(workload_.layers, workload_.kv_heads, workload_.head_dim, B * ((len + decode_steps) / kBlock + 1), kBlock);
@@ -531,6 +564,7 @@ TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
             auto next = model_.forward_paged_batch(tokens, view.seq_lens, view.past_lens, view.block_tables,
                                                    view.max_blocks_per_seq, kv, {}, {}, planner_, pool_);
             const double ms = (wall_s() - t0) * 1e3;
+            last_ms = ms;
             if (!next) { out.error = next.error().message; return false; }
             if (next->size() != B) { out.error = "wrong number of tokens"; return false; }
             if (late()) { out.out_of_time = true; return false; }
@@ -553,7 +587,14 @@ TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
     };
     start();
     // Uploads and pipelines are not part of a request
-    if ((changed || is_reference) && !pass(1, false)) { model_.reset(); return out; }
+    if (changed || is_reference) {
+        if (!pass(is_reference ? 1 : 2, false)) { model_.reset(); return out; }
+        if (!is_reference && best_batch_ms_ > 0.0 && last_ms * static_cast<double>(kServerSteps) > 2.0 * best_batch_ms_) {
+            model_.reset();
+            out.error = "pruned: warm decode alone exceeds twice the best measured batch";
+            return out;
+        }
+    }
     start();
     const double t0 = wall_s();
     const bool ran = pass(kServerSteps, true);
@@ -569,6 +610,9 @@ TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
         return out;
     }
     out.correct = static_cast<double>(agree) >= kMinTokenAgreement * static_cast<double>(seen);
+    if (!out.correct) out.differs = std::to_string(agree) + " of " + std::to_string(seen) + " tokens agree";
+    const double batch_ms = out.metrics.first_ms + out.metrics.step_ms * static_cast<double>(kServerSteps);
+    if (out.correct && (best_batch_ms_ <= 0.0 || batch_ms < best_batch_ms_)) best_batch_ms_ = batch_ms;
     return out;
 }
 
@@ -958,6 +1002,7 @@ StrategyPlan StrategyManager::server_reference() const {
 // Placements that the batched path can execute: CPU, operators shared with a GPU, or a resident engine with a paged cache
 CandidateSet StrategyManager::server_candidates(CandidateSet text, const StrategyPlan& reference, bool deep) const {
     CandidateSet out;
+    out.rejected = std::move(text.rejected);
     for (StrategyCandidate& c : text.feasible) {
         const bool resident = c.plan.placement == Placement::GpuResident && c.plan.lm_head_on_gpu &&
                               hal::resident_serves_batches(hal::parse_backend_kind(c.plan.backend));
@@ -984,23 +1029,30 @@ CandidateSet StrategyManager::server_candidates(CandidateSet text, const Strateg
 Status StrategyManager::start_server(TuneMode mode) {
     const double t0 = wall_s();
     const std::string text_key = report_.key;
+    // The report of single requests, when they were tuned before
+    auto text_note = std::exchange(report_.note, {});
+    auto text_candidates = std::exchange(report_.candidates, {});
+    auto text_rejected   = std::exchange(report_.rejected, {});
+    auto text_decision   = std::exchange(report_.decision, {});
     serving_ = true;
     report_.key = report_.server_key = key_for(opts_.prompt_tokens);
     load_server();
     Status st;
     if (mode == TuneMode::Verify || (mode == TuneMode::Auto && server_ && server_->explored)) {
         report_.note = server_ ? "using the stored strategy" : "no stored strategy";
+    } else if (mode != TuneMode::Deep && used_s_ > 0.7 * opts_.startup_budget_s) {
+        report_.note = "single requests used the startup budget: batches run their plan and are tuned at the next start";
     } else {
         st = tune(mode, false);
     }
     serving_ = false;
     report_.key         = text_key;
-    report_.server_note = std::exchange(report_.note, {});
-    report_.server_candidates = std::exchange(report_.candidates, {});
-    report_.server_rejected   = std::exchange(report_.rejected, {});
-    report_.decision = {};
+    report_.server_note = std::exchange(report_.note, std::move(text_note));
+    report_.server_candidates = std::exchange(report_.candidates, std::move(text_candidates));
+    report_.server_rejected   = std::exchange(report_.rejected, std::move(text_rejected));
+    report_.decision = std::move(text_decision);
     apply_default();
-    used_s_ = wall_s() - t0;
+    used_s_ += wall_s() - t0;
     return st;
 }
 
@@ -1265,6 +1317,7 @@ Status StrategyManager::start(TuneMode mode) {
     if (mode == TuneMode::Offline) return restore_prepared(true);
     const bool persistent = (mode == TuneMode::Auto || mode == TuneMode::Deep || mode == TuneMode::Quick) && !serves_batches();
     if (persistent) (void)restore_prepared(false);
+    if (serves_batches() && mode == TuneMode::Auto) load_server_kernels();
     if (mode == TuneMode::Off) { report_.note = "tuning is off: automatic placement and profile kernels"; return {}; }
     if (workload_.ops.empty() && !opts_.validation_tokens.empty())
         return fail(ErrorCode::InvalidArgument, "Model cannot validate a trusted example");
@@ -1274,8 +1327,15 @@ Status StrategyManager::start(TuneMode mode) {
     if (mode == TuneMode::Deep && persistent) search.incumbents.swap(search.choices);
     used_s_ = 0.0;
     server_.reset();
-    if (serves_batches())
+    const auto serve = [&] {
+        if (!serves_batches()) return;
         if (auto served = start_server(mode); !served) report_.warnings.push_back("server strategy: " + served.error().message);
+    };
+    // Batches matter most to a server, so they are tuned first. But where the resident engine of a device serves them, single
+    // requests come first: they check the device against the CPU, and batches then start from a verified plan that is already loaded.
+    const bool device_serves = serves_batches() && hetero_ && hetero_->gpu_allowed() && hal::resident_serves_batches(hetero_->gpu_profile().caps.backend);
+    if (!device_serves) serve();
+    const double text_start = wall_s();
     const std::string drift_key = report_.key + "-drift";
     const auto& cur = table_[bucket_index(opts_.prompt_tokens)];
     const bool drifted = store_.load_document("models", drift_key).has_value() ||
@@ -1289,6 +1349,10 @@ Status StrategyManager::start(TuneMode mode) {
     } else {
         st = mode == TuneMode::Verify ? verify() : tune(mode, drifted);
         if (st && drifted && mode != TuneMode::Verify) store_.remove_document("models", drift_key);
+    }
+    if (device_serves) {
+        used_s_ = wall_s() - text_start;
+        serve();
     }
     const bool primary_verified = cur && cur->status == Validation::Validated && cur->measured.valid() &&
         std::any_of(report_.candidates.begin(), report_.candidates.end(), [&](const auto& c) {
@@ -1511,7 +1575,7 @@ bool StrategyManager::make_prompt() {
     for (std::size_t i = 0; i < prompt_.size(); ++i) prompt_[i] = (i * 7919 + 1013) % span;
     if (use_bos && !prompt_.empty()) prompt_[0] = workload_.bos_token_id;
     reference_ = {};
-    best_request_ms_ = 0;
+    best_request_ms_ = best_batch_ms_ = 0;
     cpu_logits_.clear();
     const auto n = std::min(kLogitsTokens, prompt_.size());
     validation_prompts_.clear();
@@ -1648,7 +1712,11 @@ Status StrategyManager::tune(TuneMode mode, bool reopen) {
 
     const double setup = wall_s();
     // Resolving the text default uploads what the first request would upload anyway
+    const auto& text = table_[bucket];
+    const bool verified_device = serving_ && text && text->status == Validation::Validated && text->plan.placement == Placement::GpuResident &&
+        text->plan.lm_head_on_gpu && hal::resident_serves_batches(hal::parse_backend_kind(text->plan.backend));
     StrategyPlan fallback = !serving_ ? model_.resolve_plan(planner_)
+                                : verified_device ? text->plan       // compared with the CPU as the plan of single requests
                                 : (mask_ & kCpuBit) ? StrategyPlan{} // nothing to upload, so it always gets measured
                                 : server_reference();
     if (!serving_ && !opts_.benchmark_pin.empty()) {
@@ -1753,7 +1821,9 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
         if (fallback_key == keys[0] && !(fallback == cands[0].plan) && !screened(fallback_key)) fallback_key += "/default";
         add(fallback, std::move(fallback_key), true, {});
         if (earlier) add(*earlier, placement_key(*earlier) + "/earlier", true, {});
-        CandidateSet set = generate_candidates(planning_input(deep, fallback));
+        // The server compares with the CPU, but its accelerator is the one a text request would use: without naming it,
+        // the resident engine counts as a second device to upload to and is never tried
+        CandidateSet set = generate_candidates(planning_input(deep, serving_ ? server_reference() : fallback));
         if (serving_) set = server_candidates(std::move(set), server_reference(), deep);
         else if (!opts_.benchmark_pin.empty()) set.feasible.clear();
         for (StrategyCandidate& c : set.feasible) {

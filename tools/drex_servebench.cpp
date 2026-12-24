@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <random>
@@ -31,6 +32,7 @@ using Clock = std::chrono::steady_clock;
 
 struct Args {
     std::string model, hw = "all", tune;
+    std::string strategy_report;        // file for every candidate and measurement
     std::vector<double> clients{1, 4, 8}, rates;
     std::size_t prompt = 128, gen = 64, requests = 0, shared = 0, max_batch = 16, max_seq = 2048, kv_blocks = 2048;
     double spread = 0.0, prompt_step_ms = 200.0;
@@ -42,7 +44,7 @@ struct Args {
 void usage() {
     std::puts("drex_servebench --model <file> [--clients 1,4,8] [--rate 2,4] [--requests N] [--prompt 128] [--gen 64]\n"
               "                [--spread 0.5] [--shared N] [--max-batch 16] [--max-seq 2048] [--kv-blocks 2048] [--hw cpu|all] [--tune MODE]\n"
-              "                [--prompt-step-ms 200] [--prefix-cache on|off] [--speculate off|on] [--slots on|off]\n"
+              "                [--prompt-step-ms 200] [--prefix-cache on|off] [--speculate off|on] [--slots on|off] [--strategy-report FILE]\n"
               "--clients: closed loop, one run per number.   --rate: random arrivals per second, one run per number.\n"
               "--spread:  prompt and output lengths vary by up to this fraction.   --shared: first N prompt tokens are the same.\n"
               "--requests: per run (default: 4 per client, or 32 for --rate).");
@@ -157,6 +159,7 @@ int main(int argc, char** argv) {
         else if (k == "--slots") a.slots = v != "off";
         else if (k == "--hw") a.hw = v;
         else if (k == "--tune") a.tune = v;
+        else if (k == "--strategy-report") a.strategy_report = v;
         else { usage(); return 2; }
     }
     if (a.model.empty()) { usage(); return 2; }
@@ -181,8 +184,12 @@ int main(int argc, char** argv) {
     if (!a.tune.empty()) o.tune = drex::strategy::parse_tune_mode(a.tune);
     drex::DrexRuntime rt(o);
     if (auto st = rt.load_model(path); !st) { std::cerr << "Load failed: " << st.error().message << "\n"; return 1; }
+    if (!a.strategy_report.empty()) std::ofstream(a.strategy_report, std::ios::binary) << rt.strategy_report() << "\n";
     drex::ContinuousBatchScheduler sched(&rt, &tok, a.max_batch, a.max_seq, a.kv_blocks, 16, {a.prompt_step_ms, a.prefix_cache, a.speculate, a.slots});
+    const auto t0 = std::chrono::steady_clock::now();
     sched.start();
+    std::printf("ready after %.2f s: model %.2f s, every batch size %.2f s\n", rt.ready_report().total_s() + std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                rt.ready_report().total_s(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     drex::ThreadPool::unpin_current_thread();
 
     // The same requests for every engine version: fixed seed, token ids without a meaning
