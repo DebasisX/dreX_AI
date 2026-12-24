@@ -61,7 +61,7 @@ endforeach()
 
 # ---- what programs and users see ----
 if(MSVC)
-    set(_any_cpu /O2 /W4)
+    set(_any_cpu /utf-8 /O2 /W4)
 else()
     set(_any_cpu -O2 -march=x86-64 -Wall -Wextra)
 endif()

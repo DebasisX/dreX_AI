@@ -30,7 +30,8 @@ endif()
 # (WIN32 definitions applied above)
 
 if(MSVC)
-    list(APPEND DREX_COMPILE_FLAGS /O2 /Oi /Ot /fp:precise /W4 /wd4100 /wd4244 /wd4267)
+    # /utf-8: the sources are UTF-8. Without it, characters the Windows code page lacks become "?", in tokenizer tables too.
+    list(APPEND DREX_COMPILE_FLAGS /utf-8 /O2 /Oi /Ot /fp:precise /W4 /wd4100 /wd4244 /wd4267)
     if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         list(APPEND DREX_COMPILE_FLAGS /GL)
     endif()

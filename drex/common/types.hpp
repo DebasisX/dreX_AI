@@ -112,12 +112,13 @@ using mdspan4d = std::mdspan<T, std::dextents<std::size_t, 4>>;
 
 #else
 
+// As strict as the standard: f({pointer, rows, cols}) does not compile, name the type
 template <typename T>
 class mdspan1d {
 public:
     using element_type = T;
     constexpr mdspan1d() noexcept = default;
-    constexpr mdspan1d(T* p, std::size_t d0) noexcept : ptr_(p), d0_(d0) {}
+    constexpr explicit mdspan1d(T* p, std::size_t d0) noexcept : ptr_(p), d0_(d0) {}
     // Implicit mutable -> const view conversion (mirrors std::mdspan semantics).
     template <typename U>
         requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
@@ -137,7 +138,7 @@ class mdspan2d {
 public:
     using element_type = T;
     constexpr mdspan2d() noexcept = default;
-    constexpr mdspan2d(T* p, std::size_t r, std::size_t c) noexcept : ptr_(p), d0_(r), d1_(c) {}
+    constexpr explicit mdspan2d(T* p, std::size_t r, std::size_t c) noexcept : ptr_(p), d0_(r), d1_(c) {}
     // Implicit mutable -> const view conversion (mirrors std::mdspan semantics).
     template <typename U>
         requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
@@ -158,7 +159,7 @@ class mdspan3d {
 public:
     using element_type = T;
     constexpr mdspan3d() noexcept = default;
-    constexpr mdspan3d(T* p, std::size_t d0, std::size_t d1, std::size_t d2) noexcept
+    constexpr explicit mdspan3d(T* p, std::size_t d0, std::size_t d1, std::size_t d2) noexcept
         : ptr_(p), d0_(d0), d1_(d1), d2_(d2) {}
     template <typename U>
         requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)
@@ -181,7 +182,7 @@ class mdspan4d {
 public:
     using element_type = T;
     constexpr mdspan4d() noexcept = default;
-    constexpr mdspan4d(T* p, std::size_t d0, std::size_t d1, std::size_t d2, std::size_t d3) noexcept
+    constexpr explicit mdspan4d(T* p, std::size_t d0, std::size_t d1, std::size_t d2, std::size_t d3) noexcept
         : ptr_(p), d0_(d0), d1_(d1), d2_(d2), d3_(d3) {}
     template <typename U>
         requires(std::is_same_v<std::remove_const_t<T>, U> && std::is_const_v<T>)

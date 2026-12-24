@@ -165,17 +165,17 @@ DREX_TEST(tile_fused_operators_match_separate_ones, "kernels,cpu,tile") {
         (void)tile::select_kernel(kern->name);
         std::vector<bf16> qo(M * 70), ko(M * 20), vo(M * 20), q1(M * 70), k1(M * 20), v1(M * 20);
         const mdspan2d<const bf16> A(a.data(), M, K);
-        ops::fused_qkv_quant_bf16_out({qo.data(), M, 70}, {ko.data(), M, 20}, {vo.data(), M, 20}, A, q, nullptr, k, nullptr, v, nullptr, planner, pool);
+        ops::fused_qkv_quant_bf16_out(mdspan2d<bf16>(qo.data(), M, 70), mdspan2d<bf16>(ko.data(), M, 20), mdspan2d<bf16>(vo.data(), M, 20), A, q, nullptr, k, nullptr, v, nullptr, planner, pool);
         // One operator uses one arithmetic: when a kernel has no integer path for one of the formats, all weights run in float
         if (tile::Int8Rows::handles(*kern, q) != tile::Int8Rows::handles(*kern, v)) (void)tile::select_kernel("avx2_f32_6x32"); // only the AVX2 kernel lacks some
-        ops::linear_quant_bf16_out({q1.data(), M, 70}, A, q, nullptr, planner, pool);
-        ops::linear_quant_bf16_out({k1.data(), M, 20}, A, k, nullptr, planner, pool);
-        ops::linear_quant_bf16_out({v1.data(), M, 20}, A, v, nullptr, planner, pool);
+        ops::linear_quant_bf16_out(mdspan2d<bf16>(q1.data(), M, 70), A, q, nullptr, planner, pool);
+        ops::linear_quant_bf16_out(mdspan2d<bf16>(k1.data(), M, 20), A, k, nullptr, planner, pool);
+        ops::linear_quant_bf16_out(mdspan2d<bf16>(v1.data(), M, 20), A, v, nullptr, planner, pool);
         t.expect(same(qo, q1) && same(ko, k1) && same(vo, v1), std::string(kern->name) + ": fused QKV");
 
         (void)tile::select_kernel(kern->name);
         std::vector<bf16> g(M * 20), gf(M * 20), uf(M * 20);
-        ops::fused_gate_up_swiglu_quant_bf16({g.data(), M, 20}, A, k, v, planner, pool);
+        ops::fused_gate_up_swiglu_quant_bf16(mdspan2d<bf16>(g.data(), M, 20), A, k, v, planner, pool);
         double worst = 0.0;
         for (std::size_t i = 0; i < g.size(); ++i) {
             const double x = k1[i].to_float(), want = x / (1.0 + std::exp(-x)) * v1[i].to_float();
@@ -209,7 +209,7 @@ DREX_TEST(int8_panels_match_reference_and_single_rows, "kernels,cpu,tile,quant")
             for (auto& v : a) v = bf16::from_float(nd(rng));
             std::vector<float> bias(N), row(K);
             for (auto& v : bias) v = nd(rng);
-            ops::linear_quant_bf16_out({all.data(), M, N}, {a.data(), M, K}, w, bias.data(), planner, pool);
+            ops::linear_quant_bf16_out(mdspan2d<bf16>(all.data(), M, N), mdspan2d<const bf16>(a.data(), M, K), w, bias.data(), planner, pool);
             double worst = 0.0;
             for (std::size_t n = 0; n < N; ++n) {
                 ops::dequantize_row_to_f32(src, n, row.data());
@@ -223,7 +223,7 @@ DREX_TEST(int8_panels_match_reference_and_single_rows, "kernels,cpu,tile,quant")
             std::size_t differ = 0;
             for (const std::size_t batch : {1u, 2u, 5u, 7u, 13u}) {
                 std::vector<bf16> part(batch * N);
-                ops::linear_quant_bf16_out({part.data(), batch, N}, {a.data() + 9 * K, batch, K}, w, bias.data(), planner, pool);
+                ops::linear_quant_bf16_out(mdspan2d<bf16>(part.data(), batch, N), mdspan2d<const bf16>(a.data() + 9 * K, batch, K), w, bias.data(), planner, pool);
                 for (std::size_t i = 0; i < part.size(); ++i) differ += part[i].bits != all[9 * N + i].bits;
             }
             t.expect(differ == 0, what + std::to_string(differ) + " values depend on the batch size");
@@ -296,13 +296,13 @@ DREX_TEST(compact_panels_match_reference_and_single_rows, "kernels,cpu,tile,quan
         std::vector<bf16> out(M * N), kq(M * N), kk(M * 21), kv(M * 21), first(N);
         std::vector<float> logits(M * N);
         const mdspan2d<const bf16> A(a.data(), M, K);
-        ops::linear_quant_bf16_out({out.data(), M, N}, A, w, bias.data(), planner, pool);
-        ops::fused_qkv_quant_bf16_out({kq.data(), M, N}, {kk.data(), M, 21}, {kv.data(), M, 21}, A, w, bias.data(), v, nullptr, v, nullptr, planner, pool);
-        ops::linear_quant_f32_out({logits.data(), M, N}, A, w, bias.data(), planner, pool);
+        ops::linear_quant_bf16_out(mdspan2d<bf16>(out.data(), M, N), A, w, bias.data(), planner, pool);
+        ops::fused_qkv_quant_bf16_out(mdspan2d<bf16>(kq.data(), M, N), mdspan2d<bf16>(kk.data(), M, 21), mdspan2d<bf16>(kv.data(), M, 21), A, w, bias.data(), v, nullptr, v, nullptr, planner, pool);
+        ops::linear_quant_f32_out(mdspan2d<float>(logits.data(), M, N), A, w, bias.data(), planner, pool);
         std::size_t differ = 0;
         for (std::size_t i = 0; i < out.size(); ++i) differ += out[i].bits != kq[i].bits || out[i].bits != bf16::from_float(logits[i]).bits;
         for (std::size_t m = 0; m < M; ++m) {
-            ops::linear_quant_bf16_out({first.data(), 1, N}, {a.data() + m * K, 1, K}, w, bias.data(), planner, pool);
+            ops::linear_quant_bf16_out(mdspan2d<bf16>(first.data(), 1, N), mdspan2d<const bf16>(a.data() + m * K, 1, K), w, bias.data(), planner, pool);
             for (std::size_t n = 0; n < N; ++n) differ += first[n].bits != out[m * N + n].bits;
         }
         t.expect(differ == 0, what + std::to_string(differ) + " values differ between operators or batch sizes");
