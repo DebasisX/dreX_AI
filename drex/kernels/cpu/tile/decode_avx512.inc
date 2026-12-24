@@ -270,7 +270,9 @@ inline bool decode_compact_panel(const PanelSource& src, Emit&& emit) {
 
 // ---- attention ----
 
-inline __m512 exp_ps(__m512 x) { // x <= 0
+// x <= 0. Results below 2e-35 become zero: they cannot change a sum, and denormal numbers would slow every later step.
+inline __m512 exp_ps(__m512 x) {
+    const __mmask16 counts = _mm512_cmp_ps_mask(x, _mm512_set1_ps(-80.0f), _CMP_GT_OQ);
     const __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, _mm512_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     const __m512 r = _mm512_fnmadd_ps(n, _mm512_set1_ps(0.6931471805599453f), x);
     __m512 p = _mm512_set1_ps(0.008333334f);
@@ -279,7 +281,7 @@ inline __m512 exp_ps(__m512 x) { // x <= 0
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(0.5f));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
     p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
-    return _mm512_scalef_ps(p, n);
+    return _mm512_maskz_scalef_ps(counts, p, n);
 }
 
 float probabilities(const float* s, std::size_t n, float scale, std::uint16_t* p) {
@@ -315,3 +317,38 @@ inline __m512i column_group(const std::uint16_t* rows, std::size_t n, std::size_
     const __mmask16 mask = static_cast<__mmask16>(cols - c >= 16 ? 0xFFFFu : (1u << (cols - c)) - 1u);
     return _mm512_cvtepu16_epi32(_mm256_maskz_loadu_epi16(mask, rows + t * cols + c));
 }
+
+// ---- attention for a few queries ----
+
+using Vec = __m512;
+constexpr std::size_t kWidth = 16;
+inline Vec v_zero() { return _mm512_setzero_ps(); }
+inline Vec v_load(const float* p) { return _mm512_loadu_ps(p); }
+inline void v_store(float* p, Vec v) { _mm512_storeu_ps(p, v); }
+inline Vec v_set1(float x) { return _mm512_set1_ps(x); }
+inline Vec v_fma(Vec a, Vec b, Vec c) { return _mm512_fmadd_ps(a, b, c); }
+inline Vec v_widen(const std::uint16_t* p) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))), 16));
+}
+inline Vec v_mul(Vec a, Vec b) { return _mm512_mul_ps(a, b); }
+inline Vec v_even(const std::uint16_t* p) { return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_loadu_si512(p), 16)); }
+inline Vec v_odd(const std::uint16_t* p) { return _mm512_castsi512_ps(_mm512_and_si512(_mm512_loadu_si512(p), _mm512_set1_epi32(static_cast<int>(0xFFFF0000u)))); }
+inline void v_split(const std::uint16_t* p, float* out) { v_store(out, v_even(p)); v_store(out + 16, v_odd(p)); }
+inline __m512i round_half(Vec v) { // to nearest, ties to even; the upper 16 bits are the bf16
+    const __m512i x = _mm512_castps_si512(v), odd = _mm512_and_si512(_mm512_srli_epi32(x, 16), _mm512_set1_epi32(1));
+    return _mm512_add_epi32(x, _mm512_add_epi32(_mm512_set1_epi32(0x7FFF), odd));
+}
+inline void v_join(Vec even, Vec odd, std::uint16_t* out) {
+    _mm512_storeu_si512(out, _mm512_mask_blend_epi16(0xAAAAAAAAu, _mm512_srli_epi32(round_half(even), 16), round_half(odd)));
+}
+inline __m512 sum_pairs4(__m512 a, __m512 b, __m512 c, __m512 d) { // per 128 bits: the sums of a, b, c, d
+    const __m512 ab = _mm512_add_ps(_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b)), cd = _mm512_add_ps(_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
+    return _mm512_add_ps(_mm512_shuffle_ps(ab, cd, 0x44), _mm512_shuffle_ps(ab, cd, 0xEE));
+}
+inline __m256 v_sum8(Vec a, Vec b, Vec c, Vec d, Vec e, Vec f, Vec g, Vec h) {
+    const __m512 u = sum_pairs4(a, b, c, d), v = sum_pairs4(e, f, g, h);
+    const __m512 x = _mm512_add_ps(_mm512_shuffle_f32x4(u, v, 0x88), _mm512_shuffle_f32x4(u, v, 0xDD));
+    const __m256 lo = _mm512_castps512_ps256(x), hi = _mm512_extractf32x8_ps(x, 1);
+    return _mm256_add_ps(_mm256_permute2f128_ps(lo, hi, 0x20), _mm256_permute2f128_ps(lo, hi, 0x31));
+}
+#include "drex/kernels/cpu/tile/attention_rows.inc"

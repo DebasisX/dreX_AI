@@ -37,6 +37,20 @@ struct PanelSource {
     std::size_t         cols   = 0;
 };
 
+// Attention for a few queries, tokens as rows. `padded` row lengths are multiples of 32; float rows are 64-byte aligned.
+struct RowAttention {
+    // bf16 rows -> float rows in a private order (even and odd values apart) that q, k, v and acc share
+    void (*split)(const std::uint16_t* rows, std::size_t n, std::size_t cols, std::size_t padded, float* dst);
+    void (*scores)(const float* q, const float* k, std::size_t n, std::size_t padded, float* s);               // s[t] = q * k[t]; n % 8 == 0
+    // acc[h] += sum over t of p[h][t] * v[t]
+    void (*add)(const float* p, std::size_t ldp, std::size_t heads, const float* v, std::size_t n, std::size_t padded, float* acc);
+    // The same for one head from bf16 rows, `cols` a multiple of 32
+    void (*scores_bf16)(const float* q, const std::uint16_t* k, std::size_t n, std::size_t cols, float* s);
+    void (*add_bf16)(const float* p, const std::uint16_t* v, std::size_t n, std::size_t cols, float* acc);
+    void (*widen)(const std::uint16_t* src, std::size_t n, float* dst);                    // plain bf16 -> float
+    void (*join)(const float* acc, float factor, std::size_t cols, std::uint16_t* out);    // acc * factor -> bf16 in normal order
+};
+
 struct TileKernel {
     const char* name;
     PanelType   panel;
@@ -61,6 +75,7 @@ struct TileKernel {
     void (*pack_columns)(const std::uint16_t* rows, std::size_t n, std::size_t cols, std::size_t padded_cols, std::size_t panel_stride, void* dst);
     // p[i] = bf16(exp(s[i] * scale - max)); returns the sum of the rounded values
     float (*probabilities)(const float* s, std::size_t n, float scale, std::uint16_t* p);
+    const RowAttention* few_queries;
 
     // For quantized weights, when integer arithmetic is faster than decoding them to this kernel's type
     const struct Int8PanelKernel* int8 = nullptr;

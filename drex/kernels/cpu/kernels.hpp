@@ -656,11 +656,14 @@ inline void flash_gqa_bf16(
     const bf16* v_base = V_cache.data_handle();
     bf16* o_base = Out.data_handle();
 
-    // Prompts: two matrix products with the tile kernels
-    if (past_len + seq_q <= max_seq &&
-        tile::attention({q_base, o_base, seq_q, past_len, num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap},
-                        [=](bool values, std::size_t kvh, std::size_t t, std::size_t, bf16*) { return (values ? v_base : k_base) + (kvh * max_seq + t) * head_dim; },
-                        pool, planner.plan_attention(num_heads * seq_q, past_len + seq_q).num_threads)) return;
+    // Prompts: two matrix products with the tile kernels. A few queries: one pass over the keys, one over the values.
+    if (past_len + seq_q <= max_seq) {
+        const tile::AttentionJob job{q_base, o_base, seq_q, past_len, num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap};
+        const auto rows = [=](bool values, std::size_t kvh, std::size_t t, std::size_t, bf16*) { return (values ? v_base : k_base) + (kvh * max_seq + t) * head_dim; };
+        const std::size_t threads = planner.plan_attention(num_heads * seq_q, past_len + seq_q).num_threads;
+        if (tile::attention(job, rows, pool, threads) ||
+            tile::attention_rows({&job, 1}, [&](std::size_t, auto... at) { return rows(at...); }, pool, threads)) return;
+    }
 
     // CPU Split-KV FlashDecoding: partition active KV window across threads when single-token decode has spare cores!
     const std::size_t kv_len_dec = std::min(past_len + 1, max_seq);
@@ -1306,8 +1309,11 @@ inline void flash_gqa_quant_kv(
         }
         return stage;
     };
-    if (past_len + seq_q <= max_seq && head_dim <= 1024 &&
-        tile::attention({q_base, o_base, seq_q, past_len, num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap}, decode, pool, plan.num_threads)) return;
+    if (past_len + seq_q <= max_seq && head_dim <= 1024) {
+        const tile::AttentionJob job{q_base, o_base, seq_q, past_len, num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap};
+        if (tile::attention(job, decode, pool, plan.num_threads) ||
+            tile::attention_rows({&job, 1}, [&](std::size_t, auto... at) { return decode(at...); }, pool, plan.num_threads)) return;
+    }
 
     pool.parallel_for(total_work, 1, plan.num_threads,
         [=](std::size_t w0, std::size_t w1, std::size_t) {
@@ -1405,6 +1411,17 @@ inline void flash_gqa_paged_bf16(
         return pool_p + ((blk * num_layers + layer_idx) * num_kv_heads + kvh) * head_block_stride + pos % block_size * head_dim;
     };
 
+    const auto rows_of = [=](const std::uint32_t* bt, bool values, std::size_t kvh, std::size_t t, std::size_t n, bf16* stage) -> const bf16* {
+        const bf16* p = values ? v_pool : k_pool;
+        if (t % block_size + n <= block_size) return slot_of(bt, p, kvh, t);
+        for (std::size_t i = 0; i < n; ++i) std::copy_n(slot_of(bt, p, kvh, t + i), head_dim, stage + i * head_dim);
+        return stage;
+    };
+
+    // Sequences with a few queries are computed together
+    std::vector<tile::AttentionJob> few;
+    std::vector<const std::uint32_t*> few_tables;
+    std::size_t few_work = 0, few_len = 0;
     // Rows left for the row kernels: sequence, position in it, and row in Q and Out
     std::vector<std::size_t> tok_b, tok_qi, tok_row;
     std::size_t off = 0;
@@ -1415,16 +1432,19 @@ inline void flash_gqa_paged_bf16(
         }
         const std::uint32_t* bt = block_tables.data() + b * max_blocks_per_seq;
         const std::size_t kv_len = past_lens[b] + seq_lens[b], width = num_heads * head_dim;
-        if (kv_len <= max_blocks_per_seq * block_size && off + seq_lens[b] <= total_tok &&
-            tile::attention({q_base + off * width, o_base + off * width, seq_lens[b], past_lens[b], num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap},
-                            [&](bool values, std::size_t kvh, std::size_t t, std::size_t n, bf16* stage) -> const bf16* {
-                                const bf16* p = values ? v_pool : k_pool;
-                                if (t % block_size + n <= block_size) return slot_of(bt, p, kvh, t);
-                                for (std::size_t i = 0; i < n; ++i) std::copy_n(slot_of(bt, p, kvh, t + i), head_dim, stage + i * head_dim);
-                                return stage;
-                            }, pool, planner.plan_attention(num_heads * seq_lens[b], kv_len).num_threads)) {
-            off += seq_lens[b];
-            continue;
+        if (seq_lens[b] > 0 && kv_len <= max_blocks_per_seq * block_size && off + seq_lens[b] <= total_tok) {
+            const tile::AttentionJob job{q_base + off * width, o_base + off * width, seq_lens[b], past_lens[b], num_heads, num_kv_heads, head_dim, sliding_window, scale, logit_softcap};
+            const bool done = tile::attention(job, [&](auto... at) { return rows_of(bt, at...); }, pool, planner.plan_attention(num_heads * seq_lens[b], kv_len).num_threads);
+            if (done || tile::has_attention_rows()) {
+                if (!done) {
+                    few.push_back(job);
+                    few_tables.push_back(bt);
+                    few_work += num_heads * seq_lens[b];
+                    few_len = std::max(few_len, kv_len);
+                }
+                off += seq_lens[b];
+                continue;
+            }
         }
         for (std::size_t q = 0; q < seq_lens[b] && off < total_tok; ++q, ++off) {
             tok_b.push_back(b);
@@ -1432,6 +1452,9 @@ inline void flash_gqa_paged_bf16(
             tok_row.push_back(off);
         }
     }
+
+    if (!few.empty())
+        (void)tile::attention_rows(few, [&](std::size_t job, auto... at) { return rows_of(few_tables[job], at...); }, pool, planner.plan_attention(few_work, few_len).num_threads);
 
     const std::size_t num_rows = tok_row.size(), total_work = num_heads * num_rows;
     if (num_rows == 0) return;

@@ -156,7 +156,7 @@ void pack_columns(const std::uint16_t* rows, std::size_t n, std::size_t cols, st
     }
 }
 
-constexpr TileKernel kKernel{"amx_bf16_32x32", PanelType::Bf16Pairs, 32, 32, 256, 32, strip_bytes, pack_strip, run, decode_panel, pack_panel, pack_columns, probabilities};
+constexpr TileKernel kKernel{"amx_bf16_32x32", PanelType::Bf16Pairs, 32, 32, 256, 32, strip_bytes, pack_strip, run, decode_panel, pack_panel, pack_columns, probabilities, &kRowAttention};
 
 } // namespace
 

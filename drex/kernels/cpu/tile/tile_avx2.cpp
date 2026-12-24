@@ -186,8 +186,10 @@ void pack_columns(const std::uint16_t* rows, std::size_t n, std::size_t cols, st
     }
 }
 
-inline __m256 exp_ps(__m256 x) { // x <= 0
-    x = _mm256_max_ps(x, _mm256_set1_ps(-87.0f));
+// x <= 0. Results below 2e-35 become zero: they cannot change a sum, and denormal numbers would slow every later step.
+inline __m256 exp_ps(__m256 x) {
+    const __m256 counts = _mm256_cmp_ps(x, _mm256_set1_ps(-80.0f), _CMP_GT_OQ);
+    x = _mm256_max_ps(x, _mm256_set1_ps(-80.0f));
     const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     const __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.6931471805599453f), x);
     __m256 p = _mm256_set1_ps(0.008333334f);
@@ -196,7 +198,7 @@ inline __m256 exp_ps(__m256 x) { // x <= 0
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-    return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23)));
+    return _mm256_and_ps(counts, _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p), _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23))));
 }
 
 float probabilities(const float* s, std::size_t n, float scale, std::uint16_t* p) {
@@ -235,7 +237,35 @@ float probabilities(const float* s, std::size_t n, float scale, std::uint16_t* p
     return ((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]));
 }
 
-constexpr TileKernel kKernel{"avx2_f32_6x32", PanelType::F32, MR, 32, 256, 32, strip_bytes, pack_strip, run, decode_panel, pack_panel, pack_columns, probabilities};
+using Vec = __m256;
+constexpr std::size_t kWidth = 8;
+inline Vec v_zero() { return _mm256_setzero_ps(); }
+inline Vec v_load(const float* p) { return _mm256_loadu_ps(p); }
+inline void v_store(float* p, Vec v) { _mm256_storeu_ps(p, v); }
+inline Vec v_set1(float x) { return _mm256_set1_ps(x); }
+inline Vec v_fma(Vec a, Vec b, Vec c) { return _mm256_fmadd_ps(a, b, c); }
+inline Vec v_widen(const std::uint16_t* p) { return widen_bf16(p); }
+inline Vec v_mul(Vec a, Vec b) { return _mm256_mul_ps(a, b); }
+inline Vec v_even(const std::uint16_t* p) { return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), 16)); }
+inline Vec v_odd(const std::uint16_t* p) {
+    return _mm256_castsi256_ps(_mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), _mm256_set1_epi32(static_cast<int>(0xFFFF0000u))));
+}
+inline void v_split(const std::uint16_t* p, float* out) { v_store(out, v_even(p)); v_store(out + 8, v_odd(p)); }
+inline __m256i round_half(Vec v) { // to nearest, ties to even; the upper 16 bits are the bf16
+    const __m256i x = _mm256_castps_si256(v), odd = _mm256_and_si256(_mm256_srli_epi32(x, 16), _mm256_set1_epi32(1));
+    return _mm256_add_epi32(x, _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), odd));
+}
+inline void v_join(Vec even, Vec odd, std::uint16_t* out) {
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), _mm256_blend_epi16(_mm256_srli_epi32(round_half(even), 16), round_half(odd), 0xAA));
+}
+inline __m256 sum_pairs4(__m256 a, __m256 b, __m256 c, __m256 d) { return _mm256_hadd_ps(_mm256_hadd_ps(a, b), _mm256_hadd_ps(c, d)); } // per 128 bits: the sums of a, b, c, d
+inline __m256 v_sum8(Vec a, Vec b, Vec c, Vec d, Vec e, Vec f, Vec g, Vec h) {
+    const __m256 u = sum_pairs4(a, b, c, d), v = sum_pairs4(e, f, g, h);
+    return _mm256_add_ps(_mm256_permute2f128_ps(u, v, 0x20), _mm256_permute2f128_ps(u, v, 0x31));
+}
+#include "drex/kernels/cpu/tile/attention_rows.inc"
+
+constexpr TileKernel kKernel{"avx2_f32_6x32", PanelType::F32, MR, 32, 256, 32, strip_bytes, pack_strip, run, decode_panel, pack_panel, pack_columns, probabilities, &kRowAttention};
 
 } // namespace
 } // namespace drex::tile

@@ -18,7 +18,8 @@ large output tile in registers, so the machine is limited by its multipliers ins
 | `int8_panels.inc` | the integer kernel and its on-the-fly panels, compiled into both files above |
 | `blocks_avx2.inc` | AVX2 readers for the quantized formats, shared by the float and integer files |
 | `decode_avx512.inc` | vector decoders for the weight formats, compiled into `tile_amx.cpp` and `tile_avx512.cpp` |
-| `tile_attention.hpp` | prompt attention as two matrix products, for contiguous, paged and quantized KV |
+| `tile_attention.hpp` | attention: two matrix products for prompts, `attention_rows` for a few queries; contiguous, paged and quantized KV |
+| `attention_rows.inc` | the kernels of `attention_rows`, compiled for AVX-512 (`decode_avx512.inc`) and AVX2 (`tile_avx2.cpp`) |
 | `tile_scratch.hpp` | per-thread scratch memory |
 | `tile_linear.hpp` | the driver: linear, fused QKV and fused gate/up over blocks of rows and outputs |
 
@@ -42,6 +43,12 @@ packs while the model loads. The AVX-512 kernel reads two panels in turn and spr
 
 **Attention.** With 16 or more queries, keys and values are packed once per KV head and every query block multiplies them.
 The result has the same bits for any number of queries or threads and for contiguous or paged KV.
+
+**Attention for a few queries.** Single tokens, prompts under 16 tokens and decode batches use `attention_rows`: all heads that
+share a KV head read its keys once, then its values once. bf16 is split into even and odd values, which takes one shift and one
+mask instead of a widening shuffle; queries, keys, values and sums all use that order. A head with keys of its own computes
+straight from the cache. Tokens are added in order and every query on its own, so the bits do not depend on the batch, the
+threads or the KV store. Fetching the next tile during the computation was tried and gave nothing on average.
 
 **When they run.** `min_rows()` in `tile_linear.hpp`. Below it, the row kernels in `quant_weights.hpp` and
 `pack_b.hpp` run. `DREX_TILE_KERNEL=off` or a kernel name overrides the choice

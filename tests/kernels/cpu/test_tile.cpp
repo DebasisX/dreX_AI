@@ -325,6 +325,8 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
     struct Case { std::size_t queries, past, H, G, D, window; float softcap; };
     const Case cases[] = {
         {16, 0, 4, 2, 64, 0, 0.0f},   {77, 0, 4, 1, 48, 0, 0.0f},    {200, 0, 2, 2, 128, 0, 0.0f}, {33, 611, 4, 2, 64, 0, 0.0f},
+        {1, 0, 4, 2, 64, 0, 0.0f},    {1, 700, 8, 2, 64, 0, 0.0f},   {5, 333, 6, 2, 128, 0, 0.0f},  {3, 90, 7, 1, 80, 40, 0.0f},
+        {15, 17, 3, 3, 30, 0, 4.0f},  {2, 1000, 2, 1, 256, 0, 0.0f},
         {130, 300, 2, 1, 32, 97, 0.0f}, {50, 0, 2, 2, 30, 7, 0.0f},  {64, 40, 2, 1, 256, 0, 5.0f}, {19, 500, 3, 3, 64, 256, 3.0f}};
     for (const Case& c : cases) {
         const std::size_t T = c.past + c.queries, cap = T + 5, W = c.H * c.D, block = 24, pages = (cap + block - 1) / block, layers = 2;
@@ -398,6 +400,22 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
                 dense(0, cut, pool, other.data());
                 dense(cut, tile::kMinQueries, pool, other.data() + cut * W);
                 t.expect(same(out, other), what + "a prompt in two parts gives the same bits");
+            }
+            if (c.queries < tile::kMinQueries) {
+                for (std::size_t i = 0; i < c.queries; ++i) dense(i, 1, pool, other.data() + i * W);
+                t.expect(same(out, other), what + "queries one by one give the same bits");
+                // Two copies of the sequence in one paged batch, the second one shorter
+                std::vector<bf16> q2(q), out2((2 * c.queries - 1) * W);
+                q2.insert(q2.end(), q.begin(), q.end() - static_cast<std::ptrdiff_t>(W));
+                const std::size_t both[] = {c.queries, c.queries - 1}, pasts[] = {c.past, c.past};
+                std::vector<std::uint32_t> tables(table);
+                tables.insert(tables.end(), table.begin(), table.end());
+                const std::size_t rows = 2 * c.queries - 1;
+                ops::flash_gqa_paged_bf16(mdspan2d<bf16>(out2.data(), rows, W), mdspan2d<const bf16>(q2.data(), rows, W), kp.data(), vp.data(), 1, layers, block,
+                                          both, pasts, tables, pages, c.H, c.G, c.D, planner, pool, c.window, c.softcap);
+                std::vector<bf16> want(out);
+                want.insert(want.end(), out.begin(), out.end() - static_cast<std::ptrdiff_t>(W));
+                t.expect(same(out2, want), what + "a paged batch gives the same bits");
             }
             const std::size_t lens[] = {c.queries}, past[] = {c.past};
             ops::flash_gqa_paged_bf16(mdspan2d<bf16>(other.data(), c.queries, W), mdspan2d<const bf16>(q.data(), c.queries, W), kp.data(), vp.data(), 1, layers, block,

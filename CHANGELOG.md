@@ -18,6 +18,10 @@
 - **Compact panels for Q4_K, Q5_K and Q6_K**: the same bits as the file, about 3% larger, in the order the kernels read them.
   Used where measured faster. The file pages they replace are given back.
 - **AVX-512 VNNI prompts**: CPUs with AVX-512 but no AMX use integers for quantized weights instead of floats.
+- **One-token attention** reads keys and values once for all heads that share them: 1.3 to 2.5 times faster on AVX-512 and AVX2
+  for models with shared heads, so generation slows down less as the context grows. A single request, a batch and a paged cache
+  now give the same bits here.
+- **Fixed:** very peaked attention could produce denormal numbers, which AVX processors handle slowly. They are now zero.
 - `drex_cli --mode bench` reports the first request, the time until ready and the memory used, instead of hiding a warm-up.
 - **True ceilings**: `drex/profiler/probes` measures instruction and memory peaks with bare loops, and `drex_kbench`
   reports each CPU kernel as a percentage of them. It also runs without probes (MSVC) and can pretend to be an older CPU
