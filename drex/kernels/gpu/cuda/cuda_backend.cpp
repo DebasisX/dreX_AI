@@ -9095,15 +9095,18 @@ private:
             cuda_tuning::KernelRace race{search_->incumbent(id)};
             GemvKind best_k = cands[0];
             double best_us = 1e12;
-            for (GemvKind k : cands) {
-                std::size_t iter_idx = 0;
-                const int reps = std::min<int>(std::max<int>(6, static_cast<int>(pool.size())), 12);
-                double us = measure_gpu_us_locked([&]() {
-                    const CudaDeviceWeight& wi = *pool[(iter_idx++) % pool.size()];
-                    return launch_gemv_variant(dX, wi, dY, k, need_q8);
-                }, 2, reps);
-                if (race.leads(us, static_cast<int>(k))) { best_us = us; best_k = k; }
-            }
+            std::vector<double> least(cands.size(), 1e12); // best of three rounds, in turns
+            for (int round = 0; round < 3; ++round)
+                for (std::size_t i = 0; i < cands.size(); ++i) {
+                    std::size_t iter_idx = 0;
+                    const int reps = std::min<int>(std::max<int>(6, static_cast<int>(pool.size())), 12);
+                    least[i] = std::min(least[i], measure_gpu_us_locked([&]() {
+                        const CudaDeviceWeight& wi = *pool[(iter_idx++) % pool.size()];
+                        return launch_gemv_variant(dX, wi, dY, cands[i], need_q8);
+                    }, 2, reps));
+                }
+            for (std::size_t i = 0; i < cands.size(); ++i)
+                if (race.leads(least[i], static_cast<int>(cands[i]))) { best_us = least[i]; best_k = cands[i]; }
             if (best_us >= 1e12) return;
             search_->choices[id] = static_cast<int>(best_k);
             gemv_cache_[key] = best_k;
@@ -9328,12 +9331,14 @@ private:
             const auto& cands = fa2_cands;
             double best_us = 1e12;
             cuda_tuning::KernelRace race{search_->incumbent(attn_id)};
-            for (auto fk : cands) {
-                const double us = measure_gpu_us_locked([&]() {
-                    return launch_fa2_variant(fk, trial_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
-                }, 1, 3);
-                if (race.leads(us, static_cast<int>(fk))) { best_us = us; fa2_cache_[mb] = fk; }
-            }
+            std::vector<double> total(cands.size(), 0.0); // of three rounds, in turns
+            for (int round = 0; round < 3; ++round)
+                for (std::size_t i = 0; i < cands.size(); ++i)
+                    total[i] += measure_gpu_us_locked([&]() {
+                        return launch_fa2_variant(cands[i], trial_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
+                    }, 1, 3) / 3;
+            for (std::size_t i = 0; i < cands.size(); ++i)
+                if (total[i] < 1e11 && race.leads(total[i], static_cast<int>(cands[i]))) { best_us = total[i]; fa2_cache_[mb] = cands[i]; }
             if (best_us < 1e12) search_->choices[attn_id] = static_cast<int>(fa2_cache_[mb]);
             if (verbose && best_us < 1e12)
                 std::fprintf(stderr, "[DREX CUDA Tune] M=%zu FA2 -> %s (%.1f us/layer)\n",
@@ -9348,8 +9353,8 @@ private:
             const auto encode_gemm = [](GemmPlan::Mode m, int param) noexcept -> int {
                 return (static_cast<int>(m) << 8) | (param & 255);
             };
-            const int stored = search_->lookup(id);
-            if (stored >= 0) {
+            // The plan behind a number of `encode_gemm`; mode Default = not possible here
+            const auto plan_of = [&](int stored) {
                 GemmPlan restored{};
                 const int kind = stored >> 8, algo = stored & 255;
                 const auto mode = static_cast<GemmPlan::Mode>(kind);
@@ -9406,8 +9411,10 @@ private:
                 }
                 if (require_f32_bias && parent_.cc_major_ >= 8 && is_q_aligned && !takes_quantized_x(restored.mode, W.fmt))
                     restored.mode = GemmPlan::Default;
-                if (restored.mode != GemmPlan::Default) { gemm_cache_[key] = restored; return; }
-            }
+                return restored;
+            };
+            if (const int stored = search_->lookup(id); stored >= 0)
+                if (const GemmPlan restored = plan_of(stored); restored.mode != GemmPlan::Default) { gemm_cache_[key] = restored; return; }
             if (!search_->can_tune()) return;
             cuda_tuning::KernelRace race{search_->incumbent(id)};
             GemmPlan best{};
@@ -9608,9 +9615,32 @@ private:
                 }
             }
             if (best.mode != GemmPlan::Default) {
+                int choice = encode_gemm(best.mode, best_lt_idx >= 0 ? best_lt_idx : best.cublas_algo);
+                // The fastest few run again, in turns, and the sum counts: the best time of each would favour kernels that need a clock
+                // the GPU cannot hold
+                if (const std::vector<int> last = race.finalists(4, 1.15); last.size() > 1) {
+                    std::vector<double> total(last.size(), 0.0);
+                    for (int round = 0; round < 4; ++round)
+                        for (std::size_t i = 0; i < last.size(); ++i) {
+                            const GemmPlan plan = plan_of(last[i]);
+                            if (plan.mode == GemmPlan::Default) { total[i] = 1e12; continue; }
+                            gemm_cache_[key] = plan;
+                            total[i] += measure_gpu_us_locked([&]() { return enqueue_linear(dX, W, dY, seq_len, imma_preq, skip_bias); }, 1, 3);
+                        }
+                    cuda_tuning::KernelRace final_race{search_->incumbent(id)};
+                    for (std::size_t i = 0; i < last.size(); ++i)
+                        if (final_race.leads(total[i], last[i])) {
+                            choice  = last[i];
+                            best    = plan_of(choice);
+                            best_us = total[i] / 4;
+                            const auto m = best.mode;
+                            const bool lt = m == GemmPlan::CuBlasLtDirect || m == GemmPlan::DequantCuBlasLt || m == GemmPlan::F16CuBlasLt16F ||
+                                            m == GemmPlan::F16CuBlasLt32F || m == GemmPlan::DequantF16CuBlasLt16F;
+                            best_lt_idx = lt ? choice & 255 : -1;
+                        }
+                }
                 gemm_cache_[key] = best;
-                search_->choices[id] = (static_cast<int>(best.mode) << 8) |
-                    (best_lt_idx >= 0 ? best_lt_idx : best.cublas_algo);
+                search_->choices[id] = choice;
                 if (verbose) {
                     const char* mname = "tc_mma";
                     switch (best.mode) {

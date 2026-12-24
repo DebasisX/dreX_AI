@@ -103,6 +103,7 @@ public:
     Status select_request(std::size_t prompt_tokens, std::size_t outputs = 0);
     bool allow_decode() const noexcept;
     void complete_prefill(std::size_t tokens);
+    void   borrow_gpu_kernels();
     Status restore_prepared(bool required);
     std::string prepared_key() const;
     // The same for a paged batch in which no sequence is in flight yet

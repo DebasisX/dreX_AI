@@ -15,6 +15,12 @@
   - Layers with few outputs are cut along the rows as well, so nobody waits for a slow core at the end.
   - Integer sums become floats without a conversion instruction (AVX2 and AVX-VNNI), with the same bits.
   - Long prompts run in equal pieces instead of full ones and a small rest.
+- **Steadier kernel choice on CUDA GPUs:** kernels were timed once each, and noise decided between close ones. The fastest four run again in
+  turns now. Prompts of 512 tokens on an RTX 5050: +17% for Qwen2.5-0.5B Q4_0, +9% for Gemma-3-1B Q8_0, unchanged within the spread for
+  Llama-3.2-1B F16 (medians of 3 searches from scratch, in turns). The first start takes 0.3 to 0.7 s longer.
+- **`all` uses the GPU kernels that `gpu` found** for the same model, and the other way round, so it cannot end up with slower ones.
+- **A server with one request at work** uses the screened output layer too: 34 to 35 instead of 28 to 30 tokens/s for Llama-3.2-1B F16 on the CPU
+  (prompt 128, 64 generated, prompt included; llama.cpp at the same time: 33.2). It was the last case in the report where dreX lost.
 - **`ignore_eos`** in requests (`drex_serve` and the scheduler) goes on after the end of the text. `drex_servebench` and `--mode report` use
   it: before, models that stopped early made serving look faster than it was. The report also times short workloads several times per round.
 - **Vulkan runs Q4_0 files of llama.cpp on its fast engine:** these files hold a few Q4_1 matrices, which have no shader, and the whole model

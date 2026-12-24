@@ -73,6 +73,11 @@ public:
                               std::span<std::size_t> out_ids,
                               const RuntimePlanner& planner,
                               ThreadPool& pool) const {
+        // A server with one request at work: the same token as below, from the screen if there is one
+        if (hidden_rows.extent(0) == 1) {
+            out_ids[0] = forward_argmax(std::span<const bf16>(hidden_rows.data_handle(), hidden_rows.extent(1)), planner, pool);
+            return;
+        }
         if (!planner.prefers_fused_cpu(hidden_rows.extent(0), weight_.rows, hidden_rows.extent(1), static_cast<std::uint8_t>(weight_.format)) && weight_.rows > 0 && hidden_rows.extent(0) > 0) {
             const std::size_t M = hidden_rows.extent(0);
             const std::size_t V = weight_.rows;

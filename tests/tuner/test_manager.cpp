@@ -470,6 +470,23 @@ DREX_TEST(auto_and_deep_share_offline_and_learn_unseen_shapes, "core,strategy") 
     t.expect(f.model.forwards == 0 && !search.allowed() && MockModel::fast(f.planner), "no replay timing");
 }
 
+DREX_TEST(device_modes_share_the_kernels_of_a_gpu, "core,strategy") {
+    Fixture f("drex_shared_gpu_kernels");
+    auto& search = *f.model.kernel_search;
+    TuneOptions o;
+    o.cache_dir = f.root;
+    const auto start = [&](std::uint8_t mask) {
+        StrategyManager m(f.model, f.planner, f.pool, nullptr, mask, o);
+        (void)m.start(TuneMode::Auto);
+        return search.lookup("cuda.shape");
+    };
+    f.model.on_forward = [&] { search.choices.try_emplace("cuda.shape", 5); };
+    t.expect(start(kCpuBit | kGpuBit) == 5, "found by measuring");
+    f.model.on_forward = [&] { search.choices.try_emplace("cuda.shape", 9); };
+    t.expect(start(kCpuBit | kGpuBit | kNpuBit) == 5, "one more device: the same kernel, not a new search");
+    t.expect(start(kCpuBit) != 5, "a mode without the GPU has no use for it");
+}
+
 DREX_TEST(stale_auto_cannot_replace_a_newer_snapshot, "core,strategy") {
     Fixture f("drex_stale_writer");
     auto stale = f.manager();

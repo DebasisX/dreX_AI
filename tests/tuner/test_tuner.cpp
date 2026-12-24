@@ -165,16 +165,23 @@ DREX_TEST(screened_q8_head_is_exact, "core,strategy") {
     RuntimePlanner planner(hw), full(hw);
     planner.set_head_screen(screen.get());
     aligned_vector<bf16> x(K);
-    std::size_t wrong = 0, passes = 0;
+    std::size_t wrong = 0, passes = 0, unscreened = 0, last = 0;
     const int rounds = 400;
     for (int r = 0; r < rounds; ++r) {
         const std::size_t aim = r % 4 == 0 ? 17 : r % 4 == 1 ? 18 : rng() % V;
         for (std::size_t k = 0; k < K; ++k) x[k] = bf16::from_float((r % 4 == 3 ? 0.0f : 40.0f * dense[aim * K + k]) + g(rng));
         const std::span<const bf16> in(x.data(), K);
-        const std::size_t want = head.forward_argmax(in, full, pool);
-        wrong += head.forward_argmax(in, planner, pool) != want ? 1 : 0;
-        passes += screen->last_rescored() == 0 ? 1 : 0;
+        const std::size_t want = head.forward_argmax(in, full, pool), before = last;
+        // Servers ask for batches, also with one request at work
+        std::size_t served = V;
+        head.forward_batch_argmax(mdspan2d<const bf16>(x.data(), 1, K), std::span<std::size_t>(&served, 1), planner, pool);
+        const std::size_t rows = screen->last_rescored();
+        wrong += head.forward_argmax(in, planner, pool) != want || served != want ? 1 : 0;
+        last = screen->last_rescored();
+        unscreened += rows != last && rows == before ? 1 : 0; // the count of the input before: the batch did not use the screen
+        passes += last == 0 ? 1 : 0;
     }
+    t.expect(unscreened == 0, std::to_string(unscreened) + " batches of one went through the whole matrix");
     t.expect(wrong == 0, std::to_string(wrong) + " wrong choices");
     t.expect(passes < rounds / 2, std::to_string(passes) + " of " + std::to_string(rounds) + " inputs needed the full pass");
 }

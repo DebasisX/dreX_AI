@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace drex::hal::cuda_tuning {
 
@@ -24,12 +27,22 @@ inline constexpr int lt_limit(bool bf16) noexcept { return bf16 ? 32 : 10; }
 struct KernelRace {
     int incumbent;
     double score = 1e12;
+    std::vector<std::pair<double, int>> times{}; // of every choice that ran
     bool leads(double us, int choice) {
         if (!(us < 1e12)) return false;
+        times.emplace_back(us, choice);
         const double adjusted = choice == incumbent ? us * 0.995 : us;
         if (adjusted >= score) return false;
         score = adjusted;
         return true;
+    }
+    // The choices close to the fastest one, best first. One short timing each cannot tell them apart: the clock of a GPU moves by more.
+    std::vector<int> finalists(std::size_t most, double within) {
+        std::sort(times.begin(), times.end());
+        std::vector<int> out;
+        for (const auto& [us, choice] : times)
+            if (out.size() < most && us <= within * times.front().first) out.push_back(choice);
+        return out;
     }
 };
 

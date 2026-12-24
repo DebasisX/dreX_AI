@@ -317,7 +317,13 @@ std::string StrategyManager::server_kernels_key() {
 }
 
 void StrategyManager::load_server_kernels() {
-    const auto doc = store_.load_document("models", server_kernels_key());
+    auto doc = store_.load_document("models", server_kernels_key());
+    for (std::uint8_t other = 1; !doc && (mask_ & kGpuBit) && other < 8; ++other) { // see borrow_gpu_kernels
+        if (other == mask_ || !(other & kGpuBit)) continue;
+        const std::uint8_t own = std::exchange(mask_, other);
+        doc = store_.load_document("models", server_kernels_key());
+        mask_ = own;
+    }
     if (!doc || !doc->is_object()) return;
     const auto *rev = doc->get("kernel_revision"), *fp = doc->get("hardware_fp"), *all = doc->get("choices");
     if (!rev || !rev->is_int() || rev->as_int() != kKernelRevision || !fp || !fp->is_string() || fp->as_string() != hardware_fp_ ||
@@ -1167,6 +1173,29 @@ std::string StrategyManager::prepared_key() const {
         .add(opts_.server_batch).hex();
 }
 
+// Kernels of a GPU depend on the GPU and the model, not on which other devices a plan may use. Taking over what another device mask
+// found saves the search, and "all" cannot end up with slower kernels than "gpu".
+void StrategyManager::borrow_gpu_kernels() {
+    if (!(mask_ & kGpuBit)) return;
+    for (std::uint8_t other = 1; other < 8; ++other) {
+        if (other == mask_ || !(other & kGpuBit)) continue;
+        const std::uint8_t own = std::exchange(mask_, other);
+        const auto stored = store_.load(prepared_key());
+        mask_ = own;
+        const auto* rows = stored.active ? stored.active->get("routes") : nullptr;
+        const auto* settings = stored.active ? stored.active->get("kernels") : nullptr;
+        if (!rows || !rows->is_object() || !settings || !settings->is_object() || settings->as_object().empty()) continue;
+        const bool valid = std::any_of(rows->as_object().begin(), rows->as_object().end(), [&](const auto& row) {
+            const auto rec = record_from_json(row.second);
+            return rec && stale_reason(*rec, hardware_fp_, model_fp_, weight_dtype_, workload_.kv_dtype, other).empty();
+        });
+        if (!valid) continue;
+        for (const auto& [name, value] : settings->as_object())
+            if (value.is_int() && value.as_int() >= 0 && value.as_int() <= 65535) model_.kernel_search->choices.try_emplace(name, static_cast<int>(value.as_int()));
+        return;
+    }
+}
+
 Status StrategyManager::restore_prepared(bool required) {
     const auto miss = [&](std::string reason) -> Status {
         if (!required) return {};
@@ -1175,6 +1204,7 @@ Status StrategyManager::restore_prepared(bool required) {
     const auto stored = store_.load(prepared_key());
     prepared_revision_ = stored.revision;
     if (!stored.warning.empty()) report_.warnings.push_back(stored.warning);
+    if (!stored.active && !required) borrow_gpu_kernels();
     if (!stored.active) return miss("no compatible snapshot for this model and device mask");
     const auto* rows = stored.active->get("routes");
     const auto* settings = stored.active->get("kernels");
