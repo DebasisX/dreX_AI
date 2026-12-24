@@ -365,7 +365,8 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
             ks[r] = 0.01f + 0.001f * static_cast<float>(rng() % 9);
             vs[r] = 0.01f + 0.001f * static_cast<float>(rng() % 9);
             for (std::size_t d = 0; d < c.D; ++d) {
-                const auto a = static_cast<std::int8_t>(rng() % 255 - 127), b = static_cast<std::int8_t>(rng() % 255 - 127);
+                // int, not int8_t: MSVC 19.44 turns static_cast<float>(static_cast<int8_t>(rng() % 255 - 127)) into numbers below -128
+                const int a = static_cast<int>(rng() % 255) - 127, b = static_cast<int>(rng() % 255) - 127;
                 k8[r * c.D + d] = static_cast<std::uint8_t>(a); v8[r * c.D + d] = static_cast<std::uint8_t>(b);
                 k[r * c.D + d] = bf16::from_float(static_cast<float>(a) * ks[r]); v[r * c.D + d] = bf16::from_float(static_cast<float>(b) * vs[r]);
             }

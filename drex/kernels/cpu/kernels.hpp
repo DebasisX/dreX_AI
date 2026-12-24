@@ -615,8 +615,7 @@ inline void axpy_f32_quant_kv(float* __restrict acc, float weight, const std::ui
     }
 }
 
-// One row of a quantized cache as floats. Assigns, instead of adding to a cleared row: with that, inlined in a loop, Microsoft's compiler
-// returned wrong rows.
+// One row of a quantized cache as floats
 inline void decode_quant_kv_row(float* out, const std::uint8_t* row, float scale, std::size_t head_dim, int kv_mode) noexcept {
     if (kv_mode == 1) { // INT8
         for (std::size_t d = 0; d < head_dim; ++d) out[d] = scale * static_cast<float>(static_cast<std::int8_t>(row[d]));
