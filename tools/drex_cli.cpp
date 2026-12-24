@@ -7,6 +7,7 @@
 #include "drex/models/qwen_image.hpp"
 #include "drex/execution/runtime.hpp"
 #include "drex/version.hpp"
+#include "drex_report.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -194,6 +195,7 @@ void print_usage() {
         "Modes:\n"
         "  --mode chat  : Interactive Chat + Benchmark + Peak Mode TUI (zero Python!)\n"
         "  --mode bench : One-shot TTFT / ITL / Prefill / Decode Benchmark (pre-warmed)\n"
+        "  --mode report: Measure this machine for some minutes, alone or against llama.cpp, and write report.json\n"
         "  --mode llm   : One-shot Text / VLM Generation (Qwen 2 / 2.5 / 3 / 3.5 / 3.6 / 3.8)\n"
         "  --mode t2i   : Text-to-Image        (Qwen-Image-2.1)\n"
         "  --mode i2i   : Image-to-Image       (Qwen-Image-2.1, uses --image & --strength)\n"
@@ -253,7 +255,12 @@ void print_usage() {
         "  --tune-budget <s>        Startup time auto and quick tuning may use (default: 10)\n"
         "  --strategy-cache <dir>   Folder for stored strategies (default: per-user cache)\n"
         "  --show-strategy          Print the selected strategy after loading\n"
-        "  --strategy-report <file> Write all candidates, measurements and rejections as JSON\n";
+        "  --strategy-report <file> Write all candidates, measurements and rejections as JSON\n\n"
+        "Report (--mode report --model <file>; close other programs and plug in laptops first):\n"
+        "  --llama-bin <dir>        Folder with llama-bench and llama-batched-bench: measure llama.cpp in turns with dreX\n"
+        "  --modes <csv>            Devices to measure (default: cpu,gpu,all)\n"
+        "  --quick                  Two rounds of short prompts instead of three with long ones\n"
+        "  --out <file>             Default: report.json. The file holds no user name, computer name or folder\n";
 }
 
 // ============================================================================
@@ -510,6 +517,8 @@ int main(int argc, char** argv) {
     std::string neg_tokens_csv;
     std::vector<std::string> image_paths;
     std::string out_image_path = "drex_output.png";
+    drex_report::Options report;
+    bool out_given = false;
     std::string python_exe;
     auto get_python_exe = [&]() -> const std::string& {
         if (python_exe.empty()) python_exe = detect_python_exe();
@@ -586,6 +595,13 @@ int main(int argc, char** argv) {
             image_paths.push_back(argv[++i]);
         } else if ((std::strcmp(a, "--out") == 0 || std::strcmp(a, "-o") == 0) && i + 1 < argc) {
             out_image_path = argv[++i];
+            out_given = true;
+        } else if (std::strcmp(a, "--llama-bin") == 0 && i + 1 < argc) {
+            report.llama_dir = argv[++i];
+        } else if (std::strcmp(a, "--modes") == 0 && i + 1 < argc) {
+            report.modes = argv[++i];
+        } else if (std::strcmp(a, "--quick") == 0) {
+            report.quick = true;
         } else if (std::strcmp(a, "--python") == 0 && i + 1 < argc) {
             python_exe = normalize_exe_path(argv[++i]);
         } else if (std::strcmp(a, "--draft-model") == 0 && i + 1 < argc) {
@@ -695,6 +711,13 @@ int main(int argc, char** argv) {
             print_usage();
             return 1;
         }
+    }
+
+    if (mode == "report") {
+        report.model = model_dir;
+        report.profile = fs::exists(profile_path) ? fs::path(profile_path) : fs::path{};
+        if (out_given) report.out = out_image_path;
+        return drex_report::run(report);
     }
 
     if (model_dir.empty() && dit_path.empty() && mode != "chat" && mode != "bench") {

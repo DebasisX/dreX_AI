@@ -30,6 +30,18 @@ Output: `benchmarks/reports/<date>_<host>_<model>/results.json`, `report.tex`, `
 A quick per-model smoke run over every synthetic family, dtype and batch size (no report):
 `scripts/run/bench.sh --smoke all`.
 
+## One command for a machine
+
+```bash
+drex_cli --mode report --model <file.gguf> --llama-bin <folder of llama.cpp programs>
+python -m python.benchmarks next --reports <folder with the reports>
+```
+
+The first command needs no Python. It measures the machine, prompts, generation and serving for `cpu`, `gpu` and `all`, and runs
+llama.cpp in turns with dreX, so heat meets both alike. `report.json` names the CPU, the GPUs and the model, and holds no user name or
+folder. The second one reads every report, updates `benchmarks/win_matrix.json` and ranks what to improve next. A case where dreX loses,
+to another engine or to one of its own single-device modes, comes before making a win larger; a difference inside the spread is a tie.
+
 ## Rules for fair numbers
 
 * Close other applications and run probes, builds and benchmarks one at a time.
@@ -50,6 +62,10 @@ A quick per-model smoke run over every synthetic family, dtype and batch size (n
 Full tables, conditions and PDFs: [benchmarks/](../benchmarks/README.md). Engineering write-ups:
 [case-studies/roofline-vs-llamacpp.md](case-studies/roofline-vs-llamacpp.md) and
 [case-studies/cuda-engine-vs-vllm.md](case-studies/cuda-engine-vs-vllm.md).
+
+**Text under load.** On the CPU an answer does not depend on the other requests, on guesses or on the number of threads. On a GPU another
+number of rows takes another kernel, whose last bits differ. Close calls between two words can then go the other way under load, as in
+llama.cpp. The same request alone gives the same answer every time.
 
 **Batching.** Batched decode (`prefill_batch`/`decode_batch`), continuous batching (`drex_serve`) and the
 paged KV cache are implemented and tested for exactness (batched decode equals single-sequence decode token

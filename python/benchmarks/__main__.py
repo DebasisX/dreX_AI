@@ -2,6 +2,7 @@
 
   python -m python.benchmarks run --model models/qwen2.5-0.5b-q4_0.gguf \
       --engines drex,llamacpp --input-sizes 128,512,2k --output-sizes 128 --batch-sizes 1,4
+  python -m python.benchmarks next                    # win matrix and ranked worklist from every recorded campaign
   python -m python.benchmarks render benchmarks/reports/<campaign>/results.json
   python -m python.benchmarks import-legacy old_report.json --out-dir benchmarks/reports/<campaign>
 
@@ -166,6 +167,22 @@ def cmd_import(args: argparse.Namespace) -> int:
     return rc
 
 
+def cmd_next(args: argparse.Namespace) -> int:
+    from python.benchmarks import next_steps as ns
+    roots = [Path(p) for p in args.reports] or [ROOT / "benchmarks" / "reports"]
+    cases = ns.latest(c for src, res in ns.load_campaigns(roots) for c in ns.cases_of(src, res))
+    if not cases:
+        _log("no recorded campaign with dreX results under " + ", ".join(str(r) for r in roots))
+        return 1
+    items = ns.rank(cases)
+    _log(ns.summary(cases, items, args.top))
+    if args.matrix:
+        out = Path(args.matrix)
+        out.write_text(json.dumps(ns.matrix(cases), indent=1) + "\n", encoding="utf-8", newline="\n")
+        _log(f"\n[bench] win matrix ({len(cases)} cases) -> {out}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m python.benchmarks", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -204,6 +221,12 @@ def build_parser() -> argparse.ArgumentParser:
     rr = sub.add_parser("render", parents=[common], help="Rebuild report.tex / report.pdf from results.json")
     rr.add_argument("results")
     rr.set_defaults(fn=cmd_render)
+
+    nx = sub.add_parser("next", help="Win matrix and ranked worklist from every recorded campaign")
+    nx.add_argument("--reports", action="append", default=[], help="Folder or results file (repeatable; default: benchmarks/reports)")
+    nx.add_argument("--matrix", default=str(ROOT / "benchmarks" / "win_matrix.json"), help="Win matrix to write ('' = none)")
+    nx.add_argument("--top", type=int, default=12, help="Items to print")
+    nx.set_defaults(fn=cmd_next)
 
     im = sub.add_parser("import-legacy", parents=[common], help="Convert a pre-v5 report JSON and render it")
     im.add_argument("legacy")

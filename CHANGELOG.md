@@ -7,6 +7,18 @@
   2.38). The runtime libraries of MinGW are linked in: the DLLs of Git for Windows stopped every program at the start.
 - **Other busy programs no longer stall the engine:** a parallel step ends when its work is done instead of when every worker has shown up,
   and long waits yield the core. Two engines on the same cores took minutes for work of half a second.
+- **The GPU is used without `drex_probe`:** a machine without `drex_hw_profile.json` ran everything on the CPU and did not say so. The first
+  start now finds the devices, measures them and the memory for one or two seconds, and stores the result.
+- **Fixed:** the check that compares a GPU with the CPU rejected correct GPUs for some models, which then ran on the CPU. One of its
+  prompts repeats a single token, where rounding grows far beyond that of any text; that prompt now has a limit of its own.
+  The strategy report says how far a rejected device was off.
+- **Serving on CUDA GPUs:** every running request has its own place in the resident engine ("slot"), so a batch uses the same kernels and
+  graphs as a single request, serves sampled requests too, and gets prompt pieces, shared prefixes, pausing and guesses like the CPU.
+  Before, only greedy requests ran on the GPU, through a slower path. `drex_servebench --slots off` measures the old one.
+- **CUDA kernels for 2 to 64 rows** (few requests, short prompts, guesses): integer dot products for up to 16 rows and int8 tensor cores for
+  16 to 64. Short kernels are timed inside a graph on a warm GPU, because the time of a launch hid the differences between them.
+- `drex_cli --mode report`: one command that measures a machine, all its device modes and, with `--llama-bin`, llama.cpp in turns, and
+  writes `report.json` without names or folders. `python -m python.benchmarks next` turns all reports into a win matrix and a worklist.
 - Test programs: `--filter` takes several names, `--shard k/n` splits a suite into parts that run at the same time.
 - **Tile kernels** (`drex/kernels/cpu/tile`): prompts and batches of 32 or more rows run on AMX BF16 or AVX-512 tiles
   for every weight format, chosen at run time. Last bits differ from the row kernels, see the folder README.

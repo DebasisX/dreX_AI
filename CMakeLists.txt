@@ -200,6 +200,8 @@ if(DREX_BUILD_TESTS)
             add_test(NAME python_shared_lib COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_shared_lib.py")
             set_tests_properties(python_shared_lib PROPERTIES LABELS "python;execution;core"
                 ENVIRONMENT "DREX_SHARED_LIB=$<TARGET_FILE:drex_lib>;DREX_TUNE=off")
+            add_test(NAME python_next_steps COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/tests/test_next_steps.py")
+            set_tests_properties(python_next_steps PROPERTIES LABELS "python;core")
         endif()
     endif()
 endif()

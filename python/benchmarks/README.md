@@ -79,12 +79,13 @@ tectonic, then a tectonic download from its GitHub release. Tectonic fetches its
 
 | File | Purpose |
 |---|---|
-| `__main__.py` | CLI (`run`, `render`, `import-legacy`) |
+| `__main__.py` | CLI (`run`, `render`, `next`, `import-legacy`) |
 | `workloads.py` | `Workload`, `build_grid`, `parse_sizes`, `parse_name` |
 | `results.py` | schema, statistics, machine info |
 | `engines/base.py` | `Engine` interface, `RunConfig`, warm-up/timed loop |
 | `engines/drex.py`, `llamacpp.py`, `vllm.py` | engines; `gguf_compat.py` fixes GGUF metadata for llama.cpp |
 | `report/latex.py`, `report/compile.py` | LaTeX template and PDF compilation |
+| `next_steps.py` | `next`: reads every recorded report, updates `benchmarks/win_matrix.json`, ranks what to improve next (losses first) |
 | `legacy.py` | converts the two pre-v5 report formats |
 | `smoke.py` | quick per-model smoke benchmark across synthetic families, dtypes and batch sizes, including the Qwen-Image pipeline (`python -m python.benchmarks.smoke --help`) |
 | `cuda_routes/` | recorded CUDA route-selection study (see `benchmarks/reports/rtx5050_profile_guided/`) |
@@ -100,4 +101,4 @@ tectonic, then a tectonic download from its GitHub release. Tectonic fetches its
 
 **Depends on:** `python/drex` (dreX engine), `python/models/synth_models.py` (synthetic models); optionally
 llama.cpp binaries, `vllm`, a TeX engine. **Tests:** the smoke command above;
-`python/tests/test_shared_lib.py` covers the SDK calls the dreX engine uses.
+`python/tests/test_next_steps.py` covers the ranking; `python/tests/test_shared_lib.py` covers the SDK calls the dreX engine uses.

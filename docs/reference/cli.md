@@ -25,13 +25,14 @@ beats the default). What the probe measures: [drex/profiler](../../drex/profiler
 Chat, one-shot generation, benchmarks and image generation.
 
 ```
-drex_cli --mode chat|bench|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
+drex_cli --mode chat|bench|report|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
 ```
 
 | Mode | What it does |
 |---|---|
 | `chat` | interactive chat with `/bench`, `/peak`, `/tune`, `/models`, `/hw`, ... ([getting-started.md](../getting-started.md#commands-inside---mode-chat)) |
 | `bench` | pre-warmed one-shot benchmark: TTFT, prefill and decode tok/s, ITL avg/p50/p95/min/max, GPU share, placement |
+| `report` | measures the machine, then prompts, generation and serving on each device mode, in turns with llama.cpp when `--llama-bin <folder>` is given; writes `report.json` (no user names or folders inside) |
 | `llm` | one-shot text or vision-language generation |
 | `t2i`, `i2i`, `edit` | Qwen-Image text-to-image, image-to-image (`--image`, `--strength`), multi-image edit |
 
@@ -57,6 +58,7 @@ drex_cli --mode chat|bench|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
 | `--prepare-only`, `--prepare-lengths <csv>` | save verified offline choices for these prompt lengths, then exit |
 | `--strategy-cache <dir>` | where strategies are stored (default: per-user cache) |
 | `--show-strategy`, `--strategy-report <file>` | print the selected strategy; write every candidate and measurement as JSON |
+| `--modes <list>`, `--llama-bin <folder>`, `--quick`, `--out <file>` | `--mode report`: device modes (default `cpu,gpu,all`), folder of the llama.cpp programs, 2 rounds with short prompts only, where to write |
 | `--dit`, `--dit-config`, `--vae`, `--text-encoder` | Qwen-Image components |
 | `--width`, `--height`, `--steps`, `--cfg`, `--neg-prompt`, `--strength`, `--image, -i`, `--out, -o` | Qwen-Image generation |
 
@@ -100,4 +102,5 @@ Load generator for the same scheduler, without HTTP. `drex_servebench --help` li
 ```
 drex_servebench --model <file> --hw cpu --clients 1,4,16 --prompt 128 --gen 64
 drex_servebench --model <file> --hw cpu --rate 2 --requests 32 --spread 0.5
+drex_servebench --model <file> --hw gpu --clients 1,4,16 --slots off     # without serving slots, for comparison
 ```

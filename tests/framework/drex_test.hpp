@@ -23,6 +23,8 @@
 #include <string>
 #include <vector>
 
+#undef near // <windows.h> defines it, and Ctx has a member of this name
+
 namespace drex_test {
 
 struct SkipTest { std::string reason; };

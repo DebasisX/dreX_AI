@@ -2,6 +2,8 @@
 #include "drex/kernels/cpu/kernels.hpp"
 #include "drex/hal/backend.hpp"
 #include "drex/common/json_lite.hpp"
+#include "drex/tuner/quick_profile.hpp"
+#include "drex/tuner/strategy_store.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -822,6 +824,8 @@ QwenImagePipeline::QwenImagePipeline(const RuntimeOptions& opts) : opts_(opts) {
     if (!opts_.enable_hetero) opts_.hw_mask = hal::kMaskCPU;
     opts_.hw_mask &= hal::kMaskAll;
     if (opts_.hw_mask == 0) opts_.hw_mask = hal::kMaskCPU;
+    if (opts_.hw_mask != hal::kMaskCPU && hw.accelerators.empty())
+        (void)tuner::complete_profile(hw, opts_.hw_mask, opts_.tuning.cache_dir.empty() ? strategy::StrategyStore::default_root() : opts_.tuning.cache_dir, true);
 
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());

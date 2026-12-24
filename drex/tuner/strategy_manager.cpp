@@ -24,6 +24,9 @@ constexpr double kPairDecodeS       = 0.6; // decode time per plan and pair that
 constexpr std::size_t kLogitsTokens = 32;  // prompt length of the numerical comparison
 constexpr double kMinTokenAgreement = 0.75;  // argmax ties may flip between devices
 constexpr double kMinLogitsCosine   = 0.995;
+// One token repeated drives a model far from any text, and small differences grow: the CPU kernels are down to 0.965 from the exact
+// result there, correct GPU kernels down to 0.982 from the CPU. The check is for overflow and the like, which ends far below.
+constexpr double kMinRepeatedCosine = 0.95;
 // A shape keeps any consistent gain, however small: all of them together form one candidate, and only
 // that candidate has to pass the promotion rules on the whole model
 constexpr double kMinKernelGain     = 0.005;
@@ -466,6 +469,7 @@ TrialOutcome StrategyManager::trial(const StrategyPlan& plan, std::uint32_t wind
     }
 
     out.correct = static_cast<double>(agree) >= kMinTokenAgreement * static_cast<double>(steps.size() + 1);
+    if (!out.correct) out.differs = std::to_string(agree) + " of " + std::to_string(steps.size() + 1) + " tokens agree";
     if (!window && out.correct && !opts_.validation_tokens.empty()) {
         model_.reset();
         auto logits = model_.forward_logits(opts_.validation_tokens, planner_, pool_);
@@ -480,9 +484,12 @@ TrialOutcome StrategyManager::trial(const StrategyPlan& plan, std::uint32_t wind
             model_.reset();
             auto logits = model_.forward_logits(validation_prompts_[i], planner_, pool_);
             if (!logits) { out.error = logits.error().message; return out; }
-            if (!cpu_logits_.empty()) out.correct = cosine(cpu_logits_[i], *logits) >= kMinLogitsCosine;
-            else if (reference_.logits.empty()) reference_.logits = std::move(*logits);
-            else out.correct = cosine(reference_.logits, *logits) >= kMinLogitsCosine;
+            if (cpu_logits_.empty() && reference_.logits.empty()) { reference_.logits = std::move(*logits); continue; }
+            const double same = cosine(cpu_logits_.empty() ? reference_.logits : cpu_logits_[i], *logits);
+            const auto& ids = validation_prompts_[i];
+            const bool repeated = ids.size() > 2 && std::all_of(ids.begin() + 1, ids.end(), [&](std::size_t id) { return id == ids[1]; });
+            out.correct = same >= (repeated ? kMinRepeatedCosine : kMinLogitsCosine);
+            if (!out.correct) out.differs = "cosine " + std::to_string(same) + " of the logits of check " + std::to_string(i + 1);
         }
     }
     model_.reset();
@@ -539,9 +546,15 @@ TrialOutcome StrategyManager::paged_trial(const StrategyPlan& plan) {
         }
         return true;
     };
-    model_.reset();
+    // The server gives every sequence a part of device memory where the device can do that (continuous_scheduler.hpp)
+    const auto start = [&] {
+        model_.reset();
+        if (plan.placement != Placement::CpuOnly && model_.reserve_slots(B, planner_) < B) model_.reset();
+    };
+    start();
     // Uploads and pipelines are not part of a request
     if ((changed || is_reference) && !pass(1, false)) { model_.reset(); return out; }
+    start();
     const double t0 = wall_s();
     const bool ran = pass(kServerSteps, true);
     model_.reset();

@@ -2283,7 +2283,7 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
 |---|---|---|
 | `drex_probe.cpp` | profiler (+ tuner sweeps) | measures the machine and writes `drex_hw_profile.json` and the compiled-config headers |
 | `drex_kbench.cpp` | profiler | runs each CPU operator and reports it as a percentage of the measured instruction and memory ceilings |
-| `drex_cli.cpp` | execution | chat, one-shot generation, benchmarks, Qwen-Image generation |
+| `drex_cli.cpp` | execution | chat, one-shot generation, benchmarks, Qwen-Image generation; `--mode report` measures the whole machine (`drex_report.hpp`) |
 | `drex_servebench.cpp` | execution | load generator for the batching scheduler: fixed numbers of clients or random arrivals; throughput, first-token time, gaps between tokens |
 | `drex_serve.cpp` | execution | OpenAI-compatible HTTP server with continuous batching and paged KV |
 
@@ -2398,12 +2398,13 @@ tectonic, then a tectonic download from its GitHub release. Tectonic fetches its
 
 | File | Purpose |
 |---|---|
-| `__main__.py` | CLI (`run`, `render`, `import-legacy`) |
+| `__main__.py` | CLI (`run`, `render`, `next`, `import-legacy`) |
 | `workloads.py` | `Workload`, `build_grid`, `parse_sizes`, `parse_name` |
 | `results.py` | schema, statistics, machine info |
 | `engines/base.py` | `Engine` interface, `RunConfig`, warm-up/timed loop |
 | `engines/drex.py`, `llamacpp.py`, `vllm.py` | engines; `gguf_compat.py` fixes GGUF metadata for llama.cpp |
 | `report/latex.py`, `report/compile.py` | LaTeX template and PDF compilation |
+| `next_steps.py` | `next`: reads every recorded report, updates `benchmarks/win_matrix.json`, ranks what to improve next (losses first) |
 | `legacy.py` | converts the two pre-v5 report formats |
 | `smoke.py` | quick per-model smoke benchmark across synthetic families, dtypes and batch sizes, including the Qwen-Image pipeline (`python -m python.benchmarks.smoke --help`) |
 | `cuda_routes/` | recorded CUDA route-selection study (see `benchmarks/reports/rtx5050_profile_guided/`) |
@@ -2419,7 +2420,7 @@ tectonic, then a tectonic download from its GitHub release. Tectonic fetches its
 
 **Depends on:** `python/drex` (dreX engine), `python/models/synth_models.py` (synthetic models); optionally
 llama.cpp binaries, `vllm`, a TeX engine. **Tests:** the smoke command above;
-`python/tests/test_shared_lib.py` covers the SDK calls the dreX engine uses.
+`python/tests/test_next_steps.py` covers the ranking; `python/tests/test_shared_lib.py` covers the SDK calls the dreX engine uses.
 
 <a id="guide-scripts-readme-md"></a>
 
@@ -2890,6 +2891,18 @@ Output: `benchmarks/reports/<date>_<host>_<model>/results.json`, `report.tex`, `
 A quick per-model smoke run over every synthetic family, dtype and batch size (no report):
 `scripts/run/bench.sh --smoke all`.
 
+### One command for a machine
+
+```bash
+drex_cli --mode report --model <file.gguf> --llama-bin <folder of llama.cpp programs>
+python -m python.benchmarks next --reports <folder with the reports>
+```
+
+The first command needs no Python. It measures the machine, prompts, generation and serving for `cpu`, `gpu` and `all`, and runs
+llama.cpp in turns with dreX, so heat meets both alike. `report.json` names the CPU, the GPUs and the model, and holds no user name or
+folder. The second one reads every report, updates `benchmarks/win_matrix.json` and ranks what to improve next. A case where dreX loses,
+to another engine or to one of its own single-device modes, comes before making a win larger; a difference inside the spread is a tie.
+
 ### Rules for fair numbers
 
 * Close other applications and run probes, builds and benchmarks one at a time.
@@ -2910,6 +2923,10 @@ A quick per-model smoke run over every synthetic family, dtype and batch size (n
 Full tables, conditions and PDFs: [benchmarks/](#guide-benchmarks-readme-md). Engineering write-ups:
 [case-studies/roofline-vs-llamacpp.md](#guide-docs-case-studies-roofline-vs-llamacpp-md) and
 [case-studies/cuda-engine-vs-vllm.md](#guide-docs-case-studies-cuda-engine-vs-vllm-md).
+
+**Text under load.** On the CPU an answer does not depend on the other requests, on guesses or on the number of threads. On a GPU another
+number of rows takes another kernel, whose last bits differ. Close calls between two words can then go the other way under load, as in
+llama.cpp. The same request alone gives the same answer every time.
 
 **Batching.** Batched decode (`prefill_batch`/`decode_batch`), continuous batching (`drex_serve`) and the
 paged KV cache are implemented and tested for exactness (batched decode equals single-sequence decode token
@@ -3649,13 +3666,14 @@ beats the default). What the probe measures: [drex/profiler](#guide-drex-profile
 Chat, one-shot generation, benchmarks and image generation.
 
 ```
-drex_cli --mode chat|bench|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
+drex_cli --mode chat|bench|report|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
 ```
 
 | Mode | What it does |
 |---|---|
 | `chat` | interactive chat with `/bench`, `/peak`, `/tune`, `/models`, `/hw`, ... ([getting-started.md](getting-started.md#commands-inside---mode-chat)) |
 | `bench` | pre-warmed one-shot benchmark: TTFT, prefill and decode tok/s, ITL avg/p50/p95/min/max, GPU share, placement |
+| `report` | measures the machine, then prompts, generation and serving on each device mode, in turns with llama.cpp when `--llama-bin <folder>` is given; writes `report.json` (no user names or folders inside) |
 | `llm` | one-shot text or vision-language generation |
 | `t2i`, `i2i`, `edit` | Qwen-Image text-to-image, image-to-image (`--image`, `--strength`), multi-image edit |
 
@@ -3681,6 +3699,7 @@ drex_cli --mode chat|bench|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
 | `--prepare-only`, `--prepare-lengths <csv>` | save verified offline choices for these prompt lengths, then exit |
 | `--strategy-cache <dir>` | where strategies are stored (default: per-user cache) |
 | `--show-strategy`, `--strategy-report <file>` | print the selected strategy; write every candidate and measurement as JSON |
+| `--modes <list>`, `--llama-bin <folder>`, `--quick`, `--out <file>` | `--mode report`: device modes (default `cpu,gpu,all`), folder of the llama.cpp programs, 2 rounds with short prompts only, where to write |
 | `--dit`, `--dit-config`, `--vae`, `--text-encoder` | Qwen-Image components |
 | `--width`, `--height`, `--steps`, `--cfg`, `--neg-prompt`, `--strength`, `--image, -i`, `--out, -o` | Qwen-Image generation |
 
@@ -3724,6 +3743,7 @@ Load generator for the same scheduler, without HTTP. `drex_servebench --help` li
 ```
 drex_servebench --model <file> --hw cpu --clients 1,4,16 --prompt 128 --gen 64
 drex_servebench --model <file> --hw cpu --rate 2 --requests 32 --spread 0.5
+drex_servebench --model <file> --hw gpu --clients 1,4,16 --slots off     # without serving slots, for comparison
 ```
 
 <a id="guide-docs-reference-environment-md"></a>

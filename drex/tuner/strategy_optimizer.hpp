@@ -135,6 +135,7 @@ struct TrialOutcome {
     TrialMetrics metrics;
     bool         correct = false; // produced the reference tokens
     std::string  error;           // load, allocation or device failure (empty = ran)
+    std::string  differs;         // how far an output that is not correct is from the reference
     double       cost_s  = 0.0;   // set when the trial ran before this call; otherwise it is timed
     bool         out_of_time = false; // stopped at the deadline: says nothing about the candidate
     double       repeat_s = 0.0;  // what a later trial will cost, without one-off set-up (0 = as much as this one)
@@ -212,7 +213,7 @@ ValidationResult validate_candidates(const std::vector<StrategyCandidate>& cands
         }
         if (!o.correct) {
             r.state[i] = CandidateState::Incorrect;
-            r.error[i] = "output differs from the reference";
+            r.error[i] = "output differs from the reference" + (o.differs.empty() ? "" : ": " + o.differs);
             return false;
         }
         m = o.metrics;

@@ -2619,6 +2619,7 @@ void Qwen2Model::reset() noexcept {
     paged_recent_tokens_.clear();
     cpu_kv_only_seq_ = false;
     paged_kv_on_gpu_ = false;
+    device_slots_    = 0;
     kv_lost_         = false;
     gpu_kv_len_      = 0;
     cpu_kv_len_      = 0;
@@ -2636,6 +2637,20 @@ std::size_t Qwen2Model::prompt_class(std::size_t prompt_tokens, const RuntimePla
     std::size_t passed = prompt_tokens >= tile::kMinQueries ? 1 : 0; // thresholds at or below this length: equal counts, equal decisions
     for (std::size_t f = 0; k != nullptr && f < used.size(); ++f) passed += used[f] && prompt_tokens >= tile::min_prompt_rows(*k, static_cast<WeightFormat>(f));
     return passed;
+}
+
+std::size_t Qwen2Model::reserve_slots(std::size_t wanted, const RuntimePlanner& planner_in) {
+    const RuntimePlanner& planner = route(planner_in);
+    device_slots_ = 0;
+    if (!dn_states_.empty() || num_mla_layers_ > 0 || !ensure_resident_ready(planner) ||
+        placement_.mode != hal::PlacementMode::GpuResidentFull || !resident_) return 0;
+    device_slots_ = resident_->reserve_slots(wanted);
+    return device_slots_;
+}
+
+Status Qwen2Model::copy_slot(std::size_t from, std::size_t to, std::size_t tokens) {
+    if (device_slots_ == 0 || !resident_) return fail(ErrorCode::NotInitialized, "No serving slots");
+    return resident_->copy_slot(from, to, tokens);
 }
 
 Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
@@ -2708,16 +2723,48 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
             tok_off += seq_lens[b];
         }
     }
-    embedding_.lookup(tokens_packed, mdspan2d<bf16>(hidden_.data(), total_tok, H));
-    maybe_scale_embeddings(total_tok);
-
     const bool is_greedy = std::all_of(sampling.begin(), sampling.end(), [](const SamplingParams& s) { return s.is_plain_greedy(); });
+    // Only the last token of a sequence that wants one goes through the LM head, and the guesses that are checked
+    struct OutRow { std::size_t seq, row; };
+    std::vector<OutRow> out;
+    for (std::size_t b = 0, off = 0; b < B; ++b) {
+        off += seq_lens[b];
+        if (!sequences.empty() && !sequences[b]->wants_token) continue;
+        const std::size_t guesses = sequences.empty() ? 0 : std::min(sequences[b]->guesses, seq_lens[b] - 1);
+        for (std::size_t j = 0; j <= guesses; ++j) out.push_back({b, off - 1 - guesses + j});
+        if (!sequences.empty()) sequences[b]->tokens.clear();
+    }
+    const std::size_t rows = out.size(), V = cfg_.vocab_size;
+    std::vector<std::size_t> next_tokens(B, 0), best; // `best`: most likely token of every row of `out`, if a device computed it
+
+    const bool on_device = device_slots_ > 0 && resident_;
+    if (!on_device || !resident_->supports_gpu_embedding()) {
+        embedding_.lookup(tokens_packed, mdspan2d<bf16>(hidden_.data(), total_tok, H));
+        maybe_scale_embeddings(total_tok);
+    }
+    if (on_device) {
+        std::vector<std::size_t> slots(B), out_rows(rows);
+        for (std::size_t b = 0; b < B; ++b) slots[b] = sequences.empty() ? b : sequences[b]->slot;
+        for (std::size_t i = 0; i < rows; ++i) out_rows[i] = out[i].row;
+        std::uint64_t ops = 0, linear_rows = 0;
+        auto r = resident_->forward_slots({tokens_packed, hidden_.data(), slots, seq_lens, past_lens, out_rows, !is_greedy}, ops, linear_rows);
+        if (!r) return std::unexpected(r.error()); // the keys and values are only there: no other path can go on
+        executed_ = strategy::Placement::GpuResident;
+        if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr())) hp->record_resident_forward(ops, linear_rows);
+        best = std::move(r->best);
+        if (!is_greedy && rows > 0) {
+            if (logits_scratch_.size() < rows * V) logits_scratch_.resize(rows * V);
+            std::memcpy(logits_scratch_.data(), r->logits, rows * V * sizeof(float));
+            apply_final_softcap(std::span<float>(logits_scratch_.data(), rows * V));
+        }
+    } else {
     bool any_past = false;
     for (std::size_t p : past_lens) if (p > 0) { any_past = true; break; }
     if (!is_greedy && !any_past) paged_kv_on_gpu_ = false;
     if (paged_kv_on_gpu_ && !is_greedy && any_past) {
         return fail(ErrorCode::UnsupportedDtype, "Cannot mix non-greedy sampling mid-sequence with GPU paged KV");
     }
+    paged_kv.allocate_storage(); // the CPU, or the fallback to it
 
     if (!cpu_kv_only_seq_ && is_greedy && (paged_kv_on_gpu_ || !any_past) &&
         ensure_resident_ready(planner) &&
@@ -2733,17 +2780,18 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
             }
         }
         if (gpu_paged_kv_ready_) {
-            std::uint64_t ops = 0, rows = 0;
+            std::uint64_t ops = 0, linear_rows = 0;
             auto r = resident_->forward_paged_greedy(
-                hidden_.data(), seq_lens, past_lens, block_tables, max_blocks_per_seq, ops, rows);
+                hidden_.data(), seq_lens, past_lens, block_tables, max_blocks_per_seq, ops, linear_rows);
             if (r) {
                 paged_kv_on_gpu_ = true;
                 executed_ = strategy::Placement::GpuResident;
                 if (auto* hp = static_cast<hal::HeterogeneousPlanner*>(planner.hetero_planner_ptr())) {
-                    hp->record_resident_forward(ops, rows);
+                    hp->record_resident_forward(ops, linear_rows);
                 }
                 return *r;
             }
+            if (any_past) return std::unexpected(r.error()); // the CPU does not have the keys and values of these sequences
         }
     }
 
@@ -2787,22 +2835,12 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     }
     }
 
-    // Only the last token of a sequence that wants one goes through the LM head, and the guesses that are checked
-    struct OutRow { std::size_t seq, row; };
-    std::vector<OutRow> out;
-    for (std::size_t b = 0, off = 0; b < B; ++b) {
-        off += seq_lens[b];
-        if (!sequences.empty() && !sequences[b]->wants_token) continue;
-        const std::size_t guesses = sequences.empty() ? 0 : std::min(sequences[b]->guesses, seq_lens[b] - 1);
-        for (std::size_t j = 0; j <= guesses; ++j) out.push_back({b, off - 1 - guesses + j});
-        if (!sequences.empty()) sequences[b]->tokens.clear();
-    }
-    std::vector<std::size_t> next_tokens(B, 0);
     if (out.empty()) return next_tokens;
-    const std::size_t rows = out.size();
     if (norm_buf_.size() < rows * H) norm_buf_.resize(rows * H);
     for (std::size_t i = 0; i < rows; ++i)
         final_norm_.forward(mdspan2d<const bf16>(hidden_.data() + out[i].row * H, 1, H), mdspan2d<bf16>(norm_buf_.data() + i * H, 1, H), planner, pool);
+    }
+    if (out.empty()) return next_tokens;
     // Row i produced `tok`. False = the rows of this sequence after it were computed from a wrong guess.
     const auto accept = [&](std::size_t i, std::size_t tok) {
         const auto [b, row] = out[i];
@@ -2818,18 +2856,21 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     };
 
     if (is_greedy) {
-        std::vector<std::size_t> best(rows);
-        lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), rows, H), best, planner, pool);
+        if (!on_device) {
+            best.resize(rows);
+            lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), rows, H), best, planner, pool);
+        }
         for (std::size_t i = 0; i < rows;) i = accept(i, best[i]) ? i + 1 : next_sequence(i);
         return next_tokens;
     }
 
-    const std::size_t V = cfg_.vocab_size;
-    if (logits_scratch_.size() < rows * V) logits_scratch_.resize(rows * V);
-    lm_head_.forward_batch_logits(
-        mdspan2d<const bf16>(norm_buf_.data(), rows, H),
-        mdspan2d<float>(logits_scratch_.data(), rows, V), planner, pool);
-    apply_final_softcap(std::span<float>(logits_scratch_.data(), rows * V));
+    if (!on_device) {
+        if (logits_scratch_.size() < rows * V) logits_scratch_.resize(rows * V);
+        lm_head_.forward_batch_logits(
+            mdspan2d<const bf16>(norm_buf_.data(), rows, H),
+            mdspan2d<float>(logits_scratch_.data(), rows, V), planner, pool);
+        apply_final_softcap(std::span<float>(logits_scratch_.data(), rows * V));
+    }
     ServedSequence ahead; // recent tokens of a sequence with guesses, as they will be once the scheduler has taken the tokens
     for (std::size_t i = 0; i < rows;) {
         const std::size_t b = out[i].seq;

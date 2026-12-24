@@ -2,6 +2,8 @@
 #include "drex/common/json_write.hpp"
 #include "drex/models/qwen_image.hpp"
 #include "drex/execution/c_api.h"
+#include "drex/tuner/quick_profile.hpp"
+#include "drex/tuner/strategy_store.hpp"
 #include "drex/version.hpp"
 
 #include <algorithm>
@@ -53,6 +55,10 @@ DrexRuntime::DrexRuntime(const RuntimeOptions& opts) : opts_(opts) {
     if (!opts_.enable_hetero) opts_.hw_mask = hal::kMaskCPU;
     opts_.hw_mask &= hal::kMaskAll;
     if (opts_.hw_mask == 0) opts_.hw_mask = hal::kMaskCPU;
+
+    if (!profile_from_json_ && (opts_.hw_mask & (hal::kMaskGPU | hal::kMaskNPU)) != 0 && hw.accelerators.empty())
+        (void)tuner::complete_profile(hw, opts_.hw_mask, opts_.tuning.cache_dir.empty() ? strategy::StrategyStore::default_root() : opts_.tuning.cache_dir,
+                                      tune_mode() != strategy::TuneMode::Offline);
 
     planner_ = std::make_unique<RuntimePlanner>(hw);
     pool_    = std::make_unique<ThreadPool>(planner_->hw());
@@ -422,14 +428,18 @@ Status DrexRuntime::load_model(const ModelConfig& cfg, const std::filesystem::pa
     return start_strategy();
 }
 
+strategy::TuneMode DrexRuntime::tune_mode() const {
+    if (opts_.tune) return *opts_.tune;
+    if (const char* e = std::getenv("DREX_TUNE"); e && e[0]) {
+        if (const auto m = strategy::parse_tune_mode(e)) return *m;
+        std::fprintf(stderr, "[drex] WARNING: DREX_TUNE='%s' is not auto, quick, deep, offline, verify or off; using auto\n", e);
+    }
+    return strategy::TuneMode::Auto;
+}
+
 Status DrexRuntime::start_strategy() {
     if (opts_.kv_dtype != KvCacheDtype::BF16) model_->set_kv_dtype(opts_.kv_dtype);
-    strategy::TuneMode mode = strategy::TuneMode::Auto;
-    if (opts_.tune) mode = *opts_.tune;
-    else if (const char* e = std::getenv("DREX_TUNE"); e && e[0]) {
-        if (const auto m = strategy::parse_tune_mode(e)) mode = *m;
-        else std::fprintf(stderr, "[drex] WARNING: DREX_TUNE='%s' is not auto, quick, deep, offline, verify or off; using auto\n", e);
-    }
+    const strategy::TuneMode mode = tune_mode();
     auto tuning = opts_.tuning;
     if (const char* hint = std::getenv("DREX_EXPECTED_DECODE_STEPS"); hint && *hint) {
         std::size_t steps = 0;

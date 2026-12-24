@@ -17,7 +17,7 @@
 namespace drex::strategy {
 
 // Bump when kernels or plan semantics change: stored winners then need revalidation
-inline constexpr std::int64_t kKernelRevision = 14;
+inline constexpr std::int64_t kKernelRevision = 15;
 
 enum class Placement : std::uint8_t {
     CpuOnly, GpuResident, NpuResident, GpuPrefillCpuDecode, Tiered,

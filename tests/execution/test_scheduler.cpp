@@ -28,12 +28,12 @@ struct Outcome { std::vector<Answer> answers; ContinuousBatchScheduler::Schedule
 
 class Server {
 public:
-    explicit Server(const fs::path& model) {
+    explicit Server(const fs::path& model, std::uint8_t devices = hal::kMaskCPU) {
         RuntimeOptions o;
         o.max_seq_len = 256;
         o.max_batch_size = 8;
-        o.hw_mask = hal::kMaskCPU;
-        o.enable_hetero = false;
+        o.hw_mask = devices;
+        o.enable_hetero = devices != hal::kMaskCPU;
         o.tune = strategy::TuneMode::Off;
         rt_ = std::make_unique<DrexRuntime>(o);
         auto archive = GgufArchive::open(model);
@@ -68,6 +68,7 @@ public:
         return out;
     }
     bool ok = false;
+    std::size_t device_slots(std::size_t n) { return rt_->reserve_slots(n); }
 
 private:
     std::unique_ptr<DrexRuntime> rt_;
@@ -182,4 +183,53 @@ DREX_TEST(prefix_cache_evicts_what_was_used_longest_ago, "execution,kv") {
     kv.free_sequence(6);
     t.expect(put(7, b) == 0, "the older one was evicted");
     kv.free_sequence(7);
+}
+
+// The same scheduler on a GPU that gives every sequence its own part of its memory (hal::IResidentTransformer::reserve_slots).
+// Another number of rows takes another kernel there, whose last bits differ. So texts are only compared for requests that run alone
+// and without guesses, which add rows whenever that seems to pay off.
+DREX_TEST(a_gpu_serves_every_kind_of_request, "execution,scheduler,hardware") {
+    const Files files;
+    Server server(files.untied, hal::kMaskGPU);
+    CHECK(server.ok, "load");
+    if (server.device_slots(8) != 8) { t.skip("no GPU here has serving slots"); return; }
+    const auto complete = [&](const Outcome& o, std::size_t n, const char* what) {
+        for (const Answer& a : o.answers) t.expect(a.reason == "length" && a.tokens == n && !a.text.empty(), std::string(what) + ": a complete answer, not '" + a.reason + "' after " + std::to_string(a.tokens));
+        t.expect(o.metrics.kv_blocks_used == 0, std::string(what) + ": every slot came back, not " + std::to_string(o.metrics.kv_blocks_used) + " blocks");
+    };
+    std::vector<Ask> asks;
+    std::size_t seed = 0;
+    for (const std::size_t n : {7, 150, 20, 64, 33, 100, 12, 190, 41, 5}) { // more than there are slots
+        Ask a{tokens(n, ++seed)};
+        if (seed % 2 == 0) { a.sampling.temperature = 0.9f; a.sampling.seed = seed; a.sampling.repeat_penalty = 1.2f; a.sampling.presence_penalty = 0.4f; }
+        asks.push_back(a);
+    }
+    const Outcome alone = server.serve(asks, false, {1000.0, false, false});
+    complete(alone, 24, "alone");
+    t.expect(server.serve(asks, false, {1000.0, false, false}).answers == alone.answers, "the same answers the second time");
+    complete(server.serve(asks, true, {1000.0, false}), 24, "together");
+    complete(server.serve(asks, true, {0.001, true}), 24, "prompts in the smallest pieces");
+
+    // The prompts begin with the same 100 tokens, and the last is a repetition
+    std::vector<Ask> shared;
+    for (std::size_t i = 0; i < 4; ++i) shared.push_back({tokens(150 + 5 * i, i, 100)});
+    shared.push_back(shared[1]);
+    for (const bool at_once : {false, true}) {
+        const Outcome warm = server.serve(shared, at_once, {100.0, true});
+        complete(warm, 24, "shared prefix");
+        if (!at_once) t.expect(warm.metrics.reused_prompt_tokens >= 3 * 96 + 112, "reused only " + std::to_string(warm.metrics.reused_prompt_tokens) + " tokens");
+    }
+
+    std::vector<Ask> repeats;
+    for (std::size_t i = 0; i < 6; ++i) {
+        Ask a{tokens(30 + 11 * i, i), 90};
+        for (std::size_t j = 12; j < a.prompt.size(); ++j) a.prompt[j] = a.prompt[j % 12];
+        if (i % 3 == 1) a.sampling.repeat_penalty = 1.1f;
+        repeats.push_back(a);
+    }
+    for (const bool at_once : {false, true}) {
+        const Outcome out = server.serve(repeats, at_once, {100.0, true, true});
+        complete(out, 90, "guesses");
+        t.expect(out.metrics.right_guesses > 0 && out.metrics.right_guesses <= out.metrics.guessed_tokens, "some guesses were right");
+    }
 }

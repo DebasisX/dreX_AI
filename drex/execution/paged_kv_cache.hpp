@@ -39,7 +39,8 @@ public:
                  std::size_t num_kv_heads,
                  std::size_t head_dim,
                  std::size_t num_physical_blocks,
-                 std::size_t block_size = 16)
+                 std::size_t block_size = 16,
+                 bool defer_storage = false) // no memory for keys and values before allocate_storage(): a device may hold them
         : num_layers_(num_layers),
           num_kv_heads_(num_kv_heads),
           head_dim_(head_dim),
@@ -47,15 +48,18 @@ public:
           num_blocks_(num_physical_blocks),
           block_elems_(num_layers * num_kv_heads * std::max<std::size_t>(1, block_size) * head_dim)
     {
-        if (num_blocks_ > 0 && block_elems_ > 0) {
-            k_pool_.resize(num_blocks_ * block_elems_);
-            v_pool_.resize(num_blocks_ * block_elems_);
-        }
+        if (!defer_storage) allocate_storage();
         block_refcounts_.assign(num_blocks_, 0);
         free_blocks_.reserve(num_blocks_);
         for (std::size_t i = num_blocks_; i > 0; --i) {
             free_blocks_.push_back(static_cast<std::uint32_t>(i - 1));
         }
+    }
+
+    void allocate_storage() {
+        if (k_pool_.size() == num_blocks_ * block_elems_) return;
+        k_pool_.resize(num_blocks_ * block_elems_);
+        v_pool_.resize(num_blocks_ * block_elems_);
     }
 
     // ---- Prefix cache ----
@@ -142,7 +146,7 @@ public:
             if (cur_blk < block_refcounts_.size() && block_refcounts_[cur_blk] > 1) {
                 std::uint32_t cow_blk = 0;
                 if (!take_block(cow_blk)) return false;
-                if (block_elems_ > 0) {
+                if (!k_pool_.empty()) {
                     const std::size_t src_off = static_cast<std::size_t>(cur_blk) * block_elems_;
                     const std::size_t dst_off = static_cast<std::size_t>(cow_blk) * block_elems_;
                     std::memcpy(k_pool_.data() + dst_off, k_pool_.data() + src_off, block_elems_ * sizeof(bf16));

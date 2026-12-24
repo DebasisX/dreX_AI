@@ -1021,7 +1021,7 @@ inline void eval_bf16_vnni2_rows(
     const std::size_t panel_elems = k_pairs * nr * 2;
     // With AMX, gemm_bf16_vnni2_panel sends EVERY row (any M, including decode's M = 1) through the AMX tile, whose
     // per-element result does not depend on how many rows share the tile; never mix it with the AVX-512 GEMV.
-    const bool amx_rows = vnni2_amx_rows_ok(nr, K, a_bf16);
+    [[maybe_unused]] const bool amx_rows = vnni2_amx_rows_ok(nr, K, a_bf16);
     auto panel = [&](float* c, std::size_t ld, const bf16* bp, std::size_t vn, const float* bias) {
         if (nr == 16) gemm_bf16_vnni2_panel<16>(c, ld, a_ptr, K, a_bf16, lda_bf16, bp, M, vn, K, bias);
         else          gemm_bf16_vnni2_panel<8>(c, ld, a_ptr, K, a_bf16, lda_bf16, bp, M, vn, K, bias);

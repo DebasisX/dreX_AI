@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iomanip>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -133,6 +134,15 @@ int main(int argc, char** argv) {
     }
     if (verify_only) return verify_profile(out_path);
     if (quick && exhaustive) exhaustive = false;
+    {   // a wrong path must not show up after minutes of measuring
+        std::error_code ec;
+        const auto dir = std::filesystem::path(out_path).parent_path();
+        if (!dir.empty()) std::filesystem::create_directories(dir, ec);
+        const bool existed = std::filesystem::exists(out_path, ec);
+        const bool ok = static_cast<bool>(std::ofstream(out_path, std::ios::binary | std::ios::app));
+        if (ok && !existed) std::filesystem::remove(out_path, ec);
+        if (!ok) { std::cerr << "Cannot write " << out_path << "\n"; return 1; }
+    }
     const auto t_start = std::chrono::steady_clock::now();
 
     HardwareProfile hw = HardwareProfile::probe_live();

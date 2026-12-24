@@ -38,6 +38,7 @@ struct ServedSequence {
     std::mt19937_64          rng;
     std::size_t              guesses = 0;  // decode step: this many of the tokens fed after the first are guesses
     std::vector<std::size_t> tokens;       // out, with guesses: the tokens produced, up to the first that differs from its guess
+    std::size_t              slot = 0;     // where it lives on the device (IModel::reserve_slots)
 
     static constexpr std::size_t kRecent = 256, kOutput = 512;
     void start(std::span<const std::size_t> prompt, std::uint64_t seed) {
@@ -176,10 +177,21 @@ public:
     virtual KvCacheDtype kv_dtype() const noexcept { return KvCacheDtype::BF16; }
     virtual bool supports_paged_attention() const noexcept { return false; }
 
-    // True while the running paged sequences live on a device that can only pick tokens greedily. A request with other
-    // sampling settings must then wait until they have finished.
+    // Serving from device memory: makes room for up to `wanted` sequences on the device of the current plan and returns how many fit.
+    // 0 = not available, steps use the paged cache. From then until reset() or a new plan, forward_paged_batch keeps the keys and values
+    // of every sequence in its ServedSequence::slot (without sequences: by position in the batch) and does not look at the paged cache.
+    virtual std::size_t reserve_slots(std::size_t wanted, const RuntimePlanner& planner) { (void)wanted; (void)planner; return 0; }
+    // Slots in use now. 0 after anything that may have changed their contents.
+    virtual std::size_t reserved_slots() const noexcept { return 0; }
+    virtual Status copy_slot(std::size_t from, std::size_t to, std::size_t tokens) {
+        (void)from; (void)to; (void)tokens;
+        return fail(ErrorCode::UnsupportedModel, "No serving slots");
+    }
+
     // Prompts of the same class use the same kernels, so they can share a step without changing each other's bits
     virtual std::size_t prompt_class(std::size_t prompt_tokens, const RuntimePlanner& planner) const { (void)planner; return prompt_tokens >= 32 ? 1 : 0; }
+    // True while the running paged sequences live on a device that can only pick tokens greedily. A request with other
+    // sampling settings must then wait until they have finished.
     virtual bool paged_batch_is_greedy_only() const noexcept { return false; }
 
     // One step for a mixed batch of prompts and running sequences. `sampling` holds one entry per sequence, one

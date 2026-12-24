@@ -24,6 +24,7 @@ function(drex_engine_sources out_var root)
         ${root}/drex/models/qwen_image.cpp
         ${root}/drex/execution/runtime.cpp
         ${root}/drex/execution/weight_prep.cpp
+        ${root}/drex/tuner/quick_profile.cpp
         ${root}/drex/tuner/strategy_store.cpp
         ${root}/drex/tuner/strategy_manager.cpp
         ${root}/drex/hal/backend_registry.cpp

@@ -222,8 +222,12 @@ DREX_TEST(gguf_q4_0_model_e2e_and_speculative_decoding, "execution,speculative")
     }
 
     // Test 14: Standalone GGUF load (no config.json!) + prefill/decode KV consistency
-    {
-        DrexRuntime rt_gguf(RuntimeOptions{"", 64, true});
+    // The CPU computes a row the same way whatever else is computed with it. A GPU has another kernel for another
+    // number of rows, so there the last bits differ.
+    for (const bool cpu : {true, false}) {
+        RuntimeOptions options{"", 64, true};
+        if (cpu) options.hw_mask = hal::kMaskCPU;
+        DrexRuntime rt_gguf(options);
         CHECK(rt_gguf.load_model(gguf_path).has_value(), "Standalone GGUF load_model failed");
         std::vector<std::size_t> seq3 = {4, 12, 29};
         auto lf = rt_gguf.forward_logits(seq3);
@@ -232,11 +236,16 @@ DREX_TEST(gguf_q4_0_model_e2e_and_speculative_decoding, "execution,speculative")
         CHECK(rt_gguf.prefill(std::vector<std::size_t>{4, 12}).has_value(), "GGUF prefill failed");
         auto li = rt_gguf.forward_logits(std::vector<std::size_t>{29});
         CHECK(li.has_value(), "GGUF incremental failed");
-        double max_diff = 0.0;
-        for (std::size_t i = 0; i < cfg.vocab_size; ++i)
+        double max_diff = 0.0, largest = 0.0;
+        for (std::size_t i = 0; i < cfg.vocab_size; ++i) {
             max_diff = std::max(max_diff, static_cast<double>(std::abs((*lf)[i] - (*li)[i])));
-        CHECK(max_diff < 5e-3, "GGUF Q4_0 prefill/decode KV mismatch: " + std::to_string(max_diff));
-        std::cout << "[PASS] 14. Standalone Zero-Copy GGUF Q4_0 Qwen2Model E2E (max_diff=" << max_diff << ")\n";
+            largest  = std::max(largest, static_cast<double>(std::abs((*lf)[i])));
+        }
+        const double limit = cpu ? 5e-3 : 0.03 * largest;
+        CHECK(max_diff < limit, std::string("GGUF Q4_0 prefill/decode KV mismatch on ") + (cpu ? "the CPU: " : "all devices: ") +
+              std::to_string(max_diff) + ", limit " + std::to_string(limit));
+        std::cout << "[PASS] 14. Standalone Zero-Copy GGUF Q4_0 Qwen2Model E2E (" << (cpu ? "CPU" : "all devices")
+                  << ", max_diff=" << max_diff << " of " << largest << ")\n";
     }
 
     // Test 15: Lossless Speculative Decoding (Draft-Model Q4_0 -> BF16 AND Prompt-Lookup N-Gram)

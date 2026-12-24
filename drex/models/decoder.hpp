@@ -167,6 +167,7 @@ public:
         resident_attempted_ = false;
         gpu_paged_kv_ready_ = false;
         paged_kv_on_gpu_    = false;
+        device_slots_       = 0;
         cpu_kv_only_seq_    = false;
         gpu_kv_len_         = 0;
         cpu_kv_len_         = 0;
@@ -185,6 +186,9 @@ public:
 
     std::size_t prompt_class(std::size_t prompt_tokens, const RuntimePlanner& planner) const override;
     bool paged_batch_is_greedy_only() const noexcept override { return paged_kv_on_gpu_; }
+    std::size_t reserve_slots(std::size_t wanted, const RuntimePlanner& planner) override;
+    std::size_t reserved_slots() const noexcept override { return device_slots_; }
+    Status copy_slot(std::size_t from, std::size_t to, std::size_t tokens) override;
     Result<std::vector<std::size_t>> forward_paged_batch(
         std::span<const std::size_t> tokens_packed,
         std::span<const std::size_t> seq_lens,
@@ -286,6 +290,7 @@ private:
     bool                                       resident_attempted_ = false;
     bool                                       gpu_paged_kv_ready_ = false;
     bool                                       paged_kv_on_gpu_    = false;
+    std::size_t                                device_slots_       = 0;     // sequences served from device memory, see reserve_slots()
     bool                                       cpu_kv_only_seq_    = false;
     std::size_t                                gpu_kv_len_         = 0;
     std::size_t                                cpu_kv_len_         = 0;

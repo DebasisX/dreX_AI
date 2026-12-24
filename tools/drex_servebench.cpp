@@ -35,13 +35,14 @@ struct Args {
     std::size_t prompt = 128, gen = 64, requests = 0, shared = 0, max_batch = 16, max_seq = 2048, kv_blocks = 2048;
     double spread = 0.0, prompt_step_ms = 200.0;
     bool prefix_cache = true;
+    bool slots = true;
     bool speculate = false; // the prompts are random tokens: what a model repeats after them says nothing about real text
 };
 
 void usage() {
     std::puts("drex_servebench --model <file> [--clients 1,4,8] [--rate 2,4] [--requests N] [--prompt 128] [--gen 64]\n"
               "                [--spread 0.5] [--shared N] [--max-batch 16] [--max-seq 2048] [--kv-blocks 2048] [--hw cpu|all] [--tune MODE]\n"
-              "                [--prompt-step-ms 200] [--prefix-cache on|off] [--speculate off|on]\n"
+              "                [--prompt-step-ms 200] [--prefix-cache on|off] [--speculate off|on] [--slots on|off]\n"
               "--clients: closed loop, one run per number.   --rate: random arrivals per second, one run per number.\n"
               "--spread:  prompt and output lengths vary by up to this fraction.   --shared: first N prompt tokens are the same.\n"
               "--requests: per run (default: 4 per client, or 32 for --rate).");
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
         else if (k == "--prompt-step-ms") a.prompt_step_ms = std::atof(v.c_str());
         else if (k == "--prefix-cache") a.prefix_cache = v != "off";
         else if (k == "--speculate") a.speculate = v != "off";
+        else if (k == "--slots") a.slots = v != "off";
         else if (k == "--hw") a.hw = v;
         else if (k == "--tune") a.tune = v;
         else { usage(); return 2; }
@@ -179,7 +181,7 @@ int main(int argc, char** argv) {
     if (!a.tune.empty()) o.tune = drex::strategy::parse_tune_mode(a.tune);
     drex::DrexRuntime rt(o);
     if (auto st = rt.load_model(path); !st) { std::cerr << "Load failed: " << st.error().message << "\n"; return 1; }
-    drex::ContinuousBatchScheduler sched(&rt, &tok, a.max_batch, a.max_seq, a.kv_blocks, 16, {a.prompt_step_ms, a.prefix_cache, a.speculate});
+    drex::ContinuousBatchScheduler sched(&rt, &tok, a.max_batch, a.max_seq, a.kv_blocks, 16, {a.prompt_step_ms, a.prefix_cache, a.speculate, a.slots});
     sched.start();
     drex::ThreadPool::unpin_current_thread();
 

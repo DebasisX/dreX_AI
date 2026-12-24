@@ -164,6 +164,32 @@ public:
         return fail(ErrorCode::UnsupportedDtype, "Backend does not implement GPU resident PagedAttention");
     }
 
+    // ---- Serving ----
+    // Every running sequence owns one contiguous cache (a slot), so a batch runs on the same tuned kernels and recorded command
+    // lists as a single request. The caller keeps track of how many tokens each slot holds.
+    struct SlotStep {
+        std::span<const std::size_t> tokens;              // of all sequences of the step, one after the other
+        const bf16*                  hidden = nullptr;    // their embeddings [tokens, hidden_size]; not read if supports_gpu_embedding()
+        std::span<const std::size_t> slots, seq_lens, past_lens; // one entry per sequence, each slot at most once
+        std::span<const std::size_t> out_rows;            // rows of `tokens`, ascending, that produce a token
+        bool                         want_logits = false; // for sampling
+    };
+    struct SlotOutput {
+        std::vector<std::size_t> best;                    // most likely token of every entry of out_rows
+        const float*             logits = nullptr;        // [out_rows, vocab_size], valid until the next call; only if asked for
+    };
+    // Makes room for up to `wanted` slots and prepares the kernels for them. Slots that existed before may lose their contents.
+    // Returns the number of slots, 0 = not supported or not enough memory for a useful number.
+    virtual std::size_t reserve_slots(std::size_t wanted) { (void)wanted; return 0; }
+    virtual Status copy_slot(std::size_t from, std::size_t to, std::size_t tokens) {
+        (void)from; (void)to; (void)tokens;
+        return fail(ErrorCode::UnsupportedDtype, "Backend has no serving slots");
+    }
+    virtual Result<SlotOutput> forward_slots(const SlotStep& step, std::uint64_t& out_linear_ops, std::uint64_t& out_linear_rows) {
+        (void)step; (void)out_linear_ops; (void)out_linear_rows;
+        return fail(ErrorCode::UnsupportedDtype, "Backend has no serving slots");
+    }
+
     // Full-model logits forward (B sequences packed in hidden_in, outputs [B, vocab_size] FP32)
     virtual Status forward_logits(
         const bf16* hidden_in,

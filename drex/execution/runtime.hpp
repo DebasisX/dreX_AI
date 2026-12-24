@@ -127,6 +127,14 @@ public:
     // For callers that pass `sequences`: no sequence is in flight, so the plan for serving may be applied now
     void begin_server_batch();
     std::size_t prompt_class(std::size_t prompt_tokens) const { return model_ ? model_->prompt_class(prompt_tokens, *planner_) : 0; }
+    // Sequences the device of the current plan can serve, at most `wanted` (IModel::reserve_slots); keeps slots that are still intact
+    std::size_t reserve_slots(std::size_t wanted) {
+        if (!model_) return 0;
+        const std::size_t now = model_->reserved_slots();
+        return now >= wanted ? now : model_->reserve_slots(wanted, *planner_);
+    }
+    std::size_t reserved_slots() const noexcept { return model_ ? model_->reserved_slots() : 0; }
+    Status copy_slot(std::size_t from, std::size_t to, std::size_t tokens) { return model_->copy_slot(from, to, tokens); }
     // Every step of a served batch runs on the CPU
     bool serves_on_cpu() const noexcept { return planner_->hetero_planner_ptr() == nullptr; }
 
@@ -205,6 +213,7 @@ private:
     Result<std::unique_ptr<IModel>> load_model_impl(const std::filesystem::path& model_path);
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
 
+    strategy::TuneMode tune_mode() const;    // option, else DREX_TUNE, else auto
     Status start_strategy();
     Status start_draft(std::unique_ptr<IModel> model);
     bool   prepares() const noexcept;

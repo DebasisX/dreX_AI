@@ -2,6 +2,7 @@
 
 #include "drex/kernels/cpu/gemm.hpp"
 #include "drex/profiler/hw_profile.hpp"
+#include "drex/profiler/probes/cpu_peak.hpp"
 #include "drex/tuner/autotuner_rooflines.hpp"
 #include "drex/kernels/cpu/microkernels.hpp"
 #include "drex/kernels/cpu/pack_b.hpp"
@@ -447,13 +448,23 @@ inline AutotuneResult run_hardware_autotune(HardwareProfile& hw, const AutotuneO
         if (packed_bw > best_bw) best_bw = packed_bw;
     }
 
-    hw.mem_bw_gbps = best_bw;
+    // What the memory delivers, from bare read loops over more data than the caches hold. The matrix above fits partly into a
+    // large last-level cache: its rate ranks the kernels, but it is not the bandwidth of the memory.
+    double dram_bw = best_bw;
+    if (probes::cpu_peak_supported()) {
+        double read = 0.0;
+        for (const auto& p : probes::measure_memory_peaks(hw, *pool_ptr))
+            if (p.level == "dram" && p.op == "read") read = std::max(read, p.gbps.median);
+        if (read > 0.0) dram_bw = read;
+        if (opts.verbose_stdout) std::cout << "  Memory (DRAM read) : " << dram_bw << " GB/s\n";
+    }
+    hw.mem_bw_gbps = dram_bw;
     if (hw.numa_nodes > 1) {
         HardwareProfile local_trial = hw;
         local_trial.optimal_gemv_threads = std::max<std::size_t>(1, hw.physical_cores / hw.numa_nodes);
         hw.local_mem_bw_gbps = autotune_detail::bench_gemv_config(local_trial, *pool_ptr, n_gemv, K, A1, W_big, C1, gemv_iters);
     } else {
-        hw.local_mem_bw_gbps = best_bw;
+        hw.local_mem_bw_gbps = dram_bw;
     }
     hw.optimal_gemm_threads = hw.physical_cores;
 

@@ -25,8 +25,9 @@ namespace drex {
 struct ServingOptions {
     double prompt_step_ms = 200.0; // about how long running requests wait for a piece of another prompt; up to 4 times that
                                        // when more requests wait for their first token than are running
-    bool   prefix_cache   = true;  // keep computed prompts for requests that start the same way (CPU only)
-    bool   speculate      = true;  // check guesses from earlier text next to the running sequences when it pays off (CPU only)
+    bool   prefix_cache   = true;  // keep computed prompts for requests that start the same way
+    bool   speculate      = true;  // check guesses from earlier text next to the running sequences when it pays off
+    bool   device_slots   = true;  // give every running sequence its own part of device memory instead of pages
 };
 
 // ============================================================================
@@ -90,7 +91,7 @@ public:
               (runtime && runtime->model()) ? runtime->model()->config().num_key_value_heads : 1,
               (runtime && runtime->model()) ? runtime->model()->config().head_dim : 64,
               (!runtime || !runtime->model() || runtime->model()->supports_paged_attention()) ? num_kv_blocks : 0,
-              kv_block_size),
+              kv_block_size, /*defer_storage=*/true),
           options_(options),
           prompt_step_ms_(std::max(1.0, options.prompt_step_ms)) {}
 
@@ -181,8 +182,9 @@ public:
         m.active_requests     = active_requests_;
         m.queued_requests     = queue_.size();
         m.completed_requests  = completed_requests_;
-        m.kv_blocks_used      = paged_kv_.used_blocks();
-        m.kv_blocks_total     = paged_kv_.total_blocks();
+        const std::size_t block = std::max<std::size_t>(1, paged_kv_.block_size());
+        m.kv_blocks_used      = slots_.empty() ? paged_kv_.used_blocks()  : (slot_tokens_ + block - 1) / block;
+        m.kv_blocks_total     = slots_.empty() ? paged_kv_.total_blocks() : slots_.size() * max_seq_len_ / block;
         m.total_prompt_tokens = total_prompt_tokens_;
         m.total_gen_tokens    = total_gen_tokens_;
         m.reused_prompt_tokens = reused_tokens_;
@@ -260,6 +262,45 @@ private:
     };
     using ActiveList = std::vector<std::unique_ptr<ActiveSeq>>;
 
+    // On a device with slots (IModel::reserve_slots) every running sequence owns one, with room for the longest sequence there can be:
+    // nothing is paged and nobody is paused. The tokens stay known after the sequence is gone, for requests that start the same way.
+    struct Slot {
+        bool used = false;
+        std::uint64_t left = 0;              // when its last sequence finished
+        std::vector<std::size_t> tokens;     // their keys and values are in the slot
+    };
+    bool on_slots() const noexcept { return !slots_.empty(); }
+
+    // Needs mu_
+    void enter_slot(ActiveSeq& s) {
+        const std::size_t limit = prefix_cache_ && s.prompt.size() >= 2 * kMinPiece ? s.prompt.size() - kMinPiece : 0;
+        std::size_t from = 0, shared = 0, at = slots_.size();
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            const auto& have = slots_[i].tokens;
+            const std::size_t n = std::min(limit, have.size());
+            const std::size_t same = static_cast<std::size_t>(std::mismatch(have.begin(), have.begin() + static_cast<std::ptrdiff_t>(n), s.prompt.begin()).first - have.begin());
+            if (same > shared || (same == shared && same > 0 && !slots_[i].used && slots_[from].used)) { shared = same; from = i; }
+            if (!slots_[i].used && (at == slots_.size() || slots_[i].left < slots_[at].left)) at = i;
+        }
+        if (shared < kMinPiece) shared = 0;
+        // Continue in the slot that has the prefix, unless its text goes on differently and there is a slot to spare for the copy
+        const bool in_place = shared > 0 && !slots_[from].used && (from == at || slots_[from].tokens.size() < shared + shared / 2);
+        if (in_place) at = from;
+        else if (shared > 0 && from != at && !runtime_->copy_slot(from, at, shared)) shared = 0;
+        Slot& slot = slots_[at];
+        slot.used = true;
+        slot.tokens.assign(s.prompt.begin(), s.prompt.begin() + static_cast<std::ptrdiff_t>(shared));
+        s.state.slot = at;
+        s.past_len   = shared;
+        reused_tokens_ += shared;
+    }
+    void leave_slot(const ActiveSeq& s) {
+        Slot& slot = slots_[s.state.slot];
+        slot.used = false;
+        slot.left = ++slot_clock_;
+        slot_tokens_ -= std::min(slot_tokens_, s.past_len);
+    }
+
     // One forward pass: sequences and how many tokens each one feeds
     struct Step {
         std::vector<ActiveSeq*> seqs;
@@ -283,7 +324,8 @@ private:
         active.erase(it);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            paged_kv_.free_sequence(own->req.id);
+            if (on_slots()) leave_slot(*own);
+            else            paged_kv_.free_sequence(own->req.id);
             ++completed_requests_;
             if (reason != "error" && reason != "cancelled") { total_prompt_tokens_ += own->prompt_tokens; total_gen_tokens_ += own->gen_cnt; }
             active_requests_ = active.size();
@@ -295,7 +337,7 @@ private:
     // Admit waiting requests while there is room: paused ones first, then in order of arrival. Needs mu_.
     void admit(ActiveList& active, std::deque<std::unique_ptr<ActiveSeq>>& paused, ActiveList& rejected) {
         const std::size_t bsize = std::max<std::size_t>(1, paged_kv_.block_size());
-        while (active.size() < max_active_seqs_ && (!paused.empty() || !queue_.empty())) {
+        while (active.size() < (on_slots() ? slots_.size() : max_active_seqs_) && (!paused.empty() || !queue_.empty())) {
             std::unique_ptr<ActiveSeq> s;
             const bool resumed = !paused.empty();
             if (resumed) {
@@ -317,6 +359,11 @@ private:
                 s->max_new = std::min(s->req.max_new_tokens, max_seq_len_ - s->prompt.size() - 1);
                 s->state.start(s->prompt, s->req.sampling.seed);
                 if (speculate_) s->lookup.start(s->prompt);
+            }
+            if (on_slots()) {
+                enter_slot(*s);
+                active.push_back(std::move(s));
+                continue;
             }
             const std::size_t blocks = s->prompt.size() / bsize + 1;
             if (blocks > paged_kv_.total_blocks()) { rejected.push_back(std::move(s)); continue; }
@@ -343,6 +390,7 @@ private:
     // A cache slot for the next token of every running sequence. When the cache is full, the sequence admitted last is paused:
     // its blocks go to the others and it is computed again later, output included. Needs mu_.
     void grow(ActiveList& active, std::deque<std::unique_ptr<ActiveSeq>>& paused, std::vector<ActiveSeq*>& full) {
+        if (on_slots()) return;
         for (std::size_t i = 0; i < active.size(); ++i) {
             ActiveSeq& s = *active[i];
             if (s.prefilling()) continue;
@@ -412,7 +460,7 @@ private:
             std::size_t n = 0; // `right` falls along a sequence, so these are its first guesses
             while (n < s.guesses.size() && n < left && s.guesses[n].right >= least) ++n;
             // Guesses never take the last blocks: those are for the tokens of the running sequences
-            if (n > 0 && (paged_kv_.free_blocks() < n / paged_kv_.block_size() + 2 + 2 * active.size() || !paged_kv_.reserve_tokens(s.req.id, n))) n = 0;
+            if (n > 0 && !on_slots() && (paged_kv_.free_blocks() < n / paged_kv_.block_size() + 2 + 2 * active.size() || !paged_kv_.reserve_tokens(s.req.id, n))) n = 0;
             left -= n;
             s.guesses.resize(n);
             step.lens[i] += n;
@@ -446,8 +494,11 @@ private:
             states.push_back(&s.state);
         }
         PagedKVCache::PagedBatchView view;
-        bool ok = false;
-        {
+        bool ok = true;
+        if (on_slots()) {
+            view.seq_lens  = step.lens;
+            view.past_lens = past;
+        } else {
             std::lock_guard<std::mutex> lk(mu_);
             ok = paged_kv_.build_batch_view(ids, step.lens, past, view);
         }
@@ -478,21 +529,31 @@ private:
                 smooth(decode_step_s_, sec);
                 step_cost_.observe(rows, sec);
             }
-            for (std::size_t i = 0; i < step.seqs.size(); ++i) {
+            for (std::size_t i = 0, at = 0; i < step.seqs.size(); at += step.lens[i++]) {
                 ActiveSeq& s = *step.seqs[i];
                 const bool prompt = s.prefilling();
+                if (on_slots()) {
+                    const std::size_t kept = !prompt && s.state.guesses > 0 ? s.state.tokens.size() : step.lens[i]; // fed and right
+                    auto& have = slots_[s.state.slot].tokens;
+                    have.insert(have.end(), tokens.begin() + static_cast<std::ptrdiff_t>(at), tokens.begin() + static_cast<std::ptrdiff_t>(at + kept));
+                }
                 if (!prompt && s.state.guesses > 0) {
                     const std::size_t hits = s.state.tokens.size() - 1; // the last one is not its guess, or comes after all of them
                     s.lookup.judged(s.guesses, hits);
                     guessed_tokens_ += s.state.guesses;
                     right_guesses_  += hits;
                     s.past_len += hits + 1;
-                    paged_kv_.rewind_sequence(s.req.id, s.past_len);
+                    if (!on_slots()) paged_kv_.rewind_sequence(s.req.id, s.past_len);
                     continue;
                 }
                 s.past_len += step.lens[i];
-                if (prompt && prefix_cache_ && s.prompt.size() >= 2 * kMinPiece) paged_kv_.remember_prefix(s.req.id, s.prompt, s.past_len);
+                if (prompt && !on_slots() && prefix_cache_ && s.prompt.size() >= 2 * kMinPiece) paged_kv_.remember_prefix(s.req.id, s.prompt, s.past_len);
             }
+        }
+        if (on_slots()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            slot_tokens_ = 0;
+            for (const auto& s : active) slot_tokens_ += s->past_len;
         }
         for (std::size_t i = 0; i < step.seqs.size(); ++i)
             if (ActiveSeq& s = *step.seqs[i]; s.state.guesses > 0) {
@@ -520,12 +581,21 @@ private:
         return true;
     }
 
+    // Nothing runs: take the slots of the device if the current plan has any. Needs mu_.
+    void use_slots() {
+        const std::size_t before = runtime_->reserved_slots();
+        const std::size_t n = std::min(runtime_->reserve_slots(max_active_seqs_), max_active_seqs_);
+        if (before >= n && slots_.size() == n) return; // still intact, with the prompts in them
+        slots_.assign(n, Slot{});
+        step_cost_ = {};
+        prompt_tokens_per_s_ = decode_step_s_ = 0.0;
+    }
+
     void paged_worker_loop() {
         ActiveList active, rejected;
         std::deque<std::unique_ptr<ActiveSeq>> paused;
         const bool cpu = runtime_->serves_on_cpu();
-        prefix_cache_ = options_.prefix_cache && cpu; // blocks on a device may belong to another plan
-        speculate_    = options_.speculate && cpu && runtime_->model()->supports_speculative();
+        bool pieces = cpu; // prompts in pieces, prefix cache and guesses: on the CPU and on devices with slots
 
         while (true) {
             std::vector<ActiveSeq*> full;
@@ -536,7 +606,13 @@ private:
                 cv_.wait(lk, [&]() { return stop_flag_ || !queue_.empty() || !active.empty() || !paused.empty(); });
                 stopping = stop_flag_;
                 if (!stopping) {
-                    if (active.empty() && paused.empty()) runtime_->begin_server_batch();
+                    if (active.empty() && paused.empty()) {
+                        runtime_->begin_server_batch();
+                        if (!cpu && options_.device_slots) use_slots();
+                        pieces        = cpu || on_slots();
+                        prefix_cache_ = options_.prefix_cache && pieces; // blocks on a device may belong to another plan
+                        speculate_    = options_.speculate && pieces && runtime_->model()->supports_speculative();
+                    }
                     grow(active, paused, full);
                     admit(active, paused, rejected);
                     queued = std::min(queue_.size() + paused.size(), max_active_seqs_ - active.size());
@@ -555,7 +631,7 @@ private:
 
             Step decode;
             for (const auto& s : active) if (!s->prefilling()) decode.add(*s, 1);
-            if (!cpu) { // accelerators: prompts whole, in one step with the running sequences
+            if (!pieces) { // accelerators without slots: prompts whole, in one step with the running sequences
                 for (const auto& s : active) if (s->prefilling()) decode.add(*s, s->prompt.size() - s->past_len);
                 if (!decode.seqs.empty()) (void)run(active, decode);
                 continue;
@@ -816,6 +892,9 @@ private:
     std::deque<GenerationRequest> queue_;
     PagedKVCache                  paged_kv_;
     ServingOptions                options_;
+    std::vector<Slot>             slots_;                       // empty = the paged cache holds the sequences
+    std::uint64_t                 slot_clock_ = 0;
+    std::size_t                   slot_tokens_ = 0;             // of the running sequences
     double                        prompt_step_ms_ = 200.0;
     double                        prompt_tokens_per_s_ = 0.0, decode_step_s_ = 0.0;   // measured, smoothed
     bool                          prefix_cache_ = false, speculate_ = false;
