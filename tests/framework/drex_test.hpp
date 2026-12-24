@@ -3,11 +3,14 @@
 //   DREX_TEST(name, "tag1,tag2") { t.expect(cond, "message"); t.near(a, b, tol, "what"); t.skip("why"); }
 //
 // Binary options:  --filter <substr>   run tests whose name or tags contain <substr>
+//                                      (several, separated by commas: any of them)
+//                  --shard <k>/<n>     run the k-th of n parts (k from 0), for running one suite in parallel
 //                  --list              list tests
 //                  --json <path>       write machine-readable results (consumed by python/tests/run_all.py)
 // Exit code: 0 when no test failed (skips are not failures), 1 otherwise.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -93,20 +96,39 @@ inline std::string json_escape(const std::string& s) {
 }
 
 inline int run_all(int argc, char** argv, const char* suite) {
-    std::string filter, json_path;
+    std::vector<std::string> filters;      // a case runs when any of them is part of its name or tags
+    std::string json_path;
+    int shard = 0, shards = 1;             // --shard 0/2 and --shard 1/2 together run every case once
     bool list = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--filter" && i + 1 < argc) filter = argv[++i];
+        if (a == "--filter" && i + 1 < argc) {
+            std::stringstream names(argv[++i]);
+            for (std::string f; std::getline(names, f, ',');) if (!f.empty()) filters.push_back(f);
+        }
+        else if (a == "--shard" && i + 1 < argc) {
+            if (std::sscanf(argv[++i], "%d/%d", &shard, &shards) != 2 || shards < 1 || shard < 0 || shard >= shards) {
+                std::cerr << "--shard takes k/n with 0 <= k < n\n";
+                return 2;
+            }
+        }
         else if (a == "--json" && i + 1 < argc) json_path = argv[++i];
         else if (a == "--list") list = true;
+        else {
+            std::cerr << "unknown option " << a << "\nusage: [--list] [--filter name,tag,...] [--shard k/n] [--json file]\n";
+            return 2;
+        }
     }
     struct Result { std::string name, tags, status, detail; int checks; double ms; };
     std::vector<Result> results;
     int n_fail = 0, n_pass = 0, n_skip = 0;
     std::cout << "=== " << suite << " ===\n";
+    int position = 0;
     for (auto& tc : registry()) {
-        if (!filter.empty() && tc.name.find(filter) == std::string::npos && tc.tags.find(filter) == std::string::npos) continue;
+        if (!filters.empty() && std::none_of(filters.begin(), filters.end(), [&](const std::string& f) {
+                return tc.name.find(f) != std::string::npos || tc.tags.find(f) != std::string::npos;
+            })) continue;
+        if (position++ % shards != shard) continue;
         if (list) { std::cout << tc.name << "  [" << tc.tags << "]\n"; continue; }
         Ctx ctx(tc.name);
         std::string status = "pass", detail;

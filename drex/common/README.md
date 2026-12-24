@@ -8,6 +8,7 @@
 | `status.hpp` | `ErrorCode`, `Result<T>` / `Status` (`std::expected`), `fail(...)` |
 | `numa_mem.hpp` | NUMA-placed allocation, `NumaBuffer<T>`, row binding |
 | `parallel.hpp`, `drex/common/parallel.cpp` | `ThreadPool`: persistent P/E-aware workers, work stealing, spin-then-park |
+| `mingw_tls.cpp` | `thread_local` storage for GCC on Windows, freed after the C++ destructors of a thread have run (empty for other compilers) |
 | `weight_format.hpp` | `WeightFormat` enum and names, shared by loaders, kernels and the profile |
 | `json_lite.hpp`, `json_write.hpp` | dependency-free JSON reader and writer (profiles, configs, strategy store) |
 | `mmap_file.hpp` | `MmapFile`: read-only file mapping with optional prefetch |

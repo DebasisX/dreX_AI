@@ -63,6 +63,24 @@ inline void disable_win_power_throttling_thread() noexcept {
 
 namespace drex {
 
+namespace {
+// One step of a wait. After about 20 us it offers the core to other programs now and then: the thread waited for may need
+// this very core, and would otherwise get it only when the time slice of the waiting thread ends (15 ms and more).
+inline void wait_step(std::uint32_t& steps) noexcept {
+    if (++steps > 512 && (steps & 63u) == 0) {
+#if defined(_WIN32)
+        SwitchToThread();
+#elif defined(__linux__)
+        sched_yield();
+#else
+        std::this_thread::yield();
+#endif
+    } else {
+        DREX_CPU_PAUSE();
+    }
+}
+} // namespace
+
 #if defined(__linux__)
 namespace {
 // CPUs this process may use, read before the first thread is pinned
@@ -190,7 +208,7 @@ ThreadPool::~ThreadPool() {
     }
 }
 
-void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx) {
+void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx, bool everyone) {
     if (active_threads <= 1) {
         fn(ctx, 0);
         return;
@@ -204,9 +222,9 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
     DispatchSlot& slot = slots_[next_gen & (kDispatchSlots - 1)];
     slot.fn             = fn;
     slot.ctx            = ctx;
-    slot.active_threads = active_threads;
+    slot.active_threads.store(active_threads, std::memory_order_relaxed);
     slot.completed.store(0, std::memory_order_relaxed);
-    slot.gen.store(next_gen, std::memory_order_release);
+    slot.state.store(next_gen << 16, std::memory_order_release);
 
     // Lock-free wakeup fast path: only touch sleep_mtx_ / notify_all() if a worker actually parked!
     generation_.store(next_gen, std::memory_order_seq_cst);
@@ -220,11 +238,10 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
     // Execute worker 0 inline on caller thread
     fn(ctx, 0);
 
-    // Wait for workers 1 .. active_threads-1 to finish
-    const std::size_t need = active_threads - 1;
-    while (slot.completed.load(std::memory_order_acquire) < need) {
-        DREX_CPU_PAUSE();
-    }
+    // Nothing is left to claim: wait for the workers that are still busy, not for those that never came
+    const std::size_t need = everyone ? active_threads - 1
+                                      : static_cast<std::size_t>(slot.state.fetch_or(kClosed, std::memory_order_acq_rel) & kJoined);
+    for (std::uint32_t steps = 0; slot.completed.load(std::memory_order_acquire) < need;) wait_step(steps);
 }
 
 void ThreadPool::set_accel_yield(bool yield) noexcept {
@@ -260,7 +277,7 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
             // every worker awake. Park only while a UMA GPU needs the power budget, or after a pause far
             // longer than any gap inside a generation: an idle engine must not heat the machine.
             auto idle_since = std::chrono::steady_clock::now();
-            std::uint32_t spins = 0;
+            std::uint32_t spins = 0, steps = 0;
             bool idle = false;
             while (!stop_.load(std::memory_order_acquire)) {
                 if ((++spins & 0xFFFu) == 0) idle = std::chrono::steady_clock::now() - idle_since > kIdleBeforePark;
@@ -285,17 +302,18 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
                     }
                     continue;
                 }
-                DREX_CPU_PAUSE();
+                wait_step(steps);
             }
             if (stop_.load(std::memory_order_acquire)) return;
         } else {
             // Hybrid spin-then-park fallback when DREX_NO_SLEEP=0
+            std::uint32_t steps = 0;
             for (int s = 0; s < kSpinIterations; ++s) {
                 if (generation_.load(std::memory_order_acquire) != seen_gen) {
                     woke = true;
                     break;
                 }
-                DREX_CPU_PAUSE();
+                wait_step(steps);
             }
 
             if (!woke) {
@@ -314,7 +332,12 @@ void ThreadPool::worker_loop(std::size_t worker_id) {
         const std::uint64_t cur_gen = generation_.load(std::memory_order_acquire);
         seen_gen = cur_gen;
         DispatchSlot& slot = slots_[cur_gen & (kDispatchSlots - 1)];
-        if (slot.gen.load(std::memory_order_acquire) == cur_gen && worker_id < slot.active_threads) {
+        std::uint64_t state = slot.state.load(std::memory_order_acquire);
+        bool joined = false;
+        while (!joined && (state >> 16) == cur_gen && !(state & kClosed) &&
+               worker_id < slot.active_threads.load(std::memory_order_relaxed))
+            joined = slot.state.compare_exchange_weak(state, state + 1, std::memory_order_acq_rel, std::memory_order_acquire);
+        if (joined) {
             slot.fn(slot.ctx, worker_id);
             slot.completed.fetch_add(1, std::memory_order_release);
         }

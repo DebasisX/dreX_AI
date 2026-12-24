@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fixed:** MinGW-w64 builds crashed at random. GCC frees `thread_local` memory before the destructors run, and it writes AVX vectors to
+  a stack that Windows aligns to 16 bytes only. Both are corrected (`mingw_tls.cpp`, `-muse-unaligned-vector-move`, needs binutils
+  2.38). The runtime libraries of MinGW are linked in: the DLLs of Git for Windows stopped every program at the start.
+- **Other busy programs no longer stall the engine:** a parallel step ends when its work is done instead of when every worker has shown up,
+  and long waits yield the core. Two engines on the same cores took minutes for work of half a second.
+- Test programs: `--filter` takes several names, `--shard k/n` splits a suite into parts that run at the same time.
 - **Tile kernels** (`drex/kernels/cpu/tile`): prompts and batches of 32 or more rows run on AMX BF16 or AVX-512 tiles
   for every weight format, chosen at run time. Last bits differ from the row kernels, see the folder README.
 - **AVX2 and AVX-VNNI kernels**: laptops without AVX-512 get the same treatment. F32, F16, BF16 and attention use a 6x32 FMA

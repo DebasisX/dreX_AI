@@ -28,6 +28,8 @@ namespace drex {
 //     - Each worker has a cache-line-aligned WorkSlot; as soon as a core finishes
 //       its slice, it immediately steals half the remaining work from the busiest
 //       peer slot so NO core sits idle even under OS/thermal jitter!
+//  4. Elastic teams: a dispatch ends when its work is done, not when every worker has shown up. A worker whose core is
+//     busy with another program is not waited for; the others have taken its share. Long waits yield the core.
 // ============================================================================
 class ThreadPool {
 public:
@@ -92,7 +94,8 @@ public:
         parallel_for_stealing(total_items, grain, requested_threads, true, std::forward<Fn>(fn));
     }
 
-    // Simple per-worker invocation (e.g., for parallel argmax reduction across workers)
+    // Runs fn once on each of the requested workers, all at the same time, and waits for every one of them. For measuring and
+    // for first touch; work that any worker can do belongs in parallel_for, which does not wait for a delayed worker.
     template <typename Fn>
     void parallel_workers(std::size_t requested_threads, Fn&& fn) {
         std::size_t active = resolve_active(requested_threads);
@@ -104,7 +107,7 @@ public:
         using Closure = decltype(task);
         dispatch_team(active,
                       [](void* ctx, std::size_t wid) { (*static_cast<Closure*>(ctx))(wid); },
-                      &task);
+                      &task, true);
     }
 
 private:
@@ -256,7 +259,9 @@ private:
         std::uint16_t processor_group = 0;
     };
 
-    void dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx);
+    // `everyone`: wait for all workers of the team. Otherwise only for those that have started when worker 0 returns, so
+    // fn(ctx, 0) may only return when no work is left to claim.
+    void dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx, bool everyone = false);
     void worker_loop(std::size_t worker_id);
     static void pin_current_thread(std::uint32_t os_cpu_id, std::uint16_t processor_group = 0) noexcept;
 
@@ -271,12 +276,13 @@ private:
     // Ring-buffered per-generation slots eliminate partial-team data races between consecutive dispatches
     static constexpr std::size_t kDispatchSlots = 16;
     struct alignas(64) DispatchSlot {
-        TaskFn fn = nullptr;
+        TaskFn fn = nullptr;                      // fn and ctx may be read only after joining
         void*  ctx = nullptr;
-        std::size_t active_threads = 0;
-        std::atomic<std::size_t> completed{0};
-        std::atomic<std::uint64_t> gen{0};
+        std::atomic<std::size_t> active_threads{0};
+        std::atomic<std::uint64_t> state{0};      // generation << 16 | kClosed | workers that joined
+        alignas(64) std::atomic<std::size_t> completed{0};
     };
+    static constexpr std::uint64_t kClosed = 0x8000, kJoined = 0x7FFF;
 
     alignas(64) std::atomic<std::uint64_t> generation_{0};
     alignas(64) std::atomic<std::size_t> parked_count_{0};

@@ -110,7 +110,7 @@ Most edges point from a stage to earlier ones. These point the other way and are
 | **Compile-time profile-guided config** | tile sizes and unroll factors become `constexpr`: no branches in hot loops | rebuild after re-profiling; the binary is machine-specific (the Android app reads the JSON profile at run time instead) |
 | **Per-model strategy, measured and stored** | which device and kernels win depends on the model, its dtype and the prompt length; measuring beats guessing | up to 10 s at the first load (stored afterwards); `--tune off` skips it |
 | **Header-only kernel templates** | the compiler specialises per (MR, NR, unroll, ISA) and inlines | long compile times; big headers |
-| **Spinning thread pool** (`no_sleep`) | one token is about 150 small parallel regions; OS wake-ups cost more than the work | full CPU use between tokens; workers park after 200 ms idle, sooner with `DREX_NO_SLEEP=0` |
+| **Spinning thread pool** (`no_sleep`) | one token is about 150 small parallel regions; OS wake-ups cost more than the work | full CPU use between tokens; workers park after 200 ms idle, sooner with `DREX_NO_SLEEP=0`. Long waits yield the core to other programs |
 | **Work stealing weighted by P/E core speed** | hybrid CPUs otherwise leave fast cores idle | a slightly more complex scheduler |
 | **Accelerator runtimes loaded with `dlopen`/`LoadLibrary`** | one binary runs on machines with or without each GPU/NPU stack; no SDK needed to build | every backend checks availability at run time |
 | **`IModel` interface + `ModelRegistry`** | add architectures without touching the runtime | factory registration boilerplate |

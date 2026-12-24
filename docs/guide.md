@@ -494,7 +494,7 @@ Most edges point from a stage to earlier ones. These point the other way and are
 | **Compile-time profile-guided config** | tile sizes and unroll factors become `constexpr`: no branches in hot loops | rebuild after re-profiling; the binary is machine-specific (the Android app reads the JSON profile at run time instead) |
 | **Per-model strategy, measured and stored** | which device and kernels win depends on the model, its dtype and the prompt length; measuring beats guessing | up to 10 s at the first load (stored afterwards); `--tune off` skips it |
 | **Header-only kernel templates** | the compiler specialises per (MR, NR, unroll, ISA) and inlines | long compile times; big headers |
-| **Spinning thread pool** (`no_sleep`) | one token is about 150 small parallel regions; OS wake-ups cost more than the work | full CPU use between tokens; workers park after 200 ms idle, sooner with `DREX_NO_SLEEP=0` |
+| **Spinning thread pool** (`no_sleep`) | one token is about 150 small parallel regions; OS wake-ups cost more than the work | full CPU use between tokens; workers park after 200 ms idle, sooner with `DREX_NO_SLEEP=0`. Long waits yield the core to other programs |
 | **Work stealing weighted by P/E core speed** | hybrid CPUs otherwise leave fast cores idle | a slightly more complex scheduler |
 | **Accelerator runtimes loaded with `dlopen`/`LoadLibrary`** | one binary runs on machines with or without each GPU/NPU stack; no SDK needed to build | every backend checks availability at run time |
 | **`IModel` interface + `ModelRegistry`** | add architectures without touching the runtime | factory registration boilerplate |
@@ -513,7 +513,7 @@ Most edges point from a stage to earlier ones. These point the other way and are
 
 <a id="guide-drex-readme-md"></a>
 
-<sub>Source: [`drex/README.md`](../drex/README.md)</sub>
+<sub>Source: [`drex/README.md`](..\drex\README.md)</sub>
 
 ## drex/: the engine
 
@@ -563,7 +563,7 @@ build and the Android app share.
 
 <a id="guide-drex-common-readme-md"></a>
 
-<sub>Source: [`drex/common/README.md`](../drex/common/README.md)</sub>
+<sub>Source: [`drex/common/README.md`](..\drex\common\README.md)</sub>
 
 ## drex/common: foundation types, memory and threading
 
@@ -575,6 +575,7 @@ build and the Android app share.
 | `status.hpp` | `ErrorCode`, `Result<T>` / `Status` (`std::expected`), `fail(...)` |
 | `numa_mem.hpp` | NUMA-placed allocation, `NumaBuffer<T>`, row binding |
 | `parallel.hpp`, `drex/common/parallel.cpp` | `ThreadPool`: persistent P/E-aware workers, work stealing, spin-then-park |
+| `mingw_tls.cpp` | `thread_local` storage for GCC on Windows, freed after the C++ destructors of a thread have run (empty for other compilers) |
 | `weight_format.hpp` | `WeightFormat` enum and names, shared by loaders, kernels and the profile |
 | `json_lite.hpp`, `json_write.hpp` | dependency-free JSON reader and writer (profiles, configs, strategy store) |
 | `mmap_file.hpp` | `MmapFile`: read-only file mapping with optional prefetch |
@@ -649,7 +650,7 @@ For multi-socket machines: `NumaBuffer<T>` reserves virtual memory and **commits
 
 <a id="guide-drex-profiler-readme-md"></a>
 
-<sub>Source: [`drex/profiler/README.md`](../drex/profiler/README.md)</sub>
+<sub>Source: [`drex/profiler/README.md`](..\drex\profiler\README.md)</sub>
 
 ## drex/profiler: measure the machine (stage 1)
 
@@ -874,7 +875,7 @@ What `best_isa` automatically selects on every machine with **zero manual flags*
 
 <a id="guide-drex-tuner-readme-md"></a>
 
-<sub>Source: [`drex/tuner/README.md`](../drex/tuner/README.md)</sub>
+<sub>Source: [`drex/tuner/README.md`](..\drex\tuner\README.md)</sub>
 
 ## drex/tuner: probe sweeps and per-model strategies (stage 2)
 
@@ -992,7 +993,7 @@ Strategies are tuned for single text requests and for batched serving. Speculati
 
 <a id="guide-drex-planner-readme-md"></a>
 
-<sub>Source: [`drex/planner/README.md`](../drex/planner/README.md)</sub>
+<sub>Source: [`drex/planner/README.md`](..\drex\planner\README.md)</sub>
 
 ## drex/planner: per-op plans and device placement (stage 3)
 
@@ -1053,7 +1054,7 @@ The profile is measured once, on an idle machine. At runtime, `MultiDeviceDispat
 
 <a id="guide-drex-loader-readme-md"></a>
 
-<sub>Source: [`drex/loader/README.md`](../drex/loader/README.md)</sub>
+<sub>Source: [`drex/loader/README.md`](..\drex\loader\README.md)</sub>
 
 ## drex/loader: model files, tokenizers and images
 
@@ -1087,7 +1088,7 @@ chat templates, streaming UTF-8); loaders are covered end to end by `tests/model
 
 <a id="guide-drex-loader-tokenizer-readme-md"></a>
 
-<sub>Source: [`drex/loader/tokenizer/README.md`](../drex/loader/tokenizer/README.md)</sub>
+<sub>Source: [`drex/loader/tokenizer/README.md`](..\drex\loader\tokenizer\README.md)</sub>
 
 ## drex/loader/tokenizer: native tokenizers
 
@@ -1107,7 +1108,7 @@ only when upgrading the Unicode version.
 
 <a id="guide-drex-models-readme-md"></a>
 
-<sub>Source: [`drex/models/README.md`](../drex/models/README.md)</sub>
+<sub>Source: [`drex/models/README.md`](..\drex\models\README.md)</sub>
 
 ## drex/models: model architectures (stage 4)
 
@@ -1178,7 +1179,7 @@ Registered across 35+ `model_type` keys in `ModelRegistry` (`drex/models/decoder
 
 <a id="guide-drex-models-layers-readme-md"></a>
 
-<sub>Source: [`drex/models/layers/README.md`](../drex/models/layers/README.md)</sub>
+<sub>Source: [`drex/models/layers/README.md`](..\drex\models\layers\README.md)</sub>
 
 ## drex/models/layers: transformer building blocks
 
@@ -1224,7 +1225,7 @@ for tiny inputs, and add an FP64-reference test under `tests/models/` or `tests/
 
 <a id="guide-drex-kernels-readme-md"></a>
 
-<sub>Source: [`drex/kernels/README.md`](../drex/kernels/README.md)</sub>
+<sub>Source: [`drex/kernels/README.md`](..\drex\kernels\README.md)</sub>
 
 ## drex/kernels: compute kernels (stage 5)
 
@@ -1307,7 +1308,7 @@ Inside `linear_quant_bf16_out`, DREX evaluates **four distinct execution tiers**
 
 <a id="guide-drex-kernels-cpu-readme-md"></a>
 
-<sub>Source: [`drex/kernels/cpu/README.md`](../drex/kernels/cpu/README.md)</sub>
+<sub>Source: [`drex/kernels/cpu/README.md`](..\drex\kernels\cpu\README.md)</sub>
 
 ## drex/kernels/cpu: CPU kernels
 
@@ -1523,7 +1524,7 @@ On 4th/5th/6th Gen Intel Xeon (`DREX_ISA=amx`), DREX uses the 8 hardware 2D tile
 
 <a id="guide-drex-kernels-gpu-readme-md"></a>
 
-<sub>Source: [`drex/kernels/gpu/README.md`](../drex/kernels/gpu/README.md)</sub>
+<sub>Source: [`drex/kernels/gpu/README.md`](..\drex\kernels\gpu\README.md)</sub>
 
 ## drex/kernels/gpu: GPU backends
 
@@ -1607,7 +1608,7 @@ Loaded dynamically via `libamdhip64.so` / `amdhip64.dll` + `libhiprtc.so` + `lib
 
 <a id="guide-drex-kernels-gpu-cuda-readme-md"></a>
 
-<sub>Source: [`drex/kernels/gpu/cuda/README.md`](../drex/kernels/gpu/cuda/README.md)</sub>
+<sub>Source: [`drex/kernels/gpu/cuda/README.md`](..\drex\kernels\gpu\cuda\README.md)</sub>
 
 ## drex/kernels/gpu/cuda: NVIDIA CUDA backend
 
@@ -1620,7 +1621,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 <a id="guide-drex-kernels-gpu-rocm-readme-md"></a>
 
-<sub>Source: [`drex/kernels/gpu/rocm/README.md`](../drex/kernels/gpu/rocm/README.md)</sub>
+<sub>Source: [`drex/kernels/gpu/rocm/README.md`](..\drex\kernels\gpu\rocm\README.md)</sub>
 
 ## drex/kernels/gpu/rocm: AMD ROCm / HIP backend
 
@@ -1633,7 +1634,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 <a id="guide-drex-kernels-gpu-opencl-readme-md"></a>
 
-<sub>Source: [`drex/kernels/gpu/opencl/README.md`](../drex/kernels/gpu/opencl/README.md)</sub>
+<sub>Source: [`drex/kernels/gpu/opencl/README.md`](..\drex\kernels\gpu\opencl\README.md)</sub>
 
 ## drex/kernels/gpu/opencl: OpenCL backend
 
@@ -1646,7 +1647,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 <a id="guide-drex-kernels-gpu-vulkan-readme-md"></a>
 
-<sub>Source: [`drex/kernels/gpu/vulkan/README.md`](../drex/kernels/gpu/vulkan/README.md)</sub>
+<sub>Source: [`drex/kernels/gpu/vulkan/README.md`](..\drex\kernels\gpu\vulkan\README.md)</sub>
 
 ## drex/kernels/gpu/vulkan: Vulkan compute backend
 
@@ -1659,7 +1660,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 <a id="guide-drex-kernels-gpu-metal-readme-md"></a>
 
-<sub>Source: [`drex/kernels/gpu/metal/README.md`](../drex/kernels/gpu/metal/README.md)</sub>
+<sub>Source: [`drex/kernels/gpu/metal/README.md`](..\drex\kernels\gpu\metal\README.md)</sub>
 
 ## drex/kernels/gpu/metal: Apple Metal backend
 
@@ -1672,7 +1673,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 <a id="guide-drex-kernels-npu-readme-md"></a>
 
-<sub>Source: [`drex/kernels/npu/README.md`](../drex/kernels/npu/README.md)</sub>
+<sub>Source: [`drex/kernels/npu/README.md`](..\drex\kernels\npu\README.md)</sub>
 
 ## drex/kernels/npu: NPU backends
 
@@ -1720,7 +1721,7 @@ Loaded dynamically via `d3d12.dll` + `dxgi.dll` + `DirectML.dll` (zero Windows S
 
 <a id="guide-drex-kernels-npu-qnn-htp-readme-md"></a>
 
-<sub>Source: [`drex/kernels/npu/qnn_htp/README.md`](../drex/kernels/npu/qnn_htp/README.md)</sub>
+<sub>Source: [`drex/kernels/npu/qnn_htp/README.md`](..\drex\kernels\npu\qnn_htp\README.md)</sub>
 
 ## drex/kernels/npu/qnn_htp: Qualcomm Hexagon HTP backend
 
@@ -1733,7 +1734,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 <a id="guide-drex-kernels-npu-directml-readme-md"></a>
 
-<sub>Source: [`drex/kernels/npu/directml/README.md`](../drex/kernels/npu/directml/README.md)</sub>
+<sub>Source: [`drex/kernels/npu/directml/README.md`](..\drex\kernels\npu\directml\README.md)</sub>
 
 ## drex/kernels/npu/directml: DirectML backend
 
@@ -1746,7 +1747,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`); registered in
 
 <a id="guide-drex-kernels-npu-openvino-readme-md"></a>
 
-<sub>Source: [`drex/kernels/npu/openvino/README.md`](../drex/kernels/npu/openvino/README.md)</sub>
+<sub>Source: [`drex/kernels/npu/openvino/README.md`](..\drex\kernels\npu\openvino\README.md)</sub>
 
 ## drex/kernels/npu/openvino: OpenVINO backend
 
@@ -1759,7 +1760,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`); registered in
 
 <a id="guide-drex-kernels-npu-hailo-readme-md"></a>
 
-<sub>Source: [`drex/kernels/npu/hailo/README.md`](../drex/kernels/npu/hailo/README.md)</sub>
+<sub>Source: [`drex/kernels/npu/hailo/README.md`](..\drex\kernels\npu\hailo\README.md)</sub>
 
 ## drex/kernels/npu/hailo: Hailo-8 / 8L / 10H backend
 
@@ -1772,7 +1773,7 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`); registered in
 
 <a id="guide-drex-hal-readme-md"></a>
 
-<sub>Source: [`drex/hal/README.md`](../drex/hal/README.md)</sub>
+<sub>Source: [`drex/hal/README.md`](..\drex\hal\README.md)</sub>
 
 ## drex/hal: device interface
 
@@ -1801,7 +1802,7 @@ Buffers, packing per device and caches: [docs/memory-layouts.md](#guide-docs-mem
 
 <a id="guide-drex-execution-readme-md"></a>
 
-<sub>Source: [`drex/execution/README.md`](../drex/execution/README.md)</sub>
+<sub>Source: [`drex/execution/README.md`](..\drex\execution\README.md)</sub>
 
 ## drex/execution: runtime, batching and the C ABI (stage 6)
 
@@ -2274,7 +2275,7 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
 
 <a id="guide-tools-readme-md"></a>
 
-<sub>Source: [`tools/README.md`](../tools/README.md)</sub>
+<sub>Source: [`tools/README.md`](..\tools\README.md)</sub>
 
 ## tools: command-line programs
 
@@ -2294,7 +2295,7 @@ profile format by `tests/profiler/`.
 
 <a id="guide-python-readme-md"></a>
 
-<sub>Source: [`python/README.md`](../python/README.md)</sub>
+<sub>Source: [`python/README.md`](..\python\README.md)</sub>
 
 ## python: SDK, model tools, tests and benchmarks
 
@@ -2314,7 +2315,7 @@ Dependencies: the SDK needs only the standard library and a built shared library
 
 <a id="guide-python-benchmarks-readme-md"></a>
 
-<sub>Source: [`python/benchmarks/README.md`](../python/benchmarks/README.md)</sub>
+<sub>Source: [`python/benchmarks/README.md`](..\python\benchmarks\README.md)</sub>
 
 ## python/benchmarks: benchmark harness and LaTeX/PDF reports
 
@@ -2422,7 +2423,7 @@ llama.cpp binaries, `vllm`, a TeX engine. **Tests:** the smoke command above;
 
 <a id="guide-scripts-readme-md"></a>
 
-<sub>Source: [`scripts/README.md`](../scripts/README.md)</sub>
+<sub>Source: [`scripts/README.md`](..\scripts\README.md)</sub>
 
 ## scripts: machine setup, build, run, code generation
 
@@ -2491,7 +2492,7 @@ and write both versions when it is a user workflow. List it in this README. CI r
 
 <a id="guide-tests-readme-md"></a>
 
-<sub>Source: [`tests/README.md`](../tests/README.md)</sub>
+<sub>Source: [`tests/README.md`](..\tests\README.md)</sub>
 
 ## tests: C++ test suites, one per pipeline stage
 
@@ -2503,7 +2504,7 @@ How to run everything, the references the tests compare against, tolerances and 
 
 ```
 tests/
-  framework/   drex_test.hpp (DREX_TEST self-registration, --filter/--list/--json), main.cpp, fixtures.hpp
+  framework/   drex_test.hpp (DREX_TEST self-registration, --filter/--shard/--list/--json), main.cpp, fixtures.hpp
   common/      drex_test_common        thread pool: P/E partitioning, work stealing, NUMA buffers
   profiler/    drex_test_profiler      profile schema round trip, v5/v6 compatibility, stale fingerprints,
                                        online calibrator, measured placement on six simulated machines
@@ -2534,6 +2535,7 @@ ctest --test-dir build -L core                         # no fixtures, no acceler
 ctest --test-dir build -L planner                      # one stage (any folder name above)
 build/tests/tuner/drex_test_tuner --list               # cases in one binary
 build/tests/kernels/cpu/drex_test_kernels_cpu --filter batch   # cases whose name or tags contain "batch"
+build/tests/kernels/cpu/drex_test_kernels_cpu --shard 0/3      # the first of three parts that can run at the same time
 ```
 
 | Label | Meaning |
@@ -2916,7 +2918,7 @@ for token). `drex_servebench` measures continuous batching under load; the harne
 
 <a id="guide-benchmarks-readme-md"></a>
 
-<sub>Source: [`benchmarks/README.md`](../benchmarks/README.md)</sub>
+<sub>Source: [`benchmarks/README.md`](..\benchmarks\README.md)</sub>
 
 ## benchmarks: recorded results
 
@@ -3137,7 +3139,7 @@ adb install -r dreX_AI.apk
 
 <a id="guide-docs-extending-readme-md"></a>
 
-<sub>Source: [`docs/extending/README.md`](extending/README.md)</sub>
+<sub>Source: [`docs/extending/README.md`](extending\README.md)</sub>
 
 ## Extending DREX
 
@@ -3215,7 +3217,7 @@ Good next issues, roughly by difficulty:
 
 <a id="guide-docs-extending-add-model-md"></a>
 
-<sub>Source: [`docs/extending/add-model.md`](extending/add-model.md)</sub>
+<sub>Source: [`docs/extending/add-model.md`](extending\add-model.md)</sub>
 
 ## Add a model architecture
 
@@ -3277,7 +3279,7 @@ models table in [drex/models/README.md](#guide-drex-models-readme-md) and the ma
 
 <a id="guide-docs-extending-add-cpu-kernel-md"></a>
 
-<sub>Source: [`docs/extending/add-cpu-kernel.md`](extending/add-cpu-kernel.md)</sub>
+<sub>Source: [`docs/extending/add-cpu-kernel.md`](extending\add-cpu-kernel.md)</sub>
 
 ## Add a CPU kernel, a tunable parameter or an ISA
 
@@ -3326,7 +3328,7 @@ attention helpers), `amx_kernels.hpp`, `head_screen.hpp` (screened LM head).
 
 <a id="guide-docs-extending-add-gpu-npu-backend-md"></a>
 
-<sub>Source: [`docs/extending/add-gpu-npu-backend.md`](extending/add-gpu-npu-backend.md)</sub>
+<sub>Source: [`docs/extending/add-gpu-npu-backend.md`](extending\add-gpu-npu-backend.md)</sub>
 
 ## Add a GPU or NPU backend, or a GPU kernel
 
@@ -3382,7 +3384,7 @@ Vulkan shaders are GLSL in `drex/kernels/gpu/vulkan/shaders/`, compiled to SPIR-
 
 <a id="guide-docs-extending-add-weight-format-md"></a>
 
-<sub>Source: [`docs/extending/add-weight-format.md`](extending/add-weight-format.md)</sub>
+<sub>Source: [`docs/extending/add-weight-format.md`](extending\add-weight-format.md)</sub>
 
 ## Add a weight or quantization format
 
@@ -3411,7 +3413,7 @@ Already built in: GGUF `Q2_K`–`Q8_0`, `Q4_1`, `Q5_1`, `IQ1_S`–`IQ4_XS`, `F16
 
 <a id="guide-docs-extending-add-c-api-md"></a>
 
-<sub>Source: [`docs/extending/add-c-api.md`](extending/add-c-api.md)</sub>
+<sub>Source: [`docs/extending/add-c-api.md`](extending\add-c-api.md)</sub>
 
 ## Add a C ABI function
 
@@ -3431,7 +3433,7 @@ Already built in: GGUF `Q2_K`–`Q8_0`, `Q4_1`, `Q5_1`, `IQ1_S`–`IQ4_XS`, `F16
 
 <a id="guide-docs-extending-other-md"></a>
 
-<sub>Source: [`docs/extending/other.md`](extending/other.md)</sub>
+<sub>Source: [`docs/extending/other.md`](extending\other.md)</sub>
 
 ## Other extensions
 
@@ -3487,7 +3489,7 @@ builds and runs it, under QEMU for foreign ISAs or over `adb` for phones.
 
 <a id="guide-docs-reference-models-formats-hardware-md"></a>
 
-<sub>Source: [`docs/reference/models-formats-hardware.md`](reference/models-formats-hardware.md)</sub>
+<sub>Source: [`docs/reference/models-formats-hardware.md`](reference\models-formats-hardware.md)</sub>
 
 ## Supported Models, Dtypes & Hardware Execution Path Matrix
 
@@ -3618,7 +3620,7 @@ DREX never hardcodes device rules at coding time; at load time `HeterogeneousPla
 
 <a id="guide-docs-reference-cli-md"></a>
 
-<sub>Source: [`docs/reference/cli.md`](reference/cli.md)</sub>
+<sub>Source: [`docs/reference/cli.md`](reference\cli.md)</sub>
 
 ## Command-line tools
 
@@ -3726,7 +3728,7 @@ drex_servebench --model <file> --hw cpu --rate 2 --requests 32 --spread 0.5
 
 <a id="guide-docs-reference-environment-md"></a>
 
-<sub>Source: [`docs/reference/environment.md`](reference/environment.md)</sub>
+<sub>Source: [`docs/reference/environment.md`](reference\environment.md)</sub>
 
 ## Environment variables
 
@@ -3805,7 +3807,7 @@ against references for every selectable value ([tests/kernels/cpu](../tests/kern
 
 <a id="guide-docs-reference-c-api-md"></a>
 
-<sub>Source: [`docs/reference/c-api.md`](reference/c-api.md)</sub>
+<sub>Source: [`docs/reference/c-api.md`](reference\c-api.md)</sub>
 
 ## C ABI reference
 
@@ -3882,7 +3884,7 @@ Adding a function: [extending/add-c-api.md](#guide-docs-extending-add-c-api-md).
 
 <a id="guide-docs-reference-python-sdk-md"></a>
 
-<sub>Source: [`docs/reference/python-sdk.md`](reference/python-sdk.md)</sub>
+<sub>Source: [`docs/reference/python-sdk.md`](reference\python-sdk.md)</sub>
 
 ## Python SDK reference
 
@@ -4043,6 +4045,7 @@ for HF tokenizers: `python/drex/io_helper.py`.
 | `no member named 'pack_b' in RuntimePlanner` | API drift; query `opts.pack_b`/`hw.pack_b` instead |
 | NDK build uses wrong CMake/Ninja | Ensure Ninja on PATH (`winget install Ninja-build.Ninja`) |
 | `dxcore.h: No such file or directory` / `PrefetchVirtualMemory was not declared` on MinGW-w64 | MinGW-w64 lacks DirectML Windows SDK headers and needs `_WIN32_WINNT=0x0A00`. Run `scripts\setup\machine_setup.bat` (auto-guarded in `CMakeLists.txt` & `directml_backend.cpp`; pass `--msvc` to install VS Build Tools + WinSDK for DirectML NPU/GPU) |
+| MinGW-w64: "The assembler is older than binutils 2.38" while configuring, or crashes in AVX code | GCC writes vectors to a stack that Windows does not align enough; newer assemblers can encode moves that allow this. Install a current MinGW-w64 |
 | `SIGILL` / `0xC000001D` on Windows/Linux (`drex_probe` or tests crash immediately) | A tracked `drex_hw_profile.json` from another CPU (e.g., AVX-512) caused Auto-ISA to emit unsupported instructions. Run `scripts\setup\machine_setup.bat` / `scripts/setup/machine_setup.sh` or `scripts\run\chat.bat --tune`; `CMakeLists.txt` now ignores `drex_hw_profile.json` until `generated/drex_compiled_config.hpp` exists locally |
 | `SIGILL` on phone | Built for an ISA the CPU lacks (e.g. `sve2` on Snapdragon 8 Elite). Rebuild `neon_i8mm`/`neon_dotprod` |
 | `error C2026: string too big` on MSVC in `cuda_fast_kernels.hpp` | MSVC caps string literals at 16,380 bytes. Split large `R"CU(...)CU"` blocks into separate literals `< 16,000` bytes and append to the NVRTC source list |
@@ -4356,7 +4359,7 @@ and compares $\text{AI}$ against `ridge_ai_bf16()` or `ridge_ai_q8()` (where $\t
 
 <a id="guide-docs-case-studies-roofline-vs-llamacpp-md"></a>
 
-<sub>Source: [`docs/case-studies/roofline-vs-llamacpp.md`](case-studies/roofline-vs-llamacpp.md)</sub>
+<sub>Source: [`docs/case-studies/roofline-vs-llamacpp.md`](case-studies\roofline-vs-llamacpp.md)</sub>
 
 ## Case study: end-to-end Roofline Optimization & Apples-to-Apples Benchmark vs. `llama.cpp`
 
@@ -4580,7 +4583,7 @@ The harness caches the official `llama.cpp` release binary for this OS/arch in `
 
 <a id="guide-docs-case-studies-cuda-engine-vs-vllm-md"></a>
 
-<sub>Source: [`docs/case-studies/cuda-engine-vs-vllm.md`](case-studies/cuda-engine-vs-vllm.md)</sub>
+<sub>Source: [`docs/case-studies/cuda-engine-vs-vllm.md`](case-studies\cuda-engine-vs-vllm.md)</sub>
 
 ## Case study: dynamic Per-Input-Size CUDA Engine vs. vLLM 0.19.1 (NVIDIA A100 Case Study)
 

@@ -32,6 +32,7 @@
 #include "drex/profiler/hw_profile.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -41,6 +42,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace drex;
@@ -182,4 +184,54 @@ DREX_TEST(numa_buffers_and_local_first_stealing, "common,numa") {
     CHECK(srv_plan.is_compute_bound(64, 4096, 4096, false), "M=64 BF16 GEMM should be compute-bound above ridge");
 
     std::cout << "[PASS] 22. NUMA NumaBuffer Deferred Commit, KV-Head Sharding, Row-mbind & Roofline Ridge Tiers\n";
+}
+
+DREX_TEST(threads_free_their_buffers_when_they_end, "common,threads") {
+    // Every engine thread keeps thread_local buffers; their destructors must find them intact when the thread ends
+    struct Buffer {
+        std::vector<int> data;
+        std::atomic<int>* intact = nullptr;
+        ~Buffer() {
+            if (intact && data.size() == 1000 && data.front() == 7 && data.back() == 7) ++*intact;
+        }
+    };
+    std::atomic<int> intact{0};
+    for (int round = 0; round < 8; ++round) {
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t)
+            threads.emplace_back([&] {
+                thread_local Buffer b;
+                b.data.assign(1000, 7);
+                b.intact = &intact;
+            });
+        for (auto& t : threads) t.join();
+    }
+    CHECK(intact == 64, "a destructor found its buffer freed");
+}
+
+DREX_TEST(pools_that_share_cores_do_not_stall, "common,threads") {
+    // Two pools on the same cores stand for a second busy program. A step that waited for every worker, or a wait that kept
+    // its core, would cost a time slice (15 ms and more) each time: over half a minute here instead of well under a second.
+    auto& hw = drex_test::live_hw();
+    if (hw.logical_cores < 4) t.skip("needs 4 logical cores");
+    constexpr int kSteps = 1500;
+    std::atomic<long long> sum{0};
+    const auto t0 = std::chrono::steady_clock::now();
+    auto program = [&] {
+        ThreadPool pool(hw);
+        std::vector<float> data(64 * 1024, 1.0f);
+        for (int s = 0; s < kSteps; ++s)
+            pool.parallel_for_static(64, 1, 0, [&](std::size_t b, std::size_t e, std::size_t) {
+                float acc = 0.0f;
+                for (std::size_t i = b * 1024; i < e * 1024; ++i) acc += data[i];
+                sum.fetch_add(static_cast<long long>(acc), std::memory_order_relaxed);
+            });
+    };
+    std::thread a(program), b(program);
+    a.join();
+    b.join();
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cout << "  " << 2 * kSteps << " steps of two pools: " << s << " s\n";
+    CHECK(sum == 2LL * kSteps * 64 * 1024, "a step lost or repeated work");
+    CHECK(s < 10.0, "busy cores stall the thread pool");
 }

@@ -8,7 +8,7 @@ How to run everything, the references the tests compare against, tolerances and 
 
 ```
 tests/
-  framework/   drex_test.hpp (DREX_TEST self-registration, --filter/--list/--json), main.cpp, fixtures.hpp
+  framework/   drex_test.hpp (DREX_TEST self-registration, --filter/--shard/--list/--json), main.cpp, fixtures.hpp
   common/      drex_test_common        thread pool: P/E partitioning, work stealing, NUMA buffers
   profiler/    drex_test_profiler      profile schema round trip, v5/v6 compatibility, stale fingerprints,
                                        online calibrator, measured placement on six simulated machines
@@ -39,6 +39,7 @@ ctest --test-dir build -L core                         # no fixtures, no acceler
 ctest --test-dir build -L planner                      # one stage (any folder name above)
 build/tests/tuner/drex_test_tuner --list               # cases in one binary
 build/tests/kernels/cpu/drex_test_kernels_cpu --filter batch   # cases whose name or tags contain "batch"
+build/tests/kernels/cpu/drex_test_kernels_cpu --shard 0/3      # the first of three parts that can run at the same time
 ```
 
 | Label | Meaning |

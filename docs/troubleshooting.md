@@ -68,6 +68,7 @@
 | `no member named 'pack_b' in RuntimePlanner` | API drift; query `opts.pack_b`/`hw.pack_b` instead |
 | NDK build uses wrong CMake/Ninja | Ensure Ninja on PATH (`winget install Ninja-build.Ninja`) |
 | `dxcore.h: No such file or directory` / `PrefetchVirtualMemory was not declared` on MinGW-w64 | MinGW-w64 lacks DirectML Windows SDK headers and needs `_WIN32_WINNT=0x0A00`. Run `scripts\setup\machine_setup.bat` (auto-guarded in `CMakeLists.txt` & `directml_backend.cpp`; pass `--msvc` to install VS Build Tools + WinSDK for DirectML NPU/GPU) |
+| MinGW-w64: "The assembler is older than binutils 2.38" while configuring, or crashes in AVX code | GCC writes vectors to a stack that Windows does not align enough; newer assemblers can encode moves that allow this. Install a current MinGW-w64 |
 | `SIGILL` / `0xC000001D` on Windows/Linux (`drex_probe` or tests crash immediately) | A tracked `drex_hw_profile.json` from another CPU (e.g., AVX-512) caused Auto-ISA to emit unsupported instructions. Run `scripts\setup\machine_setup.bat` / `scripts/setup/machine_setup.sh` or `scripts\run\chat.bat --tune`; `CMakeLists.txt` now ignores `drex_hw_profile.json` until `generated/drex_compiled_config.hpp` exists locally |
 | `SIGILL` on phone | Built for an ISA the CPU lacks (e.g. `sve2` on Snapdragon 8 Elite). Rebuild `neon_i8mm`/`neon_dotprod` |
 | `error C2026: string too big` on MSVC in `cuda_fast_kernels.hpp` | MSVC caps string literals at 16,380 bytes. Split large `R"CU(...)CU"` blocks into separate literals `< 16,000` bytes and append to the NVRTC source list |

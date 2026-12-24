@@ -57,6 +57,21 @@ include(DrexIsa)   # -> DREX_COMPILE_FLAGS / DREX_LINK_LIBS for the selected ISA
 find_package(Threads REQUIRED)
 list(APPEND DREX_LINK_LIBS Threads::Threads)
 
+# The runtime libraries of MinGW go into the programs. As DLLs, Windows would take the first ones on PATH, and those that
+# Git for Windows ships do not fit: every program then stops with 0xc0000139 (entry point not found).
+if(MINGW)
+    add_link_options(-static)
+    # Windows keeps the stack aligned to 16 bytes only, but GCC (bug 54412) writes 32- and 64-byte vectors to it with moves
+    # that fault on such addresses. The assembler can encode them as the moves that do not; on aligned data both are as fast.
+    include(CheckCXXCompilerFlag)
+    check_cxx_compiler_flag(-Wa,-muse-unaligned-vector-move DREX_HAS_UNALIGNED_VECTOR_MOVE)
+    if(DREX_HAS_UNALIGNED_VECTOR_MOVE)
+        add_compile_options(-Wa,-muse-unaligned-vector-move)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x86")
+        message(WARNING "The assembler is older than binutils 2.38: programs that use AVX can crash. Update MinGW-w64.")
+    endif()
+endif()
+
 if(DREX_ENABLE_OPENMP)
     find_package(OpenMP)
     if(OpenMP_CXX_FOUND)
@@ -146,9 +161,6 @@ if(DREX_BUILD_SHARED)
     )
     target_compile_options(drex_lib PRIVATE ${DREX_COMPILE_FLAGS})
     target_link_libraries(drex_lib PUBLIC ${DREX_LINK_LIBS})
-    if(MINGW)
-        target_link_options(drex_lib PRIVATE -static-libgcc -static-libstdc++)
-    endif()
 endif()
 
 # ---------------------------------------------------------------------------
