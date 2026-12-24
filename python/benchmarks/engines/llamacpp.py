@@ -156,18 +156,24 @@ class LlamaCppEngine(Engine):
         counts = sorted({max(1, n * k // 24) for k in (4, 6, 8, 12, 16, 24)})
 
         def trial(*args: str) -> List[Dict[str, Any]]:
-            cmd = [str(self.tools / _exe("llama-bench")), "-m", str(self._model), "-ngl", "0", *self.device, "-r", "2", "-o", "json", *args]
+            cmd = [str(self.tools / _exe("llama-bench")), "-m", str(self._model), "-ngl", "0", *self.device, "-r", "1", "-o", "json", *args]
             return _json_rows(subprocess.run(cmd, capture_output=True, text=True, timeout=3600).stdout)
 
+        # Every trial runs forwards and backwards: a laptop gets slower as it warms up, and the first setting would win
+        fa = {0: 0.0, 1: 0.0}
+        for order in ("0,1", "1,0"):
+            for row in trial("-fa", order, "-p", "1024", "-n", "0", "-t", str(max(1, n // 3))):
+                fa[int(row["flash_attn"])] += float(row["avg_ts"])
+        self.fa = int(fa[1] > fa[0])
         rates: Dict[str, Dict[int, float]] = {"pp": {}, "tg": {}}
-        for row in trial("-fa", "0", "-p", "512", "-n", "32", "-t", ",".join(map(str, counts))):
-            rates["tg" if row.get("n_gen") else "pp"][int(row["n_threads"])] = float(row["avg_ts"])
+        for order in (counts, counts[::-1]):
+            for row in trial("-fa", str(self.fa), "-p", "512", "-n", "32", "-t", ",".join(map(str, order))):
+                kind = rates["tg" if row.get("n_gen") else "pp"]
+                kind[int(row["n_threads"])] = kind.get(int(row["n_threads"]), 0.0) + float(row["avg_ts"])
         both = {t: 1.0 / (512 / rates["pp"][t] + 128 / rates["tg"][t]) for t in rates["pp"] if t in rates["tg"]}
         if not both:
             return
         self._best = {k: max(v, key=v.__getitem__) for k, v in {**rates, "pg": both}.items()}
-        fa = {int(row["flash_attn"]): float(row["avg_ts"]) for row in trial("-fa", "0,1", "-p", "1024", "-n", "0", "-t", str(self._best["pp"]))}
-        self.fa = int(fa.get(1, 0.0) > fa.get(0, 0.0))
         log(f"[llama.cpp] {self.label}: threads {self._best}, flash attention {self.fa}")
 
     def run_suite(self, workloads: List[Workload], cfg: RunConfig, log: Log) -> Tuple[Dict[str, List[float]], Dict[str, str]]:

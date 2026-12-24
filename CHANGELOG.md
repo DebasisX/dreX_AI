@@ -15,6 +15,9 @@
   - Layers with few outputs are cut along the rows as well, so nobody waits for a slow core at the end.
   - Integer sums become floats without a conversion instruction (AVX2 and AVX-VNNI), with the same bits.
   - Long prompts run in equal pieces instead of full ones and a small rest.
+- **Recorded:** every device mode against llama.cpp b13333 on an i7-13700HX with an RTX 5050, for three models, prompts, generation and up
+  to 8 clients: 88 of 99 cases ahead, 11 ties, no loss (`benchmarks/reports/2026-12-25_i7-13700hx_rtx5050_all_modes`). `benchmarks/win_matrix.json`
+  now holds all recorded cases, with the open losses on the i7-1165G7, which were measured before this version.
 - **Steadier kernel choice on CUDA GPUs:** kernels were timed once each, and noise decided between close ones. The fastest four run again in
   turns now. Prompts of 512 tokens on an RTX 5050: +17% for Qwen2.5-0.5B Q4_0, +9% for Gemma-3-1B Q8_0, unchanged within the spread for
   Llama-3.2-1B F16 (medians of 3 searches from scratch, in turns). The first start takes 0.3 to 0.7 s longer.
@@ -30,7 +33,7 @@
   pausing and guesses. Total speed with 1 to 8 clients is 2.2 to 5 times that of the old path (three models, one run each). With several
   clients llama.cpp's Vulkan server still generates faster in most cases: dreX needs better shaders for 2 to 64 rows.
 - **Fixed (benchmarks):** llama.cpp's "CPU" runs used the GPU when its build had one, `-ngl 0` or not. They run with `-dev none` now, and with
-  the thread counts and attention mode that a short trial finds fastest. Earlier CPU-only comparisons are marked in the README.
+  the thread counts and attention mode that a short trial, forwards and backwards, finds fastest. Earlier CPU-only comparisons are marked in the README.
 - **CI** keeps the Windows folder for every CPU as a download for 14 days.
 - **Tuning of large models:** what gains most is searched first when time is short, and a better plan that clearly leads replaces a default
   that was never validated at once. Before, a model with 90 ms per token could stay on the slower default for several starts.

@@ -200,12 +200,23 @@ inline LlamaSetup tune_llama_cpu(const Options& o, const drex::HardwareProfile& 
     std::vector<std::size_t> counts{(fast + 1) / 2, (3 * fast + 3) / 4, fast, all, std::max<std::size_t>(all, hw.logical_cores)};
     std::sort(counts.begin(), counts.end());
     counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
-    std::string csv;
-    for (const auto c : counts) csv += (csv.empty() ? "" : ",") + std::to_string(c);
-    std::map<std::size_t, double> pp, tg;
-    for (const auto& r : llama_bench(o, "-ngl 0 -dev none -fa 0 -p 512 -n 32 -r 2 -t " + csv))
-        (num(r, "n_gen") > 0.0 ? tg : pp)[static_cast<std::size_t>(num(r, "n_threads"))] = num(r, "avg_ts");
     LlamaSetup s{fast, fast, fast, false};
+    // Every trial runs forwards and backwards: a laptop gets slower as it warms up, and the first setting would win
+    double fa[2] = {};
+    for (const char* order : {"0,1", "1,0"})
+        for (const auto& r : llama_bench(o, "-ngl 0 -dev none -p 1024 -n 0 -r 1 -t " + std::to_string(fast) + " -fa " + order)) {
+            const Value* v = r.get("flash_attn");
+            fa[v && (v->is_bool() ? v->as_bool(false) : v->as_double(0.0) > 0.0)] += num(r, "avg_ts");
+        }
+    s.flash = fa[1] > fa[0];
+    std::map<std::size_t, double> pp, tg;
+    for (int pass = 0; pass < 2; ++pass) {
+        std::string csv;
+        for (const auto c : counts) csv += (csv.empty() ? "" : ",") + std::to_string(c);
+        for (const auto& r : llama_bench(o, std::string("-ngl 0 -dev none -p 512 -n 32 -r 1 -fa ") + (s.flash ? "1" : "0") + " -t " + csv))
+            (num(r, "n_gen") > 0.0 ? tg : pp)[static_cast<std::size_t>(num(r, "n_threads"))] += num(r, "avg_ts");
+        std::reverse(counts.begin(), counts.end());
+    }
     double best_pp = 0.0, best_tg = 0.0, best_both = 0.0;
     for (const auto c : counts) {
         if (!(pp[c] > 0.0 && tg[c] > 0.0)) continue;
@@ -214,12 +225,6 @@ inline LlamaSetup tune_llama_cpu(const Options& o, const drex::HardwareProfile& 
         if (tg[c] > best_tg) { best_tg = tg[c]; s.decode = c; }
         if (both > best_both) { best_both = both; s.both = c; }
     }
-    double fa[2] = {};
-    for (const auto& r : llama_bench(o, "-ngl 0 -dev none -fa 0,1 -p 1024 -n 0 -r 2 -t " + std::to_string(s.prompt))) {
-        const Value* v = r.get("flash_attn");
-        fa[v && (v->is_bool() ? v->as_bool(false) : v->as_double(0.0) > 0.0)] = num(r, "avg_ts");
-    }
-    s.flash = fa[1] > fa[0];
     return s;
 }
 
