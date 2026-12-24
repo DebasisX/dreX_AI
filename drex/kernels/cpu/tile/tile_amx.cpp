@@ -1,4 +1,5 @@
 // AMX BF16 tile kernel: 32 x 32 with four result tiles, two activation tiles and two weight tiles
+#include "drex/kernels/cpu/tile/compact_panels.hpp"
 #include "drex/kernels/cpu/tile/tile_kernel.hpp"
 
 #include <cstring>
@@ -126,10 +127,11 @@ bool decode_panel(const PanelSource& src, std::size_t padded_k, void* dst) {
         }
         return true;
     }
-    if (decode_vnni4_panel(src, [&](std::size_t k, __m512 v0, __m512 v1, __m512 v2, __m512 v3) {
-            store_pairs(d + k * 16, v0, v1);
-            store_pairs(d + k * 16 + 32, v2, v3);
-        })) return true;
+    const auto store4 = [&](std::size_t k, __m512 v0, __m512 v1, __m512 v2, __m512 v3) {
+        store_pairs(d + k * 16, v0, v1);
+        store_pairs(d + k * 16 + 32, v2, v3);
+    };
+    if (decode_vnni4_panel(src, store4) || decode_compact_panel(src, store4)) return true;
     return decode_rows_to_panel(src, padded_k, d);
 }
 

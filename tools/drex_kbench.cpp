@@ -188,12 +188,15 @@ int main(int argc, char** argv) {
         bool first = true;
         for (const auto& name : a.dtypes) {
             const auto specs = autotune_v6::cpu_dtype_specs();
-            const auto it = std::find_if(specs.begin(), specs.end(), [&](const auto& s) { return s.name == name; });
+            const bool panels = name.ends_with("_panels"); // Q4_K / Q5_K / Q6_K as compact panels
+            const std::string base = panels ? name.substr(0, name.size() - 7) : name;
+            const auto it = std::find_if(specs.begin(), specs.end(), [&](const auto& s) { return s.name == base; });
             if (it == specs.end()) { std::printf("%-12s unknown dtype\n", name.c_str()); continue; }
             std::vector<aligned_vector<std::uint8_t>> arena;
-            const QuantLinearWeight w = autotune_v6::make_weight(it->fmt, a.rows, a.cols, arena, &pool);
-            if (!w.valid()) continue;
-            const double bytes = static_cast<double>(a.rows * a.cols) * it->bpe;
+            QuantLinearWeight w = autotune_v6::make_weight(it->fmt, a.rows, a.cols, arena, &pool);
+            if (panels) w = convert_and_pack_weight(w, parse_weight_format(name), true, arena, &pool);
+            if (!w.valid() || (panels && !tile::is_compact(w.format))) { std::printf("%-12s not available on this CPU\n", name.c_str()); continue; }
+            const double bytes = panels ? static_cast<double>(a.rows * w.row_bytes()) : static_cast<double>(a.rows * a.cols) * it->bpe;
             for (const std::size_t M : a.batch) {
                 aligned_vector<bf16> x(M * a.cols), y(M * a.rows);
                 for (std::size_t i = 0; i < x.size(); ++i) x[i] = bf16::from_float(0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));

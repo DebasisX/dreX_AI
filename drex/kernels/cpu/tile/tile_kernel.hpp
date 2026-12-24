@@ -87,7 +87,7 @@ struct Int8PanelKernel {
     Run q8, q4;   // Q8_VNNI4, Q4_VNNI4
 
     // Other formats: up to 16 weight rows decoded into two panels, back to back, for run_decoded(). decoded_bytes is
-    // the size of one panel, 0 = format not handled.
+    // the size of one panel, 0 = format not handled. c has 16 columns even when fewer rows were decoded.
     std::size_t (*decoded_bytes)(WeightFormat f, std::size_t cols);
     void (*decode_pair)(const PanelSource& src, std::uint8_t* dst);
     void (*run_decoded)(WeightFormat f, const ActBlockQ8* a, std::size_t M, const std::uint8_t* b0, const std::uint8_t* b1, std::size_t nb, float* c, std::size_t ldc);
@@ -108,12 +108,14 @@ const Int8PanelKernel* int8_panel_kernel();
 const TileKernel* amx_bf16_kernel();
 const TileKernel* avx512_kernel();
 const TileKernel* avx2_kernel();
+const Int8PanelKernel* avx512_vnni_int8_kernel();
 const Int8PanelKernel* avx_vnni_int8_kernel();
 const Int8PanelKernel* avx2_int8_kernel();
 
 // CPUID and OS support, whatever this binary was compiled for
 bool cpu_has_avx2();      // with FMA and F16C
 bool cpu_has_avx_vnni();
+bool cpu_has_avx512_vnni();
 
 // Value in the thread's tile configuration register (0 = released). Every user of AMX tiles must go through it.
 extern thread_local std::uint64_t tls_amx_config_key;

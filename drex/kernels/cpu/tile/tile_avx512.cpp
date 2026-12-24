@@ -1,4 +1,5 @@
 // AVX-512F tile kernel: 14 x 32 F32 FMA (28 accumulators, 2 weight registers, 1 broadcast)
+#include "drex/kernels/cpu/tile/compact_panels.hpp"
 #include "drex/kernels/cpu/tile/tile_kernel.hpp"
 
 #include <cstring>
@@ -98,10 +99,11 @@ bool decode_panel(const PanelSource& src, std::size_t padded_k, void* dst) {
         }
         return true;
     }
-    if (decode_vnni4_panel(src, [&](std::size_t k, __m512 a, __m512 b, __m512 c, __m512 e) {
-            _mm512_store_ps(d + k * 16, a); _mm512_store_ps(d + k * 16 + 16, b);
-            _mm512_store_ps(d + k * 16 + 32, c); _mm512_store_ps(d + k * 16 + 48, e);
-        })) return true;
+    const auto store4 = [&](std::size_t k, __m512 a, __m512 b, __m512 c, __m512 e) {
+        _mm512_store_ps(d + k * 16, a); _mm512_store_ps(d + k * 16 + 16, b);
+        _mm512_store_ps(d + k * 16 + 32, c); _mm512_store_ps(d + k * 16 + 48, e);
+    };
+    if (decode_vnni4_panel(src, store4) || decode_compact_panel(src, store4)) return true;
     return decode_rows_to_panel(src, padded_k, d);
 }
 

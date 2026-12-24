@@ -9,6 +9,7 @@ pipelines. Every front end (`drex_cli`, `drex_serve`, Python, Android) goes thro
 | `runtime.hpp`, `drex/execution/runtime.cpp` | `DrexRuntime` (C++ API) and the `extern "C"` implementation of the C ABI |
 | `c_api.h` | the C ABI: `drex_create_*`, load, prefill/decode (single and batch), generate (stream, speculative), logits, sampling, hardware masks, tuning, image pipeline, `drex_version` |
 | `dispatcher.hpp` | `MultiDeviceDispatcher`: runs planned row slices on CPU/GPU/NPU concurrently and reports timings to the calibrator; `WeightShardCache` (per-device weight shards) |
+| `weight_prep.hpp`, `weight_prep.cpp` | `PreparedWeights`: chooses, packs and pages in the CPU weights while the model loads |
 | `continuous_scheduler.hpp` | `ContinuousBatchScheduler`: iteration-level batching over the paged KV cache (`drex_serve`) |
 | `paged_kv_cache.hpp` | `PagedKVCache`: 16-token blocks, copy-on-write prefix sharing, quantized KV |
 | `perf_monitor.hpp` | latency recording and drift detection for the active strategy |
@@ -34,6 +35,15 @@ Reference: [docs/reference/c-api.md](../../docs/reference/c-api.md), [docs/refer
    * `.gguf` file -> `GgufArchive::open` (mmap + parse header) -> `ModelConfig::from_gguf` -> `ModelRegistry::create_from_gguf`.
    * Directory with `config.json` + `*.safetensors` -> `ModelConfig::from_json_file` -> `SafetensorsArchive::open` -> `ModelRegistry::create`.
 3. `Qwen2Model::create*` builds layers: for each layer wraps tensors in `QuantLinearWeight`, optionally `convert_and_pack_weight(...)`, constructs `GqaAttention`, `SwigluFfn`/`MoeFfn`/`GatedDeltaNet`, `RMSNorm`s; allocates `KVCache`.
+
+4. **Get ready** (`DREX_PREPARE=off` skips this and leaves the work to the first request):
+   * `PreparedWeights::prepare`: times the file layout against the packed one per weight format on the model's own matrices,
+     stores the answer next to the strategy, packs with every thread into 2 MB pages. Too little free memory: file layout.
+   * The strategy search runs on the prepared weights.
+   * `PreparedWeights::settle`: reads weights used in place from disk, gives back the file pages that packed copies replace.
+   * One hidden request creates working memory, KV pages, device uploads and pipelines. `late_work()` counts packing and
+     uploads after this point; `drex_cli --mode bench` prints it with the time until ready and the first request.
+   * Not covered: with work split between CPU and accelerators per operator, a split that moves later still uploads again.
 
 ### B. Generate (`DrexRuntime::generate`)
 ```

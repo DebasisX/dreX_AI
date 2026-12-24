@@ -2,6 +2,7 @@
 
 #include "drex/common/parallel.hpp"
 #include "drex/kernels/cpu/simd_ops.hpp"
+#include "drex/kernels/cpu/tile/compact_panels.hpp"
 #include "drex/kernels/cpu/tile/tile_kernel.hpp"
 #include "drex/kernels/cpu/tile/tile_scratch.hpp"
 
@@ -146,7 +147,10 @@ private:
     static void load(const TileKernel& k, const QuantLinearWeight& W, std::size_t n, std::size_t pk, void* dst) {
         PanelSource s{W.format, nullptr, 0, std::min(kPanelLanes, W.rows - n), W.cols};
         bool direct = false;
-        if (W.format == WeightFormat::Q8_VNNI4 || W.format == WeightFormat::Q4_VNNI4 || W.format == WeightFormat::BF16_VNNI2) {
+        if (is_compact(W.format)) {
+            s.data = W.ptr + n * W.row_bytes();
+            direct = W.pack_nr == kPanelLanes;
+        } else if (W.format == WeightFormat::Q8_VNNI4 || W.format == WeightFormat::Q4_VNNI4 || W.format == WeightFormat::BF16_VNNI2) {
             if (W.pack_nr == kPanelLanes) {
                 const std::size_t bytes = W.format == WeightFormat::BF16_VNNI2 ? (W.cols + 1) / 2 * 64
                                         : W.cols / 32 * (W.format == WeightFormat::Q8_VNNI4 ? 576 : 384);
@@ -199,6 +203,7 @@ inline void PackedRows::multiply(const QuantLinearWeight& W, std::size_t n, std:
 class Int8Rows {
 public:
     static bool handles(const TileKernel& k, const QuantLinearWeight& W) noexcept {
+        if (is_compact(W.format)) return k.panel == PanelType::F32; // AMX decodes them, everything else multiplies them in place
         return k.int8 != nullptr && W.pack_nr == 0 && W.row_scales == nullptr && W.tensor_scale == 1.0f && k.int8->decoded_bytes(W.format, W.cols) != 0;
     }
     Int8Rows(const TileKernel& kern, const bf16* a, std::size_t lda, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads)
@@ -208,22 +213,22 @@ public:
             for (std::size_t m = m0; m < m1; ++m) {
                 ActBlockQ8* row = dst + m * nb_;
                 ops::vnni::quantize_bf16_row_act_q8(a + m * lda, row, K);
-                for (std::size_t b = 0; b < nb_; ++b)
-                    for (std::size_t h = 0; h < 2; ++h) {
-                        std::int32_t sum = 0;
-                        for (std::size_t i = 0; i < 16; ++i) sum += row[b].qs[16 * h + i];
-                        row[b].d_half[h] = row[b].d * static_cast<float>(sum);
-                    }
             }
         });
         a_ = dst;
     }
     std::size_t block_rows(WeightFormat, std::size_t l2_bytes) const noexcept {
         const std::size_t n = l2_bytes / 2 / std::max<std::size_t>(1, nb_ * sizeof(ActBlockQ8));
-        return std::min(rows, std::clamp<std::size_t>(n / 6 * 6, 48, 240));
+        return std::min(rows, std::clamp<std::size_t>(n / 12 * 12, 48, 240));
     }
     template <int Slot, typename Before = NoStrip, typename After = NoStrip>
     void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, float* c, Before&& before = {}, After&& after = {}) const {
+        if (is_compact(W.format)) {
+            before(0, mb);
+            compact_kernel()->run(W.format)(a_ + m0 * nb_, mb, W.ptr + n * W.row_bytes(), (std::min(nr, W.rows - n) + W.pack_nr - 1) / W.pack_nr, nb_, c, nr);
+            after(0, mb);
+            return;
+        }
         const std::size_t bytes = kernel->decoded_bytes(W.format, W.cols), n_rows = std::min(nr, W.rows - n);
         auto* panels = static_cast<std::uint8_t*>(scratch<Slot>(2 * bytes));
         kernel->decode_pair({W.format, W.ptr + n * W.row_bytes(), W.row_bytes(), n_rows, W.cols}, panels);

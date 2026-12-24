@@ -320,6 +320,11 @@ public:
         return s;
     }
 
+    bool maps(const std::uint8_t* p, std::size_t bytes) const noexcept {
+        for (const MmapFile& f : files_) if (f.contains(p, bytes)) return true;
+        return false;
+    }
+
 private:
     Status parse_shard(const MmapFile& f) {
         if (f.size() < 8) {

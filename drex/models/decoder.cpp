@@ -1,4 +1,5 @@
 #include "drex/models/decoder.hpp"
+#include "drex/common/setup_work.hpp"
 #include "drex/kernels/cpu/kernels.hpp"
 #include "drex/kernels/cpu/quant_weights.hpp"
 #include "drex/hal/backend.hpp"
@@ -1296,6 +1297,33 @@ strategy::ModelWorkload Qwen2Model::describe_workload() const {
     return w;
 }
 
+void Qwen2Model::for_each_weight(const std::function<void(const QuantLinearWeight&, std::size_t, WeightUse)>& fn) const {
+    const auto use = [&](std::size_t l, std::initializer_list<const QuantLinearWeight*> ws) { for (const auto* w : ws) fn(*w, l, WeightUse::Multiply); };
+    const auto ffn = [&](std::size_t l, const SwigluWeights& f) { use(l, {&f.w_gate, &f.w_up, &f.w_down}); };
+    fn(embedding_.weight(), 0, WeightUse::Lookup);
+    for (std::size_t l = 0; l < layers_.size(); ++l) {
+        const auto& lay = layers_[l];
+        if (lay.attn_type == LayerAttnType::FullAttention) {
+            const auto& g = lay.full_attn.weights();
+            use(l, {&g.wq, &g.wk, &g.wv, &g.wo});
+        } else if (lay.attn_type == LayerAttnType::MlaAttention) {
+            const auto& m = lay.mla_attn.weights();
+            use(l, {&m.q_proj, &m.q_a_proj, &m.q_b_proj, &m.kv_a_proj_mqa, &m.kv_b_proj, &m.o_proj});
+        } else {
+            const auto& d = lay.linear_attn.weights();
+            use(l, {&d.in_proj_qkv, &d.in_proj_z, &d.in_proj_a, &d.in_proj_b, &d.out_proj});
+        }
+        if (lay.is_moe) {
+            const auto& m = lay.moe_ffn.weights();
+            for (const auto& e : m.experts) ffn(l, e);
+            if (m.has_shared_expert) ffn(l, m.shared_expert);
+        } else {
+            ffn(l, lay.dense_ffn.weights());
+        }
+    }
+    use(layers_.size(), {&lm_head_.weight()});
+}
+
 double Qwen2Model::time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
                                  const RuntimePlanner& planner, ThreadPool& pool, std::size_t batch) {
     struct Call { int kind; std::size_t layer; }; // 0 qkv, 1 attn_out, 2 gate+up, 3 down, 4 lm_head
@@ -1590,6 +1618,7 @@ bool Qwen2Model::activate_resident(const RuntimePlanner& planner) {
         }
         resident_ = std::move(*res);
     }
+    setup_counters().uploads.fetch_add(1, std::memory_order_relaxed);
     if (!resident_key_) resident_key_ = key;
     if (placement_.mode == hal::PlacementMode::GpuPrefillCpuDecode) {
         // Keep the measured CPU kernels and VNNI cache. Per-op accelerator hooks

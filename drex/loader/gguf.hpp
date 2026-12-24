@@ -187,6 +187,7 @@ public:
 
     const std::unordered_map<std::string, GgufTensorView>& tensors() const noexcept { return tensors_; }
     bool valid() const noexcept { return file_.valid(); }
+    bool maps(const std::uint8_t* p, std::size_t bytes) const noexcept { return file_.contains(p, bytes); }
 
 private:
     struct Cursor {

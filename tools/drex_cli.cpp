@@ -367,12 +367,19 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
 
     drex::SamplingParams sp = sp_in;
 
-    // Pre-warm GPU/NPU/CPU weight shards BEFORE timing (benchmark integrity rule!)
-    std::cout << "[BENCH] Pre-warming weight shards & GPU/NPU caches (excluded from timing)...\n" << std::flush;
+    // The first request after loading, reported on its own. What follows is measured on a warm engine.
+    std::cout << "[BENCH] First request...\n" << std::flush;
     rt.reset();
+    const auto since = [](std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+    const auto t_cold = std::chrono::steady_clock::now();
+    double first_prompt_ms = 0.0, first_token_ms = 0.0;
     if (auto w = rt.prefill(prompt, sp)) {
+        first_prompt_ms = since(t_cold);
+        const auto t_tok = std::chrono::steady_clock::now();
         (void)rt.decode_next(*w, sp);
+        first_token_ms = since(t_tok);
     }
+    const drex::SetupWork late = rt.late_work();
     rt.reset();
 
     std::cout << "[BENCH] Running benchmark: " << prompt.size() << " prompt tokens -> "
@@ -425,6 +432,17 @@ void run_benchmark_suite(drex::DrexRuntime& rt, const drex::BpeTokenizer& tok,
     std::cout << "  Prefill Speed  : " << prefill_tps << " tok/s\n";
     std::cout << "  Decode Speed   : " << decode_tps  << " tok/s\n";
     std::cout << "  ITL Avg / p50  : " << avg_itl << " ms / " << p50_itl << " ms\n";
+    std::cout << "  First request  : TTFT " << first_prompt_ms << " ms, next token " << first_token_ms << " ms; "
+              << late.packs << " weights packed and " << late.uploads << " uploaded while it ran\n";
+    const auto& ready = rt.ready_report();
+    const auto& weights = rt.weight_report();
+    std::cout << "  Ready after    : " << ready.total_s() << " s (file " << ready.load_s << ", weights " << ready.prepare_s << " of which packing " << weights.pack_s
+              << ", tuning " << ready.tune_s << ", warm-up " << ready.warm_up_s << ")\n";
+    for (const auto& c : weights.choices)
+        std::cout << "  Weights        : " << drex::weight_format_profile_key(c.format) << (c.layout == c.format ? " in the file layout" : " packed")
+                  << " (" << c.why << (c.gain != 0.0 ? ", packed saves " + std::to_string(static_cast<int>(100.0 * c.gain)) + "% of a request" : std::string{}) << ")\n";
+    if (const auto mem = drex::resident_memory(); mem.own > 0)
+        std::cout << "  Memory         : " << static_cast<double>(mem.own) / 1048576.0 << " MB own + " << static_cast<double>(mem.files) / 1048576.0 << " MB of mapped files\n";
     std::cout << "  ITL p95        : " << p95_itl << " ms   (min " << min_itl << " ms | max " << max_itl << " ms)\n";
     if (const auto* hp = rt.hetero_planner(); hp && hp->total_ops() > 0) {
         std::cout << "  GPU Offload    : " << hp->gpu_row_pct() << "% rows ("

@@ -20,25 +20,26 @@ thread_local std::uint64_t tls_amx_config_key = 0;
 namespace {
 
 struct Registry {
-    std::array<TileKernel, 2> mixed{};
-    std::array<const TileKernel*, 5> kernels{};
+    std::array<TileKernel, 3> mixed{};
+    std::array<const TileKernel*, 6> kernels{};
     std::size_t count = 0;
     std::atomic<const TileKernel*> active{nullptr};
     const TileKernel* preferred = nullptr;
 
     Registry() {
         const auto add = [this](const TileKernel* k) { if (k != nullptr) kernels[count++] = k; };
-        const auto add_mixed = [&](std::size_t i, const char* name, const Int8PanelKernel* int8) { // AVX2 with integers for quantized weights
-            if (avx2_kernel() == nullptr || int8 == nullptr) return;
-            mixed[i] = *avx2_kernel();
+        const auto add_mixed = [&](std::size_t i, const char* name, const TileKernel* base, const Int8PanelKernel* int8) { // integers for quantized weights
+            if (base == nullptr || int8 == nullptr) return;
+            mixed[i] = *base;
             mixed[i].name = name;
             mixed[i].int8 = int8;
             add(&mixed[i]);
         };
         add(amx_bf16_kernel());
+        add_mixed(0, "avx512_vnni", avx512_kernel(), avx512_vnni_int8_kernel());
         add(avx512_kernel());
-        add_mixed(0, "avx2_avx_vnni", avx_vnni_int8_kernel());
-        add_mixed(1, "avx2_int4", avx2_int8_kernel());
+        add_mixed(1, "avx2_avx_vnni", avx2_kernel(), avx_vnni_int8_kernel());
+        add_mixed(2, "avx2_int4", avx2_kernel(), avx2_int8_kernel());
         add(avx2_kernel());
         preferred = count > 0 ? kernels[0] : nullptr;
         if (const char* e = std::getenv("DREX_TILE_KERNEL"); e != nullptr && *e != '\0') {
@@ -100,13 +101,22 @@ bool cpu_has_avx_vnni() {
 #endif
 }
 
+bool cpu_has_avx512_vnni() { // the operating system's support for the registers is part of avx512_kernel()
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool ok = avx512_kernel() != nullptr && (cpuid(7, 0)[2] & (1u << 11)) != 0;
+    return ok;
+#else
+    return false;
+#endif
+}
+
 std::span<const TileKernel* const> available_kernels() { return {registry().kernels.data(), registry().count}; }
 const Int8PanelKernel* int8_panel_kernel() {
     // CPUs with AVX-512 but no AVX-VNNI have better 512-bit VNNI kernels in pack_b.hpp than the plain AVX2 one
     static const Int8PanelKernel* const best = avx_vnni_int8_kernel() != nullptr ? avx_vnni_int8_kernel()
                                              : avx512_kernel() == nullptr ? avx2_int8_kernel() : nullptr;
     const TileKernel* k = active_kernel();
-    return k == nullptr ? nullptr : k->int8 != nullptr ? k->int8 : best;
+    return k == nullptr ? nullptr : k->int8 != nullptr && k->int8->q4 != nullptr ? k->int8 : best;
 }
 const TileKernel* active_kernel() { return registry().active.load(std::memory_order_relaxed); }
 

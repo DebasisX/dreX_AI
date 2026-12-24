@@ -144,6 +144,8 @@ public:
     strategy::StrategyPlan resolve_plan(const RuntimePlanner& planner) override;
     strategy::Placement executed_placement() const noexcept override { return executed_; }
     std::string fallback_reason() const override { return fallback_reason_; }
+    void for_each_weight(const std::function<void(const QuantLinearWeight&, std::size_t, WeightUse)>& fn) const override;
+    bool maps_file(const std::uint8_t* p, std::size_t bytes) const noexcept override { return archive_.maps(p, bytes) || gguf_archive_.maps(p, bytes); }
     double time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
                          const RuntimePlanner& planner, ThreadPool& pool, std::size_t batch = 1) override;
 

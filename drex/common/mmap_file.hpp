@@ -29,6 +29,20 @@
 
 namespace drex {
 
+// Take the pages of a read-only file mapping out of this process's memory. The contents stay valid: the next access
+// reads them again from the operating system's file cache or the disk.
+inline void release_file_pages(const void* p, std::size_t bytes) noexcept {
+    constexpr std::uintptr_t kPage = 4096;
+    const std::uintptr_t a = (reinterpret_cast<std::uintptr_t>(p) + kPage - 1) & ~(kPage - 1);
+    const std::uintptr_t b = (reinterpret_cast<std::uintptr_t>(p) + bytes) & ~(kPage - 1);
+    if (b <= a) return;
+#if defined(_WIN32)
+    (void)VirtualUnlock(reinterpret_cast<void*>(a), b - a); // pages that are not locked leave the working set
+#elif defined(MADV_DONTNEED)
+    (void)::madvise(reinterpret_cast<void*>(a), b - a, MADV_DONTNEED);
+#endif
+}
+
 // ============================================================================
 // Zero-Copy Read-Only Memory-Mapped File (Windows + POSIX)
 // Maps weights directly from disk into virtual memory: ZERO heap copies!
@@ -165,6 +179,10 @@ public:
 
     const std::uint8_t* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
+    bool contains(const std::uint8_t* p, std::size_t bytes) const noexcept {
+        const auto a = reinterpret_cast<std::uintptr_t>(p), base = reinterpret_cast<std::uintptr_t>(data_);
+        return data_ != nullptr && a >= base && bytes <= size_ && a - base <= size_ - bytes;
+    }
     bool valid() const noexcept { return data_ != nullptr && size_ > 0; }
 
 private:

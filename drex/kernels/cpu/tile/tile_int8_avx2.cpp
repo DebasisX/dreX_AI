@@ -1,4 +1,5 @@
 // AVX2 kernel for 4-bit weights on CPUs without VNNI: 6 rows x 16 outputs
+#include "drex/kernels/cpu/tile/compact_panels.hpp"
 #include "drex/kernels/cpu/tile/tile_kernel.hpp"
 
 #include <cstring>
@@ -24,8 +25,10 @@ struct Dot {
     static __m256i sum(__m256i acc) { return _mm256_madd_epi16(acc, _mm256_set1_epi16(1)); }
 };
 #include "drex/kernels/cpu/tile/int8_panels.inc"
+#include "drex/kernels/cpu/tile/compact_avx2.inc"
 
 constexpr Int8PanelKernel kKernel{"avx2_int4_6x16", nullptr, run_panels<Kind::Q4>, decoded_bytes, decode_pair, run_decoded};
+constexpr CompactKernel kCompact{"avx2", 8, run_compact<WeightFormat::Q4_K_PANELS>, nullptr, nullptr};
 
 } // namespace
 } // namespace drex::tile
@@ -38,7 +41,8 @@ constexpr Int8PanelKernel kKernel{"avx2_int4_6x16", nullptr, run_panels<Kind::Q4
 
 namespace drex::tile {
 const Int8PanelKernel* avx2_int8_kernel() { return cpu_has_avx2() ? &kKernel : nullptr; }
+const CompactKernel* avx2_compact_kernel() { return cpu_has_avx2() ? &kCompact : nullptr; }
 } // namespace drex::tile
 #else
-namespace drex::tile { const Int8PanelKernel* avx2_int8_kernel() { return nullptr; } }
+namespace drex::tile { const Int8PanelKernel* avx2_int8_kernel() { return nullptr; } const CompactKernel* avx2_compact_kernel() { return nullptr; } }
 #endif

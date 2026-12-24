@@ -12,6 +12,13 @@
 - **Thread choice for prompts**: tuning measures how many threads prompts should use (all cores, fast cores only, ...) and stores it
   with the strategy. Generation also tries the fast cores alone. A choice made while other programs were busy is checked again.
   Stored strategies from older versions are measured again, because the kernels changed.
+- **Ready before the first request**: loading a model now chooses the weight layout of each format by measuring, packs with every
+  thread, reads the rest of the file and runs one hidden request. No request packs or uploads weights any more (except when a
+  CPU/GPU split moves). The CPU path no longer takes a lock to find packed weights. `DREX_PREPARE=off` restores the old behaviour.
+- **Compact panels for Q4_K, Q5_K and Q6_K**: the same bits as the file, about 3% larger, in the order the kernels read them.
+  Used where measured faster. The file pages they replace are given back.
+- **AVX-512 VNNI prompts**: CPUs with AVX-512 but no AMX use integers for quantized weights instead of floats.
+- `drex_cli --mode bench` reports the first request, the time until ready and the memory used, instead of hiding a warm-up.
 - **True ceilings**: `drex/profiler/probes` measures instruction and memory peaks with bare loops, and `drex_kbench`
   reports each CPU kernel as a percentage of them. It also runs without probes (MSVC) and can pretend to be an older CPU
   (`--isa`).

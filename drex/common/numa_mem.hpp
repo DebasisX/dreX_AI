@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 
 #if defined(_WIN32)
 #  ifndef NOMINMAX
@@ -47,6 +48,24 @@ inline std::size_t available_ram_bytes() noexcept {
 #else
     return 0;
 #endif
+}
+
+// Memory this process occupies right now (0 = unknown): its own, and pages of mapped files
+struct ResidentMemory { std::size_t own = 0, files = 0; };
+inline ResidentMemory resident_memory() noexcept {
+    ResidentMemory m;
+#if defined(__linux__)
+    if (std::FILE* f = std::fopen("/proc/self/status", "r")) {
+        char line[128];
+        std::size_t kb = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            if (std::sscanf(line, "RssAnon: %zu kB", &kb) == 1) m.own = kb * 1024;
+            if (std::sscanf(line, "RssFile: %zu kB", &kb) == 1) m.files = kb * 1024;
+        }
+        std::fclose(f);
+    }
+#endif
+    return m;
 }
 
 } // namespace drex
@@ -405,6 +424,54 @@ private:
     std::size_t size_           = 0;
     std::size_t capacity_bytes_ = 0;
     bool        os_vm_          = false;
+};
+
+// Zeroed bytes in 2 MB pages where the system offers them (Linux). Large pages need no privileges there; other
+// systems get ordinary pages.
+class LargePageBuffer {
+public:
+    LargePageBuffer() = default;
+    explicit LargePageBuffer(std::size_t bytes) : size_(bytes) {
+        if (bytes == 0) return;
+#if defined(_WIN32)
+        p_ = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p_ == nullptr) throw std::bad_alloc();
+#else
+        constexpr std::size_t kLarge = std::size_t{2} << 20, kPage = 4096;
+        mapped_ = (bytes + kPage - 1) / kPage * kPage + kLarge;
+        void* m = ::mmap(nullptr, mapped_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) throw std::bad_alloc();
+        base_ = m;
+        p_ = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(m) + kLarge - 1) & ~(kLarge - 1));
+#  ifdef MADV_HUGEPAGE
+        (void)::madvise(p_, bytes, MADV_HUGEPAGE);
+#  endif
+#endif
+    }
+    ~LargePageBuffer() { release(); }
+    LargePageBuffer(LargePageBuffer&& o) noexcept { swap(o); }
+    LargePageBuffer& operator=(LargePageBuffer&& o) noexcept { if (this != &o) { release(); swap(o); } return *this; }
+    LargePageBuffer(const LargePageBuffer&) = delete;
+    LargePageBuffer& operator=(const LargePageBuffer&) = delete;
+
+    std::uint8_t* data() const noexcept { return static_cast<std::uint8_t*>(p_); }
+    std::size_t size() const noexcept { return size_; }
+
+private:
+    void swap(LargePageBuffer& o) noexcept { std::swap(p_, o.p_); std::swap(size_, o.size_); std::swap(base_, o.base_); std::swap(mapped_, o.mapped_); }
+    void release() noexcept {
+#if defined(_WIN32)
+        if (p_ != nullptr) (void)VirtualFree(p_, 0, MEM_RELEASE);
+#else
+        if (base_ != nullptr) (void)::munmap(base_, mapped_);
+#endif
+        p_ = base_ = nullptr;
+        size_ = mapped_ = 0;
+    }
+    void* p_ = nullptr;
+    std::size_t size_ = 0;
+    void* base_ = nullptr;
+    std::size_t mapped_ = 0;
 };
 
 } // namespace drex::numa

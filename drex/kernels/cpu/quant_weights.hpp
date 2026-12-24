@@ -3,6 +3,7 @@
 #include "drex/profiler/compiled_config.hpp"
 #include "drex/kernels/cpu/gemm.hpp"
 #include "drex/kernels/cpu/pack_b.hpp"
+#include "drex/kernels/cpu/tile/compact_panels.hpp"
 #include "drex/common/parallel.hpp"
 #include "drex/planner/planner.hpp"
 #include "drex/kernels/cpu/simd_ops.hpp"
@@ -147,6 +148,9 @@ struct QuantLinearWeight {
             case WeightFormat::GGUF_Q4_K:    return (cols / 256) * 144;
             case WeightFormat::GGUF_Q5_K:    return (cols / 256) * 176;
             case WeightFormat::GGUF_Q6_K:    return (cols / 256) * 210;
+            case WeightFormat::Q4_K_PANELS:
+            case WeightFormat::Q5_K_PANELS:
+            case WeightFormat::Q6_K_PANELS:  return (cols / 256) * tile::compact_block(format, 16).bytes / 16;
             case WeightFormat::GGUF_IQ4_NL:  return (cols / 32) * 18;
             case WeightFormat::GGUF_IQ4_XS:  return (cols / 256) * 136;
             case WeightFormat::GGUF_IQ3_XXS: return (cols / 256) * 98;
@@ -372,6 +376,23 @@ inline QuantLinearWeight convert_and_pack_weight(
 {
     using BufT = typename ArenaVec::value_type;
     if (!src.valid()) return src;
+    if (tile::is_compact(target_fmt)) { // needs a kernel on this CPU; otherwise the weight stays as it is
+        const tile::CompactKernel* k = tile::compact_kernel();
+        if (tile::compact_format(src.format) != target_fmt || src.cols % tile::kCompactCols != 0 || k == nullptr || k->run(target_fmt) == nullptr) return src;
+        const std::size_t L = k->lanes, panels = (src.rows + L - 1) / L;
+        QuantLinearWeight w(target_fmt, nullptr, src.rows, src.cols, 1.0f, nullptr, L);
+        const std::size_t bytes = w.row_bytes() * L, stride = src.row_bytes();
+        BufT buf(panels * bytes);
+        const auto pack = [&](std::size_t p0, std::size_t p1, std::size_t) {
+            for (std::size_t p = p0; p < p1; ++p)
+                tile::pack_compact_panel(src.format, src.ptr + p * L * stride, stride, std::min(L, src.rows - p * L), src.cols, L, buf.data() + p * bytes);
+        };
+        if (pool) pool->parallel_for(panels, 1, 0, pack);
+        else      pack(0, panels, 0);
+        w.ptr = buf.data();
+        arena.push_back(std::move(buf));
+        return w;
+    }
 
     const std::size_t R = src.rows;
     const std::size_t K = src.cols;
@@ -888,6 +909,16 @@ namespace vnni {
 
 using ActBlockQ8 = pack::VnniActBlockQ8;
 
+// Sums over 16 values, for weights with one scale per 16 columns (Q6_K)
+inline void add_half_sums(ActBlockQ8* dst, std::size_t nb) noexcept {
+    for (std::size_t b = 0; b < nb; ++b)
+        for (std::size_t h = 0; h < 2; ++h) {
+            std::int32_t sum = 0;
+            for (std::size_t i = 0; i < 16; ++i) sum += dst[b].qs[16 * h + i];
+            dst[b].d_half[h] = dst[b].d * static_cast<float>(sum);
+        }
+}
+
 inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restrict dst, std::size_t K) noexcept {
     const std::size_t nb = K / 32;
 #if defined(__AVX512F__)
@@ -1010,6 +1041,7 @@ inline void quantize_row_act_q8(const float* __restrict src, ActBlockQ8* __restr
         dst[b].sum128   = isum * 128;
     }
 #endif
+    add_half_sums(dst, nb);
 }
 
 // Direct BF16 -> ActBlockQ8 quantization (eliminates intermediate M*K FP32 buffer & L2 flush!)
@@ -1103,6 +1135,7 @@ inline void quantize_bf16_row_act_q8(const bf16* __restrict src, ActBlockQ8* __r
         quantize_row_act_q8(tmp, dst + b, 32);
     }
 #endif
+    add_half_sums(dst, nb);
 }
 
 inline void quantize_bf16_act_q8_parallel(
@@ -2896,6 +2929,17 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
 }
 
 inline void dequantize_row_to_f32(const QuantLinearWeight& W, std::size_t row_idx, float* __restrict out) noexcept {
+    if (tile::is_compact(W.format)) {
+        const WeightFormat gguf = W.format == WeightFormat::Q4_K_PANELS ? WeightFormat::GGUF_Q4_K
+                                : W.format == WeightFormat::Q5_K_PANELS ? WeightFormat::GGUF_Q5_K : WeightFormat::GGUF_Q6_K;
+        static thread_local std::vector<std::uint8_t> row;
+        QuantLinearWeight one(gguf, nullptr, 1, W.cols);
+        row.resize(one.row_bytes());
+        tile::unpack_compact_row(gguf, W.ptr + row_idx / W.pack_nr * W.pack_nr * W.row_bytes(), row_idx % W.pack_nr, W.pack_nr, W.cols, row.data());
+        one.ptr = row.data();
+        detail::dequantize_row_impl<float>(one, 0, out);
+        return;
+    }
     detail::dequantize_row_impl<float>(W, row_idx, out);
 }
 
@@ -4213,7 +4257,7 @@ namespace detail {
 inline bool is_packed_format(WeightFormat f) noexcept {
     return f == WeightFormat::BF16_PACKED || f == WeightFormat::BF16_VNNI2 ||
            f == WeightFormat::F32_PACKED  || f == WeightFormat::Q8_VNNI4 ||
-           f == WeightFormat::Q4_VNNI4;
+           f == WeightFormat::Q4_VNNI4    || tile::is_compact(f);
 }
 
 inline bool is_act_q8_unpacked_fmt(WeightFormat f, std::size_t K) noexcept {
@@ -4230,11 +4274,13 @@ inline bool is_act_q8_unpacked_fmt(WeightFormat f, std::size_t K) noexcept {
 
 inline bool format_needs_act_q8(WeightFormat f, std::size_t K) noexcept {
     if (f == WeightFormat::Q8_VNNI4 || f == WeightFormat::Q4_VNNI4) return (K % 32) == 0;
+    if (tile::is_compact(f)) return true;
     return is_act_q8_unpacked_fmt(f, K);
 }
 
 inline bool format_only_needs_act_q8(WeightFormat f, std::size_t K) noexcept {
     if ((f == WeightFormat::Q8_VNNI4 || f == WeightFormat::Q4_VNNI4) && (K % 32) == 0) return true;
+    if (tile::is_compact(f)) return true;
     return is_act_q8_unpacked_fmt(f, K);
 }
 
@@ -4273,6 +4319,28 @@ inline std::size_t vnni_tile_mc(const OpPlan& plan, std::size_t M, std::size_t K
     return ((K / 32) > 80) ? std::min<std::size_t>(M, 192) : pick_vnni_mc_tile(M, K, l2_bytes);
 }
 
+// Rows [n0, n1) of compact panels; the range may start and end inside a panel
+inline void eval_compact_rows(float* dst, std::size_t ldc, const vnni::ActBlockQ8* a_q8, std::size_t M, const QuantLinearWeight& W,
+                              const float* bias, std::size_t n0, std::size_t n1) noexcept {
+    const std::size_t L = W.pack_nr, nb = W.cols / 32, bytes = W.row_bytes() * L;
+    const auto run = tile::compact_kernel()->run(W.format);
+    for (std::size_t n = n0; n < n1;) {
+        const std::size_t off = n % L, whole = off == 0 ? (n1 - n) / L : 0, count = whole > 0 ? whole * L : std::min(L - off, n1 - n);
+        const std::uint8_t* p = W.ptr + n / L * bytes;
+        float* out = dst + (n - n0);
+        if (whole > 0) {
+            run(a_q8, M, p, whole, nb, out, ldc);
+            if (bias) for (std::size_t m = 0; m < M; ++m) for (std::size_t j = 0; j < count; ++j) out[m * ldc + j] += bias[n + j];
+        } else {
+            auto& part = pack::detail_packed_scratch(M * L);
+            run(a_q8, M, p, 1, nb, part.data(), L);
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t j = 0; j < count; ++j) out[m * ldc + j] = part[m * L + off + j] + (bias ? bias[n + j] : 0.0f);
+        }
+        n += count;
+    }
+}
+
 inline void eval_packed_rows(
     float* __restrict dst, std::size_t ldc,
     const float* __restrict a_wide, const vnni::ActBlockQ8* __restrict a_q8,
@@ -4294,6 +4362,8 @@ inline void eval_packed_rows(
             reinterpret_cast<const float*>(W.ptr), W.pack_nr, bias, n0, n1);
     } else if (W.format == WeightFormat::Q8_VNNI4 && a_q8 != nullptr) {
         pack::eval_q8_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1, kb_blocks);
+    } else if (tile::is_compact(W.format)) {
+        eval_compact_rows(dst, ldc, a_q8, M, W, bias, n0, n1);
     } else if (W.format == WeightFormat::Q4_VNNI4 && a_q8 != nullptr) {
         pack::eval_q4_vnni4_rows(dst, ldc, a_q8, M, K, W.ptr, W.pack_nr, bias, n0, n1, W.aux_dtype == 1u, kb_blocks);
     } else {
@@ -4595,6 +4665,7 @@ namespace drex::ops {
 // The weight to run M rows with. AMX tiles read any storage format directly; otherwise a VNNI-packed copy, when the
 // profile asks for one, is the faster source.
 inline const QuantLinearWeight& cpu_weight_for(const RuntimePlanner& planner, const QuantLinearWeight& W, std::size_t M, ThreadPool& pool) {
+    if (planner.cpu_weights_prepared()) return *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
     if (const tile::TileKernel* k = tile::kernel_for(W, M); k != nullptr && (k->panel == tile::PanelType::Bf16Pairs || tile::Int8Rows::handles(*k, W))) return W;
     return *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
 }
@@ -4704,7 +4775,7 @@ inline void linear_quant_f32_out(
 
     if (detail::is_packed_format(W_eff.format)) {
         const vnni::ActBlockQ8* a_q8 = nullptr;
-        if ((W_eff.format == WeightFormat::Q8_VNNI4 || W_eff.format == WeightFormat::Q4_VNNI4) && (K % 32) == 0) {
+        if (detail::format_needs_act_q8(W_eff.format, K)) {
             auto& qbuf = vnni::tls_act_q8_scratch(M * (K / 32));
             vnni::quantize_bf16_act_q8_parallel(a_bf16, qbuf.data(), M, K, pool, plan.num_threads);
             a_q8 = qbuf.data();
@@ -5076,10 +5147,11 @@ inline void fused_gate_up_swiglu_quant_bf16(
 // ============================================================================
 inline std::size_t linear_argmax_quant(
     std::span<const bf16> hidden_row,
-    const QuantLinearWeight& W_vocab,
+    const QuantLinearWeight& W,
     const RuntimePlanner& planner,
     ThreadPool& pool)
 {
+    const QuantLinearWeight& W_vocab = planner.cpu_weights_prepared() ? cpu_weight_for(planner, W, 1, pool) : W;
     if (W_vocab.is_pure_bf16()) {
         return linear_argmax_bf16(
             hidden_row,
@@ -5183,10 +5255,11 @@ inline std::size_t linear_argmax_quant(
 inline void linear_batch_argmax_quant(
     mdspan2d<const bf16> hidden_rows,
     std::span<std::size_t> out_ids,
-    const QuantLinearWeight& W_vocab,
+    const QuantLinearWeight& W,
     const RuntimePlanner& planner,
     ThreadPool& pool)
 {
+    const QuantLinearWeight& W_vocab = planner.cpu_weights_prepared() ? cpu_weight_for(planner, W, 1, pool) : W;
     const std::size_t M = hidden_rows.extent(0);
     if (M == 0) return;
     if (M == 1) {

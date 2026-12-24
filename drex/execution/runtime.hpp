@@ -8,6 +8,7 @@
 #include "drex/planner/planner.hpp"
 #include "drex/common/status.hpp"
 #include "drex/execution/dispatcher.hpp"
+#include "drex/execution/weight_prep.hpp"
 #include "drex/planner/hetero_planner.hpp"
 #include "drex/models/model_base.hpp"
 #include "drex/tuner/strategy_manager.hpp"
@@ -34,6 +35,13 @@ struct RuntimeOptions {
     std::uint8_t hw_mask       = hal::kMaskAll; // Composable device mask (kMaskCPU | kMaskGPU | kMaskNPU)
     std::optional<strategy::TuneMode> tune;   // empty -> DREX_TUNE (auto|quick|deep|verify|off), else auto
     strategy::TuneOptions tuning;             // startup budget, cache directory, workload hints
+    std::optional<bool> prepare;              // get everything ready while loading (empty -> DREX_PREPARE, else yes)
+};
+
+// What loading a model did before it was ready for the first request
+struct ReadyReport {
+    double load_s = 0.0, prepare_s = 0.0, tune_s = 0.0, warm_up_s = 0.0; // file, weights, strategy, hidden first request
+    double total_s() const noexcept { return load_s + prepare_s + tune_s + warm_up_s; }
 };
 
 struct SpeculativeParams {
@@ -174,6 +182,10 @@ public:
     const strategy::StrategyManager* strategy() const noexcept { return strategy_.get(); }
     std::string strategy_summary() const { return strategy_ ? strategy_->summary() : "no model loaded"; }
     std::string strategy_report() const; // JSON text
+    const ReadyReport& ready_report() const noexcept { return ready_; }
+    const PreparedWeights::Report& weight_report() const noexcept { return prepared_.report(); }
+    // Packing and device uploads since the model was ready. Anything but zero made a request wait.
+    SetupWork late_work() const noexcept { const SetupWork n = SetupWork::now(); return {n.packs - at_ready_.packs, n.uploads - at_ready_.uploads}; }
     // Closed-loop OnlineCalibrator state (per-device compute / bandwidth / phase corrections)
     std::string calibration_summary() const;
     // Non-empty when the loaded drex_hw_profile.json was probed on different hardware / drivers
@@ -187,6 +199,10 @@ private:
     Result<std::unique_ptr<IModel>> load_model_cfg_impl(const ModelConfig& cfg, const std::filesystem::path& weights_path);
 
     Status start_strategy();
+    Status start_draft(std::unique_ptr<IModel> model);
+    bool   prepares() const noexcept;
+    void   prepare_weights(IModel& model, PreparedWeights& weights, const strategy::TuneOptions& tuning, strategy::TuneMode mode);
+    void   warm_up(IModel& model);
     Status begin_request(std::size_t prompt_tokens, std::size_t outputs = 0); // selects the plan of this prompt length
     void   note_prefill(std::size_t tokens, double ms) noexcept;
     void   note_decode(double ms) noexcept;
@@ -203,6 +219,10 @@ private:
     std::unique_ptr<hal::HeterogeneousPlanner> hetero_planner_;
     std::unique_ptr<hal::WeightShardCache>     shard_cache_;
     HeteroHookCtx                              hetero_ctx_;
+    PreparedWeights                            prepared_, draft_prepared_;
+    PreparedWeights*                           prepared_slots_[PreparedWeights::kModels] = {&prepared_, &draft_prepared_};
+    ReadyReport                                ready_;
+    SetupWork                                  at_ready_;
     std::unique_ptr<IModel>                    model_;
     std::unique_ptr<IModel>                    draft_model_;
     std::unique_ptr<strategy::StrategyManager> strategy_;     // refers to model_, planner_, pool_: declared after them

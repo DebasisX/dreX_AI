@@ -87,6 +87,7 @@ public:
     // Returns false when the table is full (the per-format policy then stays in effect)
     bool set_shape_policy(WeightFormat fmt, std::size_t N, std::size_t K, bool single_token,
                           const CpuDtypeKernelPolicy& pol) noexcept {
+        fmt = file_format(fmt);
         for (std::size_t probe = 0, i = shape_slot(fmt, N, K, single_token); probe < kShapeSlots;
              ++probe, i = (i + 1) % kShapeSlots) {
             ShapePolicy& s = shapes_[i];
@@ -125,6 +126,7 @@ public:
     // The policy installed for exactly this shape, or nullptr
     const CpuDtypeKernelPolicy* shape_policy(WeightFormat fmt, std::size_t M, std::size_t N, std::size_t K) const noexcept {
         if (shape_count_ > 0) {
+            fmt = file_format(fmt);
             const bool single = M <= 1;
             for (std::size_t probe = 0, i = shape_slot(fmt, N, K, single); probe < kShapeSlots;
                  ++probe, i = (i + 1) % kShapeSlots) {
@@ -472,10 +474,13 @@ public:
     // Profile-guided CPU VNNI-4 weight resolver (used by fused QKV, fused SwiGLU, and linear ops)
     using CpuVnniResolveFn = const void* (*)(void* ctx, const void* weight, std::size_t M,
                                              const RuntimePlanner& planner, void* pool);
-    void set_cpu_vnni_hook(void* ctx, CpuVnniResolveFn fn) noexcept {
+    // `prepared`: every packed copy was built while the model loaded (PreparedWeights) and is always the one to use
+    void set_cpu_vnni_hook(void* ctx, CpuVnniResolveFn fn, bool prepared = false) noexcept {
         cpu_vnni_ctx_ = ctx;
         cpu_vnni_fn_  = fn;
+        cpu_weights_prepared_ = prepared;
     }
+    bool cpu_weights_prepared() const noexcept { return cpu_weights_prepared_; }
     const void* resolve_cpu_vnni(const void* weight, std::size_t M, void* pool) const noexcept {
         return cpu_vnni_fn_ ? cpu_vnni_fn_(cpu_vnni_ctx_, weight, M, *this, pool) : weight;
     }
@@ -499,6 +504,7 @@ public:
 private:
     std::size_t prompt_team(std::size_t max_t) const noexcept { return prompt_threads_ > 0 ? std::min(max_t, prompt_threads_) : max_t; }
     std::size_t prompt_threads_ = 0;
+    bool cpu_weights_prepared_ = false;
     struct ShapePolicy {
         bool         used         = false;
         bool         single_token = false;

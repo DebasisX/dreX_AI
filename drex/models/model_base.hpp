@@ -27,6 +27,8 @@ namespace drex {
 // ============================================================================
 // Generic Model Interface (extendable to Llama, Mistral, Gemma, Qwen3, etc.)
 // ============================================================================
+enum class WeightUse : std::uint8_t { Multiply, Lookup };
+
 class IModel {
 public:
     std::shared_ptr<strategy::KernelSearch> kernel_search = std::make_shared<strategy::KernelSearch>();
@@ -187,6 +189,12 @@ public:
     // Placement the last forward really used, which differs from the requested one after a fallback
     virtual strategy::Placement executed_placement() const noexcept { return strategy::Placement::CpuOnly; }
     virtual std::string fallback_reason() const { return {}; }
+
+    // Every weight matrix that operators multiply with, and the tables that are only read row by row
+    virtual void for_each_weight(const std::function<void(const QuantLinearWeight&, std::size_t layer, WeightUse)>& fn) const { (void)fn; }
+
+    // Whether these bytes are part of a read-only file mapping that can be read again at any time
+    virtual bool maps_file(const std::uint8_t* p, std::size_t bytes) const noexcept { (void)p; (void)bytes; return false; }
 
     // Shortcut for greedy decoding on this model's LM head, built on the first call. nullptr = not available
     virtual HeadScreen* head_screen(ThreadPool& pool) { (void)pool; return nullptr; }

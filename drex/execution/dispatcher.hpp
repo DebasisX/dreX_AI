@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drex/common/setup_work.hpp"
 #include "drex/common/parallel.hpp"
 #include "drex/planner/planner.hpp"
 #include "drex/kernels/cpu/quant_weights.hpp"
@@ -47,6 +48,7 @@ public:
         }
         auto res = backend->upload_weight_shard(W, row_begin, row_count);
         if (!res) return nullptr;
+        setup_counters().uploads.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(mu_);
         auto it = entries_.find(k);
         if (it != entries_.end()) {
@@ -105,6 +107,7 @@ public:
             (dst_fmt == WeightFormat::Q8_VNNI4 || dst_fmt == WeightFormat::Q4_VNNI4) ? 0 : pack_nr;
         QuantLinearWeight packed = convert_and_pack_weight(sub, dst_fmt, true, *arena, pool, req_nr);
         if (!packed.valid()) return nullptr;
+        setup_counters().packs.fetch_add(1, std::memory_order_relaxed);
 
         std::lock_guard<std::mutex> lk(mu_);
         auto [it, _] = cpu_packed_.emplace(k, CpuPackedEntry{std::move(arena), packed});

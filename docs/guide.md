@@ -1781,6 +1781,7 @@ pipelines. Every front end (`drex_cli`, `drex_serve`, Python, Android) goes thro
 | `runtime.hpp`, `drex/execution/runtime.cpp` | `DrexRuntime` (C++ API) and the `extern "C"` implementation of the C ABI |
 | `c_api.h` | the C ABI: `drex_create_*`, load, prefill/decode (single and batch), generate (stream, speculative), logits, sampling, hardware masks, tuning, image pipeline, `drex_version` |
 | `dispatcher.hpp` | `MultiDeviceDispatcher`: runs planned row slices on CPU/GPU/NPU concurrently and reports timings to the calibrator; `WeightShardCache` (per-device weight shards) |
+| `weight_prep.hpp`, `weight_prep.cpp` | `PreparedWeights`: chooses, packs and pages in the CPU weights while the model loads |
 | `continuous_scheduler.hpp` | `ContinuousBatchScheduler`: iteration-level batching over the paged KV cache (`drex_serve`) |
 | `paged_kv_cache.hpp` | `PagedKVCache`: 16-token blocks, copy-on-write prefix sharing, quantized KV |
 | `perf_monitor.hpp` | latency recording and drift detection for the active strategy |
@@ -1806,6 +1807,15 @@ Reference: [docs/reference/c-api.md](#guide-docs-reference-c-api-md), [docs/refe
    * `.gguf` file -> `GgufArchive::open` (mmap + parse header) -> `ModelConfig::from_gguf` -> `ModelRegistry::create_from_gguf`.
    * Directory with `config.json` + `*.safetensors` -> `ModelConfig::from_json_file` -> `SafetensorsArchive::open` -> `ModelRegistry::create`.
 3. `Qwen2Model::create*` builds layers: for each layer wraps tensors in `QuantLinearWeight`, optionally `convert_and_pack_weight(...)`, constructs `GqaAttention`, `SwigluFfn`/`MoeFfn`/`GatedDeltaNet`, `RMSNorm`s; allocates `KVCache`.
+
+4. **Get ready** (`DREX_PREPARE=off` skips this and leaves the work to the first request):
+   * `PreparedWeights::prepare`: times the file layout against the packed one per weight format on the model's own matrices,
+     stores the answer next to the strategy, packs with every thread into 2 MB pages. Too little free memory: file layout.
+   * The strategy search runs on the prepared weights.
+   * `PreparedWeights::settle`: reads weights used in place from disk, gives back the file pages that packed copies replace.
+   * One hidden request creates working memory, KV pages, device uploads and pipelines. `late_work()` counts packing and
+     uploads after this point; `drex_cli --mode bench` prints it with the time until ready and the first request.
+   * Not covered: with work split between CPU and accelerators per operator, a split that moves later still uploads again.
 
 #### B. Generate (`DrexRuntime::generate`)
 ```
@@ -2001,6 +2011,7 @@ DREX solves this cleanly with **per-device, per-shard lazy packing and caching (
 | **CPU — Unpacked Baseline** | No | Raw mmap `BF16`, `F16`, `F32`, `GGUF_*`, `ST_AWQ_INT4`, `ST_GPTQ_INT4`, `ST_MXFP4` | None (direct mmap read) | Yes (100% mmap) |
 | **CPU — `Pack-B` (`BF16`/`FP32`)** | **Yes** | `NR`-wide contiguous row panels (`[N/NR, K, NR]`) | `pack_b.hpp` (`convert_and_pack_weight`) & `WeightShardCache::get_or_pack_cpu_shard` | No (1× load-time reorder) |
 | **CPU — `BF16_VNNI2`** | **Yes** | Adjacent `bf16` pairs along `K` (`[N/NR, K/2, NR, 2]`) for `vdpbf16ps` | `pack_b.hpp` & `WeightShardCache` | No (1× load-time reorder) |
+| **CPU — `Q4_K_PANELS`, `Q5_K_PANELS`, `Q6_K_PANELS`** | Where measured faster | 16-row (AVX-512) or 8-row (AVX2) panels of the same bits, about 3% larger ([tile README](../drex/kernels/cpu/tile/README.md)) | `PreparedWeights` at load | No (reordered at load; the file pages are given back) |
 | **CPU — `Q8_VNNI4` & `Q4_VNNI4`** | **Yes** | 4-elem interleaved quads along `K` (`Q8_VNNI4`: `int8` + scales; `Q4_VNNI4`: 24B/32-elem packed 4-bit `(d, m, quad nibbles)` from `Q4_0`/`Q4_K`) | `pack_b.hpp` (`pack_b_q4_vnni4_from_q4_0`) & `WeightShardCache` | No (1× load-time reorder) |
 | **OpenCL GPU (Adreno / Intel)** | **Yes (for `BF16`)** / No (for `Q8_0`/`Q4_0`/`Q5_0`/`Q*_K`/`F16`/`FP8`) | **`image2d_t`** (`CL_RGBA` + `CL_UNSIGNED_INT16`, 4 `bf16`/pixel) when `use_image2d` wins autotune; else raw SSBO buffer | `OpenCLBackend::upload_weight_shard` & `OpenCLResidentTransformer` | Yes on UMA (`CL_MEM_USE_HOST_PTR`) for non-image buffers |
 | **Vulkan Compute GPU** | No | Raw row-sliced `BF16`/`F16`/`FP8`/`INT8`/`Q8_0`/`Q4_0`/`Q5_0`/`Q4_K`/`Q5_K`/`Q6_K` in 16B-aligned `STORAGE_BUFFER`; 16×16 `shared` tiling runs on-chip inside the shader | `VulkanBackend::upload_weight_shard` & `VulkanResidentTransformer` | Yes on UMA (`HOST_VISIBLE \| HOST_COHERENT`) |
@@ -2092,8 +2103,10 @@ On Unified Memory Architecture (UMA) devices — **Android SoCs (Snapdragon 8 El
 
 How DREX enforces this:
 1. **OpenCL Disk Binary Cache:** Compiled GPU kernels are written to `<temp>/drex_ocl_<hash>.bin` on first run and reloaded via `clCreateProgramWithBinary` on every subsequent run.
-2. **Persistent `WeightShardCache`:** Owned by `DrexRuntime`; once a layer's `(weight_ptr, backend, row_begin, row_count)` shard is uploaded/packed on the first call, every subsequent token reuses the resident handle in $O(1)$ hash-map lookup time.
-3. **Android Benchmark Pre-Warm (`android/app/src/main/cpp/drex_jni.cpp`):** Inside `nativeRunBenchmark`, DREX executes a 2-token silent warmup pass (`prefill` + `decode`) and resets the KV cache **before** starting `t0` (`steady_clock::now()`), ensuring TTFT and ITL reflect pure steady-state compute + memory speed.
+2. **`PreparedWeights` on the CPU** (`drex/execution/weight_prep.cpp`): measures which layout is faster for each format, packs
+   before the first request, and is read without a lock afterwards. A hidden request then warms up devices and working memory. See [drex/execution/README.md](../drex/execution/README.md#startup-and-generation).
+3. **Persistent `WeightShardCache`:** Owned by `DrexRuntime`; once a layer's `(weight_ptr, backend, row_begin, row_count)` shard is uploaded/packed on the first call, every subsequent token reuses the resident handle in $O(1)$ hash-map lookup time.
+4. **Android Benchmark Pre-Warm (`android/app/src/main/cpp/drex_jni.cpp`):** Inside `nativeRunBenchmark`, DREX executes a 2-token silent warmup pass (`prefill` + `decode`) and resets the KV cache **before** starting `t0` (`steady_clock::now()`), ensuring TTFT and ITL reflect pure steady-state compute + memory speed.
 
 <a id="guide-docs-platforms-md"></a>
 
@@ -3658,6 +3671,7 @@ Every variable the engine reads, with the code that reads it. Variables used onl
 | `DREX_TUNE` | `auto` | execution strategy mode when the caller gives none: `auto`, `quick`, `deep`, `offline`, `verify`, `off` | `execution/runtime.cpp` |
 | `DREX_CACHE_DIR` | per-user cache folder | where per-model strategies are stored | `tuner/strategy_store.cpp` |
 | `DREX_EXPECTED_DECODE_STEPS` | `64` | typical decode steps per request: the decode length strategies are measured with, and part of the stored strategy's key | `execution/runtime.cpp` |
+| `DREX_PREPARE` | `on` | `on`: choose weight layouts, pack, read the file and run one hidden request while the model loads; `off`: load faster, and let the first request do what it needs | `execution/runtime.cpp` |
 | `DREX_DTYPE` | from the profile | runtime weight format (`bf16`, `bf16_vnni2`, `f32`, `q8_0`, `q8_vnni4`, `q4_0`, ...) | `profiler/hw_profile.cpp` |
 | `DREX_KV_DTYPE` | `bf16` | KV cache precision when the caller asks for BF16: `int8` (`q8`, `q8_0`), `fp8` (`fp8_e4m3`, `e4m3`), `q4_0` (`q4`, `int4`) | `execution/runtime.cpp` |
 | `DREX_BATCH_SIZE` | from the profile | batch capacity | `profiler/hw_profile.cpp` |

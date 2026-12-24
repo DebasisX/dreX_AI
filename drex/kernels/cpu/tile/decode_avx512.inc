@@ -222,6 +222,52 @@ inline bool decode_vnni4_panel(const PanelSource& src, Emit&& emit) {
     return true;
 }
 
+inline __m512 lane_halves(const std::uint8_t* p) { return _mm512_cvtph_ps(load32(p)); }
+inline __m512 lane_bytes(const std::uint8_t* p, bool is_signed) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+    return _mm512_cvtepi32_ps(is_signed ? _mm512_cvtepi8_epi32(v) : _mm512_cvtepu8_epi32(v));
+}
+inline __m512 byte_values(__m512i w, unsigned shift, __m512 scale, __m512 offset) { // byte `shift / 8` of every lane
+    const __m512i v = _mm512_and_si512(_mm512_srl_epi32(w, _mm_cvtsi32_si128(static_cast<int>(shift))), _mm512_set1_epi32(0xFF));
+    return _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), scale, offset);
+}
+
+// Compact panels (compact_panels.hpp) with 16 lanes: like the VNNI-4 blocks, 4 consecutive values per lane
+template <typename Emit>
+inline bool decode_compact_panel(const PanelSource& src, Emit&& emit) {
+    if (!is_compact(src.format)) return false;
+    const CompactBlock B = compact_block(src.format, 16);
+    const bool five = src.format == WeightFormat::Q5_K_PANELS, six = src.format == WeightFormat::Q6_K_PANELS;
+    const __m512i low = _mm512_set1_epi8(0x0F);
+    const std::uint8_t* p = src.data;
+    for (std::size_t k = 0; k < src.cols; k += 256, p += B.bytes) {
+        for (std::size_t off = 0; off < B.bytes; off += 64) _mm_prefetch(reinterpret_cast<const char*>(p + B.bytes + off), _MM_HINT_T0);
+        const __m512 d = lane_halves(p), dmin = six ? d : lane_halves(p + 32);
+        for (std::size_t g = 0; g < 8; ++g) {
+            const std::uint8_t* high = p + B.groups + g * B.group_bytes;
+            __m512 scale = d, offset = d;
+            for (std::size_t s = 0; s < 8; ++s) {
+                if (six ? s % 4 == 0 : s == 0) {
+                    const std::size_t row = 16 * (six ? 2 * g + s / 4 : g);
+                    scale  = _mm512_mul_ps(d, lane_bytes(p + B.scales + row, six));
+                    offset = six ? _mm512_mul_ps(scale, _mm512_set1_ps(-32.0f)) : _mm512_fnmadd_ps(dmin, lane_bytes(p + B.mins + row, false), _mm512_setzero_ps());
+                }
+                __m512i w = _mm512_loadu_si512(high + B.low + 64 * (s % 4));
+                w = _mm512_and_si512(s < 4 ? w : _mm512_srli_epi16(w, 4), low);
+                if (five || six) {
+                    const std::size_t bit = five ? s : 2 * (s % 4);
+                    const __m512i h = _mm512_loadu_si512(five ? high : high + 64 * (s / 4));
+                    const __m512i at4 = bit < 4 ? _mm512_sll_epi16(h, _mm_cvtsi32_si128(static_cast<int>(4 - bit))) : _mm512_srl_epi16(h, _mm_cvtsi32_si128(static_cast<int>(bit - 4)));
+                    w = _mm512_or_si512(w, _mm512_and_si512(at4, _mm512_set1_epi8(five ? 0x10 : 0x30)));
+                }
+                emit(k + 32 * g + 4 * s, byte_values(w, 0, scale, offset), byte_values(w, 8, scale, offset),
+                     byte_values(w, 16, scale, offset), byte_values(w, 24, scale, offset));
+            }
+        }
+    }
+    return true;
+}
+
 // ---- attention ----
 
 inline __m512 exp_ps(__m512 x) { // x <= 0

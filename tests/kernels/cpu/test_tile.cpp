@@ -33,6 +33,10 @@ QuantLinearWeight random_weight(WeightFormat f, std::size_t N, std::size_t K, st
                                 : f == WeightFormat::Q8_VNNI4 ? WeightFormat::GGUF_Q8_0 : WeightFormat::GGUF_Q4_0;
         return convert_and_pack_weight(random_weight(base, N, K, raw, arena, pool, rng), f, true, arena, &pool, 16);
     }
+    if (tile::is_compact(f)) {
+        const WeightFormat base = f == WeightFormat::Q4_K_PANELS ? WeightFormat::GGUF_Q4_K : f == WeightFormat::Q5_K_PANELS ? WeightFormat::GGUF_Q5_K : WeightFormat::GGUF_Q6_K;
+        return convert_and_pack_weight(random_weight(base, N, K, raw, arena, pool, rng), f, true, arena, &pool);
+    }
     std::normal_distribution<float> nd(0.0f, 0.1f);
     QuantLinearWeight w(f, nullptr, N, K);
     raw.resize(N * w.row_bytes());
@@ -71,7 +75,8 @@ DREX_TEST(tile_linear_matches_reference, "kernels,cpu,tile") {
     const std::vector<WeightFormat> formats{
         WeightFormat::F32, WeightFormat::F16, WeightFormat::BF16, WeightFormat::BF16_VNNI2, WeightFormat::GGUF_Q8_0, WeightFormat::Q8_VNNI4,
         WeightFormat::GGUF_Q4_0, WeightFormat::Q4_VNNI4, WeightFormat::GGUF_Q4_1, WeightFormat::GGUF_Q5_0, WeightFormat::GGUF_Q5_1,
-        WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q5_K, WeightFormat::GGUF_Q6_K, WeightFormat::GGUF_Q2_K};
+        WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q5_K, WeightFormat::GGUF_Q6_K, WeightFormat::GGUF_Q2_K,
+        WeightFormat::Q4_K_PANELS, WeightFormat::Q5_K_PANELS, WeightFormat::Q6_K_PANELS};
     struct Shape { std::size_t M, N, K; };
     for (const WeightFormat f : formats) {
         const bool dense = tile::is_dense_format(f);
@@ -126,7 +131,7 @@ DREX_TEST(tile_linear_is_batch_and_thread_invariant, "kernels,cpu,tile") {
     std::vector<bf16> a(M * K);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : a) v = bf16::from_float(nd(rng));
-    for (const WeightFormat f : {WeightFormat::BF16, WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q6_K}) {
+    for (const WeightFormat f : {WeightFormat::BF16, WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q6_K, WeightFormat::Q5_K_PANELS}) {
         const QuantLinearWeight w = random_weight(f, N, K, raw, arena, pool, rng);
         for (const tile::TileKernel* k : tile::available_kernels()) {
             (void)tile::select_kernel(k->name);
@@ -162,7 +167,7 @@ DREX_TEST(tile_fused_operators_match_separate_ones, "kernels,cpu,tile") {
         const mdspan2d<const bf16> A(a.data(), M, K);
         ops::fused_qkv_quant_bf16_out({qo.data(), M, 70}, {ko.data(), M, 20}, {vo.data(), M, 20}, A, q, nullptr, k, nullptr, v, nullptr, planner, pool);
         // One operator uses one arithmetic: when a kernel has no integer path for one of the formats, all weights run in float
-        if (tile::Int8Rows::handles(*kern, q) != tile::Int8Rows::handles(*kern, v)) (void)tile::select_kernel("avx2_f32_6x32");
+        if (tile::Int8Rows::handles(*kern, q) != tile::Int8Rows::handles(*kern, v)) (void)tile::select_kernel("avx2_f32_6x32"); // only the AVX2 kernel lacks some
         ops::linear_quant_bf16_out({q1.data(), M, 70}, A, q, nullptr, planner, pool);
         ops::linear_quant_bf16_out({k1.data(), M, 20}, A, k, nullptr, planner, pool);
         ops::linear_quant_bf16_out({v1.data(), M, 20}, A, v, nullptr, planner, pool);
@@ -188,7 +193,7 @@ DREX_TEST(int8_panels_match_reference_and_single_rows, "kernels,cpu,tile,quant")
     std::mt19937 rng(21);
     bool any = false;
     for (const tile::TileKernel* kern : tile::available_kernels()) {
-        if (kern->int8 == nullptr) continue;
+        if (kern->int8 == nullptr || kern->int8->q4 == nullptr) continue;
         any = true;
         (void)tile::select_kernel(kern->name);
         for (const auto [base, packed] : {std::pair{WeightFormat::GGUF_Q8_0, WeightFormat::Q8_VNNI4}, std::pair{WeightFormat::GGUF_Q4_0, WeightFormat::Q4_VNNI4},
@@ -225,6 +230,90 @@ DREX_TEST(int8_panels_match_reference_and_single_rows, "kernels,cpu,tile,quant")
         }
     }
     if (!any) t.skip("no integer panel kernel for this CPU");
+}
+
+// The kernels for compact panels: every instruction set of this CPU, any batch, and every operator that takes weights
+DREX_TEST(compact_panels_match_reference_and_single_rows, "kernels,cpu,tile,quant") {
+    if (tile::compact_kernel() == nullptr) t.skip("no kernel for compact panels on this CPU");
+    ThreadPool pool(hw());
+    const RuntimePlanner planner(hw());
+    std::mt19937 rng(33);
+    for (const WeightFormat gguf : {WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q5_K, WeightFormat::GGUF_Q6_K}) {
+        const WeightFormat f = tile::compact_format(gguf);
+        const std::size_t M = 19, N = 77, K = 2816; // several cache passes, a partly filled last panel
+        std::vector<std::uint8_t> raw;
+        std::vector<aligned_vector<std::uint8_t>> arena;
+        const QuantLinearWeight src = random_weight(gguf, N, K, raw, arena, pool, rng);
+        std::vector<bf16> a(M * K);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (auto& v : a) v = bf16::from_float(nd(rng));
+        std::vector<double> ref(M * N), mag(M * N);
+        std::vector<float> row(K);
+        for (std::size_t n = 0; n < N; ++n) {
+            ops::dequantize_row_to_f32(src, n, row.data());
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t k = 0; k < K; ++k) { const double p = static_cast<double>(a[m * K + k].to_float()) * row[k]; ref[m * N + n] += p; mag[m * N + n] += std::abs(p); }
+        }
+        aligned_vector<tile::ActBlockQ8> q(M * K / 32);
+        for (std::size_t m = 0; m < M; ++m) ops::vnni::quantize_bf16_row_act_q8(a.data() + m * K, q.data() + m * K / 32, K);
+        for (const tile::CompactKernel* k : {tile::avx512_vnni_compact_kernel(), tile::avx_vnni_compact_kernel(), tile::avx2_compact_kernel()}) {
+            if (k == nullptr || k->run(f) == nullptr) continue;
+            const std::string what = std::string(k->name) + " " + weight_format_profile_key(f) + ": ";
+            const std::size_t L = k->lanes, panels = (N + L - 1) / L, bytes = K / 256 * tile::compact_block(f, L).bytes, wide = panels * L;
+            aligned_vector<std::uint8_t> p(panels * bytes);
+            for (std::size_t i = 0; i < panels; ++i)
+                tile::pack_compact_panel(gguf, raw.data() + i * L * src.row_bytes(), src.row_bytes(), std::min(L, N - i * L), K, L, p.data() + i * bytes);
+            std::vector<std::uint8_t> back(src.row_bytes());
+            std::size_t lost = 0;
+            for (std::size_t n = 0; n < N; ++n) {
+                tile::unpack_compact_row(gguf, p.data() + n / L * bytes, n % L, L, K, back.data());
+                lost += std::memcmp(back.data(), raw.data() + n * src.row_bytes(), back.size()) != 0;
+            }
+            t.expect(lost == 0, what + std::to_string(lost) + " rows changed in the round trip");
+            std::vector<float> c(M * wide), one(wide);
+            k->run(f)(q.data(), M, p.data(), panels, K / 32, c.data(), wide);
+            double worst = 0.0;
+            for (std::size_t m = 0; m < M; ++m) for (std::size_t n = 0; n < N; ++n) worst = std::max(worst, std::abs(c[m * wide + n] - ref[m * N + n]) / mag[m * N + n]);
+            t.expect(worst < 3e-3, what + "error " + std::to_string(worst));
+            std::size_t differ = 0;
+            for (std::size_t m = 0; m < M; ++m) {
+                k->run(f)(q.data() + m * K / 32, 1, p.data(), panels, K / 32, one.data(), wide);
+                differ += !std::equal(one.begin(), one.end(), c.begin() + static_cast<std::ptrdiff_t>(m * wide));
+            }
+            t.expect(differ == 0, what + std::to_string(differ) + " rows depend on the batch size");
+        }
+        // Through the operators: ranges that start inside a panel, fused layers, full logits and the token pick agree
+        const QuantLinearWeight w = convert_and_pack_weight(src, f, true, arena, &pool), v = convert_and_pack_weight(src.slice_rows(3, 21), f, true, arena, &pool);
+        if (!w.pack_nr) continue; // no kernel for this format on this CPU
+        const std::string what = std::string(weight_format_profile_key(f)) + " operators: ";
+        std::vector<float> bias(N, 0.25f);
+        std::vector<bf16> out(M * N), kq(M * N), kk(M * 21), kv(M * 21), first(N);
+        std::vector<float> logits(M * N);
+        const mdspan2d<const bf16> A(a.data(), M, K);
+        ops::linear_quant_bf16_out({out.data(), M, N}, A, w, bias.data(), planner, pool);
+        ops::fused_qkv_quant_bf16_out({kq.data(), M, N}, {kk.data(), M, 21}, {kv.data(), M, 21}, A, w, bias.data(), v, nullptr, v, nullptr, planner, pool);
+        ops::linear_quant_f32_out({logits.data(), M, N}, A, w, bias.data(), planner, pool);
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < out.size(); ++i) differ += out[i].bits != kq[i].bits || out[i].bits != bf16::from_float(logits[i]).bits;
+        for (std::size_t m = 0; m < M; ++m) {
+            ops::linear_quant_bf16_out({first.data(), 1, N}, {a.data() + m * K, 1, K}, w, bias.data(), planner, pool);
+            for (std::size_t n = 0; n < N; ++n) differ += first[n].bits != out[m * N + n].bits;
+        }
+        t.expect(differ == 0, what + std::to_string(differ) + " values differ between operators or batch sizes");
+        std::vector<std::size_t> ids(M);
+        ops::linear_batch_argmax_quant(A, ids, w, planner, pool);
+        std::size_t wrong = 0;
+        for (std::size_t m = 0; m < M; ++m) {
+            const auto top = static_cast<std::size_t>(std::max_element(logits.begin() + static_cast<std::ptrdiff_t>(m * N), logits.begin() + static_cast<std::ptrdiff_t>((m + 1) * N)) - logits.begin()) - m * N;
+            wrong += ids[m] != top;
+            wrong += ops::linear_argmax_quant(std::span<const bf16>(a.data() + m * K, K), w, planner, pool) != top;
+        }
+        t.expect(wrong == 0, what + std::to_string(wrong) + " wrong tokens");
+        std::vector<float> r0(K), r1(K);
+        ops::dequantize_row_to_f32(src, 50, r0.data());
+        ops::dequantize_row_to_f32(w, 50, r1.data());
+        t.expect(r0 == r1, what + "a row reads back unchanged");
+    }
 }
 
 DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile,attention") {

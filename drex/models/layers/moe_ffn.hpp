@@ -253,6 +253,8 @@ public:
         }
     }
 
+    const MoeWeights& weights() const noexcept { return w_; }
+
 private:
     std::size_t top_k_ = 8;
     bool norm_topk_prob_ = true;

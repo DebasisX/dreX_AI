@@ -135,6 +135,7 @@ void DrexRuntime::configure_hetero_hooks() {
     planner_->set_prefer_fused_cpu_hook(nullptr, nullptr);
 
     auto register_cpu_vnni = [&]() {
+        if (prepares()) { planner_->set_cpu_vnni_hook(prepared_slots_, PreparedWeights::resolve_hook, true); return; }
         if (!hw.pack_vnni) return;
         if (!shard_cache_) shard_cache_ = std::make_unique<hal::WeightShardCache>();
         hetero_ctx_.cache = shard_cache_.get();
@@ -404,19 +405,52 @@ Result<std::unique_ptr<IModel>> DrexRuntime::load_model_cfg_impl(
                                             opts_.pack_b, opts_.max_batch_size);
 }
 
+bool DrexRuntime::prepares() const noexcept {
+    if (opts_.prepare) return *opts_.prepare;
+    const char* e = std::getenv("DREX_PREPARE");
+    return !(e && (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0));
+}
+
+void DrexRuntime::prepare_weights(IModel& model, PreparedWeights& weights, const strategy::TuneOptions& tuning, strategy::TuneMode mode) {
+    PreparedWeights::Options o;
+    o.mode = mode;
+    o.tuning = tuning;
+    o.cpu_only = planner_->hetero_planner_ptr() == nullptr;
+    weights.prepare(model, *planner_, *pool_, o);
+    if (!weights.report().note.empty()) std::fprintf(stderr, "[drex] NOTE: %s\n", weights.report().note.c_str());
+}
+
+// One short request nobody sees: working memory, KV pages, device uploads and pipelines then exist before the first real one
+void DrexRuntime::warm_up(IModel& model) {
+    if (model.config().max_position_embeddings == 0 || model.vocab_size() < 2) return;
+    std::vector<std::size_t> tokens(std::min<std::size_t>(64, std::max<std::size_t>(1, opts_.max_seq_len / 2)));
+    for (std::size_t i = 0; i < tokens.size(); ++i) tokens[i] = (i * 7919 + 1) % model.vocab_size();
+    model.reset();
+    if (auto t = model.prefill(tokens, SamplingParams{}, *planner_, *pool_); t && model.kv_seq_len() + 1 < opts_.max_seq_len)
+        (void)model.decode_next(*t, SamplingParams{}, *planner_, *pool_);
+    model.reset();
+    if (hetero_planner_) hetero_planner_->reset_telemetry();
+}
+
 Status DrexRuntime::load_model(const std::filesystem::path& model_path) {
+    const auto t0 = std::chrono::steady_clock::now();
     if (shard_cache_) shard_cache_->clear();
     auto m = load_model_impl(model_path);
     if (!m) return std::unexpected(m.error());
+    prepared_.clear();
+    ready_ = {ms_since(t0) / 1e3};
     strategy_.reset(); // refers to the model being replaced
     model_ = std::move(*m);
     return start_strategy();
 }
 
 Status DrexRuntime::load_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
+    const auto t0 = std::chrono::steady_clock::now();
     if (shard_cache_) shard_cache_->clear();
     auto m = load_model_cfg_impl(cfg, weights_path);
     if (!m) return std::unexpected(m.error());
+    prepared_.clear();
+    ready_ = {ms_since(t0) / 1e3};
     strategy_.reset();
     model_ = std::move(*m);
     return start_strategy();
@@ -438,9 +472,22 @@ Status DrexRuntime::start_strategy() {
         if (parsed.ec == std::errc{} && parsed.ptr == end && steps > 0)
             tuning.expected_decode_steps = steps;
     }
+    auto t = std::chrono::steady_clock::now();
+    const auto lap = [&](double& s) { s = ms_since(t) / 1e3; t = std::chrono::steady_clock::now(); };
+    if (prepares()) prepare_weights(*model_, prepared_, tuning, mode);
+    lap(ready_.prepare_s);
     strategy_ = std::make_unique<strategy::StrategyManager>(*model_, *planner_, *pool_, hetero_planner_.get(),
                                                             opts_.hw_mask, tuning);
-    return tune(mode);
+    Status st = tune(mode);
+    lap(ready_.tune_s);
+    if (st && prepares()) {
+        const auto* plan = strategy_->active();
+        prepared_.settle(*model_, *pool_, !plan || plan->plan.placement != strategy::Placement::GpuResident);
+        warm_up(*model_);
+    }
+    lap(ready_.warm_up_s);
+    at_ready_ = SetupWork::now();
+    return st;
 }
 
 Status DrexRuntime::tune(strategy::TuneMode mode) {
@@ -482,22 +529,32 @@ void DrexRuntime::check_drift() {
     strategy_->note_drift(strategy_->monitor().reason());
 }
 
+Status DrexRuntime::start_draft(std::unique_ptr<IModel> model) {
+    draft_prepared_.clear();
+    draft_model_ = std::move(model);
+    if (opts_.kv_dtype != KvCacheDtype::BF16) draft_model_->set_kv_dtype(opts_.kv_dtype);
+    if (prepares()) {
+        prepare_weights(*draft_model_, draft_prepared_, opts_.tuning, opts_.tune.value_or(strategy::TuneMode::Auto));
+        draft_prepared_.settle(*draft_model_, *pool_, true);
+        warm_up(*draft_model_);
+        if (model_) warm_up(*model_); // loading the draft model dropped the main model's device copies
+    }
+    at_ready_ = SetupWork::now();
+    return {};
+}
+
 Status DrexRuntime::load_draft_model(const std::filesystem::path& draft_model_path) {
     if (shard_cache_) shard_cache_->clear();
     auto dm = load_model_impl(draft_model_path);
     if (!dm) return std::unexpected(dm.error());
-    draft_model_ = std::move(*dm);
-    if (opts_.kv_dtype != KvCacheDtype::BF16) draft_model_->set_kv_dtype(opts_.kv_dtype);
-    return {};
+    return start_draft(std::move(*dm));
 }
 
 Status DrexRuntime::load_draft_model(const ModelConfig& cfg, const std::filesystem::path& weights_path) {
     if (shard_cache_) shard_cache_->clear();
     auto dm = load_model_cfg_impl(cfg, weights_path);
     if (!dm) return std::unexpected(dm.error());
-    draft_model_ = std::move(*dm);
-    if (opts_.kv_dtype != KvCacheDtype::BF16) draft_model_->set_kv_dtype(opts_.kv_dtype);
-    return {};
+    return start_draft(std::move(*dm));
 }
 
 Result<std::size_t> DrexRuntime::prefill(std::span<const std::size_t> tokens,
