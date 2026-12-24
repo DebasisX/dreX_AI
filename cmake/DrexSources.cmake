@@ -15,6 +15,8 @@ function(drex_engine_sources out_var root)
         ${root}/drex/kernels/cpu/tile/tile_amx.cpp
         ${root}/drex/kernels/cpu/tile/tile_avx512.cpp
         ${root}/drex/kernels/cpu/tile/tile_avx2.cpp
+        ${root}/drex/kernels/cpu/tile/tile_avxvnni.cpp
+        ${root}/drex/kernels/cpu/tile/tile_int8_avx2.cpp
         ${root}/drex/common/parallel.cpp
         ${root}/drex/models/decoder.cpp
         ${root}/drex/models/qwen_image.cpp

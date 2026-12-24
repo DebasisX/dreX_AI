@@ -105,7 +105,8 @@ DREX_TEST(tile_linear_matches_reference, "kernels,cpu,tile") {
                 double worst = 0.0;
                 for (std::size_t i = 0; i < c.size(); ++i) worst = std::max(worst, std::abs(c[i] - ref[i]) / mag[i]);
                 // BF16 panels round each weight to 8 significant bits; F32 panels only accumulate rounding
-                const double tol = k->panel == tile::PanelType::Bf16Pairs ? 3e-3 : 3e-6;
+                // and integer panels also quantize the activations to 8 bits
+                const double tol = k->panel == tile::PanelType::Bf16Pairs || tile::Int8Rows::handles(*k, w) ? 3e-3 : 3e-6;
                 t.expect(worst < tol, std::string(k->name) + " " + weight_format_profile_key(f) + " M=" + std::to_string(s.M) + " N=" +
                          std::to_string(s.N) + " K=" + std::to_string(s.K) + " error " + std::to_string(worst));
             }
@@ -125,7 +126,7 @@ DREX_TEST(tile_linear_is_batch_and_thread_invariant, "kernels,cpu,tile") {
     std::vector<bf16> a(M * K);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (auto& v : a) v = bf16::from_float(nd(rng));
-    for (const WeightFormat f : {WeightFormat::BF16, WeightFormat::GGUF_Q4_K}) {
+    for (const WeightFormat f : {WeightFormat::BF16, WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q6_K}) {
         const QuantLinearWeight w = random_weight(f, N, K, raw, arena, pool, rng);
         for (const tile::TileKernel* k : tile::available_kernels()) {
             (void)tile::select_kernel(k->name);
@@ -160,11 +161,14 @@ DREX_TEST(tile_fused_operators_match_separate_ones, "kernels,cpu,tile") {
         std::vector<bf16> qo(M * 70), ko(M * 20), vo(M * 20), q1(M * 70), k1(M * 20), v1(M * 20);
         const mdspan2d<const bf16> A(a.data(), M, K);
         ops::fused_qkv_quant_bf16_out({qo.data(), M, 70}, {ko.data(), M, 20}, {vo.data(), M, 20}, A, q, nullptr, k, nullptr, v, nullptr, planner, pool);
+        // One operator uses one arithmetic: when a kernel has no integer path for one of the formats, all weights run in float
+        if (tile::Int8Rows::handles(*kern, q) != tile::Int8Rows::handles(*kern, v)) (void)tile::select_kernel("avx2_f32_6x32");
         ops::linear_quant_bf16_out({q1.data(), M, 70}, A, q, nullptr, planner, pool);
         ops::linear_quant_bf16_out({k1.data(), M, 20}, A, k, nullptr, planner, pool);
         ops::linear_quant_bf16_out({v1.data(), M, 20}, A, v, nullptr, planner, pool);
         t.expect(same(qo, q1) && same(ko, k1) && same(vo, v1), std::string(kern->name) + ": fused QKV");
 
+        (void)tile::select_kernel(kern->name);
         std::vector<bf16> g(M * 20), gf(M * 20), uf(M * 20);
         ops::fused_gate_up_swiglu_quant_bf16({g.data(), M, 20}, A, k, v, planner, pool);
         double worst = 0.0;
@@ -174,6 +178,53 @@ DREX_TEST(tile_fused_operators_match_separate_ones, "kernels,cpu,tile") {
         }
         t.expect(worst < 0.03, std::string(kern->name) + ": SwiGLU error " + std::to_string(worst));
     }
+}
+
+// 8-wide packed Q8 / Q4 weights with the run-time selected integer kernel: right values, and one row = any batch
+DREX_TEST(int8_panels_match_reference_and_single_rows, "kernels,cpu,tile,quant") {
+    KernelScope scope;
+    ThreadPool pool(hw());
+    const RuntimePlanner planner(hw());
+    std::mt19937 rng(21);
+    bool any = false;
+    for (const tile::TileKernel* kern : tile::available_kernels()) {
+        if (kern->int8 == nullptr) continue;
+        any = true;
+        (void)tile::select_kernel(kern->name);
+        for (const auto [base, packed] : {std::pair{WeightFormat::GGUF_Q8_0, WeightFormat::Q8_VNNI4}, std::pair{WeightFormat::GGUF_Q4_0, WeightFormat::Q4_VNNI4},
+                                          std::pair{WeightFormat::GGUF_Q4_K, WeightFormat::Q4_VNNI4}}) {
+            const std::size_t M = 31, N = 77, K = 1536;
+            std::vector<std::uint8_t> raw;
+            std::vector<aligned_vector<std::uint8_t>> arena;
+            const QuantLinearWeight src = random_weight(base, N, K, raw, arena, pool, rng), w = convert_and_pack_weight(src, packed, true, arena, &pool, 8);
+            const std::string what = std::string(kern->name) + " " + weight_format_profile_key(base) + " packed: ";
+            if (!t.expect(w.format == packed && w.pack_nr == 8, what + "8-wide panels")) continue;
+            std::vector<bf16> a(M * K), all(M * N), one(N);
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (auto& v : a) v = bf16::from_float(nd(rng));
+            std::vector<float> bias(N), row(K);
+            for (auto& v : bias) v = nd(rng);
+            ops::linear_quant_bf16_out({all.data(), M, N}, {a.data(), M, K}, w, bias.data(), planner, pool);
+            double worst = 0.0;
+            for (std::size_t n = 0; n < N; ++n) {
+                ops::dequantize_row_to_f32(src, n, row.data());
+                for (std::size_t m = 0; m < M; ++m) {
+                    double v = bias[n], g = std::abs(bias[n]);
+                    for (std::size_t k = 0; k < K; ++k) { const double p = static_cast<double>(a[m * K + k].to_float()) * row[k]; v += p; g += std::abs(p); }
+                    worst = std::max(worst, std::abs(all[m * N + n].to_float() - v) / g);
+                }
+            }
+            t.expect(worst < 3e-3, what + "error " + std::to_string(worst));
+            std::size_t differ = 0;
+            for (const std::size_t batch : {1u, 2u, 5u, 7u, 13u}) {
+                std::vector<bf16> part(batch * N);
+                ops::linear_quant_bf16_out({part.data(), batch, N}, {a.data() + 9 * K, batch, K}, w, bias.data(), planner, pool);
+                for (std::size_t i = 0; i < part.size(); ++i) differ += part[i].bits != all[9 * N + i].bits;
+            }
+            t.expect(differ == 0, what + std::to_string(differ) + " values depend on the batch size");
+        }
+    }
+    if (!any) t.skip("no integer panel kernel for this CPU");
 }
 
 DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile,attention") {

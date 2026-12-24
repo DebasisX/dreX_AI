@@ -551,14 +551,7 @@ inline void eval_packed_f32_rows(
 // ============================================================================
 // Shared Quantized Activation Block for VNNI-4 (`Q8_0`, `Q4_0`, `Q8_VNNI4`)
 // ============================================================================
-struct alignas(64) VnniActBlockQ8 {
-    float d        = 0.0f;
-    float d_sum8   = 0.0f; // d * 8   * sum(qs) -> exact Q4_0 zero-point correction
-    float d_sum128 = 0.0f; // d * 128 * sum(qs) -> exact Q8_0 / Q8_VNNI4 (qs+128) correction
-    std::int8_t  qs[32]{};
-    std::int32_t sum8   = 0; // 8   * sum(qs) -> integer cancellation for symmetric Q4_VNNI4
-    std::int32_t sum128 = 0; // 128 * sum(qs) -> integer cancellation for Q8_VNNI4
-};
+using VnniActBlockQ8 = tile::ActBlockQ8;
 
 // ============================================================================
 // VNNI-2 Weight Packing (`BF16_VNNI2`)
@@ -1891,6 +1884,26 @@ inline void gemm_q8_vnni4_panel(
     }
 }
 
+// Panels [n0, n1) of 8-wide packed integer weights with the run-time selected kernel, two panels at a time.
+inline void eval_int8_panels(tile::Int8PanelKernel::Run run, float* c_slice, std::size_t ldc, const VnniActBlockQ8* a_q8, std::size_t M,
+                             std::size_t nb, const std::uint8_t* packed_b, std::size_t panel_bytes, const float* bias_full,
+                             std::size_t n0, std::size_t n1) noexcept {
+    for (std::size_t n = n0; n < n1;) {
+        const std::size_t off = n % 8, lanes = off + (n1 - n) > 8 ? 16 : 8, count = std::min(lanes - off, n1 - n), col = n - n0;
+        const std::uint8_t* b0 = packed_b + n / 8 * panel_bytes;
+        const std::uint8_t* b1 = lanes == 16 ? b0 + panel_bytes : nullptr;
+        const float* bias = bias_full ? bias_full + n : nullptr;
+        const bool direct = count == lanes;
+        float* out = direct ? c_slice + col : detail_packed_scratch(M * 16).data();
+        const std::size_t ld = direct ? ldc : 16;
+        run(a_q8, M, b0, b1, nb, out, ld);
+        if (!direct || bias)
+            for (std::size_t m = 0; m < M; ++m)
+                for (std::size_t r = 0; r < count; ++r) c_slice[m * ldc + col + r] = out[m * ld + off + r] + (bias ? bias[r] : 0.0f);
+        n += count;
+    }
+}
+
 inline void eval_q8_vnni4_rows(
     float* __restrict c_slice, std::size_t ldc,
     const VnniActBlockQ8* __restrict a_q8, std::size_t M, std::size_t K,
@@ -1903,6 +1916,10 @@ inline void eval_q8_vnni4_rows(
     const std::size_t nb          = K / 32;
     const std::size_t blk_bytes   = q8_vnni4_block_bytes(nr);
     const std::size_t panel_bytes = nb * blk_bytes;
+    if (const tile::Int8PanelKernel* k = tile::int8_panel_kernel(); nr == 8 && k != nullptr && k->q8 != nullptr) {
+        eval_int8_panels(k->q8, c_slice, ldc, a_q8, M, nb, packed_b, panel_bytes, bias_full, n0, n1);
+        return;
+    }
     std::size_t n = n0;
     while (n < n1) {
         const std::size_t p       = n / nr;
@@ -2935,6 +2952,10 @@ inline void eval_q4_vnni4_rows(
     const std::size_t nb          = K / 32;
     const std::size_t blk_bytes   = q4_vnni4_block_bytes(nr);
     const std::size_t panel_bytes = nb * blk_bytes;
+    if (const tile::Int8PanelKernel* k = tile::int8_panel_kernel(); nr == 8 && k != nullptr && k->q4 != nullptr) {
+        eval_int8_panels(k->q4, c_slice, ldc, a_q8, M, nb, packed_b, panel_bytes, bias_full, n0, n1);
+        return;
+    }
     std::size_t n = n0;
     while (n < n1) {
         const std::size_t p       = n / nr;

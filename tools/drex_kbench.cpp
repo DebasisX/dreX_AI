@@ -35,7 +35,7 @@ struct Args {
     double sample_ms = 8.0;
     int samples = 5;
     bool linear = true, attention = true;
-    std::string json;
+    std::string json, isa;
 };
 
 std::vector<std::string> split(const std::string& s) {
@@ -53,7 +53,8 @@ std::vector<std::size_t> split_n(const std::string& s) {
 void usage() {
     std::puts("drex_kbench [--dtypes a,b] [--batch 1,16,64] [--rows N] [--cols K] [--threads T]\n"
               "            [--context 512,2048] [--head-dim D] [--heads H] [--kv-heads G]\n"
-              "            [--only peaks|linear|attention] [--samples N] [--json out.json]\n"
+              "            [--only peaks|linear|attention] [--isa avx2|avx_vnni|avx512] [--samples N] [--json out.json]\n"
+              "--isa measures as if the CPU had nothing newer; combine it with a build for that DREX_ISA.\n"
               "Reports every CPU operator as a percentage of the measured instruction and memory ceilings.");
 }
 
@@ -107,6 +108,8 @@ double memory_ceiling(const std::vector<probes::MemoryPeak>& p, const HardwarePr
     return best;
 }
 
+double ratio(double a, double b) { return b > 0.0 ? a / b : 0.0; } // 0 = no ceiling was measured
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -127,6 +130,7 @@ int main(int argc, char** argv) {
         else if (k == "--kv-heads") a.kv_heads = split_n(v).at(0);
         else if (k == "--samples") a.samples = std::max(1, std::atoi(v.c_str()));
         else if (k == "--json") a.json = v;
+        else if (k == "--isa") a.isa = v;
         else if (k == "--only") { a.linear = v == "linear"; a.attention = v == "attention"; }
         else { usage(); return 2; }
     }
@@ -138,14 +142,24 @@ int main(int argc, char** argv) {
         if (hw.cores.size() > hw.physical_cores) hw.cores.resize(hw.physical_cores);
         hw.optimal_gemm_threads = hw.optimal_gemv_threads = 0;
     }
+    // Kernels and ceilings of an older CPU
+    std::vector<const tile::TileKernel*> kernels(tile::available_kernels().begin(), tile::available_kernels().end());
+    if (!a.isa.empty()) {
+        if (a.isa != "avx2" && a.isa != "avx_vnni" && a.isa != "avx512") { usage(); return 2; }
+        hw.has_amx_bf16 = hw.has_amx_int8 = false;
+        if (a.isa != "avx512") hw.has_avx512f = hw.has_avx512_vnni = hw.has_avx512_bf16 = false;
+        if (a.isa == "avx2") hw.has_avx_vnni = false;
+        std::erase_if(kernels, [&](const tile::TileKernel* t) { return !std::string_view(t->name).starts_with(a.isa == "avx512" ? "avx" : "avx2"); });
+    }
     ThreadPool pool(hw);
     const std::size_t nt = pool.num_workers();
     std::printf("%s | %zu threads | L1d %zuK L2 %zuK LLC %zuM\n\n", hw.cpu_model.c_str(), nt, hw.l1d_bytes >> 10, hw.l2_bytes >> 10, hw.l3_bytes >> 20);
 
-    if (!probes::cpu_peak_supported()) { std::puts("No instruction probes for this compiler / architecture."); return 1; }
+    if (!probes::cpu_peak_supported()) std::puts("No instruction probes for this compiler / architecture: speeds only, no ceilings.\n");
     const auto cp = probes::measure_compute_peaks(hw, pool);
     const auto mp = probes::measure_memory_peaks(hw, pool);
 
+    bool over_peak = false;
     std::ostringstream js;
     js << "{\"cpu\":\"" << hw.cpu_model << "\",\"threads\":" << nt << ",\"compute\":[";
     std::printf("%-13s %-18s %-5s %8s %7s %6s %5s %11s %11s %6s\n", "ISA", "instruction", "type", "latency", "/cycle", "GHz", "accs", "1T Gop/s", "all Gop/s", "+-%");
@@ -184,7 +198,7 @@ int main(int argc, char** argv) {
                 aligned_vector<bf16> x(M * a.cols), y(M * a.rows);
                 for (std::size_t i = 0; i < x.size(); ++i) x[i] = bf16::from_float(0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));
                 std::vector<std::string> names{"off"};
-                for (const tile::TileKernel* k : tile::available_kernels()) names.push_back(k->name);
+                for (const tile::TileKernel* k : kernels) names.push_back(k->name);
                 std::vector<std::function<void()>> variants;
                 for (const auto& kernel : names)
                     variants.push_back([&, kernel] {
@@ -194,16 +208,17 @@ int main(int argc, char** argv) {
                 const auto times = measure(variants, a);
                 (void)tile::select_kernel("");
                 const double gops  = 2.0 * static_cast<double>(M * a.rows * a.cols) / 1e9;
-                const double t_cpu = gops / compute_ceiling(cp, name, nt > 1);
-                const double t_mem = bytes / 1e9 / memory_ceiling(mp, hw, bytes, nt);
+                const double t_cpu = ratio(gops, compute_ceiling(cp, name, nt > 1));
+                const double t_mem = ratio(bytes / 1e9, memory_ceiling(mp, hw, bytes, nt));
                 const double floor = std::max(t_cpu, t_mem);
                 for (std::size_t v = 0; v < names.size(); ++v) {
                     const double s = times[v].seconds;
+                    over_peak |= floor > 1.05 * s;
                     const char* label = v == 0 ? "row" : names[v].c_str();
-                    std::printf("%-12s %6zu %-18s %10.1f %6.2fx %10.1f %9s %7.1f %6.1f\n", name.c_str(), M, label, gops / s, times[0].seconds / s, gops / floor,
-                                t_cpu >= t_mem ? "compute" : "memory", 100.0 * floor / s, 100 * times[v].spread);
+                    std::printf("%-12s %6zu %-18s %10.1f %6.2fx %10.1f %9s %7.1f %6.1f\n", name.c_str(), M, label, gops / s, times[0].seconds / s, ratio(gops, floor),
+                                floor <= 0.0 ? "-" : t_cpu >= t_mem ? "compute" : "memory", 100.0 * floor / s, 100 * times[v].spread);
                     js << (first ? "" : ",") << "{\"dtype\":\"" << name << "\",\"M\":" << M << ",\"N\":" << a.rows << ",\"K\":" << a.cols << ",\"kernel\":\"" << label
-                       << "\",\"gops\":" << gops / s << ",\"limit\":" << gops / floor << ",\"bound\":\"" << (t_cpu >= t_mem ? "compute" : "memory") << "\"}";
+                       << "\",\"gops\":" << gops / s << ",\"limit\":" << ratio(gops, floor) << ",\"bound\":\"" << (floor <= 0.0 ? "-" : t_cpu >= t_mem ? "compute" : "memory") << "\"}";
                     first = false;
                 }
             }
@@ -228,7 +243,7 @@ int main(int argc, char** argv) {
             for (const bool prefill : {true, false}) {
                 const std::size_t sq = prefill ? ctx : 1, past = ctx - sq;
                 std::vector<std::string> names{"off"};
-                if (prefill) for (const tile::TileKernel* tk : tile::available_kernels()) names.push_back(tk->name);
+                if (prefill) for (const tile::TileKernel* tk : kernels) names.push_back(tk->name);
                 std::vector<std::function<void()>> variants;
                 for (const auto& kernel : names)
                     variants.push_back([&, kernel] {
@@ -241,19 +256,21 @@ int main(int argc, char** argv) {
                 const double pairs = prefill ? 0.5 * static_cast<double>(ctx) * static_cast<double>(ctx + 1) : static_cast<double>(ctx);
                 const double gops  = 4.0 * static_cast<double>(D * H) * pairs / 1e9;
                 const double bytes = static_cast<double>(2 * G * ctx * D * sizeof(bf16));
-                const double floor = std::max(gops / peak, bytes / 1e9 / memory_ceiling(mp, hw, bytes, nt));
+                const double floor = std::max(ratio(gops, peak), ratio(bytes / 1e9, memory_ceiling(mp, hw, bytes, nt)));
                 for (std::size_t v = 0; v < names.size(); ++v) {
                     const double s = times[v].seconds;
+                    over_peak |= floor > 1.05 * s;
                     const char* kernel = v == 0 ? "row" : names[v].c_str();
                     std::printf("%-9s %8zu %8zu %-18s %11.1f %7.2fx %11.1f %7.1f %6.1f\n", prefill ? "prefill" : "decode", sq, ctx, kernel, gops / s,
-                                times[0].seconds / s, gops / floor, 100.0 * floor / s, 100 * times[v].spread);
-                    js << (first ? "" : ",") << "{\"queries\":" << sq << ",\"context\":" << ctx << ",\"kernel\":\"" << kernel << "\",\"gops\":" << gops / s << ",\"limit\":" << gops / floor << "}";
+                                times[0].seconds / s, ratio(gops, floor), 100.0 * floor / s, 100 * times[v].spread);
+                    js << (first ? "" : ",") << "{\"queries\":" << sq << ",\"context\":" << ctx << ",\"kernel\":\"" << kernel << "\",\"gops\":" << gops / s << ",\"limit\":" << ratio(gops, floor) << "}";
                     first = false;
                 }
             }
         }
     }
     js << "]}";
+    if (over_peak) std::puts("\nSome results are above 100% of the limit: the CPU ran slower while the limits were measured. Compare \"vs row\", or run again.");
     if (!a.json.empty()) {
         std::ofstream f(a.json);
         f << js.str() << "\n";

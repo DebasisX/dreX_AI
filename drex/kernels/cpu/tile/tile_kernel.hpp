@@ -43,6 +43,8 @@ struct TileKernel {
     std::size_t mr, nr;
     std::size_t kc;                         // K values per pass: A strip + B panels of one pass fit in L1
 
+    std::size_t min_rows_dense;             // fewest rows that beat the row kernels on F16 and BF16_VNNI2
+
     std::size_t (*strip_bytes)(std::size_t padded_k);
     // One strip: m <= mr rows of bf16 activations, zero-padded to `padded_k` columns
     void (*pack_strip)(const std::uint16_t* a, std::size_t lda, std::size_t m, std::size_t k, std::size_t padded_k, void* dst);
@@ -60,7 +62,35 @@ struct TileKernel {
     // p[i] = bf16(exp(s[i] * scale - max)); returns the sum of the rounded values
     float (*probabilities)(const float* s, std::size_t n, float scale, std::uint16_t* p);
 
+    // For quantized weights, when integer arithmetic is faster than decoding them to this kernel's type
+    const struct Int8PanelKernel* int8 = nullptr;
+
     std::size_t panel_bytes(std::size_t k) const noexcept { return k * kPanelLanes * (panel == PanelType::F32 ? 4 : 2); }
+};
+
+// 32 activations quantized to signed bytes in [-127, 127]
+struct alignas(64) ActBlockQ8 {
+    float d        = 0.0f;
+    float d_sum8   = 0.0f; // d * 8   * sum(qs) -> exact Q4_0 zero-point correction
+    float d_sum128 = 0.0f; // d * 128 * sum(qs) -> exact Q8_0 / Q8_VNNI4 (qs+128) correction
+    std::int8_t  qs[32]{};
+    std::int32_t sum8   = 0; // 8   * sum(qs) -> integer cancellation for symmetric Q4_VNNI4
+    std::int32_t sum128 = 0; // 128 * sum(qs) -> integer cancellation for Q8_VNNI4
+    float d_half[2]{};       // d * sum of the first and last 16 qs; only Int8Rows (tile_linear.hpp) fills it
+};
+
+// c[M x 16] = activations * the 8-wide packed panels b0 and b1, or c[M x 8] when b1 is null. `a` holds nb blocks per row.
+// The bits of a row do not depend on M. nullptr = weights this kernel does not handle.
+struct Int8PanelKernel {
+    using Run = void (*)(const ActBlockQ8* a, std::size_t M, const std::uint8_t* b0, const std::uint8_t* b1, std::size_t nb, float* c, std::size_t ldc);
+    const char* name;
+    Run q8, q4;   // Q8_VNNI4, Q4_VNNI4
+
+    // Other formats: up to 16 weight rows decoded into two panels, back to back, for run_decoded(). decoded_bytes is
+    // the size of one panel, 0 = format not handled.
+    std::size_t (*decoded_bytes)(WeightFormat f, std::size_t cols);
+    void (*decode_pair)(const PanelSource& src, std::uint8_t* dst);
+    void (*run_decoded)(WeightFormat f, const ActBlockQ8* a, std::size_t M, const std::uint8_t* b0, const std::uint8_t* b1, std::size_t nb, float* c, std::size_t ldc);
 };
 
 // Kernels this CPU can run, fastest first
@@ -71,10 +101,19 @@ const TileKernel* active_kernel();
 // Tests and tuning: select by name; "" returns to the default choice. False = not available.
 bool select_kernel(std::string_view name);
 
+// The kernel for 8-wide packed integer panels, or nullptr (none for this CPU, or tile kernels switched off)
+const Int8PanelKernel* int8_panel_kernel();
+
 // Per-ISA providers (nullptr when the CPU, the OS or the compiler does not support them)
 const TileKernel* amx_bf16_kernel();
 const TileKernel* avx512_kernel();
 const TileKernel* avx2_kernel();
+const Int8PanelKernel* avx_vnni_int8_kernel();
+const Int8PanelKernel* avx2_int8_kernel();
+
+// CPUID and OS support, whatever this binary was compiled for
+bool cpu_has_avx2();      // with FMA and F16C
+bool cpu_has_avx_vnni();
 
 // Value in the thread's tile configuration register (0 = released). Every user of AMX tiles must go through it.
 extern thread_local std::uint64_t tls_amx_config_key;

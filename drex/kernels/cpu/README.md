@@ -7,7 +7,7 @@
 | `pack_b.hpp` | load-time weight re-layout: Pack-B panels, `BF16_VNNI2`, `Q8_VNNI4`, `Q4_VNNI4` |
 | `quant_weights.hpp` | `QuantLinearWeight`, `convert_and_pack_weight`, dequantization, quantized dot kernels, fused ops (`ops::linear_*`) |
 | `amx_kernels.hpp` | Intel AMX BF16 row kernels for `BF16_VNNI2` (up to 16 rows × 16 outputs) |
-| [`tile/`](tile/README.md) | tile kernels for prompts and large batches, any weight format, chosen from CPUID at run time |
+| [`tile/`](tile/README.md) | tile kernels (AMX, AVX-512, AVX2, AVX-VNNI) for prompts and large batches, any weight format, chosen from CPUID at run time |
 | `kernels.hpp` | RMSNorm, RoPE, softmax, Flash-GQA attention, elementwise ops |
 | `simd_ops.hpp` | portable SIMD helpers |
 | `head_screen.hpp` | screened LM head (8-bit screen, exact F16 rescoring) |

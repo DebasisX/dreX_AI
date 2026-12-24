@@ -4244,6 +4244,7 @@ static_assert(sizeof(vnni::ActBlockQ8) == 64, "RuntimePlanner::vnni_mc_tile assu
 // and only derived analytically when a caller built its plan without a weight format.
 inline std::size_t vnni_tile_mc(const OpPlan& plan, std::size_t M, std::size_t K, std::size_t l2_bytes) noexcept;
 inline std::size_t vnni_panel_step(const OpPlan& plan, std::size_t M, std::size_t K, std::size_t base_nr) noexcept {
+    if (base_nr == 8 && tile::int8_panel_kernel() != nullptr) return std::max<std::size_t>(16, plan.panel_step / 16 * 16); // works on pairs of panels
     if (plan.panel_step > 0) return std::max<std::size_t>(base_nr, (plan.panel_step / base_nr) * base_nr);
     const std::size_t nbk = K / 32;
     return (M >= 4 && nbk <= 80) ? std::max<std::size_t>(base_nr, 32) : base_nr;
@@ -4594,7 +4595,7 @@ namespace drex::ops {
 // The weight to run M rows with. AMX tiles read any storage format directly; otherwise a VNNI-packed copy, when the
 // profile asks for one, is the faster source.
 inline const QuantLinearWeight& cpu_weight_for(const RuntimePlanner& planner, const QuantLinearWeight& W, std::size_t M, ThreadPool& pool) {
-    if (const tile::TileKernel* k = tile::kernel_for(W, M); k != nullptr && k->panel == tile::PanelType::Bf16Pairs) return W;
+    if (const tile::TileKernel* k = tile::kernel_for(W, M); k != nullptr && (k->panel == tile::PanelType::Bf16Pairs || tile::Int8Rows::handles(*k, W))) return W;
     return *static_cast<const QuantLinearWeight*>(planner.resolve_cpu_vnni(&W, M, &pool));
 }
 

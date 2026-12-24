@@ -4,11 +4,14 @@
 
 - **Tile kernels** (`drex/kernels/cpu/tile`): prompts and batches of 32 or more rows run on AMX BF16 or AVX-512 tiles
   for every weight format, chosen at run time. Last bits differ from the row kernels, see the folder README.
+- **AVX2 and AVX-VNNI kernels**: laptops without AVX-512 get the same treatment. F32, F16, BF16 and attention use a 6x32 FMA
+  kernel; quantized weights use integer panels decoded on the fly. Chosen at run time, so Windows (MSVC) builds use VNNI too.
 - **Prompt attention** runs as two matrix products on the same tile kernels, for contiguous, paged and quantized KV.
 - **Decode of quantized weights** prefetches the next row group: 45-80% more throughput on weights in DRAM (4-core Xeon),
   same results.
 - **True ceilings**: `drex/profiler/probes` measures instruction and memory peaks with bare loops, and `drex_kbench`
-  reports each CPU kernel as a percentage of them.
+  reports each CPU kernel as a percentage of them. It also runs without probes (MSVC) and can pretend to be an older CPU
+  (`--isa`).
 - **Fixed:** requests served in one batch all used the sampling settings of the first request. Each request now has
   its own settings and its own random generator. `forward_paged_batch` takes one `SamplingParams` per sequence.
 - **Fixed:** the paged path counted every sampled token twice in the repeat-penalty window.
