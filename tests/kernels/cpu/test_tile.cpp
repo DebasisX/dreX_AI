@@ -370,6 +370,20 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
                 k[r * c.D + d] = bf16::from_float(static_cast<float>(a) * ks[r]); v[r * c.D + d] = bf16::from_float(static_cast<float>(b) * vs[r]);
             }
         }
+        // Both stores hold the same values: checked here and after the engine has run
+        const auto stores_agree = [&](const std::string& when) {
+            std::size_t wrong = 0;
+            std::string first;
+            for (std::size_t i = 0; i < k8.size(); ++i) {
+                const int a = static_cast<std::int8_t>(k8[i]), b = static_cast<std::int8_t>(v8[i]);
+                const float x = static_cast<float>(a) * ks[i / c.D], y = static_cast<float>(b) * vs[i / c.D];
+                if (bf16::from_float(x).bits == k[i].bits && bf16::from_float(y).bits == v[i].bits) continue;
+                if (++wrong <= 6) first += " [" + std::to_string(i) + ": k " + std::to_string(a) + "*" + std::to_string(ks[i / c.D]) + "=" + std::to_string(k[i].to_float()) + "?, v " +
+                                           std::to_string(b) + "*" + std::to_string(vs[i / c.D]) + "=" + std::to_string(v[i].to_float()) + "?]";
+            }
+            t.expect(wrong == 0, "test data " + when + ", q=" + std::to_string(c.queries) + ": " + std::to_string(wrong) + " of " + std::to_string(k8.size()) + " values differ" + first);
+        };
+        stores_agree("at the start");
         std::vector<std::uint32_t> table(pages);
         for (std::size_t i = 0; i < pages; ++i) table[i] = static_cast<std::uint32_t>(pages - 1 - i);
         std::vector<bf16> kp(pages * layers * c.G * block * c.D), vp(kp.size());
@@ -419,6 +433,7 @@ DREX_TEST(tile_attention_matches_reference_for_every_kv_store, "kernels,cpu,tile
             std::vector<bf16> a(q.size()), b(q.size());
             dense(0, c.queries, pool, a.data());
             int8(b.data());
+            stores_agree("after the engine ran");
             t.expect(error(a) < 1e-2 && error(b) < 1e-2, "no tile kernel, q=" + std::to_string(c.queries) + ": relative errors " + std::to_string(error(a)) + " and, int8 cache, " + std::to_string(error(b)));
         }
         for (const tile::TileKernel* kern : tile::available_kernels()) {
