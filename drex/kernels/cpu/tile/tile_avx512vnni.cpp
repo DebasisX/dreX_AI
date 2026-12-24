@@ -266,12 +266,13 @@ void decode_rows(const PanelSource& src, std::uint8_t* dst) {
     alignas(64) std::uint8_t q[16 * 256];
     alignas(64) float scale[256], offset[256];
     if (src.rows < 16) { std::memset(q, 0, sizeof(q)); std::memset(scale, 0, sizeof(scale)); std::memset(offset, 0, sizeof(offset)); }
-    const std::size_t halves = half_blocks(src.format) ? 2 : 1, n_steps = 8 / halves, piece = src.row_bytes * 256 / src.cols;
+    const std::size_t halves = half_blocks(src.format) ? 2 : 1, n_steps = 8 / halves;
     for (std::size_t k = 0; k < src.cols; k += 256) {
         const std::size_t n = src.cols - k < 256 ? src.cols - k : 256;
+        const PanelSource::Ahead ahead = src.ahead(k, 256, 16);
         for (std::size_t r = 0; r < src.rows; ++r) {
             const std::uint8_t* row = src.data + r * src.row_bytes;
-            for (std::size_t p = 0; p < piece; p += 64) _mm_prefetch(reinterpret_cast<const char*>(row + src.row_bytes * (k + 256) / src.cols + p), _MM_HINT_T0);
+            for (std::size_t p = 0; p < ahead.bytes; p += 64) _mm_prefetch(reinterpret_cast<const char*>(row + ahead.at + p), _MM_HINT_T0);
             PutLanes put{q, scale, offset, r};
             read_blocks(src.format, row, k, n, put);
         }

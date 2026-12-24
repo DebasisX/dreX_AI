@@ -19,13 +19,20 @@ constexpr std::size_t head_bytes(Kind k) { return k == Kind::Q8 ? 32 : 64; }
 constexpr std::size_t steps(Kind k) { return k == Kind::Half ? 4 : 8; }                        // groups of 4 values per block
 constexpr std::size_t block_bytes(Kind k) { return head_bytes(k) + (k == Kind::Q4 ? 4 : steps(k)) * 32; }
 
+// int32 -> float for |total| < 2^22, which holds for every block (32 * 255 * 127 plus the offset): the integer is added to the bits of
+// 1.5 * 2^23 and that number subtracted as a float. Both steps are exact, so the result is that of a conversion instruction, but
+// they can use a port the multiplications leave free. Kernels whose totals start at an offset add kFloatBits there, for nothing.
+constexpr int kFloatBits = 0x4B400000;
+inline __m256 float_of_bits(__m256i total) { return _mm256_sub_ps(_mm256_castsi256_ps(total), _mm256_set1_ps(12582912.0f)); }
+inline __m256 to_float(__m256i total) { return float_of_bits(_mm256_add_epi32(total, _mm256_set1_epi32(kFloatBits))); }
+
 inline void finish_q8(float* out, __m256i total, const std::uint8_t* panel, float d, float d_sum128) {
-    const __m256 t = _mm256_cvtepi32_ps(Dot::sum(total)), dw = _mm256_loadu_ps(reinterpret_cast<const float*>(panel));
+    const __m256 t = to_float(Dot::sum(total)), dw = _mm256_loadu_ps(reinterpret_cast<const float*>(panel));
     _mm256_storeu_ps(out, _mm256_fmadd_ps(dw, _mm256_fmsub_ps(t, _mm256_set1_ps(d), _mm256_set1_ps(d_sum128)), _mm256_loadu_ps(out)));
 }
 inline void finish_offset(float* out, __m256i total, const std::uint8_t* panel, float d, float d_sum) {
     const float* scales = reinterpret_cast<const float*>(panel);
-    const __m256 t = _mm256_cvtepi32_ps(Dot::sum(total));
+    const __m256 t = to_float(Dot::sum(total));
     const __m256 r = _mm256_fmadd_ps(_mm256_loadu_ps(scales), _mm256_mul_ps(t, _mm256_set1_ps(d)), _mm256_loadu_ps(out));
     _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_loadu_ps(scales + 8), _mm256_set1_ps(d_sum), r));
 }
@@ -128,12 +135,12 @@ void decode_panel8(const PanelSource& src, std::uint8_t* dst) {
     alignas(32) float scale[8 * 16], offset[8 * 16];
     if (src.rows < 8) { std::memset(q, 0, sizeof(q)); std::memset(scale, 0, sizeof(scale)); std::memset(offset, 0, sizeof(offset)); }
     const bool half = decoded_kind(src.format) == Kind::Half;
-    const std::size_t piece = src.row_bytes * 256 / src.cols;
     for (std::size_t k = 0; k < src.cols; k += 256) {
         const std::size_t n = src.cols - k < 256 ? src.cols - k : 256;
+        const PanelSource::Ahead ahead = src.ahead(k, 256, 8);
         for (std::size_t r = 0; r < src.rows; ++r) {
             const std::uint8_t* row = src.data + r * src.row_bytes;
-            for (std::size_t p = 0; p < piece; p += 64) _mm_prefetch(reinterpret_cast<const char*>(row + src.row_bytes * (k + 256) / src.cols + p), _MM_HINT_T0);
+            for (std::size_t p = 0; p < ahead.bytes; p += 64) _mm_prefetch(reinterpret_cast<const char*>(row + ahead.at + p), _MM_HINT_T0);
             PutBytes put{q, scale, offset, r};
             read_blocks(src.format, row, k, n, put);
         }

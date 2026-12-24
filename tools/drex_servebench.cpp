@@ -92,6 +92,7 @@ void run(drex::ContinuousBatchScheduler& sched, const std::vector<Request>& reqs
         drex::ContinuousBatchScheduler::GenerationRequest g;
         g.prompt_tokens = reqs[i].prompt;
         g.max_new_tokens = reqs[i].gen;
+        g.ignore_eos = true;                       // the lengths asked for, whatever the model says
         {
             std::lock_guard<std::mutex> lk(mu);
             traces[i].sent = clients > 0 ? now() : reqs[i].due; // a late sender must not hide waiting time

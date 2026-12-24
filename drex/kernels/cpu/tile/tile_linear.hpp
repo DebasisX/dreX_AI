@@ -133,6 +133,7 @@ public:
         p.rows = (strips + blocks - 1) / blocks * kernel->mr;
         return p;
     }
+    std::size_t row_unit() const noexcept { return (23 / kernel->mr + 1) * kernel->mr; } // whole strips, at least 24 rows
     std::size_t kUnit() const noexcept { return std::lcm(kernel->kc, std::size_t{256}); } // whole K passes and whole blocks of the K-quants
     // c[mb x nr] = rows [m0, m0 + mb) * W[n .. n + nr)^T for columns [k0, k1), added to c when k0 > 0; m0 is a multiple of mr. In the last K pass, `before(m, rows)`
     // runs ahead of a strip (prefetch its destination) and `after(m, rows)` once it is final (store it while hot).
@@ -193,6 +194,7 @@ private:
             }
         } else if (W.pack_nr == 0 && W.row_scales == nullptr && W.tensor_scale == 1.0f) {
             s.row_bytes = W.row_bytes();
+            s.bytes = s.row_bytes * cols / W.cols;
             s.data = W.ptr + n * s.row_bytes + s.row_bytes * k0 / W.cols; // whole blocks: k0 is a multiple of every block length
             direct = true;
         }
@@ -271,9 +273,12 @@ public:
         });
         a_ = dst;
     }
+    static constexpr std::size_t kStrips = 24; // whole strips of 6, 8 and 12
+    std::size_t row_unit() const noexcept { return kStrips; }
     Pieces pieces(WeightFormat, std::size_t l2_bytes) const noexcept {
-        const std::size_t n = l2_bytes / 2 / std::max<std::size_t>(1, nb_ * sizeof(ActBlockQ8));
-        return {std::min(rows, std::clamp<std::size_t>(n / 24 * 24, 48, 240)), k}; // 24: whole strips of 6, 8 and 12
+        const std::size_t n = l2_bytes / 2 / std::max<std::size_t>(1, nb_ * sizeof(ActBlockQ8)), most = std::clamp<std::size_t>(n / kStrips * kStrips, 48, 264);
+        const std::size_t blocks = (rows + most - 1) / most, units = (rows + kStrips - 1) / kStrips; // equal pieces, no small rest: each one reads all the weights
+        return {std::min(rows, (units + blocks - 1) / blocks * kStrips), k};
     }
     template <int Slot, typename Before = NoStrip, typename After = NoStrip>
     void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, std::size_t, std::size_t, float* c, Before&& before = {}, After&& after = {}) const {
@@ -307,23 +312,45 @@ private:
     std::size_t strip_rows_ = 0;
 };
 
-// Runs work(m0, rows, k0, k1, begin, end) for every piece of the activations and, inside a piece, for all of `units` (panel groups
+// Runs work(m0, rows, k0, k1, begin, end) for every piece of the activations and, inside a piece, for all of `groups` (panel groups
 // of the weights) in ranges of `grain`, shared by the threads. A thread keeps the piece in its cache while it works through its
 // share of the weights; before, it loaded the piece again for every range.
+//
+// Layers with few outputs have few groups, and a slow core that takes the last one keeps everybody waiting for up to half of the
+// step. There the rows of a group are cut too. A thread still gets whole groups one after the other as far as its range goes.
 template <typename Rows, typename Work>
-inline void for_pieces(const Rows& a, Pieces p, std::size_t units, std::size_t grain, ThreadPool& pool, std::size_t threads, Work&& work) {
-    for (std::size_t m0 = 0; m0 < a.rows; m0 += p.rows)
-        for (std::size_t k0 = 0; k0 < a.k; k0 += p.cols)
-            pool.parallel_for(units, grain, threads, [&](std::size_t u0, std::size_t u1, std::size_t) {
+inline void for_pieces(const Rows& a, Pieces p, std::size_t groups, std::size_t grain, ThreadPool& pool, std::size_t threads, Work&& work) {
+    constexpr std::size_t kUnitsPerThread = 32;
+    for (std::size_t m0 = 0; m0 < a.rows; m0 += p.rows) {
+        const std::size_t mb = std::min(p.rows, a.rows - m0), want = threads > 1 ? kUnitsPerThread * threads : 0;
+        const std::size_t most = (mb + a.row_unit() - 1) / a.row_unit(), cuts = std::clamp<std::size_t>((want + groups - 1) / groups, 1, most);
+        const std::size_t step = (most + cuts - 1) / cuts * a.row_unit(), parts = (mb + step - 1) / step;
+        for (std::size_t k0 = 0; k0 < a.k; k0 += p.cols) {
+            const std::size_t k1 = std::min(a.k, k0 + p.cols);
+            pool.parallel_for(groups * parts, parts > 1 ? 1 : grain, threads, [&](std::size_t u0, std::size_t u1, std::size_t) {
                 const AmxRelease release_on_exit;
-                work(m0, std::min(p.rows, a.rows - m0), k0, std::min(a.k, k0 + p.cols), u0, u1);
+                while (u0 < u1) {
+                    const std::size_t g = u0 / parts, r0 = u0 % parts;
+                    if (r0 == 0 && u1 - u0 >= parts) {
+                        const std::size_t end = u1 / parts;
+                        work(m0, mb, k0, k1, g, end);
+                        u0 = end * parts;
+                    } else {
+                        const std::size_t r1 = std::min(parts, r0 + (u1 - u0));
+                        work(m0 + r0 * step, std::min(mb, r1 * step) - r0 * step, k0, k1, g, g + 1);
+                        u0 += r1 - r0;
+                    }
+                }
             });
+        }
+    }
 }
 
-// Sums of one tile of outputs: in a thread's scratch memory when the piece has all columns, else in `sums` until the last one
+// Sums of one tile of outputs from row m0 on: in a thread's scratch memory when the piece has all columns, else in `sums` until the
+// last one. Pieces start at multiples of p.rows.
 template <typename Rows>
-inline float* tile_sums(const Rows& a, Pieces p, float* sums, std::size_t group) {
-    return sums != nullptr ? sums + group * p.rows * a.nr : static_cast<float*>(scratch<1>(p.rows * a.nr * sizeof(float)));
+inline float* tile_sums(const Rows& a, Pieces p, float* sums, std::size_t group, std::size_t m0) {
+    return sums != nullptr ? sums + (group * p.rows + m0 % p.rows) * a.nr : static_cast<float*>(scratch<1>(p.rows * a.nr * sizeof(float)));
 }
 template <typename Rows>
 inline float* shared_sums(const Rows& a, Pieces p, std::size_t groups) {
@@ -390,7 +417,7 @@ inline void linear_with(const TileKernel* k, Out* C, const bf16* A, std::size_t 
         float* sums = shared_sums(a, p, groups);
         for_pieces(a, p, groups, row_grain(a.nr, W.rows, threads) / a.nr, pool, threads,
                    [&](std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1, std::size_t g0, std::size_t g1) {
-            for (std::size_t g = g0; g < g1; ++g) linear_tile(a, W, g, m0, mb, k0, k1, tile_sums(a, p, sums, g), bias, C);
+            for (std::size_t g = g0; g < g1; ++g) linear_tile(a, W, g, m0, mb, k0, k1, tile_sums(a, p, sums, g, m0), bias, C);
         });
     });
 }
@@ -419,7 +446,7 @@ inline bool qkv(std::array<bf16*, 3> out, const bf16* A, std::size_t M, std::siz
                    [&](std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1, std::size_t g0, std::size_t g1) {
             for (std::size_t g = g0; g < g1; ++g) {
                 const std::size_t i = g < first[1] ? 0 : g < first[2] ? 1 : 2;
-                linear_tile(a, *W[i], g - first[i], m0, mb, k0, k1, tile_sums(a, p, sums, g), bias[i], out[i]);
+                linear_tile(a, *W[i], g - first[i], m0, mb, k0, k1, tile_sums(a, p, sums, g, m0), bias[i], out[i]);
             }
         });
     });
@@ -442,8 +469,8 @@ inline bool gate_up(bf16* out, const bf16* A, std::size_t M, std::size_t K, cons
             auto* tmp = static_cast<float*>(scratch<3>(p.rows * a.nr * sizeof(float)));
             for (std::size_t g = g0; g < g1; ++g) {
                 const std::size_t n = g * a.nr, nv = std::min(a.nr, N - n);
-                float* gate = tile_sums(a, p, sums, 2 * g);
-                float* up   = sums != nullptr ? tile_sums(a, p, sums, 2 * g + 1) : tmp;
+                float* gate = tile_sums(a, p, sums, 2 * g, m0);
+                float* up   = sums != nullptr ? tile_sums(a, p, sums, 2 * g + 1, m0) : tmp;
                 a.template multiply<2>(Wu, n, m0, mb, k0, k1, up);
                 if (k1 < a.k) { a.template multiply<2>(Wg, n, m0, mb, k0, k1, gate); continue; }
                 a.template multiply<2>(Wg, n, m0, mb, k0, k1, gate,

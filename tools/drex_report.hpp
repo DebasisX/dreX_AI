@@ -90,6 +90,9 @@ inline std::vector<std::size_t> fresh_prompt(std::size_t n, std::size_t vocab) {
     return v;
 }
 
+// Timed runs of a workload in one round, the same number for every engine; a round counts as one sample, their mean
+inline int repetitions(bool gpu) { return gpu ? 8 : 2; }
+
 inline bool run_single(drex::DrexRuntime& rt, const Workload& w, double& rate) {
     drex::SamplingParams greedy;
     greedy.temperature = 0.0f;
@@ -118,6 +121,7 @@ inline bool run_serving(drex::ContinuousBatchScheduler& sched, const Workload& w
         drex::ContinuousBatchScheduler::GenerationRequest g;
         g.prompt_tokens = fresh_prompt(w.prompt, vocab);
         g.max_new_tokens = w.output;
+        g.ignore_eos = true;                       // llama-batched-bench does not stop early either
         g.sampling.temperature = 0.0f;
         g.on_delta = [&, c](std::string_view, bool finished, std::string_view why, std::size_t, std::size_t n) {
             std::lock_guard<std::mutex> lk(mu);
@@ -235,7 +239,8 @@ inline void run_llama(Engine& e, const Options& o, const std::vector<Workload>& 
             max_ctx = std::max(max_ctx, w.clients * (w.prompt + w.output));
         }
     }
-    const std::string flags = gpu ? "-ngl 99 -fa 1 -r 1 -t " : s.flash ? "-ngl 0 -dev none -fa 1 -r 1 -t " : "-ngl 0 -dev none -fa 0 -r 1 -t ";
+    const std::string flags = std::string(gpu ? "-ngl 99 -fa 1" : s.flash ? "-ngl 0 -dev none -fa 1" : "-ngl 0 -dev none -fa 0") +
+                              " -r " + std::to_string(repetitions(gpu)) + " -t ";
     std::vector<Value> rows;
     const auto bench = [&](std::size_t threads, const std::string& what) {
         const auto got = llama_bench(o, flags + std::to_string(threads) + what);
@@ -297,8 +302,15 @@ inline void run_drex(Engine& e, const Options& o, const std::vector<Workload>& w
         }
         for (const auto& w : ws) {
             if (w.kind == "serve") continue;
-            double rate = 0.0;
-            if (run_single(rt, w, rate) && run_single(rt, w, rate)) e.add(w.name(), rate); // the first run warms caches and clocks
+            // The first run warms caches and clocks. A prompt can take 10 ms, and one such sample says little.
+            double rate = 0.0, sum = 0.0;
+            const int reps = repetitions(ro.hw_mask != drex::hal::kMaskCPU);
+            bool ok = run_single(rt, w, rate);
+            for (int i = 0; i < reps && ok; ++i) {
+                ok = run_single(rt, w, rate);
+                sum += rate;
+            }
+            if (ok) e.add(w.name(), sum / reps);
             else e.errors.emplace(w.name(), "failed");
         }
     }

@@ -42,7 +42,7 @@ inline __m256i compact_weights(const std::uint8_t* high, const std::uint8_t* low
 }
 
 inline void add_scaled(float* out, __m256i total, __m256 scale, float d, __m256 offset, float d_sum) {
-    const __m256 r = _mm256_fmadd_ps(scale, _mm256_mul_ps(_mm256_cvtepi32_ps(Dot::sum(total)), _mm256_set1_ps(d)), _mm256_loadu_ps(out));
+    const __m256 r = _mm256_fmadd_ps(scale, _mm256_mul_ps(to_float(Dot::sum(total)), _mm256_set1_ps(d)), _mm256_loadu_ps(out));
     _mm256_storeu_ps(out, _mm256_fnmadd_ps(offset, _mm256_set1_ps(d_sum), r));
 }
 
@@ -166,7 +166,7 @@ void plain_rows(Acts a, const std::uint8_t* p0, std::size_t panel_bytes, std::si
         }
         __m256i x0 = _mm256_setzero_si256(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, y0 = x0, y1 = x0, y2 = x0, y3 = x0, y4 = x0, y5 = x0;
         constexpr bool wide = Dot::kMaxWeight == 255; // totals of 16 bits have no room for the offset
-#define DREX_START(i) x##i = y##i = a.start(i, Eight);
+#define DREX_START(i) x##i = y##i = _mm256_add_epi32(a.start(i, Eight), _mm256_set1_epi32(kFloatBits));
         if constexpr (wide) { DREX_ROWS(DREX_START) }
 #undef DREX_START
 #define DREX_DOT(i) { \
@@ -188,8 +188,8 @@ void plain_rows(Acts a, const std::uint8_t* p0, std::size_t panel_bytes, std::si
 #define DREX_ADD(i) { \
             const __m256 scale = _mm256_set1_ps(a.scale(i)); \
             float* out = c + i * ldc; \
-            _mm256_storeu_ps(out, _mm256_fmadd_ps(d0, _mm256_mul_ps(_mm256_cvtepi32_ps((wide ? x##i : _mm256_add_epi32(Dot::sum(x##i), a.start(i, Eight)))), scale), _mm256_loadu_ps(out))); \
-            if constexpr (Two) _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(d1, _mm256_mul_ps(_mm256_cvtepi32_ps((wide ? y##i : _mm256_add_epi32(Dot::sum(y##i), a.start(i, Eight)))), scale), _mm256_loadu_ps(out + 8))); }
+            _mm256_storeu_ps(out, _mm256_fmadd_ps(d0, _mm256_mul_ps((wide ? float_of_bits(x##i) : to_float(_mm256_add_epi32(Dot::sum(x##i), a.start(i, Eight)))), scale), _mm256_loadu_ps(out))); \
+            if constexpr (Two) _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(d1, _mm256_mul_ps((wide ? float_of_bits(y##i) : to_float(_mm256_add_epi32(Dot::sum(y##i), a.start(i, Eight)))), scale), _mm256_loadu_ps(out + 8))); }
         DREX_ROWS(DREX_ADD)
 #undef DREX_ADD
     }

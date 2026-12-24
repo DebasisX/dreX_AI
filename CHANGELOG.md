@@ -9,6 +9,14 @@
     can still win with the original weights, so the chosen token is the same.
   - The number of threads for single tokens is measured on whole layers and tries parts of the fast cores. Before, operators were timed one
     by one, and the gain was lost in the noise.
+- **Faster prompts on the CPU:** 10 to 15% on an i7-13700HX (512 tokens, alternating with the version before: Qwen2.5-0.5B Q4_0 2592 to 2910
+  tokens/s, Llama-3.2-1B F16 342 to 395, Gemma-3-1B Q8_0 1508 to 1653; llama.cpp's CPU build at the same time: 1228, 285, 262).
+  - **Fixed:** layers cut along their columns prefetched several times too much, from wrong addresses. One wide F16 layer alone: +34% with 8 threads.
+  - Layers with few outputs are cut along the rows as well, so nobody waits for a slow core at the end.
+  - Integer sums become floats without a conversion instruction (AVX2 and AVX-VNNI), with the same bits.
+  - Long prompts run in equal pieces instead of full ones and a small rest.
+- **`ignore_eos`** in requests (`drex_serve` and the scheduler) goes on after the end of the text. `drex_servebench` and `--mode report` use
+  it: before, models that stopped early made serving look faster than it was. The report also times short workloads several times per round.
 - **Vulkan runs Q4_0 files of llama.cpp on its fast engine:** these files hold a few Q4_1 matrices, which have no shader, and the whole model
   fell back to single operators. Such matrices are decoded to F16 for the device now (OpenCL too). Qwen2.5-0.5B Q4_0 on an RTX 5050
   through Vulkan: 353 instead of 16 tokens/s.

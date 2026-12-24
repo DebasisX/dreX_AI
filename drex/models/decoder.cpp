@@ -22,6 +22,17 @@ std::size_t live_prefill_min_seq(const RuntimePlanner& planner, const hal::Model
     return hp ? hp->adapted_prefill_min_seq(pl) : pl.prefill_gpu_min_seq;
 }
 
+// Tokens of a long prompt the CPU computes at once, so that they stay in its last-level cache: profiled (drex_probe stage 3) or from the
+// size of that cache. The pieces are equal: every one of them reads all the weights, and a small rest would do so for a few tokens.
+static std::size_t cpu_prompt_piece(const HardwareProfile& hw, std::size_t intermediate_size, std::size_t seq) {
+    const std::size_t most = hw.attention.cpu_prefill_chunk > 0 ? std::max<std::size_t>(16, hw.attention.cpu_prefill_chunk)
+                                                                : hw.analytic_prefill_chunk(std::max<std::size_t>(1, intermediate_size * 4));
+    if (seq <= most) return seq;
+    constexpr std::size_t kStrips = 24; // whole strips of the matrix kernels
+    const std::size_t pieces = (seq + most - 1) / most, equal = (seq + pieces - 1) / pieces;
+    return std::min(most, (equal + kStrips - 1) / kStrips * kStrips);
+}
+
 // Phase-Aware Hybrid only: feed the CPU chunked-prefill time back so the GPU crossover tracks
 // background CPU load / throttling (tiny prompts are dominated by fixed overheads: skipped).
 void record_cpu_prefill_phase(const RuntimePlanner& planner, const hal::ModelPlacementPlan& pl,
@@ -1986,14 +1997,9 @@ Result<std::size_t> Qwen2Model::prefill(
         sync_gpu_kv_to_cpu(0);
         const std::size_t cpu_past0 = kv_cache_.seq_len();
         const auto t_cpu0 = std::chrono::steady_clock::now();
-        // Profiled L3 sweet-spot (drex_probe Stage 3) or the analytical L3 model when unprobed
-        const std::size_t bytes_per_tok_mid = std::max<std::size_t>(1, cfg_.intermediate_size * 4);
-        const std::size_t kCpuPrefillChunk = planner.hw().attention.cpu_prefill_chunk > 0
-            ? std::max<std::size_t>(16, planner.hw().attention.cpu_prefill_chunk)
-            : planner.hw().analytic_prefill_chunk(bytes_per_tok_mid);
-        if (seq > kCpuPrefillChunk) {
-            for (std::size_t off = 0; off < seq; off += kCpuPrefillChunk) {
-                const std::size_t cur = std::min(kCpuPrefillChunk, seq - off);
+        if (const std::size_t piece = cpu_prompt_piece(planner.hw(), cfg_.intermediate_size, seq); seq > piece) {
+            for (std::size_t off = 0; off < seq; off += piece) {
+                const std::size_t cur = std::min(piece, seq - off);
                 mdspan2d<bf16> chunk_h(hidden_.data(), cur, H);
                 embedding_.lookup(tokens.subspan(off, cur), chunk_h);
                 maybe_scale_embeddings(cur);
@@ -2538,14 +2544,9 @@ Result<aligned_vector<float>> Qwen2Model::forward_logits(
         sync_gpu_kv_to_cpu(0);
         const std::size_t cpu_past0 = kv_cache_.seq_len();
         const auto t_cpu0 = std::chrono::steady_clock::now();
-        // Profiled L3 sweet-spot (drex_probe Stage 3) or the analytical L3 model when unprobed
-        const std::size_t bytes_per_tok_mid = std::max<std::size_t>(1, cfg_.intermediate_size * 4);
-        const std::size_t kCpuPrefillChunk = planner.hw().attention.cpu_prefill_chunk > 0
-            ? std::max<std::size_t>(16, planner.hw().attention.cpu_prefill_chunk)
-            : planner.hw().analytic_prefill_chunk(bytes_per_tok_mid);
-        if (seq > kCpuPrefillChunk) {
-            for (std::size_t off = 0; off < seq; off += kCpuPrefillChunk) {
-                const std::size_t cur = std::min(kCpuPrefillChunk, seq - off);
+        if (const std::size_t piece = cpu_prompt_piece(planner.hw(), cfg_.intermediate_size, seq); seq > piece) {
+            for (std::size_t off = 0; off < seq; off += piece) {
+                const std::size_t cur = std::min(piece, seq - off);
                 mdspan2d<bf16> chunk_h(hidden_.data(), cur, H);
                 embedding_.lookup(tokens.subspan(off, cur), chunk_h);
                 maybe_scale_embeddings(cur);

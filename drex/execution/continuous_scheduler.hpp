@@ -54,6 +54,7 @@ public:
         std::size_t              max_new_tokens = 256;
         SamplingParams           sampling{};
         DeltaCallback            on_delta;
+        bool                     ignore_eos = false;  // go on after the end of the text up to max_new_tokens (benchmarks)
     };
 
     struct SchedulerMetrics {
@@ -151,7 +152,8 @@ public:
 
     SyncResult submit_and_wait(std::vector<std::size_t> prompt_tokens,
                                std::size_t max_new_tokens,
-                               const SamplingParams& sampling)
+                               const SamplingParams& sampling,
+                               bool ignore_eos = false)
     {
         SyncResult res;
         res.prompt_tokens = prompt_tokens.size();
@@ -160,6 +162,7 @@ public:
         bool done = false;
 
         GenerationRequest req;
+        req.ignore_eos     = ignore_eos;
         req.prompt_tokens  = std::move(prompt_tokens);
         req.max_new_tokens = max_new_tokens;
         req.sampling       = sampling;
@@ -616,11 +619,15 @@ private:
         return true;
     }
 
+    bool ends_text(const GenerationRequest& req, std::size_t tok) const {
+        return !req.ignore_eos && (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok));
+    }
+
     // False = that was the last token: `s` is gone
     bool deliver(ActiveList& active, ActiveSeq& s, std::size_t tok) {
         const auto end = [&](std::string text, std::string_view reason) { finish(active, &s, std::move(text), reason); return false; };
         if (s.max_new == 0) return end("", "length");
-        if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) return end("", "stop");
+        if (ends_text(s.req, tok)) return end("", "stop");
         s.state.produced(tok);
         if (speculate_) s.lookup.push(tok);
         s.output.push_back(tok);
@@ -751,7 +758,7 @@ private:
         BpeTokenizer::StreamDecoder decoder;
 
         auto d0 = clock::now();
-        if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) {
+        if (ends_text(req, tok)) {
             finish_reason = "stop";
         } else if (max_new > 0) {
             ++gen_cnt;
@@ -767,7 +774,7 @@ private:
                 auto nxt = runtime_->decode_next(tok, req.sampling);
                 if (!nxt) { finish_reason = "error"; break; }
                 tok = *nxt;
-                if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) {
+                if (ends_text(req, tok)) {
                     finish_reason = "stop";
                     break;
                 }
@@ -875,7 +882,7 @@ private:
         for (std::size_t b = 0; b < B; ++b) {
             if (slot_max_new[b] == 0) {
                 finish_slot(b, "length");
-            } else if (tokenizer_->is_stop_token(cur[b]) || runtime_->model()->is_eos(cur[b])) {
+            } else if (ends_text(cohort[b], cur[b])) {
                 finish_slot(b, "stop");
             } else {
                 gen_cnt[b] = 1;
@@ -908,7 +915,7 @@ private:
             for (std::size_t b = 0; b < B; ++b) {
                 if (done[b]) continue;
                 cur[b] = (*nxt)[b];
-                if (tokenizer_->is_stop_token(cur[b]) || runtime_->model()->is_eos(cur[b])) {
+                if (ends_text(cohort[b], cur[b])) {
                     finish_slot(b, "stop");
                     continue;
                 }

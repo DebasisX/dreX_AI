@@ -35,6 +35,15 @@ struct PanelSource {
     std::size_t         row_bytes = 0;
     std::size_t         rows   = 0;
     std::size_t         cols   = 0;
+    std::size_t         bytes  = 0;         // of these columns in a row, which can hold more of them; 0 = row_bytes
+
+    // What to prefetch while columns [k, k + n) of a row are read, relative to its start: the following ones, or after the last ones
+    // the first of the next `lanes` rows
+    struct Ahead { std::size_t at, bytes; };
+    Ahead ahead(std::size_t k, std::size_t n, std::size_t lanes) const noexcept {
+        const std::size_t all = bytes != 0 ? bytes : row_bytes;
+        return {k + n < cols ? all * (k + n) / cols : lanes * row_bytes, all * n / cols};
+    }
 };
 
 // Attention for a few queries, tokens as rows. `padded` row lengths are multiples of 32; float rows are 64-byte aligned.

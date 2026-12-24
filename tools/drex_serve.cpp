@@ -527,6 +527,7 @@ int main(int argc, char** argv) {
                 if (parsed->get("presence_penalty"))  sp.presence_penalty  = static_cast<float>(parsed->get("presence_penalty")->as_double(0.0));
                 if (parsed->get("frequency_penalty")) sp.frequency_penalty = static_cast<float>(parsed->get("frequency_penalty")->as_double(0.0));
                 if (parsed->get("seed"))           sp.seed           = parsed->get("seed")->as_size(sp.seed);
+                const bool ignore_eos = parsed->get("ignore_eos") && parsed->get("ignore_eos")->as_bool(false); // as in vLLM, for benchmarks
 
                 auto tok_ids = tokenizer.encode(prompt_text);
                 const std::uint64_t cid_num = cmpl_seq.fetch_add(1, std::memory_order_relaxed);
@@ -551,6 +552,7 @@ int main(int argc, char** argv) {
                     greq.prompt_tokens  = std::move(tok_ids);
                     greq.max_new_tokens = max_tok;
                     greq.sampling       = sp;
+                    greq.ignore_eos     = ignore_eos;
                     greq.on_delta = [&](std::string_view piece, bool finished, std::string_view reason,
                                         std::size_t, std::size_t) {
                         if (!piece.empty()) {
@@ -591,7 +593,7 @@ int main(int argc, char** argv) {
                     std::unique_lock<std::mutex> lk(done_mu);
                     done_cv.wait(lk, [&]() { return finished_flag; });
                 } else {
-                    auto sr = scheduler.submit_and_wait(std::move(tok_ids), max_tok, sp);
+                    auto sr = scheduler.submit_and_wait(std::move(tok_ids), max_tok, sp, ignore_eos);
                     std::ostringstream ss;
                     if (is_chat) {
                         ss << "{\"id\":\"" << cid << "\",\"object\":\"chat.completion\",\"created\":" << now_ts

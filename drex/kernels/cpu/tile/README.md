@@ -34,10 +34,15 @@ load it again for every range, and the shared cache became the limit. Layers too
 feed-forward block) are cut along their columns too; the sums of a piece then wait in memory between the cuts. Neither changes the
 order of additions. Working buffers of this size use 2 MB pages.
 
+**Units of work.** Threads share out groups of 16 or 32 outputs. A layer with few outputs has few groups, and a slow core that takes the
+last one keeps all others waiting. There the rows of a group are cut too, down to 24, so that every thread has about 32 units; a thread
+still works through whole groups as far as its range goes. On 8 fast and 8 slow cores: +28% for 896 outputs x 4864 columns.
+
 **Interleaved activations.** For many rows the integer panel kernels read strips of rows side by side: 12 (Q8_0 and Q4_0) or 8 (K-quants) on AVX-512, 6 on AVX2
 (`ActStrip`) instead of separate rows, with the same bits: 8-16% faster on AVX-512 VNNI, 2-6% on AVX-VNNI.
 
-**Tried and not used.** AMX-INT8 on the packed weights: a scale for every 32 columns leaves the tiles half empty and needs a float
+**Tried and not used.** On AVX2: fetching the weights of the next group during the multiplication, and packing the activations of
+each column section on its own. No gain once the decoders prefetch the right addresses (`PanelSource::ahead`). AMX-INT8 on the packed weights: a scale for every 32 columns leaves the tiles half empty and needs a float
 update per tile, 230 against 900 GMAC/s per core for BF16. Prefetching, longer K passes and other load orders in the BF16 tile loop: no
 gain; it runs at 82% of its speed with everything in the first-level cache.
 
@@ -46,6 +51,9 @@ and `avx2_int4` therefore keep quantized weights as bytes: 16 rows at a time are
 quantized to 8 bits, and each block of 32 values (16 for Q6_K) is summed in integers. This beats both the float kernel and
 weights packed beforehand as `Q4_VNNI4`, so prompts use the original weights and need no second copy. The same kernel runs
 8-wide `Q8_VNNI4` / `Q4_VNNI4` weights (`eval_int8_panels` in `pack_b.hpp`) for any number of rows.
+
+Integer totals become floats without a conversion instruction: the bits of 1.5 * 2^23 are added as an integer and subtracted as a float
+(`to_float`). Both steps are exact, and they use a port that the multiplications leave free: 9% faster, same bits.
 
 **Compact panels.** `Q8_0_PANELS`, `Q4_0_PANELS`, `Q4_K_PANELS`, `Q5_K_PANELS` and `Q6_K_PANELS` hold the bits of the file for 16
 rows (AVX-512) or 8 rows (AVX2) in one stream: the same size for Q8_0 and Q4_0, about 3% more for Q4_K and Q5_K, whose 6-bit

@@ -179,11 +179,10 @@ inline bool decode_rows_to_panel(const PanelSource& src, std::size_t padded_k, E
     for (std::size_t k = 0; k < padded_k; k += kChunk) {
         const std::size_t n = padded_k - k < kChunk ? padded_k - k : kChunk;
         const std::size_t have = src.cols - k < n ? src.cols - k : n;
+        const PanelSource::Ahead ahead = src.ahead(k, kChunk, 16);
         for (std::size_t r = 0; r < src.rows; ++r) {
             const std::uint8_t* row = src.data + r * src.row_bytes;
-            const std::size_t next = src.row_bytes * (k + kChunk) / src.cols;
-            for (std::size_t p = 0; p < src.row_bytes * kChunk / src.cols; p += 64)
-                _mm_prefetch(reinterpret_cast<const char*>(row + next + p), _MM_HINT_T0);
+            for (std::size_t p = 0; p < ahead.bytes; p += 64) _mm_prefetch(reinterpret_cast<const char*>(row + ahead.at + p), _MM_HINT_T0);
             if (have % 32 == 0) {
                 decode_row(src.format, row, k, have, stage + r * kChunk);
             } else { // only F32 / F16 can end inside a group of 32
