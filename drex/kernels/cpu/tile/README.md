@@ -13,8 +13,8 @@ large output tile in registers, so the machine is limited by its multipliers ins
 | `tile_avxvnni.cpp` | `avxvnni_int8_6x16`: AVX-VNNI integers for 8-bit to 4-bit weights |
 | `tile_int8_avx2.cpp` | `avx2_int4_6x16`: the same for 4-bit weights on CPUs without VNNI |
 | `tile_avx512vnni.cpp` | `avx512_vnni_int8_12x16`: AVX-512 VNNI integers for quantized weights, and the 16-wide compact kernels |
-| `compact_panels.hpp`, `compact_panels.cpp` | packed layout for Q4_K, Q5_K and Q6_K: description, packing, kernel choice |
-| `compact_avx2.inc` | 8-wide compact kernels, compiled into `tile_avxvnni.cpp` and (Q4_K only) `tile_int8_avx2.cpp` |
+| `compact_panels.hpp`, `compact_panels.cpp` | packed layout for Q8_0, Q4_0 and the K-quants: description, packing, kernel choice |
+| `compact_avx2.inc` | 8-wide compact kernels, compiled into `tile_avxvnni.cpp` and (4-bit only) `tile_int8_avx2.cpp` |
 | `int8_panels.inc` | the integer kernel and its on-the-fly panels, compiled into both files above |
 | `blocks_avx2.inc` | AVX2 readers for the quantized formats, shared by the float and integer files |
 | `decode_avx512.inc` | vector decoders for the weight formats, compiled into `tile_amx.cpp` and `tile_avx512.cpp` |
@@ -34,12 +34,16 @@ quantized to 8 bits, and each block of 32 values (16 for Q6_K) is summed in inte
 weights packed beforehand as `Q4_VNNI4`, so prompts use the original weights and need no second copy. The same kernel runs
 8-wide `Q8_VNNI4` / `Q4_VNNI4` weights (`eval_int8_panels` in `pack_b.hpp`) for any number of rows.
 
-**Compact panels for K-quants.** For one token, reading the K-quant file layout row by row costs more than memory does.
-`Q4_K_PANELS`, `Q5_K_PANELS` and `Q6_K_PANELS` hold the same bits for 16 rows (AVX-512) or 8 rows (AVX2) in one stream, about
-3% larger, with 6-bit scales widened to bytes. The same kernels run one row and any batch with identical bits, and the prompt
-kernels read the layout too, so one copy serves both. `PreparedWeights` (`drex/execution`) decides by measuring and
-packs while the model loads. The AVX-512 kernel reads two panels in turn and spreads its prefetches over each block,
-2 KB ahead: prefetching a whole block at once made Q6_K slower than the file layout.
+**Compact panels.** `Q8_0_PANELS`, `Q4_0_PANELS`, `Q4_K_PANELS`, `Q5_K_PANELS` and `Q6_K_PANELS` hold the bits of the file for 16
+rows (AVX-512) or 8 rows (AVX2) in one stream: the same size for Q8_0 and Q4_0, about 3% more for Q4_K and Q5_K, whose 6-bit
+scales become bytes. The same kernels run one row and any batch with identical bits, so they also serve 2 to 31 rows (short
+prompts, decode batches, speculative checks), where the row kernels gain nothing from extra rows: 3 to 5 times faster for Q8_0
+and Q4_0 at 4 to 16 rows. The prompt kernels read the layout too; AMX overtakes the integer kernels at about 32 rows.
+`PreparedWeights` (`drex/execution`) packs while the model loads and keeps the file layout only where it is clearly faster.
+For one token the AVX-512 kernel reads two panels in turn, the AVX2 kernel one. Both prefetch 2 KB ahead: further ahead, or a
+whole K-quant block at once, was slower.
+
+To measure what a smaller CPU would do, `DREX_TILE_KERNEL=avx2_avx_vnni` (or `avx2_...`) limits these kernels as well.
 
 **Attention.** With 16 or more queries, keys and values are packed once per KV head and every query block multiplies them.
 The result has the same bits for any number of queries or threads and for contiguous or paged KV.

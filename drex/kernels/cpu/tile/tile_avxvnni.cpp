@@ -26,7 +26,7 @@ struct Dot {
 #include "drex/kernels/cpu/tile/compact_avx2.inc"
 
 constexpr Int8PanelKernel kKernel{"avxvnni_int8_6x16", run_panels<Kind::Q8>, run_panels<Kind::Q4>, decoded_bytes, decode_pair, run_decoded};
-constexpr CompactKernel kCompact{"avx_vnni", 8, run_compact<WeightFormat::Q4_K_PANELS>, run_compact<WeightFormat::Q5_K_PANELS>, run_compact<WeightFormat::Q6_K_PANELS>};
+constexpr CompactKernel kCompact{"avx_vnni", 8, run_compact<WeightFormat::Q4_K_PANELS>, run_compact<WeightFormat::Q5_K_PANELS>, run_compact<WeightFormat::Q6_K_PANELS>, run_plain<true>, run_plain<false>};
 
 } // namespace
 } // namespace drex::tile

@@ -47,7 +47,8 @@ const void* PreparedWeights::resolve_hook(void* ctx, const void* weight, std::si
 WeightFormat PreparedWeights::alternative(WeightFormat f, std::size_t cols) {
     if (const WeightFormat c = tile::compact_format(f); c != WeightFormat::Empty) {
         const tile::CompactKernel* k = tile::compact_kernel();
-        return k != nullptr && k->run(c) != nullptr && cols % tile::kCompactCols == 0 ? c : WeightFormat::Empty;
+        if (k != nullptr && k->run(c) != nullptr && cols % tile::compact_cols(c) == 0) return c;
+        if (tile::compact_cols(c) != 32) return WeightFormat::Empty;
     }
     if (cols % 32 != 0) return WeightFormat::Empty;
 #if defined(__AVX512VNNI__)
@@ -138,11 +139,15 @@ PreparedWeights::Choice PreparedWeights::choose(IModel& model, const RuntimePlan
     (void)request(0); // reads the file and warms up; not counted
     (void)request(1);
     const double stop = seconds() + kChooseSeconds;
-    const std::vector<strategy::KernelCandidate> cands{{{}, "file", true}, {{}, "packed", true}};
-    const strategy::JointSearchResult r = strategy::joint_search(cands, request, [&] { return stop - seconds(); });
+    // Compact panels keep their place unless the file layout is clearly faster: this measures single tokens and long prompts,
+    // and with 2 to 31 rows (short prompts, decode batches, speculative checks) panels are several times faster.
+    const std::size_t keep = tile::is_compact(packed) ? 1 : 0;
+    const std::vector<strategy::KernelCandidate> cands{{{}, keep == 1 ? "packed" : "file", true}, {{}, keep == 1 ? "file" : "packed", true}};
+    const strategy::JointSearchResult r = strategy::joint_search(cands, [&](std::size_t i) { return request(i ^ keep); }, [&] { return stop - seconds(); });
     if (!r.completed) return fallback("not enough time to measure");
-    c.gain = r.median_s[0] > 0.0 ? 1.0 - r.median_s[1] / r.median_s[0] : 0.0;
-    c.layout = r.winner == 1 ? packed : format;
+    const double file_s = r.median_s[keep], packed_s = r.median_s[keep ^ 1];
+    c.gain = file_s > 0.0 ? 1.0 - packed_s / file_s : 0.0;
+    c.layout = (r.winner ^ keep) == 1 ? packed : format;
     c.why = "measured";
     return c;
 }
@@ -228,12 +233,12 @@ void PreparedWeights::prepare_or_throw(IModel& model, const RuntimePlanner& plan
             report_.note = c.why + " of the " + name + " weights: using the file layout";
         } else if (const auto it = known.find(name); it != known.end()) {
             c.why = "stored";
-            if (it->second) c.layout = alternative(format, tile::kCompactCols);
+            if (it->second) c.layout = alternative(format, 256);
         } else {
             c = choose(model, planner, pool, opt, format);
             measured |= c.why == "measured";
         }
-        if (c.layout == format) drop(alternative(format, tile::kCompactCols)); // samples of the comparison
+        if (c.layout == format) drop(alternative(format, 256)); // samples of the comparison
         else room -= std::min(room, bytes);
         report_.choices.push_back(std::move(c));
     }

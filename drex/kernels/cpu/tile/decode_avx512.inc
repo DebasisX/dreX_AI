@@ -237,6 +237,20 @@ template <typename Emit>
 inline bool decode_compact_panel(const PanelSource& src, Emit&& emit) {
     if (!is_compact(src.format)) return false;
     const CompactBlock B = compact_block(src.format, 16);
+    if (compact_cols(src.format) == 32) {
+        const bool eight = src.format == WeightFormat::Q8_0_PANELS;
+        const std::uint8_t* p = src.data;
+        for (std::size_t k = 0; k < src.cols; k += 32, p += B.bytes) {
+            for (std::size_t off = 0; off < B.bytes; off += 64) _mm_prefetch(reinterpret_cast<const char*>(p + 2048 + off), _MM_HINT_T0);
+            const __m512 scale = lane_halves(p), offset = _mm512_mul_ps(scale, _mm512_set1_ps(eight ? -128.0f : -8.0f));
+            for (std::size_t s = 0; s < 8; ++s) {
+                __m512i w = _mm512_loadu_si512(p + B.groups + 64 * (eight ? s : s % 4));
+                if (!eight) w = _mm512_and_si512(s < 4 ? w : _mm512_srli_epi16(w, 4), _mm512_set1_epi8(0x0F));
+                emit(k + 4 * s, byte_values(w, 0, scale, offset), byte_values(w, 8, scale, offset), byte_values(w, 16, scale, offset), byte_values(w, 24, scale, offset));
+            }
+        }
+        return true;
+    }
     const bool five = src.format == WeightFormat::Q5_K_PANELS, six = src.format == WeightFormat::Q6_K_PANELS;
     const __m512i low = _mm512_set1_epi8(0x0F);
     const std::uint8_t* p = src.data;

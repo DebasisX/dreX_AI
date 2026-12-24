@@ -34,7 +34,7 @@ QuantLinearWeight random_weight(WeightFormat f, std::size_t N, std::size_t K, st
         return convert_and_pack_weight(random_weight(base, N, K, raw, arena, pool, rng), f, true, arena, &pool, 16);
     }
     if (tile::is_compact(f)) {
-        const WeightFormat base = f == WeightFormat::Q4_K_PANELS ? WeightFormat::GGUF_Q4_K : f == WeightFormat::Q5_K_PANELS ? WeightFormat::GGUF_Q5_K : WeightFormat::GGUF_Q6_K;
+        const WeightFormat base = file_format(f);
         return convert_and_pack_weight(random_weight(base, N, K, raw, arena, pool, rng), f, true, arena, &pool);
     }
     std::normal_distribution<float> nd(0.0f, 0.1f);
@@ -76,7 +76,7 @@ DREX_TEST(tile_linear_matches_reference, "kernels,cpu,tile") {
         WeightFormat::F32, WeightFormat::F16, WeightFormat::BF16, WeightFormat::BF16_VNNI2, WeightFormat::GGUF_Q8_0, WeightFormat::Q8_VNNI4,
         WeightFormat::GGUF_Q4_0, WeightFormat::Q4_VNNI4, WeightFormat::GGUF_Q4_1, WeightFormat::GGUF_Q5_0, WeightFormat::GGUF_Q5_1,
         WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q5_K, WeightFormat::GGUF_Q6_K, WeightFormat::GGUF_Q2_K,
-        WeightFormat::Q4_K_PANELS, WeightFormat::Q5_K_PANELS, WeightFormat::Q6_K_PANELS};
+        WeightFormat::Q4_K_PANELS, WeightFormat::Q5_K_PANELS, WeightFormat::Q6_K_PANELS, WeightFormat::Q8_0_PANELS, WeightFormat::Q4_0_PANELS};
     struct Shape { std::size_t M, N, K; };
     for (const WeightFormat f : formats) {
         const bool dense = tile::is_dense_format(f);
@@ -238,7 +238,7 @@ DREX_TEST(compact_panels_match_reference_and_single_rows, "kernels,cpu,tile,quan
     ThreadPool pool(hw());
     const RuntimePlanner planner(hw());
     std::mt19937 rng(33);
-    for (const WeightFormat gguf : {WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q5_K, WeightFormat::GGUF_Q6_K}) {
+    for (const WeightFormat gguf : {WeightFormat::GGUF_Q4_K, WeightFormat::GGUF_Q5_K, WeightFormat::GGUF_Q6_K, WeightFormat::GGUF_Q8_0, WeightFormat::GGUF_Q4_0}) {
         const WeightFormat f = tile::compact_format(gguf);
         const std::size_t M = 19, N = 77, K = 2816; // several cache passes, a partly filled last panel
         std::vector<std::uint8_t> raw;
@@ -259,7 +259,7 @@ DREX_TEST(compact_panels_match_reference_and_single_rows, "kernels,cpu,tile,quan
         for (const tile::CompactKernel* k : {tile::avx512_vnni_compact_kernel(), tile::avx_vnni_compact_kernel(), tile::avx2_compact_kernel()}) {
             if (k == nullptr || k->run(f) == nullptr) continue;
             const std::string what = std::string(k->name) + " " + weight_format_profile_key(f) + ": ";
-            const std::size_t L = k->lanes, panels = (N + L - 1) / L, bytes = K / 256 * tile::compact_block(f, L).bytes, wide = panels * L;
+            const std::size_t L = k->lanes, panels = (N + L - 1) / L, bytes = K / tile::compact_cols(f) * tile::compact_block(f, L).bytes, wide = panels * L;
             aligned_vector<std::uint8_t> p(panels * bytes);
             for (std::size_t i = 0; i < panels; ++i)
                 tile::pack_compact_panel(gguf, raw.data() + i * L * src.row_bytes(), src.row_bytes(), std::min(L, N - i * L), K, L, p.data() + i * bytes);

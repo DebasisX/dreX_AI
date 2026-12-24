@@ -18,6 +18,10 @@
 - **Compact panels for Q4_K, Q5_K and Q6_K**: the same bits as the file, about 3% larger, in the order the kernels read them.
   Used where measured faster. The file pages they replace are given back.
 - **AVX-512 VNNI prompts**: CPUs with AVX-512 but no AMX use integers for quantized weights instead of floats.
+- **Short prompts, decode batches and speculative checks** with Q8_0 and Q4_0 weights: both formats now have compact panels,
+  exactly the size of the file. The CPU kernels run 4 to 16 rows 3 to 5 times faster, with the bits of a single row.
+- `DREX_TILE_KERNEL=avx2_...` now also limits the kernels for packed weights. Before, a run limited to AVX2 still used
+  AVX-512 for packed K-quants.
 - **One-token attention** reads keys and values once for all heads that share them: 1.3 to 2.5 times faster on AVX-512 and AVX2
   for models with shared heads, so generation slows down less as the context grows. A single request, a batch and a paged cache
   now give the same bits here.

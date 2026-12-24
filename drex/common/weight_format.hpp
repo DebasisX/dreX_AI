@@ -50,10 +50,12 @@ enum class WeightFormat : std::uint8_t {
     Q4_K_PANELS,  // Q4_K / Q5_K / Q6_K rows rearranged as panels of 16 or 8 (drex/kernels/cpu/tile/compact_panels.hpp)
     Q5_K_PANELS,
     Q6_K_PANELS,
+    Q8_0_PANELS,  // the same for GGUF Q8_0 and Q4_0, exactly the size of the file
+    Q4_0_PANELS,
 };
 
 // Number of WeightFormat enumerators (size of O(1) per-format policy tables)
-inline constexpr std::size_t kNumWeightFormats = static_cast<std::size_t>(WeightFormat::Q6_K_PANELS) + 1;
+inline constexpr std::size_t kNumWeightFormats = static_cast<std::size_t>(WeightFormat::Q4_0_PANELS) + 1;
 
 inline WeightFormat parse_weight_format(const std::string& s) noexcept {
     if (s == "bf16")                   return WeightFormat::BF16;
@@ -86,6 +88,8 @@ inline WeightFormat parse_weight_format(const std::string& s) noexcept {
     if (s == "awq" || s == "awq_int4") return WeightFormat::ST_AWQ_INT4;
     if (s == "gptq" || s == "gptq_int4") return WeightFormat::ST_GPTQ_INT4;
     if (s == "mxfp4")                  return WeightFormat::ST_MXFP4;
+    if (s == "q8_0_panels")            return WeightFormat::Q8_0_PANELS;
+    if (s == "q4_0_panels")            return WeightFormat::Q4_0_PANELS;
     if (s == "q4_k_panels")            return WeightFormat::Q4_K_PANELS;
     if (s == "q5_k_panels")            return WeightFormat::Q5_K_PANELS;
     if (s == "q6_k_panels")            return WeightFormat::Q6_K_PANELS;
@@ -113,6 +117,7 @@ inline const char* weight_format_profile_key(WeightFormat fmt) noexcept {
         case WeightFormat::F16:          return "f16";
         case WeightFormat::BF16_VNNI2:   return "bf16_vnni2";
         case WeightFormat::GGUF_Q8_0:
+        case WeightFormat::Q8_0_PANELS:
         case WeightFormat::INT8_SCALED:
         case WeightFormat::FP8_E4M3:     return "q8_0";
         case WeightFormat::Q8_VNNI4:     return "q8_vnni4";
@@ -120,6 +125,7 @@ inline const char* weight_format_profile_key(WeightFormat fmt) noexcept {
         case WeightFormat::GGUF_Q5_0:
         case WeightFormat::GGUF_Q5_1:    return "q5_0";
         case WeightFormat::GGUF_Q4_0:
+        case WeightFormat::Q4_0_PANELS:
         case WeightFormat::GGUF_Q4_1:
         case WeightFormat::GGUF_IQ4_NL:
         case WeightFormat::ST_AWQ_INT4:
@@ -151,7 +157,9 @@ inline constexpr WeightFormat file_format(WeightFormat f) noexcept {
         case WeightFormat::Q4_K_PANELS: return WeightFormat::GGUF_Q4_K;
         case WeightFormat::Q5_K_PANELS: return WeightFormat::GGUF_Q5_K;
         case WeightFormat::Q6_K_PANELS: return WeightFormat::GGUF_Q6_K;
+        case WeightFormat::Q8_0_PANELS:
         case WeightFormat::Q8_VNNI4:    return WeightFormat::GGUF_Q8_0;
+        case WeightFormat::Q4_0_PANELS:
         case WeightFormat::Q4_VNNI4:    return WeightFormat::GGUF_Q4_0;
         default:                        return f;
     }

@@ -1,6 +1,8 @@
 #include "drex/kernels/cpu/tile/compact_panels.hpp"
 
+#include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace drex::tile {
 namespace {
@@ -46,14 +48,52 @@ void write_group(WeightFormat f, std::uint8_t* b, std::size_t g, const std::uint
     }
 }
 
+// Q8_0 and Q4_0. A GGUF block is d and then the 32 values in order, or 16 bytes with values 0-15 low and 16-31 high.
+constexpr bool plain(WeightFormat f) { return f == WeightFormat::GGUF_Q8_0 || f == WeightFormat::GGUF_Q4_0; }
+
+void pack_plain(WeightFormat f, const std::uint8_t* rows, std::size_t row_bytes, std::size_t n, std::size_t cols, std::size_t lanes, std::uint8_t* dst) {
+    const std::size_t steps = f == WeightFormat::GGUF_Q8_0 ? 8 : 4, block = 2 + 4 * steps;
+    const std::uint32_t flip = f == WeightFormat::GGUF_Q8_0 ? 0x80808080u : 0u;
+    for (std::size_t b = 0; b < cols / 32; ++b, dst += 2 * lanes + 4 * steps * lanes)
+        for (std::size_t l = 0; l < lanes; ++l) {
+            if (l >= n) {
+                std::memset(dst + 2 * l, 0, 2);
+                for (std::size_t s = 0; s < steps; ++s) std::memset(dst + 2 * lanes + 4 * (s * lanes + l), 0, 4);
+                continue;
+            }
+            const std::uint8_t* src = rows + l * row_bytes + b * block;
+            std::memcpy(dst + 2 * l, src, 2);
+            for (std::size_t s = 0; s < steps; ++s) {
+                std::uint32_t v;
+                std::memcpy(&v, src + 2 + 4 * s, 4);
+                v ^= flip;
+                std::memcpy(dst + 2 * lanes + 4 * (s * lanes + l), &v, 4);
+            }
+        }
+}
+void unpack_plain(WeightFormat f, const std::uint8_t* panel, std::size_t l, std::size_t lanes, std::size_t cols, std::uint8_t* row) {
+    const std::size_t steps = f == WeightFormat::GGUF_Q8_0 ? 8 : 4;
+    const std::uint32_t flip = f == WeightFormat::GGUF_Q8_0 ? 0x80808080u : 0u;
+    for (std::size_t b = 0; b < cols / 32; ++b, panel += 2 * lanes + 4 * steps * lanes, row += 2 + 4 * steps) {
+        std::memcpy(row, panel + 2 * l, 2);
+        for (std::size_t s = 0; s < steps; ++s) {
+            std::uint32_t v;
+            std::memcpy(&v, panel + 2 * lanes + 4 * (s * lanes + l), 4);
+            v ^= flip;
+            std::memcpy(row + 2 + 4 * s, &v, 4);
+        }
+    }
+}
+
 } // namespace
 
 void pack_compact_panel(WeightFormat gguf, const std::uint8_t* rows, std::size_t row_bytes, std::size_t n, std::size_t cols, std::size_t lanes, std::uint8_t* dst) {
+    if (plain(gguf)) return pack_plain(gguf, rows, row_bytes, n, cols, lanes, dst);
     const CompactBlock c = compact_block(compact_format(gguf), lanes);
     const Gguf k = gguf_block(gguf);
     const bool six = gguf == WeightFormat::GGUF_Q6_K;
-    std::memset(dst, 0, cols / kCompactCols * c.bytes);
-    for (std::size_t b = 0; b < cols / kCompactCols; ++b, dst += c.bytes)
+    std::memset(dst, 0, cols / 256 * c.bytes);
+    for (std::size_t b = 0; b < cols / 256; ++b, dst += c.bytes)
         for (std::size_t l = 0; l < n; ++l) {
             const std::uint8_t* src = rows + l * row_bytes + b * k.bytes;
             if (six) {
@@ -92,11 +132,12 @@ void pack_compact_panel(WeightFormat gguf, const std::uint8_t* rows, std::size_t
 }
 
 void unpack_compact_row(WeightFormat gguf, const std::uint8_t* panel, std::size_t l, std::size_t lanes, std::size_t cols, std::uint8_t* row) {
+    if (plain(gguf)) return unpack_plain(gguf, panel, l, lanes, cols, row);
     const CompactBlock c = compact_block(compact_format(gguf), lanes);
     const Gguf k = gguf_block(gguf);
     const bool six = gguf == WeightFormat::GGUF_Q6_K;
-    std::memset(row, 0, cols / kCompactCols * k.bytes);
-    for (std::size_t b = 0; b < cols / kCompactCols; ++b, panel += c.bytes, row += k.bytes) {
+    std::memset(row, 0, cols / 256 * k.bytes);
+    for (std::size_t b = 0; b < cols / 256; ++b, panel += c.bytes, row += k.bytes) {
         if (six) {
             std::memcpy(row + 208, panel + 2 * l, 2);
             for (std::size_t s = 0; s < 16; ++s) row[192 + s] = panel[c.scales + s * lanes + l];
@@ -128,8 +169,15 @@ void unpack_compact_row(WeightFormat gguf, const std::uint8_t* panel, std::size_
 }
 
 const CompactKernel* compact_kernel() {
-    static const CompactKernel* const best = avx512_vnni_compact_kernel() != nullptr ? avx512_vnni_compact_kernel()
-                                           : avx_vnni_compact_kernel() != nullptr ? avx_vnni_compact_kernel() : avx2_compact_kernel();
+    // Fixed for the whole run, because packed weights have its lane count. DREX_TILE_KERNEL=avx2_... also limits this choice, so
+    // that a measurement for a smaller CPU does not use anything newer.
+    static const CompactKernel* const best = [] {
+        const char* e = std::getenv("DREX_TILE_KERNEL");
+        const std::string_view limit = e != nullptr ? e : "";
+        const bool avx2 = limit.starts_with("avx2"), vnni = !avx2 || limit == "avx2_avx_vnni";
+        if (!avx2 && avx512_vnni_compact_kernel() != nullptr) return avx512_vnni_compact_kernel();
+        return vnni && avx_vnni_compact_kernel() != nullptr ? avx_vnni_compact_kernel() : avx2_compact_kernel();
+    }();
     return best;
 }
 

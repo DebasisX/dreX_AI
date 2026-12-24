@@ -118,7 +118,65 @@ void run(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t 
                 kFn[M - m < kRows ? M - m : kRows](a + m * nb + 8 * k, nb, p + k * bytes, blocks - k < pass ? blocks - k : pass, c + m * ldc + n * kLanes, ldc, k == 0);
 }
 
-constexpr CompactKernel kKernel{"avx512_vnni", kLanes, run<WeightFormat::Q4_K_PANELS>, run<WeightFormat::Q5_K_PANELS>, run<WeightFormat::Q6_K_PANELS>};
+// Q8_0 and Q4_0: one scale per 32 columns. The offset of the weights (128 or 8) leaves through the integer totals.
+constexpr std::size_t kPlainRows = 12;
+template <std::size_t M, bool Eight>
+void plain_rows(const ActBlockQ8* a, std::size_t stride, const std::uint8_t* p, std::size_t blocks, float* c, std::size_t ldc, bool first) {
+#define DREX_ROWS(DO) \
+    DO(0) if constexpr (M > 1) { DO(1) } if constexpr (M > 2) { DO(2) } if constexpr (M > 3) { DO(3) } if constexpr (M > 4) { DO(4) } if constexpr (M > 5) { DO(5) } \
+    if constexpr (M > 6) { DO(6) } if constexpr (M > 7) { DO(7) } if constexpr (M > 8) { DO(8) } if constexpr (M > 9) { DO(9) } if constexpr (M > 10) { DO(10) } if constexpr (M > 11) { DO(11) }
+    constexpr std::size_t bytes = 32 + (Eight ? 512 : 256);
+    const __m512i nibble = _mm512_set1_epi8(0x0F);
+    __m512 f0 = _mm512_setzero_ps(), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0, f8 = f0, f9 = f0, f10 = f0, f11 = f0;
+#define DREX_LOAD(i) f##i = _mm512_loadu_ps(c + i * ldc);
+    if (!first) { DREX_ROWS(DREX_LOAD) }
+#undef DREX_LOAD
+    for (std::size_t b = 0; b < blocks; ++b, ++a, p += bytes) {
+        for (std::size_t off = 0; off < bytes; off += 64) _mm_prefetch(reinterpret_cast<const char*>(p + 2048 + off), _MM_HINT_T0);
+        __m512i x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11;
+#define DREX_START(i) x##i = _mm512_set1_epi32(-(Eight ? a[i * stride].sum128 : a[i * stride].sum8));
+        DREX_ROWS(DREX_START)
+#undef DREX_START
+#define DREX_DOT(i) x##i = _mm512_dpbusd_epi32(x##i, w, _mm512_set1_epi32(reinterpret_cast<const std::int32_t*>(a[i * stride].qs)[s]));
+        for (std::size_t s = 0; s < 8; ++s) {
+            const __m512i raw = load(p + 32 + 64 * (Eight ? s : s % 4));
+            const __m512i w = Eight ? raw : _mm512_and_si512(s < 4 ? raw : _mm512_srli_epi16(raw, 4), nibble);
+            DREX_ROWS(DREX_DOT)
+        }
+#undef DREX_DOT
+        const __m512 d = half_to_ps(p);
+#define DREX_ADD(i) f##i = _mm512_fmadd_ps(d, _mm512_mul_ps(_mm512_cvtepi32_ps(x##i), _mm512_set1_ps(a[i * stride].d)), f##i);
+        DREX_ROWS(DREX_ADD)
+#undef DREX_ADD
+    }
+#define DREX_STORE(i) _mm512_storeu_ps(c + i * ldc, f##i);
+    DREX_ROWS(DREX_STORE)
+#undef DREX_STORE
+#undef DREX_ROWS
+}
+
+template <bool Eight>
+void run_plain(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc) {
+    using Fn = void (*)(const ActBlockQ8*, std::size_t, const std::uint8_t*, std::size_t, float*, std::size_t, bool);
+    static constexpr Fn kFn[kPlainRows + 1] = {nullptr, plain_rows<1, Eight>, plain_rows<2, Eight>, plain_rows<3, Eight>, plain_rows<4, Eight>, plain_rows<5, Eight>, plain_rows<6, Eight>,
+                                               plain_rows<7, Eight>, plain_rows<8, Eight>, plain_rows<9, Eight>, plain_rows<10, Eight>, plain_rows<11, Eight>, plain_rows<12, Eight>};
+    constexpr std::size_t bytes = 32 + (Eight ? 512 : 256), pass_rows = Eight ? 32 : 64; // 17-18 KB of weights per pass
+    std::size_t n = 0;
+    if (M == 1) // two panels in turn, as above, 8 blocks at a time
+        for (; n + 2 <= panels; n += 2, p += 2 * nb * bytes)
+            for (std::size_t k = 0; k < nb; k += 8) {
+                const std::size_t count = nb - k < 8 ? nb - k : 8;
+                plain_rows<1, Eight>(a + k, nb, p + k * bytes, count, c + n * kLanes, ldc, k == 0);
+                plain_rows<1, Eight>(a + k, nb, p + (nb + k) * bytes, count, c + (n + 1) * kLanes, ldc, k == 0);
+            }
+    const std::size_t pass = M > 1 ? pass_rows : nb;
+    for (; n < panels; ++n, p += nb * bytes)
+        for (std::size_t k = 0; k < nb; k += pass)
+            for (std::size_t m = 0; m < M; m += kPlainRows)
+                kFn[M - m < kPlainRows ? M - m : kPlainRows](a + m * nb + k, nb, p + k * bytes, nb - k < pass ? nb - k : pass, c + m * ldc + n * kLanes, ldc, k == 0);
+}
+
+constexpr CompactKernel kKernel{"avx512_vnni", kLanes, run<WeightFormat::Q4_K_PANELS>, run<WeightFormat::Q5_K_PANELS>, run<WeightFormat::Q6_K_PANELS>, run_plain<true>, run_plain<false>};
 
 // ---- weights decoded on the fly ----
 // 16 rows at a time become one panel of unsigned bytes: per block of 32 columns (16 for Q6_K) 16 scales, 16 offsets and

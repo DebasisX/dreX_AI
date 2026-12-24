@@ -150,7 +150,9 @@ struct QuantLinearWeight {
             case WeightFormat::GGUF_Q6_K:    return (cols / 256) * 210;
             case WeightFormat::Q4_K_PANELS:
             case WeightFormat::Q5_K_PANELS:
-            case WeightFormat::Q6_K_PANELS:  return (cols / 256) * tile::compact_block(format, 16).bytes / 16;
+            case WeightFormat::Q6_K_PANELS:
+            case WeightFormat::Q8_0_PANELS:
+            case WeightFormat::Q4_0_PANELS:  return (cols / tile::compact_cols(format)) * tile::compact_block(format, 16).bytes / 16;
             case WeightFormat::GGUF_IQ4_NL:  return (cols / 32) * 18;
             case WeightFormat::GGUF_IQ4_XS:  return (cols / 256) * 136;
             case WeightFormat::GGUF_IQ3_XXS: return (cols / 256) * 98;
@@ -378,7 +380,7 @@ inline QuantLinearWeight convert_and_pack_weight(
     if (!src.valid()) return src;
     if (tile::is_compact(target_fmt)) { // needs a kernel on this CPU; otherwise the weight stays as it is
         const tile::CompactKernel* k = tile::compact_kernel();
-        if (tile::compact_format(src.format) != target_fmt || src.cols % tile::kCompactCols != 0 || k == nullptr || k->run(target_fmt) == nullptr) return src;
+        if (tile::compact_format(src.format) != target_fmt || src.cols % tile::compact_cols(target_fmt) != 0 || k == nullptr || k->run(target_fmt) == nullptr) return src;
         const std::size_t L = k->lanes, panels = (src.rows + L - 1) / L;
         QuantLinearWeight w(target_fmt, nullptr, src.rows, src.cols, 1.0f, nullptr, L);
         const std::size_t bytes = w.row_bytes() * L, stride = src.row_bytes();
@@ -2930,8 +2932,7 @@ inline void dequantize_row_to_bf16(const QuantLinearWeight& W, std::size_t row_i
 
 inline void dequantize_row_to_f32(const QuantLinearWeight& W, std::size_t row_idx, float* __restrict out) noexcept {
     if (tile::is_compact(W.format)) {
-        const WeightFormat gguf = W.format == WeightFormat::Q4_K_PANELS ? WeightFormat::GGUF_Q4_K
-                                : W.format == WeightFormat::Q5_K_PANELS ? WeightFormat::GGUF_Q5_K : WeightFormat::GGUF_Q6_K;
+        const WeightFormat gguf = file_format(W.format);
         static thread_local std::vector<std::uint8_t> row;
         QuantLinearWeight one(gguf, nullptr, 1, W.cols);
         row.resize(one.row_bytes());

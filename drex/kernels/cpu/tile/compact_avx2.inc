@@ -33,8 +33,8 @@ void compact_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t*
     const std::uint8_t* p1 = p0 + panel_bytes;
     for (std::size_t b = 0; b < blocks; ++b, p0 += B.bytes, p1 += B.bytes) {
         for (std::size_t off = 0; off < B.bytes; off += 64) {
-            _mm_prefetch(reinterpret_cast<const char*>(p0 + 8 * B.bytes + off), _MM_HINT_T0);
-            if constexpr (Two) _mm_prefetch(reinterpret_cast<const char*>(p1 + 8 * B.bytes + off), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(p0 + 2048 + off), _MM_HINT_T0);
+            if constexpr (Two) _mm_prefetch(reinterpret_cast<const char*>(p1 + 2048 + off), _MM_HINT_T0);
         }
         const __m256 d0 = lane_halves(p0), d1 = Two ? lane_halves(p1) : d0;
         const __m256 m0 = six ? d0 : lane_halves(p0 + 16), m1 = six || !Two ? m0 : lane_halves(p1 + 16);
@@ -85,6 +85,68 @@ void run_compact(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std:
             for (std::size_t m = 0; m < M; m += kRows)
                 (two ? kTwo : kOne)[M - m < kRows ? M - m : kRows](a + m * nb + 8 * k, nb, p + n * bytes + k * compact_block(F, 8).bytes, bytes,
                                                                   blocks - k < pass ? blocks - k : pass, c + m * ldc + 8 * n, ldc, k == 0);
+        n += two ? 2 : 1;
+    }
+}
+
+// Q8_0 and Q4_0: one scale per 32 columns. The offset of the weights (128 or 8) leaves through the integer totals.
+template <std::size_t M, bool Two, bool Eight>
+void plain_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t* p0, std::size_t panel_bytes, std::size_t blocks, float* c, std::size_t ldc, bool first) {
+#define DREX_ROWS(DO) \
+    DO(0) if constexpr (M > 1) { DO(1) } if constexpr (M > 2) { DO(2) } if constexpr (M > 3) { DO(3) } if constexpr (M > 4) { DO(4) } if constexpr (M > 5) { DO(5) }
+    constexpr std::size_t bytes = 16 + (Eight ? 256 : 128);
+    if (first) for (std::size_t m = 0; m < M; ++m) std::memset(c + m * ldc, 0, (Two ? 16 : 8) * sizeof(float));
+    const std::uint8_t* p1 = p0 + panel_bytes;
+    const __m256i nibble = _mm256_set1_epi8(0x0F);
+    for (std::size_t b = 0; b < blocks; ++b, ++a, p0 += bytes, p1 += bytes) {
+        for (std::size_t off = 0; off < bytes; off += 64) {
+            _mm_prefetch(reinterpret_cast<const char*>(p0 + 2048 + off), _MM_HINT_T0);
+            if constexpr (Two) _mm_prefetch(reinterpret_cast<const char*>(p1 + 2048 + off), _MM_HINT_T0);
+        }
+        __m256i x0 = _mm256_setzero_si256(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, y0 = x0, y1 = x0, y2 = x0, y3 = x0, y4 = x0, y5 = x0;
+#define DREX_DOT(i) { \
+            const __m256i q = _mm256_castps_si256(_mm256_broadcast_ss(reinterpret_cast<const float*>(a[i * a_stride].qs + 4 * s))); \
+            x##i = Dot::add(x##i, u, q); \
+            if constexpr (Two) y##i = Dot::add(y##i, v, q); }
+        for (std::size_t s = 0; s < 8; ++s) {
+            const std::size_t at = 16 + 32 * (Eight ? s : s % 4);
+            __m256i u = load32(p0 + at), v = Two ? load32(p1 + at) : u;
+            if constexpr (!Eight) {
+                if (s >= 4) { u = _mm256_srli_epi16(u, 4); v = _mm256_srli_epi16(v, 4); }
+                u = _mm256_and_si256(u, nibble);
+                v = _mm256_and_si256(v, nibble);
+            }
+            DREX_ROWS(DREX_DOT)
+        }
+#undef DREX_DOT
+        const __m256 d0 = lane_halves(p0), d1 = Two ? lane_halves(p1) : d0;
+#define DREX_ADD(i) { \
+            const ActBlockQ8& act = a[i * a_stride]; \
+            const __m256i zero = _mm256_set1_epi32(Eight ? act.sum128 : act.sum8); \
+            const __m256 scale = _mm256_set1_ps(act.d); \
+            float* out = c + i * ldc; \
+            _mm256_storeu_ps(out, _mm256_fmadd_ps(d0, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(Dot::sum(x##i), zero)), scale), _mm256_loadu_ps(out))); \
+            if constexpr (Two) _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(d1, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(Dot::sum(y##i), zero)), scale), _mm256_loadu_ps(out + 8))); }
+        DREX_ROWS(DREX_ADD)
+#undef DREX_ADD
+    }
+#undef DREX_ROWS
+}
+
+template <bool Eight>
+void run_plain(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc) {
+    using Fn = void (*)(const ActBlockQ8*, std::size_t, const std::uint8_t*, std::size_t, std::size_t, float*, std::size_t, bool);
+    static constexpr Fn kTwo[kRows + 1] = {nullptr, plain_rows<1, true, Eight>, plain_rows<2, true, Eight>, plain_rows<3, true, Eight>,
+                                           plain_rows<4, true, Eight>, plain_rows<5, true, Eight>, plain_rows<6, true, Eight>};
+    static constexpr Fn kOne[kRows + 1] = {nullptr, plain_rows<1, false, Eight>, plain_rows<2, false, Eight>, plain_rows<3, false, Eight>,
+                                           plain_rows<4, false, Eight>, plain_rows<5, false, Eight>, plain_rows<6, false, Eight>};
+    constexpr std::size_t block = 16 + (Eight ? 256 : 128);
+    const std::size_t bytes = nb * block, pass = M > 1 ? (Eight ? 32 : 64) : nb;
+    for (std::size_t n = 0; n < panels;) {
+        const bool two = M > 1 && n + 2 <= panels; // one token reads a single stream
+        for (std::size_t k = 0; k < nb; k += pass)
+            for (std::size_t m = 0; m < M; m += kRows)
+                (two ? kTwo : kOne)[M - m < kRows ? M - m : kRows](a + m * nb + k, nb, p + n * bytes + k * block, bytes, nb - k < pass ? nb - k : pass, c + m * ldc + 8 * n, ldc, k == 0);
         n += two ? 2 : 1;
     }
 }
