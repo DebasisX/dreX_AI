@@ -163,11 +163,10 @@ check_tools() {
         python3 -c "import numpy, PIL, huggingface_hub, safetensors, requests" >/dev/null 2>&1 && PY_DEPS_OK=1 || true
     fi
 
-    NUMA_OK=0; VULKAN_OK=0; OPENCL_OK=0; HAILO_OK=0
+    VULKAN_OK=0; OPENCL_OK=0; HAILO_OK=0
     CUDA_OK="$PCI_NVIDIA"; NVRTC_OK=0; CUBLAS_OK=0
     ROCM_OK="$PCI_AMD"; HIP_LIB_OK=0; HIPRTC_OK=0; ROCBLAS_OK=0; OV_OK=0
     if [ "$OS_NAME" = "Linux" ]; then
-        ([ -f /usr/include/numa.h ] || ldconfig -p 2>/dev/null | grep -q "libnuma.so") && NUMA_OK=1 || true
         ldconfig -p 2>/dev/null | grep -q "libvulkan.so" && VULKAN_OK=1 || true
         ldconfig -p 2>/dev/null | grep -q "libOpenCL.so" && OPENCL_OK=1 || true
         ldconfig -p 2>/dev/null | grep -q "libcuda.so.1" && CUDA_OK=1 || true
@@ -225,7 +224,6 @@ if [ "$OS_NAME" = "Linux" ]; then
     echo ""
     echo "--- Detected Silicon & Linux Accelerator Libraries ---"
     echo "  [HW]   PCI Vendors   : NVIDIA=$PCI_NVIDIA | AMD=$PCI_AMD | Intel=$PCI_INTEL | Hailo=$PCI_HAILO"
-    echo "  [$([ "$NUMA_OK" -eq 1 ] && echo OK || echo MISS)]   libnuma       : $([ "$NUMA_OK" -eq 1 ] && echo present || echo missing)"
     echo "  [$([ "$VULKAN_OK" -eq 1 ] && echo OK || echo MISS)]   libvulkan     : $([ "$VULKAN_OK" -eq 1 ] && echo present || echo missing)"
     echo "  [$([ "$OPENCL_OK" -eq 1 ] && echo OK || echo MISS)]   libOpenCL     : $([ "$OPENCL_OK" -eq 1 ] && echo present || echo missing)"
     if [ "$CUDA_OK" -eq 1 ]; then
@@ -269,7 +267,6 @@ NEED_INSTALL=0
 [ "$GIT_OK" -eq 0 ] && NEED_INSTALL=1
 [ "$PY_OK" -eq 0 ] && NEED_INSTALL=1
 if [ "$OS_NAME" = "Linux" ]; then
-    [ "$NUMA_OK" -eq 0 ] && NEED_INSTALL=1
     [ "$VULKAN_OK" -eq 0 ] && NEED_INSTALL=1
     [ "$OPENCL_OK" -eq 0 ] && NEED_INSTALL=1
     [ "$WITH_HAILO" -eq 1 ] && [ "$HAILO_OK" -eq 0 ] && NEED_INSTALL=1
@@ -293,7 +290,7 @@ if [ "$NEED_INSTALL" -eq 1 ]; then
         case "$PKG_MGR" in
             apt)
                 $SUDO apt-get update
-                PKGS=(build-essential cmake ninja-build git python3 python3-pip g++ libnuma-dev libvulkan1 mesa-vulkan-drivers vulkan-tools glslang-tools ocl-icd-libopencl1)
+                PKGS=(build-essential cmake ninja-build git python3 python3-pip g++ libvulkan1 mesa-vulkan-drivers vulkan-tools glslang-tools ocl-icd-libopencl1)
                 if [ "$ARCH_NAME" = "x86_64" ] && [ "$PCI_INTEL" -eq 1 ]; then
                     PKGS+=(intel-opencl-icd)
                 fi

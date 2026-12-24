@@ -38,6 +38,7 @@
   "planner -> profiler",
   "profiler -> common",
   "profiler -> hal",
+  "starter -> execution",
   "tuner -> common",
   "tuner -> execution",
   "tuner -> hal",
@@ -47,6 +48,7 @@
   "tuner -> profiler"
  ],
  "reasons": {
+  "starter -> execution": "forwards the C API and enters the engine through it; nothing else",
   "common -> profiler": "parallel/numa read the hardware profile for thread and NUMA placement",
   "execution -> common": "foundation types",
   "execution -> hal": "resident engines and device buffers",

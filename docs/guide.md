@@ -86,7 +86,7 @@ From a fresh clone to chatting with a model, on Windows, Linux, macOS or a Raspb
 |---|---|---|
 | **Windows 10/11** | CMake ≥ 3.25 and MSVC 2022+ or Intel oneAPI `icx` (full DirectML), **or** MinGW-w64 GCC 13+ and Ninja (CPU, OpenCL, Vulkan, CUDA; DirectML stub) | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` |
 | **macOS (Apple Silicon)** | Xcode Command Line Tools, CMake ≥ 3.25 | Metal (part of macOS) |
-| **Linux x86_64 / ARM64** | GCC 13+ or Clang 19+ (C++23 with `std::expected`), CMake ≥ 3.25, Ninja or Make | `libnuma-dev`, OpenCL/Vulkan ICDs, NVIDIA driver (NVRTC and cuBLAS are staged into `lib/`), ROCm/HIP |
+| **Linux x86_64 / ARM64** | GCC 13+ or Clang 19+ (C++23 with `std::expected`), CMake ≥ 3.25, Ninja or Make | OpenCL/Vulkan ICDs, NVIDIA driver (NVRTC and cuBLAS are staged into `lib/`), ROCm/HIP |
 | **Raspberry Pi 4 / 5** | Raspberry Pi OS 64-bit, `g++`, `cmake`, `mesa-vulkan-drivers` | `hailo-all` for the Hailo-8/8L/10H AI HAT+ |
 | **Android app** | JDK 17, Android SDK 35, NDK r27c, the bundled Gradle wrapper | Qualcomm QAIRT SDK for compiled Hexagon HTP graphs |
 
@@ -248,15 +248,37 @@ profiling a different one. The Android app reads the JSON profile at run time in
 | `DREX_BUILD_TOOLS` | `ON` | `drex_probe`, `drex_cli`, `drex_serve` |
 | `DREX_BUILD_TESTS` | `ON` | the stage suites in `tests/` and the Python SDK test |
 | `DREX_NATIVE_ARCH` | `ON` | `-march=native` / `/QxHost` when no specific ISA applies |
+| `DREX_CPU_LEVEL` | empty | compile everything for exactly this level (`amx`, `avx512_bf16`, `avx512_vnni`, `avx512`, `avx2_vnni`, `avx2`), whatever machine compiles; overrides `DREX_ISA` |
+| `DREX_PORTABLE` | `OFF` | one folder for every x86-64 CPU (below) |
+| `DREX_LEVELS` | all | the levels an all-CPU build contains |
 | `DREX_ENABLE_OPENMP` | `OFF` | optional OpenMP fallback |
 
 C++23 is required (C++26 with Intel `icpx`). GCC 13+, Clang 19+ (with libstdc++ 13, Clang 18 lacks
 `std::expected`), MSVC 2022 and Intel oneAPI `icx`/`icpx` are tested. The build type defaults to Release.
 
-Optional SDKs are picked up when present: `libnuma` on Linux (`DREX_HAS_LIBNUMA`), HailoRT headers
+Optional SDKs are picked up when present: HailoRT headers
 (`DREX_HAS_HAILORT`), the Qualcomm QAIRT SDK for Android (`DREX_QNN_SDK_ROOT`, see [android.md](#guide-docs-android-md)).
 Every GPU/NPU runtime (CUDA, ROCm, OpenCL, Vulkan, DirectML, OpenVINO, QNN) is otherwise loaded at run time
 with `dlopen`/`LoadLibrary`, so no SDK is needed to build them.
+
+### One folder for every CPU
+
+An ordinary build is for the machine that compiles it. To copy drex to other machines:
+
+```bash
+scripts/build/build.sh portable        # Windows: scripts\build\build.bat portable
+```
+
+`build-portable/dist` then holds small starters (`drex_cli`, `drex_serve`, ...), `drex_lib` for C and Python, and one engine per CPU level.
+A starter loads the best engine its CPU runs. Copy the whole folder; it needs no C++ runtime and no other files. On Linux the target
+needs a glibc at least as new as the one it was built with, so build on the oldest system you want to support. Six engines take about 70 MB and
+compile six times as long as one; `DREX_LEVELS="avx512_vnni;avx2_vnni;avx2"` picks fewer. Even `DREX_LEVELS=avx2` alone (12 MB) is close:
+the kernels for prompts and packed weights are chosen at run time in every engine, and on a Xeon with AMX it reached 94-106% of the native
+build with Q8_0, Q4_K_M and F16 weights. cl.exe builds two levels (`avx512`, `avx2`).
+
+`DREX_CPU_LEVEL=avx2` in the environment asks for a lower level, to compare or to look for a problem. The speed is that of an ordinary
+build; what an ordinary build has in addition are the results of `drex_probe`, which `drex_probe --output drex_hw_profile.json` in the
+folder you start from adds here too.
 
 ### Outputs
 
@@ -310,7 +332,7 @@ CMake compiles `drex/kernels/gpu/metal/metal_backend.mm` and links Metal and Fou
 ### Linux (x86_64 and ARM64)
 
 ```bash
-sudo apt install -y build-essential cmake ninja-build libnuma-dev libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
+sudo apt install -y build-essential cmake ninja-build libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
 scripts/build/profile.sh && scripts/build/build_lib.sh
 DREX_ISA=amx scripts/build/build.sh         # pin an ISA (amx, avx512_bf16, sve2, ...)
 ```
@@ -2238,7 +2260,7 @@ Mobile SoCs require extreme care around **heterogeneous clusters, thermal thrott
 
 #### x86_64 & ARM64 Servers ("The Final Boss")
 - **CPU ISAs:** Intel AMX (`_tile_dpbf16ps`), AVX-512 BF16/VNNI, AMD Zen 4/5 AVX-512, ARMv9 SVE2 (`-march=armv9-a+sve2+bf16+i8mm`).
-- **NUMA Awareness (`DREX_HAS_LIBNUMA`):** Multi-socket Linux servers bind weight slices (`row-mbind`) and `KVCache` pages (`commit_by_kv_head`) to local NUMA nodes via `NumaBuffer` deferred commit, preventing cross-socket UPI/Infinity Fabric stalls.
+- **NUMA Awareness (system calls, no library needed):** Multi-socket Linux servers bind weight slices (`row-mbind`) and `KVCache` pages (`commit_by_kv_head`) to local NUMA nodes via `NumaBuffer` deferred commit, preventing cross-socket UPI/Infinity Fabric stalls.
 - **Zero-Sleep Server ThreadPool (`DREX_NO_SLEEP=1`):** Keeps worker threads spinning between operators and tokens for sub-microsecond barrier latency. They park after 200 ms without work.
 - **Supercharged NVIDIA CUDA & Zero-Ping-Pong VRAM Residency:** `CudaBackend` adds full GGUF/IQ/FP8/F16 coverage (`Q4_1`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ4_XS`, `F16`, `FP8_E4M3`, `INT8_SCALED`), pinned host DMA staging (`cuMemHostAlloc`/`cuMemFreeHost`), on-disk NVRTC PTX caching (`drex_ptx_cache`), fused decode kernels (`drex_fused_qkv_*`, `drex_fused_gate_up_swiglu_*`), and `CudaResidentTransformer` **bucketed CUDA Graphs (`B in {1, 2, 4, 8, 16, 32}` + speculative `forward_verify_greedy`)**.
 - **Multi-GPU Tensor Parallelism (2× / 4× / 8× — Even Mixed GPUs!):** `create_all_cuda_backends()` and `create_all_rocm_backends()` enumerate all discrete GPUs (`device_index = 0..G-1`).
@@ -3584,8 +3606,8 @@ DREX never hardcodes device rules at coding time; at load time `HeterogeneousPla
 | **Single-GPU NVIDIA Server** (`H100`, `B200`, `L40S`, `RTX 4090/5090`) | AVX-512 BF16/VNNI or Intel AMX (`DREX_NO_SLEEP=1` spinning pool) | **`CudaResidentTransformer`**: `cublasLt` BF16/FP8 Tensor Cores + `mma.sync` + `dp4a` + **Split-KV FlashDecoding** (`8K–128K` ctx saturating all SMs) + **KV quant (`--kv-dtype int8\|fp8\|q4_0`)** + **Bucketed CUDA Graphs** + **GPU `PagedKVCache`** | `drex_serve` runs **True Iteration-Level PagedAttention** inside `CudaResidentTransformer` (`forward_paged_greedy`), Copy-on-Write prefix sharing, SSE streaming & Prometheus `/metrics` |
 | **Multi-GPU NVIDIA Server** (`2×–8× H100 / A100 / 4090`, even **Mixed GPUs** e.g. `4090 + 3090`) | NUMA-bound AMX / AVX-512 / SVE2 (`libnuma`) | **`MultiGpuCudaResidentTransformer` (`NVLink/P2P`)** OR **`HeterogeneousPlanner` N-way water-filling** | For uniform `2×/4×/8×` GPUs: **Resident Tensor Parallelism** shards QKV/Gate/Up/KV-heads column-parallel & O/Down row-parallel with direct **`cuMemcpyPeerAsync` AllReduce**. For heterogeneous mixed GPUs / overflow: exact $O(1)$ water-filling across GPUs + CPU! |
 | **AMD Instinct / Radeon Server** (`MI250X`, `MI300X`, `MI325X`, `RDNA3/4`) | Zen 4/5 AVX-512 VNNI/BF16 + `NumaBuffer` | **`RocmBackend` + `RocmResidentTransformer`** (`libamdhip64.so` + `libhiprtc.so` + `librocblas.so` + HSACO disk cache, wave32/wave64, MFMA/`rocblas_gemm_ex`, full GGUF/IQ/FP8) | Multi-GPU enumeration (`0..G-1`), zero-host-sync `RocmResidentTransformer` for resident models, or HIP+AVX-512 water-filling |
-| **Intel Server / Xeon + GPU Max / Core Ultra Linux** | **Intel AMX** (`_tile_dpbf16ps`) + AVX-512 + `libnuma` `commit_by_kv_head` | **`OpenVinoBackend`** (`libopenvino_c.so` dynamic IR + `"CACHE_DIR"` disk cache) + `VulkanBackend` / `OpenCLBackend` | Offloads dense layers to Intel Data Center GPU Max / NPU while dual-socket AMX Xeon runs NUMA-local shards & continuous `PagedKVCache` batching |
-| **ARMv9 Cloud Server** (`NVIDIA Grace / AWS Graviton4 / Neoverse V2`) | **`sve2`** (`-march=armv9-a+sve2+bf16+i8mm`) + NEON `sdot` + `libnuma` | Paired with Grace-Hopper/Blackwell CUDA GPUs or CPU-only NUMA execution | NUMA-local weight sharding + `DREX_NO_SLEEP=1` spinning pool + full CUDA Resident when paired with NVIDIA Hopper/Blackwell |
+| **Intel Server / Xeon + GPU Max / Core Ultra Linux** | **Intel AMX** (`_tile_dpbf16ps`) + AVX-512 + NUMA-local `commit_by_kv_head` | **`OpenVinoBackend`** (`libopenvino_c.so` dynamic IR + `"CACHE_DIR"` disk cache) + `VulkanBackend` / `OpenCLBackend` | Offloads dense layers to Intel Data Center GPU Max / NPU while dual-socket AMX Xeon runs NUMA-local shards & continuous `PagedKVCache` batching |
+| **ARMv9 Cloud Server** (`NVIDIA Grace / AWS Graviton4 / Neoverse V2`) | **`sve2`** (`-march=armv9-a+sve2+bf16+i8mm`) + NEON `sdot` + NUMA | Paired with Grace-Hopper/Blackwell CUDA GPUs or CPU-only NUMA execution | NUMA-local weight sharding + `DREX_NO_SLEEP=1` spinning pool + full CUDA Resident when paired with NVIDIA Hopper/Blackwell |
 
 #### Raspberry Pi 4 / 5 & Edge SBCs
 
@@ -3721,6 +3743,7 @@ Every variable the engine reads, with the code that reads it. Variables used onl
 | `DREX_EXPECTED_DECODE_STEPS` | `64` | typical decode steps per request: the decode length strategies are measured with, and part of the stored strategy's key | `execution/runtime.cpp` |
 | `DREX_PREPARE` | `on` | `on`: choose weight layouts, pack, read the file and run one hidden request while the model loads; `off`: load faster, and let the first request do what it needs | `execution/runtime.cpp` |
 | `DREX_SPECULATE` | `on` | `off`: `generate` never checks guessed tokens (they change the speed, not the output) | `execution/runtime.cpp` |
+| `DREX_CPU_LEVEL` | best | all-CPU builds only: start this engine (`amx`, `avx512_bf16`, `avx512_vnni`, `avx512`, `avx2_vnni`, `avx2`) | `starter/module.hpp` |
 | `DREX_DTYPE` | from the profile | runtime weight format (`bf16`, `bf16_vnni2`, `f32`, `q8_0`, `q8_vnni4`, `q4_0`, ...) | `profiler/hw_profile.cpp` |
 | `DREX_KV_DTYPE` | `bf16` | KV cache precision when the caller asks for BF16: `int8` (`q8`, `q8_0`), `fp8` (`fp8_e4m3`, `e4m3`), `q4_0` (`q4`, `int4`) | `execution/runtime.cpp` |
 | `DREX_BATCH_SIZE` | from the profile | batch capacity | `profiler/hw_profile.cpp` |

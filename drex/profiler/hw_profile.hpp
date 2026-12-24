@@ -56,6 +56,9 @@ inline const char* isa_name(IsaLevel isa) noexcept {
     }
 }
 
+// The instruction set this engine was compiled for (best_isa is what the CPU has). Decides the kernels that are not chosen at run time.
+const char* compiled_isa() noexcept;
+
 inline IsaLevel parse_isa_name(const std::string& s) noexcept {
     if (s == "amx_bf16" || s == "amx")     return IsaLevel::AMX_BF16;
     if (s == "amx_int8")                   return IsaLevel::AMX_INT8;

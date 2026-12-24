@@ -13,6 +13,7 @@ Every variable the engine reads, with the code that reads it. Variables used onl
 | `DREX_EXPECTED_DECODE_STEPS` | `64` | typical decode steps per request: the decode length strategies are measured with, and part of the stored strategy's key | `execution/runtime.cpp` |
 | `DREX_PREPARE` | `on` | `on`: choose weight layouts, pack, read the file and run one hidden request while the model loads; `off`: load faster, and let the first request do what it needs | `execution/runtime.cpp` |
 | `DREX_SPECULATE` | `on` | `off`: `generate` never checks guessed tokens (they change the speed, not the output) | `execution/runtime.cpp` |
+| `DREX_CPU_LEVEL` | best | all-CPU builds only: start this engine (`amx`, `avx512_bf16`, `avx512_vnni`, `avx512`, `avx2_vnni`, `avx2`) | `starter/module.hpp` |
 | `DREX_DTYPE` | from the profile | runtime weight format (`bf16`, `bf16_vnni2`, `f32`, `q8_0`, `q8_vnni4`, `q4_0`, ...) | `profiler/hw_profile.cpp` |
 | `DREX_KV_DTYPE` | `bf16` | KV cache precision when the caller asks for BF16: `int8` (`q8`, `q8_0`), `fp8` (`fp8_e4m3`, `e4m3`), `q4_0` (`q4`, `int4`) | `execution/runtime.cpp` |
 | `DREX_BATCH_SIZE` | from the profile | batch capacity | `profiler/hw_profile.cpp` |

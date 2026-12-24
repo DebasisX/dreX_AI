@@ -39,6 +39,39 @@
 
 namespace drex {
 
+#if defined(_WIN32)
+// PROCESSOR_RELATIONSHIP::EfficiencyClass: the byte after Flags. Older MinGW headers count it as reserved.
+static BYTE efficiency_class(const PROCESSOR_RELATIONSHIP& core) noexcept { return reinterpret_cast<const BYTE*>(&core)[1]; }
+#endif
+
+const char* compiled_isa() noexcept {
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__)
+    return "amx";
+#elif defined(__AVX512BF16__)
+    return "avx512_bf16";
+#elif defined(__AVX512VNNI__)
+    return "avx512_vnni";
+#elif defined(__AVX512F__)
+    return "avx512";
+#elif defined(__AVXVNNI__)
+    return "avx2_vnni";
+#elif defined(__AVX2__)
+    return "avx2";
+#elif defined(__ARM_FEATURE_SVE2)
+    return "sve2";
+#elif defined(__ARM_FEATURE_SVE)
+    return "sve";
+#elif defined(__ARM_FEATURE_MATMUL_INT8)
+    return "neon_i8mm";
+#elif defined(__ARM_FEATURE_DOTPROD)
+    return "neon_dotprod";
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    return "neon";
+#else
+    return "scalar";
+#endif
+}
+
 namespace {
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
@@ -778,8 +811,8 @@ HardwareProfile HardwareProfile::probe_live() {
                 DWORD bit = 0;
                 if (_BitScanForward64(&bit, mask)) {
                     raw_cores.push_back({static_cast<std::uint32_t>(grp) * 64u + static_cast<std::uint32_t>(bit),
-                                         static_cast<std::uint32_t>(bit), grp, info->Processor.EfficiencyClass});
-                    max_eff = std::max(max_eff, info->Processor.EfficiencyClass);
+                                         static_cast<std::uint32_t>(bit), grp, efficiency_class(info->Processor)});
+                    max_eff = std::max(max_eff, efficiency_class(info->Processor));
                 }
             } else if (info->Relationship == RelationCache) {
                 const auto& c = info->Cache;

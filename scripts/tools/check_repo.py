@@ -11,6 +11,7 @@ Checks
   layering  #include "drex/<stage>/..." edges between pipeline stages stay within scripts/tools/layering.json:
             a new dependency between stages is a design decision; add it there with a reason, and update
             docs/architecture.md
+  forward   drex/starter/c_api_forward.cpp matches what scripts/tools/gen_c_api_forward.py generates
   guide     docs/guide.md matches what scripts/tools/build_guide.py generates
 """
 
@@ -180,6 +181,14 @@ def check_guide() -> List[str]:
     return [] if p.returncode == 0 else [(p.stdout + p.stderr).strip() or "docs/guide.md is out of date"]
 
 
+def check_forward() -> List[str]:
+    sys.path.insert(0, str(ROOT / "scripts" / "tools"))
+    import gen_c_api_forward as gen
+    if gen.OUTPUT.read_text(encoding="utf-8") == gen.generate():
+        return []
+    return ["drex/starter/c_api_forward.cpp is out of date: run python3 scripts/tools/gen_c_api_forward.py"]
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list-edges", action="store_true")
@@ -190,7 +199,7 @@ def main(argv: Iterable[str] | None = None) -> int:
         return 0
     files = tracked()
     results = {"readmes": check_readmes(files), "links": check_links(files), "stale": check_stale(files),
-               "layering": check_layering(), "guide": check_guide()}
+               "layering": check_layering(), "forward": check_forward(), "guide": check_guide()}
     failed = 0
     for name, errs in results.items():
         print(f"[{'FAIL' if errs else ' OK '}] {name}" + (f" ({len(errs)})" if errs else ""))

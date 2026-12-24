@@ -9,7 +9,7 @@ From a fresh clone to chatting with a model, on Windows, Linux, macOS or a Raspb
 |---|---|---|
 | **Windows 10/11** | CMake ≥ 3.25 and MSVC 2022+ or Intel oneAPI `icx` (full DirectML), **or** MinGW-w64 GCC 13+ and Ninja (CPU, OpenCL, Vulkan, CUDA; DirectML stub) | GPU drivers (`OpenCL.dll`, `vulkan-1.dll`, `nvcuda.dll`), Windows 11 `DirectML.dll` |
 | **macOS (Apple Silicon)** | Xcode Command Line Tools, CMake ≥ 3.25 | Metal (part of macOS) |
-| **Linux x86_64 / ARM64** | GCC 13+ or Clang 19+ (C++23 with `std::expected`), CMake ≥ 3.25, Ninja or Make | `libnuma-dev`, OpenCL/Vulkan ICDs, NVIDIA driver (NVRTC and cuBLAS are staged into `lib/`), ROCm/HIP |
+| **Linux x86_64 / ARM64** | GCC 13+ or Clang 19+ (C++23 with `std::expected`), CMake ≥ 3.25, Ninja or Make | OpenCL/Vulkan ICDs, NVIDIA driver (NVRTC and cuBLAS are staged into `lib/`), ROCm/HIP |
 | **Raspberry Pi 4 / 5** | Raspberry Pi OS 64-bit, `g++`, `cmake`, `mesa-vulkan-drivers` | `hailo-all` for the Hailo-8/8L/10H AI HAT+ |
 | **Android app** | JDK 17, Android SDK 35, NDK r27c, the bundled Gradle wrapper | Qualcomm QAIRT SDK for compiled Hexagon HTP graphs |
 

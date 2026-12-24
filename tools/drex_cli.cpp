@@ -306,7 +306,7 @@ void print_peak_telemetry(const drex::DrexRuntime& rt, const drex::RuntimeOption
     const auto& hw = rt.hw_profile();
     std::cout << "\n==================== DREX v" DREX_VERSION_STRING " PEAK MODE & SILICON ====================\n";
     std::cout << std::left << std::setw(24) << "  CPU Silicon:"        << hw.cpu_model << "\n";
-    std::cout << std::left << std::setw(24) << "  Active ISA:"         << drex::isa_name(hw.best_isa) << "\n";
+    std::cout << std::left << std::setw(24) << "  Active ISA:"         << drex::isa_name(hw.best_isa) << " (engine: " << drex::compiled_isa() << ")" << "\n";
     std::cout << std::left << std::setw(24) << "  Physical Cores:"     << hw.physical_cores
               << " (" << hw.p_core_count << "P / " << hw.e_core_count << "E)\n";
     std::cout << std::left << std::setw(24) << "  CPU Peak / BW:"      << std::fixed << std::setprecision(1)
@@ -1153,7 +1153,7 @@ int main(int argc, char** argv) {
     // ========================================================================
     drex::DrexRuntime rt(opts);
     const auto& hw = rt.hw_profile();
-    std::cout << "[DREX v3] CPU: " << hw.cpu_model << " | ISA: " << drex::isa_name(hw.best_isa)
+    std::cout << "[DREX v3] CPU: " << hw.cpu_model << " | ISA: " << drex::isa_name(hw.best_isa) << " (engine: " << drex::compiled_isa() << ")"
               << " | Cores: " << hw.physical_cores << " (" << hw.p_core_count << "P/" << hw.e_core_count << "E)"
               << " | Tiles: " << hw.tile_mc << "x" << hw.tile_nc << "x" << hw.tile_kc << "\n";
 

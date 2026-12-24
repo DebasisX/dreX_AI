@@ -125,7 +125,7 @@ TileCfg full_tiles() {
         __asm__ volatile("sttilecfg %[o]\n ldtilecfg %[c]\n .irp r,0,1,2,3,4,5,6,7\n tilezero %%tmm\\r\n .endr\n"  \
                          ".irp r,4,5,6,7\n tileloadd (%[v],%[l],1),%%tmm\\r\n .endr\n"             \
                          ".p2align 5\n1:\n" body "dec %[n]\n jnz 1b\n ldtilecfg %[o]\n"                         \
-                         : [n] "+r"(n), [a] "+r"(a), [o] "+m"(saved) : [c] "m"(cfg), [b] "r"(b), [v] "r"(operands()), [l] "r"(64L) : "cc", "memory");                      \
+                         : [n] "+r"(n), [a] "+r"(a), [o] "+m"(saved) : [c] "m"(cfg), [b] "r"(b), [v] "r"(operands()), [l] "r"(std::int64_t{64}) : "cc", "memory");                      \
     }
 #define DREX_TILE_WIDE(op) op " %%tmm6,%%tmm4,%%tmm0\n" op " %%tmm7,%%tmm4,%%tmm1\n"                         \
                            op " %%tmm6,%%tmm5,%%tmm2\n" op " %%tmm7,%%tmm5,%%tmm3\n"

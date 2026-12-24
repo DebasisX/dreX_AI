@@ -21,9 +21,12 @@
 #  include <malloc.h>
 #else
 #  include <sys/mman.h>
-#  if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
-#    include <numa.h>
-#    include <numaif.h>
+#  if defined(__linux__) && !defined(__ANDROID__) // Android kills apps for system calls it does not expect
+#    include <sys/syscall.h>
+#    include <unistd.h>
+#    if defined(SYS_mbind) && defined(SYS_get_mempolicy)
+#      define DREX_HAS_MBIND 1
+#    endif
 #  endif
 #endif
 
@@ -77,13 +80,34 @@ namespace drex::numa {
 //
 // - Windows: `VirtualAllocExNuma` when numa_node >= 0 (page-aligned >=4KB),
 //            else `_aligned_malloc`.
-// - Linux (`DREX_HAS_LIBNUMA`): `numa_alloc_onnode` & `mbind` (`MPOL_BIND` /
-//            `MPOL_INTERLEAVE`), else `posix_memalign`.
+// - Linux: `mmap` & `mbind` (`MPOL_BIND` / `MPOL_INTERLEAVE`) as system calls, so libnuma is not needed; else `posix_memalign`.
 // - `shard_buffer_by_workers`: partitions buffers along worker `[b0, b1)`
 //            ranges, binds each worker's pages (Linux), and touches 1 byte per
 //            4KB page from each pinned worker thread for deterministic OS
 //            local-socket first-touch physical placement.
 // ============================================================================
+
+#if defined(DREX_HAS_MBIND)
+// linux/mempolicy.h
+struct NodeMask { unsigned long bits[16] = {}; static constexpr unsigned long kNodes = sizeof(bits) * 8; };
+inline constexpr int kMpolBind = 2, kMpolInterleave = 3, kMpolMemsAllowed = 4, kMpolMove = 2;
+
+inline bool mempolicy_available() noexcept { // containers may forbid it, kernels may lack it
+    static const bool ok = syscall(SYS_get_mempolicy, nullptr, nullptr, 0UL, nullptr, 0UL) == 0;
+    return ok;
+}
+// Whole pages only; a failure leaves the pages where they are
+inline void set_policy(void* ptr, std::size_t bytes, int mode, const NodeMask& nodes, int flags) noexcept {
+    const std::uintptr_t beg = reinterpret_cast<std::uintptr_t>(ptr) & ~std::uintptr_t{4095};
+    const std::uintptr_t end = (reinterpret_cast<std::uintptr_t>(ptr) + bytes + 4095) & ~std::uintptr_t{4095};
+    (void)syscall(SYS_mbind, beg, static_cast<unsigned long>(end - beg), mode, nodes.bits, NodeMask::kNodes + 1, flags);
+}
+inline bool one_node(int node, NodeMask& mask) noexcept {
+    if (node < 0 || static_cast<unsigned long>(node) >= NodeMask::kNodes) return false;
+    mask.bits[static_cast<std::size_t>(node) / (8 * sizeof(long))] |= 1UL << (static_cast<std::size_t>(node) % (8 * sizeof(long)));
+    return true;
+}
+#endif
 
 inline void* alloc_on_node(std::size_t bytes, std::size_t alignment, int numa_node) {
     if (bytes == 0) return nullptr;
@@ -91,10 +115,11 @@ inline void* alloc_on_node(std::size_t bytes, std::size_t alignment, int numa_no
     if (bytes > std::numeric_limits<std::size_t>::max() - align - 4096) throw std::bad_alloc();
     const std::size_t aligned_bytes = (bytes + align - 1) & ~(align - 1);
 
-#if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
-    if (numa_node >= 0 && numa_available() != -1) {
-        void* p = numa_alloc_onnode(aligned_bytes, numa_node);
-        if (!p) throw std::bad_alloc();
+#if defined(DREX_HAS_MBIND)
+    if (NodeMask node; numa_node >= 0 && align <= 4096 && mempolicy_available() && one_node(numa_node, node)) {
+        void* p = ::mmap(nullptr, aligned_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) throw std::bad_alloc();
+        set_policy(p, aligned_bytes, kMpolBind, node, 0);
         return p;
     }
 #endif
@@ -121,11 +146,10 @@ inline void* alloc_on_node(std::size_t bytes, std::size_t alignment, int numa_no
 
 inline void free_on_node(void* p, std::size_t bytes, std::size_t alignment, int numa_node) noexcept {
     if (!p) return;
-#if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
-    if (numa_node >= 0 && numa_available() != -1) {
-        const std::size_t align = std::max<std::size_t>(64, alignment);
-        const std::size_t aligned_bytes = (bytes + align - 1) & ~(align - 1);
-        numa_free(p, aligned_bytes);
+#if defined(DREX_HAS_MBIND)
+    const std::size_t align = std::max<std::size_t>(64, alignment);
+    if (NodeMask node; numa_node >= 0 && align <= 4096 && mempolicy_available() && one_node(numa_node, node)) {
+        ::munmap(p, (bytes + align - 1) & ~(align - 1));
         return;
     }
 #else
@@ -149,18 +173,11 @@ inline void free_on_node(void* p, std::size_t bytes, std::size_t alignment, int 
 }
 
 inline void advise_interleave(void* ptr, std::size_t bytes) noexcept {
-#if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
-    if (!ptr || bytes < 4096 || numa_available() == -1) return;
-    std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-    std::uintptr_t page_beg = addr & ~std::uintptr_t(4095);
-    std::uintptr_t page_end = (addr + bytes + 4095) & ~std::uintptr_t(4095);
-    const std::size_t len = static_cast<std::size_t>(page_end - page_beg);
-    bitmask* mask = numa_get_mems_allowed();
-    if (mask) {
-        (void)mbind(reinterpret_cast<void*>(page_beg), len, MPOL_INTERLEAVE,
-                    mask->maskp, mask->size + 1, 0);
-        numa_bitmask_free(mask);
-    }
+#if defined(DREX_HAS_MBIND)
+    if (!ptr || bytes < 4096 || !mempolicy_available()) return;
+    NodeMask allowed;
+    if (syscall(SYS_get_mempolicy, nullptr, allowed.bits, NodeMask::kNodes + 1, nullptr, static_cast<unsigned long>(kMpolMemsAllowed)) == 0)
+        set_policy(ptr, bytes, kMpolInterleave, allowed, 0);
 #else
     (void)ptr;
     (void)bytes;
@@ -168,20 +185,9 @@ inline void advise_interleave(void* ptr, std::size_t bytes) noexcept {
 }
 
 inline void bind_range_to_node(void* ptr, std::size_t bytes, std::uint32_t numa_node) noexcept {
-#if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
-    if (!ptr || bytes < 4096 || numa_available() == -1) return;
-    std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(ptr);
-    std::uintptr_t page_beg = addr & ~std::uintptr_t(4095);
-    std::uintptr_t page_end = (addr + bytes + 4095) & ~std::uintptr_t(4095);
-    if (page_end <= page_beg) return;
-    const std::size_t len = static_cast<std::size_t>(page_end - page_beg);
-    bitmask* mask = numa_allocate_nodemask();
-    if (mask) {
-        numa_bitmask_setbit(mask, numa_node);
-        (void)mbind(reinterpret_cast<void*>(page_beg), len, MPOL_BIND,
-                    mask->maskp, mask->size + 1, MPOL_MF_MOVE);
-        numa_free_nodemask(mask);
-    }
+#if defined(DREX_HAS_MBIND)
+    if (NodeMask node; ptr && bytes >= 4096 && mempolicy_available() && one_node(static_cast<int>(numa_node), node))
+        set_policy(ptr, bytes, kMpolBind, node, kMpolMove);
 #else
     (void)ptr;
     (void)bytes;
@@ -210,7 +216,7 @@ inline void shard_buffer_by_workers(void* ptr, std::size_t total_bytes, Pool& po
 // Linux mbind per-row sharding for zero-copy mmap weight tensors (read-only pages).
 template <typename Pool>
 inline void bind_tensor_rows_by_workers(const void* ptr, std::size_t rows, std::size_t row_bytes, Pool& pool) noexcept {
-#if defined(DREX_HAS_LIBNUMA) && defined(__linux__)
+#if defined(DREX_HAS_MBIND)
     if (!ptr || rows == 0 || row_bytes == 0 || !pool.numa_aware() || pool.numa_nodes() <= 1) return;
     if (rows * row_bytes < 8192 || pool.num_workers() <= 1) return;
     std::uint8_t* base = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(ptr));

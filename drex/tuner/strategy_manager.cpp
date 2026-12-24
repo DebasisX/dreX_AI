@@ -156,7 +156,7 @@ void StrategyManager::identify() {
     const HardwareProfile& hw = planner_.hw();
     const ProfileFingerprint live = HardwareProfile::live_fingerprint();
     Fingerprint id, versions;
-    id.add(live.cpu_model).add(live.isa_name).add(static_cast<std::uint64_t>(hw.physical_cores))
+    id.add(live.cpu_model).add(live.isa_name).add(compiled_isa()).add(static_cast<std::uint64_t>(hw.physical_cores))
       .add(static_cast<std::uint64_t>(pool_.num_workers()));
     versions.add(live.kernel_abi_version);
     if (hetero_)

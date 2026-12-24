@@ -30,6 +30,9 @@ option(DREX_NATIVE_ARCH  "Compile with -march=native / /QxHost for maximum local
 option(DREX_ENABLE_OPENMP "Optional OpenMP fallback support" OFF)
 set(DREX_ISA "auto" CACHE STRING "Target ISA override (auto, amx, avx512_bf16, avx512_vnni, avx512, avx2_vnni, avx2, amd, neon, neon_dotprod, neon_i8mm, sve, sve2)")
 
+option(DREX_PORTABLE "One folder for every x86-64 CPU: an engine per CPU level and starters that choose (cmake/DrexPortable.cmake)" OFF)
+set(DREX_CPU_LEVEL "" CACHE STRING "Compile for exactly this CPU level instead of this machine (cmake/DrexLevels.cmake)")
+
 set(DREX_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${DREX_GENERATED_DIR}")
 
@@ -48,6 +51,7 @@ if(MSVC)
 endif()
 
 
+include(DrexLevels)
 include(DrexIsa)   # -> DREX_COMPILE_FLAGS / DREX_LINK_LIBS for the selected ISA
 
 find_package(Threads REQUIRED)
@@ -62,11 +66,6 @@ if(DREX_ENABLE_OPENMP)
 endif()
 
 if(UNIX AND NOT APPLE AND NOT ANDROID)
-    find_library(NUMA_LIB numa)
-    if(NUMA_LIB)
-        list(APPEND DREX_LINK_LIBS ${NUMA_LIB})
-        add_compile_definitions(DREX_HAS_LIBNUMA)
-    endif()
     list(APPEND DREX_LINK_LIBS m dl)
 elseif(ANDROID)
     list(APPEND DREX_LINK_LIBS m dl)
@@ -79,7 +78,7 @@ drex_engine_sources(DREX_CORE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}")
 # Auto-detect HailoRT C++ SDK (e.g. `sudo apt install hailo-all` on Raspberry Pi OS)
 find_path(DREX_HAILORT_INCLUDE_DIR NAMES hailo/hailort.hpp PATHS /usr/include /usr/local/include)
 find_library(DREX_HAILORT_LIB NAMES hailort PATHS /usr/lib /usr/local/lib /usr/lib/aarch64-linux-gnu)
-if(DREX_HAILORT_INCLUDE_DIR AND DREX_HAILORT_LIB)
+if(DREX_HAILORT_INCLUDE_DIR AND DREX_HAILORT_LIB AND NOT DREX_PORTABLE)
     message(STATUS "[DREX Hailo NPU] Found HailoRT SDK (${DREX_HAILORT_LIB}) — enabling native VDevice + InferModel::run_async!")
     add_compile_definitions(DREX_HAS_HAILORT=1)
     include_directories(${DREX_HAILORT_INCLUDE_DIR})
@@ -90,6 +89,11 @@ endif()
 if(APPLE)
     set_source_files_properties(drex/kernels/gpu/metal/metal_backend.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     list(APPEND DREX_LINK_LIBS "-framework Metal" "-framework Foundation")
+endif()
+
+if(DREX_PORTABLE)
+    include(DrexPortable)
+    return()
 endif()
 
 # ---------------------------------------------------------------------------

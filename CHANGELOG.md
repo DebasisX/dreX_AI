@@ -21,6 +21,10 @@
 - **Faster prompts**: the prompt drivers keep a piece of the prompt in each core's cache while they work through all the weights, and
   cut wide layers along their columns. Quantized weights are decoded 30% faster for AMX, and the integer kernels read
   interleaved activations.
+- **One folder for every x86-64 CPU** (`scripts/build/build.sh portable`, `-DDREX_PORTABLE=ON`): the engine once per CPU level, from AVX2 to
+  AMX, and starters that load the right one. `drex_lib` works the same way, so C and Python programs need no change.
+- `libnuma` is no longer needed: NUMA placement uses the system calls directly.
+- Stored tuning results also depend on the instruction set the engine was compiled for, so they are measured again once.
 - **Speculative decoding decides for itself** how many guesses to check, from measured step costs and hit rates, and stops when they do not
   pay off. On by default on the CPU, in `generate` and `drex_serve` (`--no-speculative`, `DREX_SPECULATE=off`). `draft_k` is now an upper
   limit, 0 by default. A draft model says how sure it is and is skipped when reading a long prompt costs more than it brings.

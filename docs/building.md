@@ -29,15 +29,37 @@ profiling a different one. The Android app reads the JSON profile at run time in
 | `DREX_BUILD_TOOLS` | `ON` | `drex_probe`, `drex_cli`, `drex_serve` |
 | `DREX_BUILD_TESTS` | `ON` | the stage suites in `tests/` and the Python SDK test |
 | `DREX_NATIVE_ARCH` | `ON` | `-march=native` / `/QxHost` when no specific ISA applies |
+| `DREX_CPU_LEVEL` | empty | compile everything for exactly this level (`amx`, `avx512_bf16`, `avx512_vnni`, `avx512`, `avx2_vnni`, `avx2`), whatever machine compiles; overrides `DREX_ISA` |
+| `DREX_PORTABLE` | `OFF` | one folder for every x86-64 CPU (below) |
+| `DREX_LEVELS` | all | the levels an all-CPU build contains |
 | `DREX_ENABLE_OPENMP` | `OFF` | optional OpenMP fallback |
 
 C++23 is required (C++26 with Intel `icpx`). GCC 13+, Clang 19+ (with libstdc++ 13, Clang 18 lacks
 `std::expected`), MSVC 2022 and Intel oneAPI `icx`/`icpx` are tested. The build type defaults to Release.
 
-Optional SDKs are picked up when present: `libnuma` on Linux (`DREX_HAS_LIBNUMA`), HailoRT headers
+Optional SDKs are picked up when present: HailoRT headers
 (`DREX_HAS_HAILORT`), the Qualcomm QAIRT SDK for Android (`DREX_QNN_SDK_ROOT`, see [android.md](android.md)).
 Every GPU/NPU runtime (CUDA, ROCm, OpenCL, Vulkan, DirectML, OpenVINO, QNN) is otherwise loaded at run time
 with `dlopen`/`LoadLibrary`, so no SDK is needed to build them.
+
+## One folder for every CPU
+
+An ordinary build is for the machine that compiles it. To copy drex to other machines:
+
+```bash
+scripts/build/build.sh portable        # Windows: scripts\build\build.bat portable
+```
+
+`build-portable/dist` then holds small starters (`drex_cli`, `drex_serve`, ...), `drex_lib` for C and Python, and one engine per CPU level.
+A starter loads the best engine its CPU runs. Copy the whole folder; it needs no C++ runtime and no other files. On Linux the target
+needs a glibc at least as new as the one it was built with, so build on the oldest system you want to support. Six engines take about 70 MB and
+compile six times as long as one; `DREX_LEVELS="avx512_vnni;avx2_vnni;avx2"` picks fewer. Even `DREX_LEVELS=avx2` alone (12 MB) is close:
+the kernels for prompts and packed weights are chosen at run time in every engine, and on a Xeon with AMX it reached 94-106% of the native
+build with Q8_0, Q4_K_M and F16 weights. cl.exe builds two levels (`avx512`, `avx2`).
+
+`DREX_CPU_LEVEL=avx2` in the environment asks for a lower level, to compare or to look for a problem. The speed is that of an ordinary
+build; what an ordinary build has in addition are the results of `drex_probe`, which `drex_probe --output drex_hw_profile.json` in the
+folder you start from adds here too.
 
 ## Outputs
 
@@ -91,7 +113,7 @@ CMake compiles `drex/kernels/gpu/metal/metal_backend.mm` and links Metal and Fou
 ## Linux (x86_64 and ARM64)
 
 ```bash
-sudo apt install -y build-essential cmake ninja-build libnuma-dev libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
+sudo apt install -y build-essential cmake ninja-build libvulkan1 mesa-vulkan-drivers ocl-icd-libopencl1
 scripts/build/profile.sh && scripts/build/build_lib.sh
 DREX_ISA=amx scripts/build/build.sh         # pin an ISA (amx, avx512_bf16, sve2, ...)
 ```

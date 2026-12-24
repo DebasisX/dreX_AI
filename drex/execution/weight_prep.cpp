@@ -210,7 +210,7 @@ void PreparedWeights::prepare_or_throw(IModel& model, const RuntimePlanner& plan
     strategy::ModelWorkload work = model.describe_workload();
     const ProfileFingerprint live = HardwareProfile::live_fingerprint();
     strategy::Fingerprint id;
-    id.add(live.cpu_model).add(live.isa_name).add(static_cast<std::uint64_t>(pool.num_workers())).add(strategy::workload_fingerprint(work))
+    id.add(live.cpu_model).add(live.isa_name).add(compiled_isa()).add(static_cast<std::uint64_t>(pool.num_workers())).add(strategy::workload_fingerprint(work))
       .add(static_cast<std::uint64_t>(opt.tuning.expected_decode_steps)).add(static_cast<std::uint64_t>(opt.tuning.prompt_tokens));
     const std::string key = id.hex() + "-layout";
     const strategy::StrategyStore store(opt.tuning.cache_dir.empty() ? strategy::StrategyStore::default_root() : opt.tuning.cache_dir);

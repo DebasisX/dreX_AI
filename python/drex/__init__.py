@@ -82,6 +82,8 @@ def _find_shared_lib(lib_path: Optional[str | os.PathLike[str]] = None) -> Path:
         repo_root / "build",
         repo_root / "build" / "Release",
         Path.cwd() / "build",
+        repo_root / "build-portable" / "dist",
+        Path.cwd(),
     ]
     for d in search_dirs:
         for nm in names:
