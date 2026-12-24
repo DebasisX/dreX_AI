@@ -244,11 +244,11 @@ public:
         if (is_compact(W.format)) return k.panel == PanelType::F32; // AMX decodes them, everything else multiplies them in place
         return k.int8 != nullptr && W.pack_nr == 0 && W.row_scales == nullptr && W.tensor_scale == 1.0f && k.int8->decoded_bytes(W.format, W.cols) != 0;
     }
-    // `strips`: only for compact weights, whose kernels take interleaved rows
-    Int8Rows(const TileKernel& kern, const bf16* a, std::size_t lda, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads, bool strips)
+    // `strip_rows`: interleave so many rows for the kernels of compact weights; 0 = keep rows apart
+    Int8Rows(const TileKernel& kern, const bf16* a, std::size_t lda, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads, std::size_t strip_rows)
         : kernel(kern.int8), rows(M), k(K), nb_(K / 32) {
-        if (strips) {
-            strip_rows_ = compact_kernel()->strip_rows;
+        if (strip_rows > 0) {
+            strip_rows_ = strip_rows;
             const std::size_t bytes = strip_bytes(), n = (M + strip_rows_ - 1) / strip_rows_;
             auto* out = static_cast<std::uint8_t*>(scratch<0>(n * bytes));
             pool.parallel_for_static(n, 1, threads, [&](std::size_t s0, std::size_t s1, std::size_t) {
@@ -273,7 +273,7 @@ public:
     }
     Pieces pieces(WeightFormat, std::size_t l2_bytes) const noexcept {
         const std::size_t n = l2_bytes / 2 / std::max<std::size_t>(1, nb_ * sizeof(ActBlockQ8));
-        return {std::min(rows, std::clamp<std::size_t>(n / 12 * 12, 48, 240)), k}; // 12: whole strips of every kernel
+        return {std::min(rows, std::clamp<std::size_t>(n / 24 * 24, 48, 240)), k}; // 24: whole strips of 6, 8 and 12
     }
     template <int Slot, typename Before = NoStrip, typename After = NoStrip>
     void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, std::size_t, std::size_t, float* c, Before&& before = {}, After&& after = {}) const {
@@ -350,17 +350,23 @@ inline void store_block(std::size_t nr, float* c, std::size_t mb, std::size_t nv
     }
 }
 
-enum class RowsAs { Floats, Integers, IntegerStrips };
+// How the activations are stored for these weights
+struct RowsAs { bool integers = true; std::size_t strip_rows = 0; };
 inline RowsAs rows_for(const TileKernel& k, std::initializer_list<const QuantLinearWeight*> weights) noexcept {
-    bool integers = true, compact = true;
-    for (const QuantLinearWeight* w : weights) { integers &= Int8Rows::handles(k, *w); compact &= is_compact(w->format); }
-    return !integers ? RowsAs::Floats : compact ? RowsAs::IntegerStrips : RowsAs::Integers;
+    RowsAs as;
+    for (const QuantLinearWeight* w : weights) {
+        as.integers &= Int8Rows::handles(k, *w);
+        const std::size_t rows = is_compact(w->format) ? compact_kernel()->strip_rows(w->format) : 0;
+        if (w == *weights.begin()) as.strip_rows = rows;
+        else if (rows != as.strip_rows) as.strip_rows = 0; // different kernels: rows they can all read
+    }
+    return as;
 }
 // body(rows) with the activations in the form the kernel needs
 template <typename Body>
 inline void with_rows(const TileKernel* k, RowsAs as, const bf16* A, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads, Body&& body) {
-    if (as == RowsAs::Floats) body(PackedRows(*k, A, K, M, K, pool, threads));
-    else                      body(Int8Rows(*k, A, K, M, K, pool, threads, as == RowsAs::IntegerStrips));
+    if (as.integers) body(Int8Rows(*k, A, K, M, K, pool, threads, as.strip_rows));
+    else             body(PackedRows(*k, A, K, M, K, pool, threads));
 }
 
 // One piece of A times one tile of outputs of W, stored to out[M x N] once all columns are done

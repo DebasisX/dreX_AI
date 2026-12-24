@@ -19,7 +19,7 @@ namespace {
 
 #include "drex/kernels/cpu/tile/blocks_avx2.inc"
 
-constexpr std::size_t kLanes = 16, kRows = 12;
+constexpr std::size_t kLanes = 16, kRows = 12, kKRows = 8; // K-quants: 12 rows measured 10-20% slower than 8
 
 // Where a kernel finds the activations of row i in the current block of 32 columns: rows of blocks, or an interleaved strip
 struct RowActs {
@@ -71,11 +71,11 @@ inline __m512i weights(const std::uint8_t* high, const std::uint8_t* low, std::s
 template <std::size_t M, WeightFormat F, typename Acts>
 void block_rows(Acts a, const std::uint8_t* p, std::size_t blocks, float* c, std::size_t ldc, bool first) {
 #define DREX_ROWS(DO) \
-    DO(0) if constexpr (M > 1) { DO(1) } if constexpr (M > 2) { DO(2) } if constexpr (M > 3) { DO(3) } if constexpr (M > 4) { DO(4) } if constexpr (M > 5) { DO(5) } \
-    if constexpr (M > 6) { DO(6) } if constexpr (M > 7) { DO(7) } if constexpr (M > 8) { DO(8) } if constexpr (M > 9) { DO(9) } if constexpr (M > 10) { DO(10) } if constexpr (M > 11) { DO(11) }
+    DO(0) if constexpr (M > 1) { DO(1) } if constexpr (M > 2) { DO(2) } if constexpr (M > 3) { DO(3) } \
+    if constexpr (M > 4) { DO(4) } if constexpr (M > 5) { DO(5) } if constexpr (M > 6) { DO(6) } if constexpr (M > 7) { DO(7) }
     constexpr CompactBlock B = compact_block(F, kLanes);
     constexpr bool six = F == WeightFormat::Q6_K_PANELS;
-    __m512 f0 = _mm512_setzero_ps(), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0, f8 = f0, f9 = f0, f10 = f0, f11 = f0;
+    __m512 f0 = _mm512_setzero_ps(), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
 #define DREX_LOAD(i) f##i = _mm512_loadu_ps(c + i * ldc);
     if (!first) { DREX_ROWS(DREX_LOAD) }
 #undef DREX_LOAD
@@ -91,7 +91,7 @@ void block_rows(Acts a, const std::uint8_t* p, std::size_t blocks, float* c, std
 #define DREX_DOT(i) x##i = _mm512_dpbusd_epi32(x##i, w, _mm512_set1_epi32(*a.step(i, s)));
             if constexpr (six) { // one scale per 16 columns; values are offset by 32
                 for (std::size_t h = 0; h < 2; ++h) {
-                    __m512i x0 = _mm512_setzero_si512(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, x6 = x0, x7 = x0, x8 = x0, x9 = x0, x10 = x0, x11 = x0;
+                    __m512i x0 = _mm512_setzero_si512(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, x6 = x0, x7 = x0;
                     for (std::size_t s = 4 * h; s < 4 * h + 4; ++s) {
                         const __m512i w = weights<F>(high, low, s);
                         DREX_ROWS(DREX_DOT)
@@ -102,7 +102,7 @@ void block_rows(Acts a, const std::uint8_t* p, std::size_t blocks, float* c, std
 #undef DREX_ADD
                 }
             } else {
-                __m512i x0 = _mm512_setzero_si512(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, x6 = x0, x7 = x0, x8 = x0, x9 = x0, x10 = x0, x11 = x0;
+                __m512i x0 = _mm512_setzero_si512(), x1 = x0, x2 = x0, x3 = x0, x4 = x0, x5 = x0, x6 = x0, x7 = x0;
                 for (std::size_t s = 0; s < 8; ++s) {
                     const __m512i w = weights<F>(high, low, s);
                     DREX_ROWS(DREX_DOT)
@@ -125,16 +125,21 @@ void block_rows(Acts a, const std::uint8_t* p, std::size_t blocks, float* c, std
 template <typename Acts>
 using BlockFn = void (*)(Acts, const std::uint8_t*, std::size_t, float*, std::size_t, bool);
 template <WeightFormat F, typename Acts>
-constexpr BlockFn<Acts> kBlockFn[kRows + 1] = {nullptr, block_rows<1, F, Acts>, block_rows<2, F, Acts>, block_rows<3, F, Acts>, block_rows<4, F, Acts>,
-    block_rows<5, F, Acts>, block_rows<6, F, Acts>, block_rows<7, F, Acts>, block_rows<8, F, Acts>, block_rows<9, F, Acts>, block_rows<10, F, Acts>,
-    block_rows<11, F, Acts>, block_rows<12, F, Acts>};
+constexpr BlockFn<Acts> kBlockFn[kKRows + 1] = {nullptr, block_rows<1, F, Acts>, block_rows<2, F, Acts>, block_rows<3, F, Acts>, block_rows<4, F, Acts>,
+    block_rows<5, F, Acts>, block_rows<6, F, Acts>, block_rows<7, F, Acts>, block_rows<8, F, Acts>};
 
 inline std::size_t least(std::size_t a, std::size_t b) { return a < b ? a : b; }
+// Rows per kernel call: 9 rows are 5 + 4, not 8 + 1, because a call reads the weights again however few rows it has
+inline std::size_t even_rows(std::size_t M) {
+    const std::size_t calls = (M + kKRows - 1) / kKRows;
+    return (M + calls - 1) / calls;
+}
 
 template <WeightFormat F>
 void run(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc) {
     constexpr std::size_t bytes = compact_block(F, kLanes).bytes;
     const std::size_t blocks = nb / 8, pass = M > 1 ? 8 : blocks; // up to 27 KB of weights stay in the first-level cache for all rows
+    const std::size_t rows = even_rows(M);
     std::size_t n = 0;
     if (M == 1) // memory is the limit: two panels in turn keep two hardware prefetch streams busy
         for (; n + 2 <= panels; n += 2, p += 2 * blocks * bytes)
@@ -144,17 +149,17 @@ void run(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t 
             }
     for (; n < panels; ++n, p += blocks * bytes)
         for (std::size_t k = 0; k < blocks; k += pass)
-            for (std::size_t m = 0; m < M; m += kRows)
-                kBlockFn<F, RowActs>[least(M - m, kRows)](RowActs{a + m * nb + 8 * k, nb}, p + k * bytes, least(blocks - k, pass), c + m * ldc + n * kLanes, ldc, k == 0);
+            for (std::size_t m = 0; m < M; m += rows)
+                kBlockFn<F, RowActs>[least(M - m, rows)](RowActs{a + m * nb + 8 * k, nb}, p + k * bytes, least(blocks - k, pass), c + m * ldc + n * kLanes, ldc, k == 0);
 }
 template <WeightFormat F>
 void run_strips(const std::uint8_t* strips, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc) {
-    constexpr std::size_t bytes = compact_block(F, kLanes).bytes, act = ActStrip::block_bytes(kRows), pass = 8;
+    constexpr std::size_t bytes = compact_block(F, kLanes).bytes, act = ActStrip::block_bytes(kKRows), pass = 8;
     const std::size_t blocks = nb / 8;
     for (std::size_t n = 0; n < panels; ++n, p += blocks * bytes)
         for (std::size_t k = 0; k < blocks; k += pass)
-            for (std::size_t m = 0; m < M; m += kRows)
-                kBlockFn<F, StripActs<kRows>>[least(M - m, kRows)](StripActs<kRows>{strips + (m / kRows * nb + 8 * k) * act}, p + k * bytes, least(blocks - k, pass),
+            for (std::size_t m = 0; m < M; m += kKRows)
+                kBlockFn<F, StripActs<kKRows>>[least(M - m, kKRows)](StripActs<kKRows>{strips + (m / kKRows * nb + 8 * k) * act}, p + k * bytes, least(blocks - k, pass),
                                                                    c + m * ldc + n * kLanes, ldc, k == 0);
 }
 
@@ -230,7 +235,7 @@ void run_plain_strips(const std::uint8_t* strips, std::size_t M, const std::uint
 }
 
 constexpr CompactKernel kKernel{"avx512_vnni", kLanes, run<WeightFormat::Q4_K_PANELS>, run<WeightFormat::Q5_K_PANELS>, run<WeightFormat::Q6_K_PANELS>, run_plain<true>, run_plain<false>,
-    kRows, run_strips<WeightFormat::Q4_K_PANELS>, run_strips<WeightFormat::Q5_K_PANELS>, run_strips<WeightFormat::Q6_K_PANELS>, run_plain_strips<true>, run_plain_strips<false>};
+    kKRows, kRows, run_strips<WeightFormat::Q4_K_PANELS>, run_strips<WeightFormat::Q5_K_PANELS>, run_strips<WeightFormat::Q6_K_PANELS>, run_plain_strips<true>, run_plain_strips<false>};
 
 // ---- weights decoded on the fly ----
 // 16 rows at a time become one panel of unsigned bytes: per block of 32 columns (16 for Q6_K) 16 scales, 16 offsets and

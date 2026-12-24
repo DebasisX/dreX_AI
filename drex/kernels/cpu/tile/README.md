@@ -34,7 +34,7 @@ load it again for every range, and the shared cache became the limit. Layers too
 feed-forward block) are cut along their columns too; the sums of a piece then wait in memory between the cuts. Neither changes the
 order of additions. Working buffers of this size use 2 MB pages.
 
-**Interleaved activations.** For many rows the integer panel kernels read strips of 12 (AVX-512) or 6 (AVX2) rows side by side
+**Interleaved activations.** For many rows the integer panel kernels read strips of rows side by side: 12 (Q8_0 and Q4_0) or 8 (K-quants) on AVX-512, 6 on AVX2
 (`ActStrip`) instead of separate rows, with the same bits: 8-16% faster on AVX-512 VNNI, 2-6% on AVX-VNNI.
 
 **Tried and not used.** AMX-INT8 on the packed weights: a scale for every 32 columns leaves the tiles half empty and needs a float

@@ -85,9 +85,10 @@ struct CompactKernel {
     Run q4, q5, q6, q8_0, q4_0;   // nullptr = format not handled
     Run run(WeightFormat panels) const noexcept { return pick(panels, q4, q5, q6, q8_0, q4_0); }
 
-    // The same from strips of `strip_rows` rows, with the same bits
+    // The same from strips of `strip_rows(panels)` rows, with the same bits
     using RunStrips = void (*)(const std::uint8_t* strips, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc);
-    std::size_t strip_rows;
+    std::size_t k_strip_rows, plain_strip_rows;
+    std::size_t strip_rows(WeightFormat panels) const noexcept { return compact_cols(panels) == 32 ? plain_strip_rows : k_strip_rows; }
     RunStrips s4, s5, s6, s8_0, s4_0;
     RunStrips run_strips(WeightFormat panels) const noexcept { return pick(panels, s4, s5, s6, s8_0, s4_0); }
 

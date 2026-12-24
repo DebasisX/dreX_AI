@@ -272,7 +272,7 @@ DREX_TEST(compact_panels_match_reference_and_single_rows, "kernels,cpu,tile,quan
             t.expect(lost == 0, what + std::to_string(lost) + " rows changed in the round trip");
             std::vector<float> c(M * wide), one(wide);
             k->run(f)(q.data(), M, p.data(), panels, K / 32, c.data(), wide);
-            const std::size_t R = k->strip_rows, per = K / 32 * tile::ActStrip::block_bytes(R);
+            const std::size_t R = k->strip_rows(f), per = K / 32 * tile::ActStrip::block_bytes(R);
             aligned_vector<std::uint8_t> strips((M + R - 1) / R * per);
             for (std::size_t m = 0; m < M; m += R) tile::pack_act_strip(q.data() + m * K / 32, K / 32, std::min(R, M - m), R, K / 32, strips.data() + m / R * per);
             std::vector<float> from_strips(M * wide);
