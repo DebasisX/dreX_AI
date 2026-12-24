@@ -2944,6 +2944,11 @@ inline void dequantize_row_to_f32(const QuantLinearWeight& W, std::size_t row_id
     detail::dequantize_row_impl<float>(W, row_idx, out);
 }
 
+#if defined(__AVX512F__) || (defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))) || defined(__aarch64__)
+#define DREX_HAS_F16_GEMV_VARIANTS 1
+namespace detail { inline float dot_f16_row(const float* __restrict a, const std::uint16_t* __restrict w, std::size_t K) noexcept; }
+#endif
+
 // ============================================================================
 // AVX-512 / AVX2 Vectorized Single-Row Dot Product: dot(a[K], W[row_idx, K])
 // ============================================================================
@@ -3004,33 +3009,14 @@ inline float dot_f32_quant_row(const float* __restrict a,
         }
         case WeightFormat::F16: {
             const std::uint16_t* wr = reinterpret_cast<const std::uint16_t*>(W.ptr) + row_idx * K;
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
+            return detail::dot_f16_row(a, wr, K);
+#else
             float s = 0.0f;
-            std::size_t k = 0;
-#if defined(__AVX512F__)
-            __m512 acc0 = _mm512_setzero_ps(), acc1 = _mm512_setzero_ps();
-            __m512 acc2 = _mm512_setzero_ps(), acc3 = _mm512_setzero_ps();
-            for (; k + 64 <= K; k += 64) {
-                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k +  0), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k +  0))), acc0);
-                acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 16), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 16))), acc1);
-                acc2 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 32), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 32))), acc2);
-                acc3 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k + 48), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k + 48))), acc3);
-            }
-            for (; k + 16 <= K; k += 16) {
-                acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + k), _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(wr + k))), acc0);
-            }
-            s = simd::hsum_avx512(_mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3)));
-#elif defined(__AVX2__) && defined(__F16C__)
-            __m256 acc = _mm256_setzero_ps();
-            for (; k + 8 <= K; k += 8) {
-                __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wr + k));
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_cvtph_ps(raw), acc);
-            }
-            s = simd::hsum_avx2(acc);
-#endif
-            for (; k < K; ++k) s += a[k] * fp16_to_f32(wr[k]);
+            for (std::size_t k = 0; k < K; ++k) s += a[k] * fp16_to_f32(wr[k]);
             return s;
+#endif
         }
-
         case WeightFormat::F32: {
             const float* wr = reinterpret_cast<const float*>(W.ptr) + row_idx * K;
             float s = 0.0f;
@@ -3871,43 +3857,6 @@ inline void gemm_q8_0_mr_nr4(
     }
 }
 
-template <std::size_t MR>
-inline void gemm_f16_mr_nr4(
-    float* __restrict c_out, std::size_t ldc,
-    const float* __restrict a_wide, std::size_t lda,
-    const std::uint16_t* __restrict w_row0, std::size_t ldw,
-    std::size_t K,
-    const float* bias4) noexcept
-{
-    __m512 acc[MR][4];
-    for (std::size_t m = 0; m < MR; ++m)
-        for (std::size_t r = 0; r < 4; ++r)
-            acc[m][r] = _mm512_setzero_ps();
-
-    std::size_t k = 0;
-    for (; k + 16 <= K; k += 16) {
-        __m512 w[4];
-        for (std::size_t r = 0; r < 4; ++r) {
-            w[r] = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(w_row0 + r * ldw + k)));
-        }
-        for (std::size_t m = 0; m < MR; ++m) {
-            __m512 a = _mm512_loadu_ps(a_wide + m * lda + k);
-            for (std::size_t r = 0; r < 4; ++r) {
-                acc[m][r] = _mm512_fmadd_ps(a, w[r], acc[m][r]);
-            }
-        }
-    }
-    for (std::size_t m = 0; m < MR; ++m) {
-        for (std::size_t r = 0; r < 4; ++r) {
-            float sum = simd::hsum_avx512(acc[m][r]);
-            for (std::size_t kt = k; kt < K; ++kt) {
-                sum += a_wide[m * lda + kt] * fp16_to_f32(w_row0[r * ldw + kt]);
-            }
-            c_out[m * ldc + r] = sum + (bias4 ? bias4[r] : 0.0f);
-        }
-    }
-}
-
 inline float gemv_f16_nr1(
     const float* __restrict a,
     const std::uint16_t* __restrict w,
@@ -3997,15 +3946,14 @@ inline void gemv_f16_nr2(
 // prefetch). drex_probe sweeps NR x UNROLL x HINT on both L1d-way-aliased and unaliased
 // strides; the planner picks the measured winner per row stride at O(1) cost.
 // ============================================================================
-#if defined(__AVX512F__) || (defined(__AVX2__) && (defined(__F16C__) || defined(_MSC_VER))) || defined(__aarch64__)
-#define DREX_HAS_F16_GEMV_VARIANTS 1
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
 namespace detail {
 
 struct F16Vec {
 #if defined(__AVX512F__)
     using reg = __m512;
     static constexpr std::size_t W = 16;
-    static constexpr std::size_t kMaxAcc = 16;   // 32 ZMM: up to 16 accumulators + loads
+    static constexpr std::size_t kRegisters = 32;
     static reg zero() noexcept { return _mm512_setzero_ps(); }
     static reg load_w(const std::uint16_t* p) noexcept { return _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p))); }
     static reg load_a(const float* p) noexcept { return _mm512_loadu_ps(p); }
@@ -4018,7 +3966,7 @@ struct F16Vec {
 #elif defined(__AVX2__)
     using reg = __m256;
     static constexpr std::size_t W = 8;
-    static constexpr std::size_t kMaxAcc = 8;    // 16 YMM
+    static constexpr std::size_t kRegisters = 16;
     static reg zero() noexcept { return _mm256_setzero_ps(); }
     static reg load_w(const std::uint16_t* p) noexcept { return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p))); }
     static reg load_a(const float* p) noexcept { return _mm256_loadu_ps(p); }
@@ -4036,7 +3984,7 @@ struct F16Vec {
 #else // __aarch64__ NEON: one "vector" = 8 lanes held in two float32x4_t
     struct reg { float32x4_t lo, hi; };
     static constexpr std::size_t W = 8;
-    static constexpr std::size_t kMaxAcc = 12;   // 32 V regs
+    static constexpr std::size_t kRegisters = 16; // pairs of the 32 V registers
     static reg zero() noexcept { return {vdupq_n_f32(0.0f), vdupq_n_f32(0.0f)}; }
     static reg load_w(const std::uint16_t* p) noexcept {
         uint16x8_t h = vld1q_u16(p);
@@ -4057,7 +4005,9 @@ inline float act_scalar(const float* a, std::size_t k) noexcept { return a[k]; }
 inline float act_scalar(const bf16* a, std::size_t k) noexcept { return a[k].to_float(); }
 
 // NR rows of W[N, K] (fp16, row stride ldw) dotted with one activation row `a` (fp32 or bf16).
-// UNROLL vectors per K step; independent accumulators per row = min(UNROLL, kMaxAcc / NR).
+// UNROLL vectors per K step. One accumulator per output, in every F16 kernel: then a token has the same bits next to any number of
+// others, with any number of threads and in leftover rows. 4 or 8 outputs at a time keep the FMA units busy enough: the weights
+// arrive from memory more slowly.
 template <std::size_t NR, std::size_t UNROLL, int HINT, typename ActT>
 inline void gemv_f16_rows(float* __restrict out,
                           const ActT* __restrict a,
@@ -4066,12 +4016,9 @@ inline void gemv_f16_rows(float* __restrict out,
                           const float* __restrict bias) noexcept {
     using V = F16Vec;
     constexpr std::size_t W = V::W;
-    constexpr std::size_t ACC_RAW = V::kMaxAcc / NR;
-    constexpr std::size_t ACC = ACC_RAW == 0 ? 1 : (ACC_RAW < UNROLL ? ACC_RAW : UNROLL);
     constexpr std::size_t STEP = W * UNROLL;
-    typename V::reg acc[NR][ACC];
-    for (std::size_t r = 0; r < NR; ++r)
-        for (std::size_t u = 0; u < ACC; ++u) acc[r][u] = V::zero();
+    typename V::reg acc[NR];
+    for (std::size_t r = 0; r < NR; ++r) acc[r] = V::zero();
 
     std::size_t k = 0;
     for (; k + STEP <= K; k += STEP) {
@@ -4085,22 +4032,62 @@ inline void gemv_f16_rows(float* __restrict out,
         }
         for (std::size_t u = 0; u < UNROLL; ++u) {
             const typename V::reg av = V::load_a(a + k + u * W);
-            for (std::size_t r = 0; r < NR; ++r) {
-                acc[r][u % ACC] = V::fma(av, V::load_w(w0 + r * ldw + k + u * W), acc[r][u % ACC]);
-            }
+            for (std::size_t r = 0; r < NR; ++r) acc[r] = V::fma(av, V::load_w(w0 + r * ldw + k + u * W), acc[r]);
         }
     }
     for (; k + W <= K; k += W) {
         const typename V::reg av = V::load_a(a + k);
-        for (std::size_t r = 0; r < NR; ++r) acc[r][0] = V::fma(av, V::load_w(w0 + r * ldw + k), acc[r][0]);
+        for (std::size_t r = 0; r < NR; ++r) acc[r] = V::fma(av, V::load_w(w0 + r * ldw + k), acc[r]);
     }
     for (std::size_t r = 0; r < NR; ++r) {
-        typename V::reg t = acc[r][0];
-        for (std::size_t u = 1; u < ACC; ++u) t = V::add(t, acc[r][u]);
-        float sum = V::hsum(t);
+        float sum = V::hsum(acc[r]);
         for (std::size_t kt = k; kt < K; ++kt) sum += act_scalar(a, kt) * fp16_to_f32(w0[r * ldw + kt]);
         out[r] = sum + (bias ? bias[r] : 0.0f);
     }
+}
+inline float dot_f16_row(const float* __restrict a, const std::uint16_t* __restrict w, std::size_t K) noexcept {
+    float out;
+    gemv_f16_rows<1, 8, 0>(&out, a, w, K, K, 0, nullptr);
+    return out;
+}
+
+// MR activation rows with 4 weight rows, which are converted once for all of them
+template <std::size_t MR>
+inline void gemm_f16_mr_nr4(float* __restrict c_out, std::size_t ldc, const float* __restrict a_wide, std::size_t lda,
+                            const std::uint16_t* __restrict w_row0, std::size_t ldw, std::size_t K, const float* bias4) noexcept {
+    using V = F16Vec;
+    typename V::reg acc[MR][4];
+    for (std::size_t m = 0; m < MR; ++m)
+        for (std::size_t r = 0; r < 4; ++r) acc[m][r] = V::zero();
+    std::size_t k = 0;
+    for (; k + V::W <= K; k += V::W) {
+        typename V::reg a[MR];
+        for (std::size_t m = 0; m < MR; ++m) a[m] = V::load_a(a_wide + m * lda + k);
+        for (std::size_t r = 0; r < 4; ++r) {
+            const typename V::reg w = V::load_w(w_row0 + r * ldw + k);
+            for (std::size_t m = 0; m < MR; ++m) acc[m][r] = V::fma(a[m], w, acc[m][r]);
+        }
+    }
+    for (std::size_t m = 0; m < MR; ++m)
+        for (std::size_t r = 0; r < 4; ++r) {
+            float sum = V::hsum(acc[m][r]);
+            for (std::size_t kt = k; kt < K; ++kt) sum += a_wide[m * lda + kt] * fp16_to_f32(w_row0[r * ldw + kt]);
+            c_out[m * ldc + r] = sum + (bias4 ? bias4[r] : 0.0f);
+        }
+}
+// All M rows, `most` at a time as far as the registers go (32: 8 or 6 rows; 16: 3 rows)
+inline void gemm_f16_by_4(float* __restrict c, const float* __restrict a, std::size_t M, const std::uint16_t* __restrict w, std::size_t K,
+                          const float* bias4, std::size_t most = 6) noexcept {
+    std::size_t m = 0;
+    if constexpr (F16Vec::kRegisters == 32) {
+        if (most >= 8) for (; m + 8 <= M; m += 8) gemm_f16_mr_nr4<8>(c + m * 4, 4, a + m * K, K, w, K, K, bias4);
+        if (most >= 6) for (; m + 6 <= M; m += 6) gemm_f16_mr_nr4<6>(c + m * 4, 4, a + m * K, K, w, K, K, bias4);
+        for (; m + 4 <= M; m += 4) gemm_f16_mr_nr4<4>(c + m * 4, 4, a + m * K, K, w, K, K, bias4);
+    } else {
+        for (; m + 3 <= M && M - m != 4; m += 3) gemm_f16_mr_nr4<3>(c + m * 4, 4, a + m * K, K, w, K, K, bias4);
+    }
+    for (; m + 2 <= M; m += 2) gemm_f16_mr_nr4<2>(c + m * 4, 4, a + m * K, K, w, K, K, bias4);
+    for (; m < M; ++m)         gemm_f16_mr_nr4<1>(c + m * 4, 4, a + m * K, K, w, K, K, bias4);
 }
 
 template <std::size_t NR, std::size_t UNROLL, int HINT, typename ActT>
@@ -4129,7 +4116,8 @@ inline GemvF16Fn<ActT> pick_gemv_f16_fn(std::size_t unroll, int hint) noexcept {
     return &gemv_f16_slice<NR, 8, 0, ActT>;
 }
 
-// Rows [n0, n1) of W -> out_f32[0 .. n1-n0). NR in {1,2,4,8}, UNROLL in {4,8}, hint in {None,T0,NTA}.
+// Rows [n0, n1) of W -> out_f32[0 .. n1-n0). NR in {4,8}, UNROLL in {4,8}, hint in {None,T0,NTA}. Profiles from before revision 14
+// may ask for 1 or 2 rows, which were fast with several accumulators per row: they get 4 rows and a prefetch.
 template <typename ActT>
 inline void gemv_f16_dispatch(float* __restrict out_f32,
                               const ActT* __restrict a,
@@ -4138,13 +4126,14 @@ inline void gemv_f16_dispatch(float* __restrict out_f32,
                               std::size_t nr, std::size_t unroll,
                               PrefetchHint hint, std::size_t prefetch_bytes,
                               const float* __restrict bias) noexcept {
+    if (nr < 4) {
+        nr = 4;
+        hint = PrefetchHint::T0;
+        prefetch_bytes = 512;
+    }
     const int h = static_cast<int>(hint);
     const std::size_t pf_elems = (hint == PrefetchHint::None) ? 0 : prefetch_bytes / sizeof(std::uint16_t);
-    const std::size_t nr_eff = nr >= 8 ? 8 : (nr >= 4 ? 4 : (nr >= 2 ? 2 : 1));
-    GemvF16Fn<ActT> fn_nr = nr_eff == 8 ? pick_gemv_f16_fn<8, ActT>(unroll, h)
-                          : nr_eff == 4 ? pick_gemv_f16_fn<4, ActT>(unroll, h)
-                          : nr_eff == 2 ? pick_gemv_f16_fn<2, ActT>(unroll, h)
-                                        : pick_gemv_f16_fn<1, ActT>(unroll, h);
+    const GemvF16Fn<ActT> fn_nr = nr >= 8 ? pick_gemv_f16_fn<8, ActT>(unroll, h) : pick_gemv_f16_fn<4, ActT>(unroll, h);
     fn_nr(out_f32, a, w + n0 * K, K, n1 - n0, pf_elems, bias ? bias + n0 : nullptr);
 }
 
@@ -4177,6 +4166,12 @@ inline void dot4_f32_quant_rows(const float* __restrict a,
 {
     const std::size_t K = W.cols;
     (void)K;
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
+    if (W.format == WeightFormat::F16) {
+        detail::gemm_f16_mr_nr4<1>(out, 4, a, K, reinterpret_cast<const std::uint16_t*>(W.ptr) + row0 * K, K, K, bias4);
+        return;
+    }
+#endif
 #if defined(__AVX512F__)
     if (W.is_pure_bf16()) {
         micro::gemv_nt_micro_f32_bf16<4>(out, a, reinterpret_cast<const bf16*>(W.ptr) + row0 * K, K, K, bias4, false, 0);
@@ -4190,10 +4185,6 @@ inline void dot4_f32_quant_rows(const float* __restrict a,
     if (W.format == WeightFormat::GGUF_Q4_0) {
         const std::size_t stride = (K / 32) * 18;
         detail::gemm_q4_0_mr_nr4<1>(out, 4, a, K, W.ptr + row0 * stride, stride, bias4);
-        return;
-    }
-    if (W.format == WeightFormat::F16) {
-        detail::gemm_f16_mr_nr4<1>(out, 4, a, K, reinterpret_cast<const std::uint16_t*>(W.ptr) + row0 * K, K, K, bias4);
         return;
     }
     if (W.format == WeightFormat::GGUF_Q4_K) {
@@ -4406,6 +4397,12 @@ inline void compute_quant_m_by_4_f32(
     const float* __restrict a_wide, std::size_t M, std::size_t K,
     const QuantLinearWeight& W, std::size_t row0, const float* bias4) noexcept
 {
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
+    if (W.format == WeightFormat::F16) {
+        gemm_f16_by_4(c_tmp, a_wide, M, reinterpret_cast<const std::uint16_t*>(W.ptr) + row0 * K, K, bias4);
+        return;
+    }
+#endif
 #if defined(__AVX512F__)
     if (W.format == WeightFormat::GGUF_Q4_0) {
         const std::size_t stride = (K / 32) * 18;
@@ -4423,15 +4420,6 @@ inline void compute_quant_m_by_4_f32(
         for (; m + 4 <= M; m += 4) gemm_q8_0_mr_nr4<4>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, stride, bias4);
         for (; m + 2 <= M; m += 2) gemm_q8_0_mr_nr4<2>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, stride, bias4);
         for (; m < M; ++m)         dot4_f32_quant_rows(a_wide + m * K, W, row0, bias4, c_tmp + m * 4);
-        return;
-    }
-    if (W.format == WeightFormat::F16) {
-        const std::uint16_t* wr = reinterpret_cast<const std::uint16_t*>(W.ptr) + row0 * K;
-        std::size_t m = 0;
-        for (; m + 6 <= M; m += 6) gemm_f16_mr_nr4<6>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
-        for (; m + 4 <= M; m += 4) gemm_f16_mr_nr4<4>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
-        for (; m + 2 <= M; m += 2) gemm_f16_mr_nr4<2>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
-        for (; m < M; ++m)         gemm_f16_mr_nr4<1>(c_tmp + m * 4, 4, a_wide + m * K, K, wr, K, K, bias4);
         return;
     }
 #endif
@@ -4593,7 +4581,7 @@ inline void compute_quant_rows_bf16(
         return;
     }
 
-#if defined(__AVX512F__)
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
     if (W.format == WeightFormat::F16) {
         // Profile-driven L2 M-tile (plan.mc) & register-tile rows (plan.mr) for F16 prefill
         const bool f16_plan = (plan.fmt == WeightFormat::F16);
@@ -4607,16 +4595,7 @@ inline void compute_quant_rows_bf16(
             for (; n + 4 <= n1; n += 4) {
                 const float* b4 = bias ? (bias + n) : nullptr;
                 const std::uint16_t* wr = wf + n * K;
-                std::size_t m = 0;
-                if (mr_top >= 8) {
-                    for (; m + 8 <= mb; m += 8) gemm_f16_mr_nr4<8>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
-                }
-                if (mr_top >= 6) {
-                    for (; m + 6 <= mb; m += 6) gemm_f16_mr_nr4<6>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
-                }
-                for (; m + 4 <= mb; m += 4) gemm_f16_mr_nr4<4>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
-                for (; m + 2 <= mb; m += 2) gemm_f16_mr_nr4<2>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
-                for (; m < mb; ++m)         gemm_f16_mr_nr4<1>(c_m4.data() + m * 4, 4, a_wide + (m0 + m) * K, K, wr, K, K, b4);
+                gemm_f16_by_4(c_m4.data(), a_wide + m0 * K, mb, wr, K, b4, mr_top);
                 for (std::size_t i = 0; i < mb; ++i) {
                     bf16* cm = c_base + (m0 + i) * out_stride + out_col_offset + n;
                     const float* src = c_m4.data() + i * 4;

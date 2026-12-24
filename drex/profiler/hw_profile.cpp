@@ -354,11 +354,12 @@ CpuDtypeKernelPolicy HardwareProfile::default_cpu_policy(const std::string& dtyp
     p.direct_bf16_act     = false;
 
     if (dtype == "f16") {
-        // Native F16C / AVX-512 FP16 GEMV: single-row streaming, 8x16 K-unroll, HW prefetchers only
-        p.gemv_nr = p.gemv_nr_aliased = 1;
+        // One accumulator per output (quant_weights.hpp), so several rows at a time
+        p.gemv_nr             = 4;
+        p.gemv_nr_aliased     = 8;
         p.gemv_k_unroll       = 8;
-        p.gemv_prefetch_bytes = 0;
-        p.gemv_prefetch_hint  = PrefetchHint::None;
+        p.gemv_prefetch_bytes = 512;
+        p.gemv_prefetch_hint  = PrefetchHint::T0;
         p.gemm_mr             = (best_isa >= IsaLevel::AVX512F) ? 6 : 4;
         p.gemm_nr             = 4;
         p.gemm_mc             = 48;

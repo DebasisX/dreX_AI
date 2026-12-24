@@ -48,7 +48,9 @@ drex_cli --mode chat|bench|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
 | `--kv-dtype <fmt>` | KV cache precision: `bf16`, `int8`, `fp8`, `q4_0` |
 | `--batch <N>` | batch size (default from the profile) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `--seed` | sampling (temperature 0 is greedy) |
-| `--speculative`, `--draft-model <path>`, `--draft-k <K>` | lossless speculative decoding with a draft model or n-gram lookup |
+| `--speculative`, `--no-speculative` | guess tokens from earlier text and check several at once, with the same output (default: on where the CPU runs the model, off in `--mode bench`) |
+| `--draft-model <path>` | let a small model with the same vocabulary guess too |
+| `--draft-k <K>` | most guesses per step (default: as many as pay off, measured while running) |
 | `--hw-cpu`, `--hw-gpu`, `--hw-npu`, `--hw-all`, `--hw <spec>`, `--no-hetero` | devices to use (`--hw cpu+gpu`, ...); `--no-hetero` is CPU only |
 | `--tune <mode>` | execution strategy: `auto` (default), `quick`, `deep`, `verify`, `offline`, `off` |
 | `--tune-budget <s>` | startup time `auto` and `quick` may spend tuning (default 10) |
@@ -72,6 +74,7 @@ drex_serve --model <path.gguf|hf_dir> [options]
   --kv-blocks <N>      physical paged-KV blocks (default: 1024)
   --prompt-step-ms <N> about how long running requests wait for a piece of another prompt (default: 200; CPU serving)
   --no-prefix-cache    compute every prompt from the start, also when an earlier one began the same way
+  --no-speculative     do not guess tokens from earlier text (guesses never change an answer, only its speed)
   --kv-dtype <fmt>     bf16 | int8 | fp8 | q4_0 (default: bf16)
   --hw <mask>          all | cpu | gpu | npu | cpu+gpu | cuda | rocm (default: all)
   --no-hetero          CPU only

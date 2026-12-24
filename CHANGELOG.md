@@ -21,6 +21,12 @@
 - **Faster prompts**: the prompt drivers keep a piece of the prompt in each core's cache while they work through all the weights, and
   cut wide layers along their columns. Quantized weights are decoded 30% faster for AMX, and the integer kernels read
   interleaved activations.
+- **Speculative decoding decides for itself** how many guesses to check, from measured step costs and hit rates, and stops when they do not
+  pay off. On by default on the CPU, in `generate` and `drex_serve` (`--no-speculative`, `DREX_SPECULATE=off`). `draft_k` is now an upper
+  limit, 0 by default. A draft model says how sure it is and is skipped when reading a long prompt costs more than it brings.
+- **Fixed:** speculative decoding ignored repeat, presence and frequency penalties and used other random numbers than plain decoding.
+- **Fixed:** F16 tokens could differ in the last bits with other requests running, with guesses, or with another number of threads.
+  Batches of F16 requests are also faster without AVX-512.
 - **Serving on the CPU** (`drex_serve`): a long prompt is computed in pieces between the tokens of running requests, so it no longer
   freezes them for seconds. Repeated prompt beginnings are computed once (prefix cache). When the cache is full, a request is
   paused and finished later; before, running requests were cut off with finish reason `length`. An answer no longer depends on

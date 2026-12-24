@@ -182,19 +182,23 @@ public:
         return true;
     }
 
+    // Forget everything after the first `tokens` tokens (guesses that were wrong)
+    void rewind_sequence(std::uint64_t seq_id, std::size_t tokens) {
+        const auto it = seqs_.find(seq_id);
+        if (it == seqs_.end() || it->second.seq_len <= tokens) return;
+        it->second.seq_len = tokens;
+        while (it->second.block_table.size() > (tokens + block_size_ - 1) / block_size_) {
+            release_block(it->second.block_table.back());
+            it->second.block_table.pop_back();
+        }
+    }
+
     void free_sequence(std::uint64_t seq_id) {
         auto it = seqs_.find(seq_id);
         if (it == seqs_.end()) return;
         // Last block first: a prefix is worth more than what follows it, so it should be evicted later
         for (auto b = it->second.block_table.rbegin(); b != it->second.block_table.rend(); ++b) {
-            const std::uint32_t blk = *b;
-            if (blk < block_refcounts_.size() && block_refcounts_[blk] > 0) {
-                --block_refcounts_[blk];
-                if (block_refcounts_[blk] == 0) {
-                    if (blk < cache_info_.size() && cache_info_[blk].key != 0) cache_info_[blk].idle = idle_.insert(idle_.end(), blk);
-                    else free_blocks_.push_back(blk);
-                }
-            }
+            release_block(*b);
         }
         seqs_.erase(it);
     }
@@ -296,6 +300,11 @@ private:
             h ^= h >> 32;
         }
         return h == 0 ? 1 : h;
+    }
+    void release_block(std::uint32_t blk) {
+        if (blk >= block_refcounts_.size() || block_refcounts_[blk] == 0 || --block_refcounts_[blk] > 0) return;
+        if (blk < cache_info_.size() && cache_info_[blk].key != 0) cache_info_[blk].idle = idle_.insert(idle_.end(), blk);
+        else free_blocks_.push_back(blk);
     }
     bool take_block(std::uint32_t& blk) {
         if (!free_blocks_.empty()) {

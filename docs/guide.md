@@ -166,7 +166,7 @@ stored in the per-user cache and later starts reuse it. See [drex/tuner](#guide-
 | `/models`, `/load <idx\|path>` | list local `.gguf` models and switch without restarting |
 | `/hw <spec>` | device selection: `cpu`, `gpu`, `npu`, `cpu+gpu`, `all` |
 | `/hetero on\|off` | heterogeneous or CPU-only execution |
-| `/spec on\|off` | n-gram speculative decoding |
+| `/spec on\|off` | guess tokens and check several at once (same output) |
 | `/temp <v>`, `/max <N>` | sampling temperature, max tokens per reply |
 | `/clear`, `/help`, `/exit` | clear conversation and KV cache, help, quit |
 
@@ -1123,14 +1123,24 @@ hidden   = hidden + mlp_out
 ```
 After all layers: `final_norm` -> `LmHead` -> argmax/sample.
 
-### Speculative decoding (lossless speedup)
+### Speculative decoding (same output, faster)
 
-Decode is memory-bound, so verifying K tokens costs almost the same as generating 1.
+One token needs a pass over all weights, and memory sets its speed. Checking a few guessed tokens in the same pass costs little more.
 
-1. A cheap **drafter** proposes up to K tokens: either a small *draft model* (`load_draft_model`), or **n-gram prompt lookup** (search the history for the last 3–4 tokens, copy what followed; zero RAM, `draft_ngram_lookup` in `drex/execution/runtime.cpp`).
-2. The big model runs `forward_verify_batch([cur, d0..dK-1])` as **one** M=K+1 GEMM and returns its own prediction at each position.
-3. Accept draft tokens while `draft[j] == pred[j]`; the first mismatch uses the model's prediction. Then `kv_cache.rewind(...)` discards rejected K/V entries.
-4. Output is **identical** to normal greedy decoding (hence "lossless"). Only models where `supports_speculative()` is true (no DeltaNet recurrent state) can do this.
+1. **Guess.** `LookupDrafter` (`drex/execution/speculation.hpp`) finds the longest earlier match of the last tokens in prompt and output
+   and proposes what followed. With `load_draft_model`, a small model guesses when that promises more.
+2. **Choose how many**, for every step: the number with the most expected tokens per second. It follows from two things measured while
+   running: what a step with n rows costs (`StepCost`) and how often guesses of this kind were right (`HitRate`). It can be zero, for
+   example for free text or on a machine where rows are expensive.
+3. **Check.** `forward_verify_batch([current token, guesses...])` runs all of them in one pass and returns the tokens the model produces,
+   up to the first that differs from its guess. `rewind` drops the rest from the cache.
+
+The output is **identical** to plain decoding, for greedy decoding and for sampling with penalties: rows are computed with the bits of single
+tokens, penalties see the same tokens, and rejected rows draw no random numbers. This needs at most 14 guesses for one sequence (from 16 rows
+on, attention uses the prompt kernels) and 31 rows in a step. Models with recurrent state (`supports_speculative()` false) decode plainly.
+
+It is on by default where the CPU runs the model, in `generate` and in `drex_serve` (guesses share the step with the other running requests).
+On other devices ask for it: `--speculative`, `generate_speculative` or a draft model.
 
 ### Batching (`B >= 1`)
 
@@ -1424,8 +1434,9 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 
 #### Native F16 Kernels (`quant_weights.hpp`)
 `F16` (IEEE binary16) weights run without converting to BF16. On AVX-512, AVX2+F16C (`vcvtph2ps`) and ARM64 NEON (native FP16 loads), rows are widened to FP32 inside the kernel:
-- **Decode (`gemv_f16_dispatch` → `gemv_f16_rows`):** compiled variants for 1, 2, 4 and 8 rows × K-unroll × prefetch hint, selected by the F16 policy (this replaced the old fixed one-row `gemv_f16_nr1`); activations can be read as BF16 directly (`direct_bf16_act`) instead of being widened to FP32 first.
-- **Prefill / batches (`gemm_f16_mr_nr4<MR>`):** `MR ∈ {6, 4, 2, 1}` × `NR = 4` register tiles, with `MC` from the policy.
+- **One accumulator per output** in every F16 kernel, so the order of additions is always the same: a token has the same bits alone, next to other rows, in leftover rows and with any number of threads (the tile kernels for prompts are the exception, as for every format).
+- **Decode (`gemv_f16_dispatch` → `gemv_f16_rows`):** 4 or 8 rows × K-unroll × prefetch hint, selected by the F16 policy; activations can be read as BF16 directly (`direct_bf16_act`) instead of being widened to FP32 first.
+- **Batches, guesses and short prompts (`gemm_f16_by_4`):** `MR ∈ {8, 6, 4, 2, 1}` (AVX-512, NEON) or `{3, 2, 1}` (AVX2) × `NR = 4` rows, converting the weights once for all of them, with `MC` from the policy.
 - Every combination is checked against an FP64 reference in `drex_test_kernels_cpu` (`f16_gemv_gemm_all_policy_variants_vs_fp64`).
 
 #### Intel AMX Tile Kernels (`drex/kernels/cpu/amx_kernels.hpp`)
@@ -1784,6 +1795,7 @@ pipelines. Every front end (`drex_cli`, `drex_serve`, Python, Android) goes thro
 | `weight_prep.hpp`, `weight_prep.cpp` | `PreparedWeights`: chooses, packs and pages in the CPU weights while the model loads |
 | `continuous_scheduler.hpp` | `ContinuousBatchScheduler`: iteration-level batching over the paged KV cache (`drex_serve`) |
 | `paged_kv_cache.hpp` | `PagedKVCache`: 16-token blocks, copy-on-write sharing, prefix cache |
+| `speculation.hpp` | speculative decoding: cost of a step by rows, lookup drafter, how many guesses to check |
 | `perf_monitor.hpp` | latency recording and drift detection for the active strategy |
 | `npu_cache.hpp` | `NpuBinaryCache`: compiled NPU graphs on disk |
 
@@ -1809,7 +1821,9 @@ Reference: [docs/reference/c-api.md](#guide-docs-reference-c-api-md), [docs/refe
   Only a request that is alone and fills the whole cache ends early.
 * **Prefix cache.** Full blocks of computed prompts stay findable by their tokens until the space is needed; the block unused for
   longest goes first. At least 32 tokens of every prompt are computed, so a reused prefix gives the same bits.
-* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache.
+* **Guesses.** Rows for guessed tokens join a decode step while they raise the expected tokens per second over all running requests
+  (`speculation.hpp`). They never take the last cache blocks and never change an answer.
+* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache or guesses.
 
 `drex_servebench` measures all of this without HTTP.
 
@@ -1856,7 +1870,7 @@ C (`drex/execution/c_api.h`): `drex_create_ex`, `drex_load_model`, `drex_prefill
 - `load_model(path)` / `load_draft_model(path)`
 - `prefill(tokens, sampling)` / `prefill_batch(sequences, sampling)`
 - `decode_next(token_id, sampling)` / `decode_batch(tokens, sampling)`
-- `generate(...)` / `generate_batch(...)` / `generate_speculative(...)` (with `draft_ngram_lookup()` for zero-RAM n-gram prompt-lookup drafting).
+- `generate(...)` / `generate_batch(...)` / `generate_speculative(...)`.
 
 ---
 
@@ -2642,7 +2656,7 @@ speed or output quality of real checkpoints.
 | Model families vs HF oracle, safetensors BF16 (14 families) | **14/14 pass** |
 | GGUF formats incl. llama.cpp-style IQ3_XXS / IQ2_XXS / IQ1_S / Q4_K_M mixes | **pass** (Gemma 1/2/3 K-quant drift resolved, 3.1) |
 | On-load dtype conversion (bf16, f32, bf16_vnni2, q8_0, q8_vnni4, q4_0, Pack-B) | pass; Q8_0/Q4_0 byte-identical with llama.cpp |
-| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2); since the native F16 kernels, F16 is held to a 1-BF16-ulp bound instead (section 5) |
+| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2) |
 | `drex_serve` (OpenAI HTTP + SSE, continuous batching, int8/q4_0 KV) | **27/27 pass** |
 | Vulkan backend incl. GPU-resident engine (lavapipe) | **pass** |
 | OpenCL backend (PoCL) incl. flash attention and GPU-resident engine | **pass** (kernel fixed, 3.3) |
@@ -3634,7 +3648,9 @@ drex_cli --mode chat|bench|llm|t2i|i2i|edit --model <dir|file.gguf> [options]
 | `--kv-dtype <fmt>` | KV cache precision: `bf16`, `int8`, `fp8`, `q4_0` |
 | `--batch <N>` | batch size (default from the profile) |
 | `--temp`, `--top-k`, `--top-p`, `--min-p`, `--repeat-penalty`, `--repeat-last-n`, `--presence-penalty`, `--frequency-penalty`, `--seed` | sampling (temperature 0 is greedy) |
-| `--speculative`, `--draft-model <path>`, `--draft-k <K>` | lossless speculative decoding with a draft model or n-gram lookup |
+| `--speculative`, `--no-speculative` | guess tokens from earlier text and check several at once, with the same output (default: on where the CPU runs the model, off in `--mode bench`) |
+| `--draft-model <path>` | let a small model with the same vocabulary guess too |
+| `--draft-k <K>` | most guesses per step (default: as many as pay off, measured while running) |
 | `--hw-cpu`, `--hw-gpu`, `--hw-npu`, `--hw-all`, `--hw <spec>`, `--no-hetero` | devices to use (`--hw cpu+gpu`, ...); `--no-hetero` is CPU only |
 | `--tune <mode>` | execution strategy: `auto` (default), `quick`, `deep`, `verify`, `offline`, `off` |
 | `--tune-budget <s>` | startup time `auto` and `quick` may spend tuning (default 10) |
@@ -3658,6 +3674,7 @@ drex_serve --model <path.gguf|hf_dir> [options]
   --kv-blocks <N>      physical paged-KV blocks (default: 1024)
   --prompt-step-ms <N> about how long running requests wait for a piece of another prompt (default: 200; CPU serving)
   --no-prefix-cache    compute every prompt from the start, also when an earlier one began the same way
+  --no-speculative     do not guess tokens from earlier text (guesses never change an answer, only its speed)
   --kv-dtype <fmt>     bf16 | int8 | fp8 | q4_0 (default: bf16)
   --hw <mask>          all | cpu | gpu | npu | cpu+gpu | cuda | rocm (default: all)
   --no-hetero          CPU only
@@ -3703,6 +3720,7 @@ Every variable the engine reads, with the code that reads it. Variables used onl
 | `DREX_CACHE_DIR` | per-user cache folder | where per-model strategies are stored | `tuner/strategy_store.cpp` |
 | `DREX_EXPECTED_DECODE_STEPS` | `64` | typical decode steps per request: the decode length strategies are measured with, and part of the stored strategy's key | `execution/runtime.cpp` |
 | `DREX_PREPARE` | `on` | `on`: choose weight layouts, pack, read the file and run one hidden request while the model loads; `off`: load faster, and let the first request do what it needs | `execution/runtime.cpp` |
+| `DREX_SPECULATE` | `on` | `off`: `generate` never checks guessed tokens (they change the speed, not the output) | `execution/runtime.cpp` |
 | `DREX_DTYPE` | from the profile | runtime weight format (`bf16`, `bf16_vnni2`, `f32`, `q8_0`, `q8_vnni4`, `q4_0`, ...) | `profiler/hw_profile.cpp` |
 | `DREX_KV_DTYPE` | `bf16` | KV cache precision when the caller asks for BF16: `int8` (`q8`, `q8_0`), `fp8` (`fp8_e4m3`, `e4m3`), `q4_0` (`q4`, `int4`) | `execution/runtime.cpp` |
 | `DREX_BATCH_SIZE` | from the profile | batch capacity | `profiler/hw_profile.cpp` |
@@ -3801,7 +3819,7 @@ signatures; this page explains the conventions and groups the functions.
 | devices | `drex_set_hw_mask`, `drex_get_hw_mask` (`DREX_HW_CPU` 1, `DREX_HW_GPU` 2, `DREX_HW_NPU` 4, `DREX_HW_ALL` 7, OR-able), `drex_get_placement_summary` |
 | models | `drex_load_model(rt, path)` (GGUF file or HF directory), `drex_load_draft_model`, `drex_vocab_size`, `drex_is_eos` |
 | one sequence | `drex_prefill`, `drex_decode_next` (temperature only); `drex_prefill_ex`, `drex_decode_next_ex` (full `drex_sampling_params_t`); `drex_reset` |
-| generation | `drex_generate_stream` (callback per token), `drex_generate_speculative` (draft model or n-gram lookup, `draft_k`), `drex_forward_logits` (next-token logits after the given tokens: one vocab-sized row; returns the vocab size) |
+| generation | `drex_generate_stream` (callback per token), `drex_generate_speculative` (draft model or earlier text; `draft_k`: most guesses per step, 0 = as many as pay off), `drex_forward_logits` (next-token logits after the given tokens: one vocab-sized row; returns the vocab size) |
 | batches (B ≥ 1) | `drex_prefill_batch`, `drex_decode_batch`, `drex_generate_batch` and their `_ex` variants with sampling parameters |
 | statistics | `drex_get_stats` → `drex_stats_t` (tokens, prefill/decode ms and tok/s, ITL p50/p95, GPU share, active mask) |
 | execution strategy | `drex_set_tune_options` (before `drex_load_model`), `drex_tune(rt, mode)` (between requests), `drex_cancel_tuning`, `drex_get_strategy_summary`, `drex_get_strategy_report` (JSON) |
@@ -3887,7 +3905,7 @@ else `auto`); zero budgets keep the defaults (10 s startup, 900 s deep).
 | `prefill(tokens, temperature=0.0, sampling=None) -> int` | run the prompt, return the first new token |
 | `decode_next(token_id, temperature=0.0, sampling=None) -> int` | one decode step |
 | `generate(prompt_tokens, max_new_tokens=32, temperature=0.0, sampling=None, on_token=None) -> list[int]` | prefill + decode until EOS or the limit; `on_token` is called per token |
-| `generate_speculative(prompt_tokens, max_new_tokens=32, draft_k=4, ...)` | lossless speculative decoding (draft model or n-gram lookup) |
+| `generate_speculative(prompt_tokens, max_new_tokens=32, draft_k=0, ...)` | speculative decoding on any device, with a draft model or earlier text; `draft_k`: most guesses per step, 0 = as many as pay off. `generate` does it by itself on the CPU |
 | `forward_logits(tokens) -> list[float]` | next-token logits (one vocab-sized row) |
 | `prefill_batch(sequences, ...) -> list[int]`, `decode_batch(tokens, ...) -> list[int]` | B sequences at once (B ≤ `max_batch_size`) |
 | `generate_batch(prompts, max_new_tokens=32, ...) -> list[list[int]]` | batched generation |

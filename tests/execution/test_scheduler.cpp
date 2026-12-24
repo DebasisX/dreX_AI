@@ -102,6 +102,33 @@ DREX_TEST(answers_do_not_depend_on_the_load, "execution,scheduler") {
     t.expect(server.serve(asks, true, {0.001, true}).answers == alone.answers, "the same answers with the prefix cache");
 }
 
+DREX_TEST(guesses_do_not_change_an_answer, "execution,scheduler,speculative") {
+    const Files files;
+    Server server(files.untied);
+    CHECK(server.ok, "load");
+    std::vector<Ask> asks;
+    for (std::size_t i = 0; i < 6; ++i) {
+        Ask a{tokens(30 + 11 * i, i), 90}; // a tiny model soon repeats itself: many guesses are right
+        for (std::size_t j = 12; j < a.prompt.size(); ++j) a.prompt[j] = a.prompt[j % 12];
+        if (i % 3 == 2) { a.sampling.temperature = 0.3f; a.sampling.seed = i; a.sampling.repeat_penalty = 1.05f; a.sampling.presence_penalty = 0.1f; }
+        if (i % 3 == 1) a.sampling.repeat_penalty = 1.1f; // greedy with a penalty: depends on every token before
+        asks.push_back(a);
+    }
+    const Outcome plain = server.serve(asks, false, {100.0, true, false});
+    t.expect(plain.metrics.guessed_tokens == 0, "no guesses when switched off");
+    for (const bool at_once : {false, true}) {
+        const Outcome out = server.serve(asks, at_once, {100.0, true, true});
+        t.expect(out.answers == plain.answers, at_once ? "the same answers together" : "the same answers one by one");
+        t.expect(out.metrics.right_guesses > 0 && out.metrics.right_guesses < out.metrics.guessed_tokens,
+                 std::to_string(out.metrics.right_guesses) + " of " + std::to_string(out.metrics.guessed_tokens) + " guesses right: both kinds are covered");
+        t.expect(out.metrics.kv_blocks_used == 0, "every block came back");
+    }
+    // A cache that is too small: guesses give way to the running requests, and paused requests start again
+    const Outcome tight = server.serve(asks, true, {100.0, true, true}, 24);
+    for (const Answer& a : tight.answers) t.expect(a.reason == "length" && a.tokens == 90, "a complete answer, not " + std::to_string(a.tokens) + " tokens");
+    t.expect(tight.metrics.kv_blocks_used == 0, "every block came back from the small cache");
+}
+
 DREX_TEST(shared_prefixes_are_computed_once, "execution,scheduler") {
     const Files files;
     Server server(files.untied);

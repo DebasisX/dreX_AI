@@ -101,7 +101,7 @@ speed or output quality of real checkpoints.
 | Model families vs HF oracle, safetensors BF16 (14 families) | **14/14 pass** |
 | GGUF formats incl. llama.cpp-style IQ3_XXS / IQ2_XXS / IQ1_S / Q4_K_M mixes | **pass** (Gemma 1/2/3 K-quant drift resolved, 3.1) |
 | On-load dtype conversion (bf16, f32, bf16_vnni2, q8_0, q8_vnni4, q4_0, Pack-B) | pass; Q8_0/Q4_0 byte-identical with llama.cpp |
-| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2); since the native F16 kernels, F16 is held to a 1-BF16-ulp bound instead (section 5) |
+| Batching B=2..8, lossless speculative decoding, quantised KV caches | **pass**; decode is bit-identical at any batch size for every weight format (3.2) |
 | `drex_serve` (OpenAI HTTP + SSE, continuous batching, int8/q4_0 KV) | **27/27 pass** |
 | Vulkan backend incl. GPU-resident engine (lavapipe) | **pass** |
 | OpenCL backend (PoCL) incl. flash attention and GPU-resident engine | **pass** (kernel fixed, 3.3) |

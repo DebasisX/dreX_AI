@@ -12,6 +12,7 @@ pipelines. Every front end (`drex_cli`, `drex_serve`, Python, Android) goes thro
 | `weight_prep.hpp`, `weight_prep.cpp` | `PreparedWeights`: chooses, packs and pages in the CPU weights while the model loads |
 | `continuous_scheduler.hpp` | `ContinuousBatchScheduler`: iteration-level batching over the paged KV cache (`drex_serve`) |
 | `paged_kv_cache.hpp` | `PagedKVCache`: 16-token blocks, copy-on-write sharing, prefix cache |
+| `speculation.hpp` | speculative decoding: cost of a step by rows, lookup drafter, how many guesses to check |
 | `perf_monitor.hpp` | latency recording and drift detection for the active strategy |
 | `npu_cache.hpp` | `NpuBinaryCache`: compiled NPU graphs on disk |
 
@@ -37,7 +38,9 @@ Reference: [docs/reference/c-api.md](../../docs/reference/c-api.md), [docs/refer
   Only a request that is alone and fills the whole cache ends early.
 * **Prefix cache.** Full blocks of computed prompts stay findable by their tokens until the space is needed; the block unused for
   longest goes first. At least 32 tokens of every prompt are computed, so a reused prefix gives the same bits.
-* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache.
+* **Guesses.** Rows for guessed tokens join a decode step while they raise the expected tokens per second over all running requests
+  (`speculation.hpp`). They never take the last cache blocks and never change an answer.
+* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache or guesses.
 
 `drex_servebench` measures all of this without HTTP.
 
@@ -84,6 +87,6 @@ C (`drex/execution/c_api.h`): `drex_create_ex`, `drex_load_model`, `drex_prefill
 - `load_model(path)` / `load_draft_model(path)`
 - `prefill(tokens, sampling)` / `prefill_batch(sequences, sampling)`
 - `decode_next(token_id, sampling)` / `decode_batch(tokens, sampling)`
-- `generate(...)` / `generate_batch(...)` / `generate_speculative(...)` (with `draft_ngram_lookup()` for zero-RAM n-gram prompt-lookup drafting).
+- `generate(...)` / `generate_batch(...)` / `generate_speculative(...)`.
 
 ---

@@ -124,6 +124,9 @@ public:
         cpu_kv_len_ = std::min(cpu_kv_len_, new_seq_len);
     }
 
+    void  track_confidence(bool on) override { track_confidence_ = on; confidence_ = -1.0f; }
+    float confidence() const noexcept override { return confidence_; }
+
     Result<std::vector<std::size_t>> forward_verify_batch(
         std::span<const std::size_t> batch_tokens,
         const SamplingParams& sampling,
@@ -266,6 +269,9 @@ private:
     aligned_vector<float> logits_scratch_;
     std::mt19937_64 rng_{42};
     std::vector<std::vector<std::size_t>> recent_tokens_;
+    bool  track_confidence_ = false;
+    float confidence_       = -1.0f;
+    std::size_t pick_token(const SamplingParams& sampling, const RuntimePlanner& planner, ThreadPool& pool); // from norm_buf_, slot 0
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_recent_tokens_;
     std::vector<std::size_t> recent_gen_start_;  // per slot: index in recent_tokens_[slot] where output begins
     std::unordered_map<std::uint32_t, std::vector<std::size_t>> paged_generated_tokens_;

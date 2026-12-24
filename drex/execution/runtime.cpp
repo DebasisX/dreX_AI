@@ -22,40 +22,6 @@ double ms_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Fast rolling Prompt-Lookup / N-gram drafter (zero extra RAM, zero model weights!):
-// Searches `history` from newest to oldest for a suffix matching the last 3 or 2 tokens
-// and proposes up to `max_k` continuation tokens. Returns empty vector if no match,
-// guaranteeing ZERO wasted target verification FLOPs on non-matching steps!
-std::vector<std::size_t> draft_ngram_lookup(const std::vector<std::size_t>& history,
-                                            std::size_t max_k) {
-    std::vector<std::size_t> draft;
-    if (max_k == 0 || history.size() < 4) return draft;
-
-    const std::size_t N = history.size();
-    for (std::size_t n_len : {std::size_t{4}, std::size_t{3}}) {
-        if (N < n_len + 2) continue;
-        const std::size_t pat_start = N - n_len;
-        // Scan backwards from N - n_len - 1 down to 0 so recent context takes priority
-        for (std::size_t pos = N - n_len - 1; ; --pos) {
-            bool match = true;
-            for (std::size_t j = 0; j < n_len; ++j) {
-                if (history[pos + j] != history[pat_start + j]) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                std::size_t next_idx = pos + n_len;
-                while (draft.size() < max_k && next_idx < pat_start) {
-                    draft.push_back(history[next_idx++]);
-                }
-                if (!draft.empty()) return draft;
-            }
-            if (pos == 0) break;
-        }
-    }
-    return draft;
-}
 
 } // namespace
 
@@ -529,7 +495,19 @@ void DrexRuntime::check_drift() {
     strategy_->note_drift(strategy_->monitor().reason());
 }
 
+namespace {
+// A draft model has to use the same token ids. Sizes may differ a little: some checkpoints of one family pad their vocabulary.
+bool same_vocabulary(const IModel& a, const IModel& b) noexcept {
+    const std::size_t x = a.vocab_size(), y = b.vocab_size();
+    return (x > y ? x - y : y - x) <= 128;
+}
+} // namespace
+
 Status DrexRuntime::start_draft(std::unique_ptr<IModel> model) {
+    if (model_ && !same_vocabulary(*model_, *model)) {
+        return fail(ErrorCode::InvalidArgument, "The draft model has another vocabulary (" + std::to_string(model->vocab_size()) + " tokens, not " +
+                                                std::to_string(model_->vocab_size()) + "): it cannot guess for this model");
+    }
     draft_prepared_.clear();
     draft_model_ = std::move(model);
     if (opts_.kv_dtype != KvCacheDtype::BF16) draft_model_->set_kv_dtype(opts_.kv_dtype);
@@ -713,67 +691,10 @@ Result<std::vector<std::size_t>> DrexRuntime::generate(
     const std::function<void(std::size_t)>& on_token,
     GenerationStats* out_stats)
 {
-    if (draft_model_ && model_ && model_->supports_speculative() && draft_model_->supports_speculative()) {
-        SpeculativeParams sp{true, 4};
-        return generate_speculative(prompt_tokens, max_new_tokens, sampling, sp, on_token, out_stats);
-    }
-
-    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
-    model_->reset();
-    if (hetero_planner_) hetero_planner_->reset_telemetry();
-    if (auto st = begin_request(prompt_tokens.size(), max_new_tokens); !st) return std::unexpected(st.error());
-
-    using clock = std::chrono::steady_clock;
-    auto t0 = clock::now();
-    auto first = model_->prefill(prompt_tokens, sampling, *planner_, *pool_);
-    auto t1 = clock::now();
-    if (!first) return std::unexpected(first.error());
-    note_prefill(prompt_tokens.size(), std::chrono::duration<double, std::milli>(t1 - t0).count());
-
-    std::vector<std::size_t> generated;
-    generated.reserve(max_new_tokens);
-
-    std::size_t tok = *first;
-    if (max_new_tokens > 0) {
-        generated.push_back(tok);
-        if (on_token) on_token(tok);
-    }
-
-    std::vector<double> itls;
-    itls.reserve(max_new_tokens);
-    auto d0 = clock::now();
-    while (generated.size() < max_new_tokens && !model_->is_eos(tok)) {
-        auto s0 = clock::now();
-        auto nxt = model_->decode_next(tok, sampling, *planner_, *pool_);
-        auto s1 = clock::now();
-        if (!nxt) return std::unexpected(nxt.error());
-        itls.push_back(std::chrono::duration<double, std::milli>(s1 - s0).count());
-        note_decode(itls.back());
-        tok = *nxt;
-        generated.push_back(tok);
-        if (on_token) on_token(tok);
-    }
-    auto d1 = clock::now();
-
-    if (out_stats) {
-        *out_stats = GenerationStats{};
-        out_stats->prompt_tokens    = prompt_tokens.size();
-        out_stats->generated_tokens = generated.size();
-        out_stats->prefill_ms       = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        out_stats->decode_ms        = std::chrono::duration<double, std::milli>(d1 - d0).count();
-        out_stats->active_hw_mask   = opts_.hw_mask;
-        if (!itls.empty()) {
-            std::sort(itls.begin(), itls.end());
-            out_stats->itl_p50_ms = itls[itls.size() / 2];
-            out_stats->itl_p95_ms = itls[std::min(itls.size() - 1, (itls.size() * 95) / 100)];
-        }
-        if (hetero_planner_) {
-            out_stats->gpu_ops     = hetero_planner_->gpu_ops();
-            out_stats->total_ops   = hetero_planner_->total_ops();
-            out_stats->gpu_row_pct = hetero_planner_->gpu_row_pct();
-        }
-    }
-    return generated;
+    static const bool env_on = [] { const char* e = std::getenv("DREX_SPECULATE"); return e == nullptr || std::string_view(e) != "off"; }();
+    // Devices may round a step of several rows differently, so there it has to be asked for (or a draft model loaded)
+    const bool on = draft_model_ != nullptr || (opts_.speculate.value_or(env_on) && serves_on_cpu());
+    return generate_loop(prompt_tokens, max_new_tokens, sampling, SpeculativeParams{on, 0}, on_token, out_stats);
 }
 
 Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
@@ -784,178 +705,208 @@ Result<std::vector<std::size_t>> DrexRuntime::generate_speculative(
     const std::function<void(std::size_t)>& on_token,
     GenerationStats* out_stats)
 {
-    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
-    if (!spec.enabled || spec.draft_k == 0 || !model_->supports_speculative()) {
-        return generate(prompt_tokens, max_new_tokens, sampling, on_token, out_stats);
+    return generate_loop(prompt_tokens, max_new_tokens, sampling, spec, on_token, out_stats);
+}
+
+namespace {
+
+// Guesses from a small model that follows the same text. It reads new tokens only when it is asked to guess.
+class ModelDrafter {
+public:
+    ModelDrafter(IModel& model, std::size_t vocab, const RuntimePlanner& planner, ThreadPool& pool, std::size_t max_seq_len, double& step_s, double& read_s)
+        : model_(model), vocab_(vocab), planner_(planner), pool_(pool), max_seq_len_(max_seq_len), step_s_(step_s), read_s_(read_s) {
+        model_.reset();
+        model_.track_confidence(true);
+    }
+    ~ModelDrafter() { model_.track_confidence(false); }
+
+    // Tokens per second to expect from guessing with this model. The text it has not read yet costs time too, once: short answers
+    // to long prompts may not be worth it. `text`: tokens so far, `left`: tokens that may still come.
+    double expected_speed(const StepCost& cost, std::size_t most, std::size_t text, std::size_t left) const noexcept {
+        const double p = sure_.rate(0.7);
+        const double reading = static_cast<double>(text - read_) * (read_s_ > 0.0 ? read_s_ : step_s_ / 8.0) / static_cast<double>(std::min(left, kLikelyAnswer));
+        double tokens = 1.0, right = 1.0, best = 0.0;
+        for (std::size_t n = 1; n <= most; ++n) {
+            tokens += right *= p;
+            best = std::max(best, tokens / (cost.estimate(1 + n) + static_cast<double>(n) * step_s_ + tokens * reading));
+        }
+        return best;
+    }
+    // Goes on while the next guess is likely to earn more than its time
+    Status propose(std::span<const std::size_t> text, const StepCost& cost, std::size_t most, std::vector<Guess>& out) {
+        out.clear();
+        double tokens = 1.0, right = 1.0, spent = 0.0;
+        for (std::size_t n = 0; n < most && text.size() + n < max_seq_len_; ++n) {
+            const double check = std::max(0.0, cost.estimate(2 + n) - cost.estimate(1 + n));
+            const double speed = tokens / (cost.estimate(1 + n) + spent);
+            if (n > 0 && right * sure_.rate(0.7) <= speed * (check + step_s_)) break;
+            const std::span<const std::size_t> fresh = n == 0 ? text.subspan(read_) : std::span<const std::size_t>(&out.back().token, 1);
+            if (std::any_of(fresh.begin(), fresh.end(), [&](std::size_t t) { return t >= model_.vocab_size(); })) break;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto tok = fresh.size() == 1 ? model_.decode_next(fresh[0], {}, planner_, pool_) : model_.prefill(fresh, {}, planner_, pool_);
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (!tok) return std::unexpected(tok.error());
+            if (fresh.size() >= 32) read_s_ = sec / static_cast<double>(fresh.size());
+            if (fresh.size() == 1) step_s_ = step_s_ > 0.0 ? 0.8 * step_s_ + 0.2 * std::min(sec, 2.0 * step_s_) : sec;
+            read_ += fresh.size();
+            if (*tok >= vocab_) break;
+            spent += step_s_;
+            const float says = model_.confidence();
+            const auto kind = says < 0.0f ? kKinds : std::min<std::uint32_t>(static_cast<std::uint32_t>(says * kKinds), kKinds - 1);
+            right *= rates_[kind].rate(says < 0.0f ? 0.7 : says);
+            if (n > 0 && right <= speed * check) break; // checking it costs more than it is worth
+            out.push_back({*tok, right, kind});
+            tokens += right;
+            if (model_.is_eos(*tok)) break;
+        }
+        return {};
+    }
+    void judged(std::span<const Guess> checked, std::size_t right) noexcept {
+        for (std::size_t j = 0; j < checked.size() && j <= right; ++j) { rates_[checked[j].kind].add(j < right); sure_.add(j < right); }
+    }
+    // Only the first `tokens` it has read are still part of the text
+    void keep(std::size_t tokens) noexcept {
+        if (read_ <= tokens) return;
+        read_ = tokens;
+        model_.rewind(tokens);
     }
 
-    const bool use_draft_model = (draft_model_ != nullptr && draft_model_->supports_speculative());
+private:
+    static constexpr std::size_t kLikelyAnswer = 256; // tokens, when the limit is far away
+    static constexpr std::uint32_t kKinds = 10; // by the probability the model gives its guess; one more for "unknown"
+    IModel& model_;
+    std::size_t vocab_ = 0; // of the main model
+    const RuntimePlanner& planner_;
+    ThreadPool& pool_;
+    std::size_t max_seq_len_ = 0, read_ = 0;
+    double& step_s_;
+    double& read_s_; // per token of a longer text
+    std::array<HitRate, kKinds + 1> rates_{};
+    HitRate sure_;
+};
+
+} // namespace
+
+Result<std::vector<std::size_t>> DrexRuntime::generate_loop(
+    std::span<const std::size_t> prompt_tokens,
+    std::size_t max_new_tokens,
+    const SamplingParams& sampling,
+    const SpeculativeParams& spec,
+    const std::function<void(std::size_t)>& on_token,
+    GenerationStats* out_stats)
+{
+    if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     model_->reset();
     if (hetero_planner_) hetero_planner_->reset_telemetry();
-    if (use_draft_model) draft_model_->reset();
     if (auto st = begin_request(prompt_tokens.size(), max_new_tokens); !st) return std::unexpected(st.error());
 
-    SamplingParams greedy_sp;
-    greedy_sp.temperature = 0.0f;
-
     using clock = std::chrono::steady_clock;
-    auto t0 = clock::now();
+    const auto ms = [](clock::time_point a, clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto t0 = clock::now();
     auto first = model_->prefill(prompt_tokens, sampling, *planner_, *pool_);
+    const auto t1 = clock::now();
     if (!first) return std::unexpected(first.error());
-    if (strategy_) strategy_->complete_prefill(prompt_tokens.size());
-    if (use_draft_model) {
-        auto df = draft_model_->prefill(prompt_tokens, greedy_sp, *planner_, *pool_);
-        if (!df) return std::unexpected(df.error());
-    }
-    auto t1 = clock::now();
+    note_prefill(prompt_tokens.size(), ms(t0, t1));
 
     std::vector<std::size_t> generated;
     generated.reserve(max_new_tokens);
+    std::vector<double> itls;
+    itls.reserve(max_new_tokens);
+    std::size_t proposed = 0, accepted = 0, verify_steps = 0;
 
-    std::vector<std::size_t> history(prompt_tokens.begin(), prompt_tokens.end());
-    history.reserve(prompt_tokens.size() + max_new_tokens);
-
-    std::size_t cur_tok = *first;
-    if (max_new_tokens > 0) {
-        generated.push_back(cur_tok);
-        history.push_back(cur_tok);
-        if (on_token) on_token(cur_tok);
-    }
-
-    // Tokens accepted by target that `draft_model_` still needs to ingest into its KV cache
-    // (size 1 = {cur_tok} normally; size 2 = {last_draft, bonus_tok} after 100% batch accept!)
-    std::vector<std::size_t> pending_draft = {cur_tok};
-    std::size_t total_proposed = 0;
-    std::size_t total_accepted = 0;
-    std::size_t verify_steps   = 0;
-
-    auto d0 = clock::now();
-    while (generated.size() < max_new_tokens && !model_->is_eos(cur_tok)) {
-        const std::size_t rem = max_new_tokens - generated.size();
-        const std::size_t s_target = model_->kv_seq_len();
-        const std::size_t kv_room  = (opts_.max_seq_len > s_target + 1) ? (opts_.max_seq_len - s_target - 1) : 0;
-        const std::size_t max_k    = std::min({spec.draft_k, rem - 1, kv_room});
-
-        std::vector<std::size_t> draft;
-        if (max_k > 0) {
-            if (use_draft_model) {
-                draft.reserve(max_k);
-                Result<std::size_t> d_tok = std::size_t{0};
-                if (pending_draft.size() == 1) {
-                    d_tok = draft_model_->decode_next(pending_draft[0], greedy_sp, *planner_, *pool_);
-                } else {
-                    d_tok = draft_model_->prefill(pending_draft, greedy_sp, *planner_, *pool_);
-                }
-                if (!d_tok) return std::unexpected(d_tok.error());
-                draft.push_back(*d_tok);
-
-                for (std::size_t j = 1; j < max_k; ++j) {
-                    if (model_->is_eos(draft.back())) break;
-                    auto nxt_d = draft_model_->decode_next(draft.back(), greedy_sp, *planner_, *pool_);
-                    if (!nxt_d) return std::unexpected(nxt_d.error());
-                    draft.push_back(*nxt_d);
-                }
-            } else {
-                draft = draft_ngram_lookup(history, max_k);
-            }
+    const bool guess = spec.enabled && model_->supports_speculative() && max_new_tokens > 2;
+    LookupDrafter lookup;
+    std::optional<ModelDrafter> drafter;
+    std::vector<std::size_t> text;   // prompt and output; only kept for a draft model
+    std::vector<Guess> guesses;
+    std::vector<double> right;
+    std::vector<std::size_t> feed;
+    if (guess) {
+        lookup.start(prompt_tokens);
+        if (draft_model_ != nullptr && draft_model_->supports_speculative() && same_vocabulary(*model_, *draft_model_)) {
+            drafter.emplace(*draft_model_, model_->vocab_size(), *planner_, *pool_, opts_.max_seq_len, draft_step_s_, draft_read_s_);
+            text.assign(prompt_tokens.begin(), prompt_tokens.end());
         }
+    }
+    // False = this was the last one
+    const auto take = [&](std::size_t tok) {
+        generated.push_back(tok);
+        if (guess) lookup.push(tok);
+        if (drafter) text.push_back(tok);
+        if (on_token) on_token(tok);
+        return generated.size() < max_new_tokens && !model_->is_eos(tok);
+    };
 
-        // Fast fallback when no draft tokens were proposed (e.g., last token or n-gram miss)
-        if (draft.empty()) {
-            auto nxt = model_->decode_next(cur_tok, sampling, *planner_, *pool_);
-            if (!nxt) return std::unexpected(nxt.error());
-            if (use_draft_model) {
-                // Keep draft KV synced if we stepped single-token before finishing
-                if (generated.size() + 1 < max_new_tokens && !model_->is_eos(*nxt)) {
-                    if (pending_draft.size() == 1) {
-                        (void)draft_model_->decode_next(pending_draft[0], greedy_sp, *planner_, *pool_);
-                    } else {
-                        (void)draft_model_->prefill(pending_draft, greedy_sp, *planner_, *pool_);
-                    }
-                }
+    bool more = max_new_tokens > 0 && take(*first);
+    const auto d0 = clock::now();
+    while (more) {
+        const auto s0 = clock::now();
+        const std::size_t before = model_->kv_seq_len();
+        bool from_model = false;
+        std::size_t count = 0;
+        if (guess && before + 2 < opts_.max_seq_len) {
+            std::size_t most = std::min({kMaxGuesses, max_new_tokens - generated.size() - 1, opts_.max_seq_len - before - 2});
+            if (spec.draft_k > 0) most = std::min(most, spec.draft_k);
+            lookup.propose(most, guesses);
+            right.clear();
+            double tokens = 1.0;
+            for (const Guess& g : guesses) right.push_back(g.right);
+            count = guesses_worth_checking(step_cost_, 1, right);
+            for (std::size_t j = 0; j < count; ++j) tokens += right[j];
+            if (drafter && most > 0 && drafter->expected_speed(step_cost_, most, text.size(), max_new_tokens - generated.size()) > tokens / step_cost_.estimate(1 + count)) {
+                if (auto st = drafter->propose(text, step_cost_, most, guesses); !st) return std::unexpected(st.error());
+                from_model = true;
+                count = guesses.size();
             }
-            cur_tok = *nxt;
-            generated.push_back(cur_tok);
-            history.push_back(cur_tok);
-            pending_draft = {cur_tok};
-            if (on_token) on_token(cur_tok);
+            guesses.resize(count);
+        }
+        const auto s1 = clock::now();
+        if (count == 0) {
+            auto next = model_->decode_next(generated.back(), sampling, *planner_, *pool_);
+            const auto s2 = clock::now();
+            if (!next) return std::unexpected(next.error());
+            note_decode(ms(s1, s2));
+            step_cost_.observe(1, ms(s1, s2) / 1e3);
+            itls.push_back(ms(s0, s2));
+            more = take(*next);
             continue;
         }
-
-        // Verify [cur_tok, draft_0, ..., draft_{k-1}] in ONE M = k + 1 GEMM forward pass!
-        const std::size_t k_actual = draft.size();
-        total_proposed += k_actual;
+        feed.assign(1, generated.back());
+        for (const Guess& g : guesses) feed.push_back(g.token);
+        auto next = model_->forward_verify_batch(feed, sampling, *planner_, *pool_);
+        const auto s2 = clock::now();
+        if (!next) return std::unexpected(next.error());
+        step_cost_.observe(feed.size(), ms(s1, s2) / 1e3);
+        const std::size_t hits = next->size() - 1; // the last one is not its guess, or comes after all of them
+        proposed += count;
+        accepted += hits;
         ++verify_steps;
-
-        std::vector<std::size_t> verify_in;
-        verify_in.reserve(k_actual + 1);
-        verify_in.push_back(cur_tok);
-        verify_in.insert(verify_in.end(), draft.begin(), draft.end());
-
-        auto preds = model_->forward_verify_batch(verify_in, sampling, *planner_, *pool_);
-        if (!preds) return std::unexpected(preds.error());
-
-        std::size_t accepted = 0;
-        bool stopped = false;
-        for (std::size_t j = 0; j < k_actual; ++j) {
-            std::size_t p_tok = (*preds)[j];
-            generated.push_back(p_tok);
-            history.push_back(p_tok);
-            if (on_token) on_token(p_tok);
-
-            if (p_tok == draft[j]) {
-                ++accepted;
-                ++total_accepted;
-            } else {
-                cur_tok = p_tok;
-                stopped = (generated.size() >= max_new_tokens || model_->is_eos(cur_tok));
-                break;
-            }
-            if (generated.size() >= max_new_tokens || model_->is_eos(p_tok)) {
-                cur_tok = p_tok;
-                stopped = true;
-                break;
-            }
+        if (from_model) drafter->judged(guesses, hits);
+        else            lookup.judged(guesses, hits);
+        model_->rewind(before + next->size());
+        for (std::size_t i = 0; i < next->size() && more; ++i) {
+            itls.push_back(i == 0 ? ms(s0, s2) : 0.0); // the tokens of one step arrive together
+            more = take((*next)[i]);
         }
-
-        if (stopped) {
-            const std::size_t valid_kv = s_target + accepted + 1;
-            model_->rewind(valid_kv);
-            if (use_draft_model) draft_model_->rewind(valid_kv);
-            break;
-        }
-
-        if (accepted == k_actual) {
-            // 100% draft match -> emit free bonus token (*preds)[k_actual]!
-            std::size_t bonus = (*preds)[k_actual];
-            cur_tok = bonus;
-            generated.push_back(bonus);
-            history.push_back(bonus);
-            if (on_token) on_token(bonus);
-            // Target KV is already at s_target + k_actual + 1; draft KV is at s_target + k_actual
-            pending_draft = {draft[k_actual - 1], bonus};
-        } else {
-            // Rewind both target and draft KV caches to exact accepted prefix!
-            const std::size_t valid_kv = s_target + accepted + 1;
-            model_->rewind(valid_kv);
-            if (use_draft_model) {
-                draft_model_->rewind(valid_kv);
-            }
-            pending_draft = {cur_tok};
-        }
+        if (drafter) drafter->keep(prompt_tokens.size() + generated.size() - 1); // the last token is new to it
     }
-    auto d1 = clock::now();
+    const auto d1 = clock::now();
 
     if (out_stats) {
         *out_stats = GenerationStats{};
         out_stats->prompt_tokens    = prompt_tokens.size();
         out_stats->generated_tokens = generated.size();
-        out_stats->draft_proposed   = total_proposed;
-        out_stats->draft_accepted   = total_accepted;
+        out_stats->draft_proposed   = proposed;
+        out_stats->draft_accepted   = accepted;
         out_stats->verify_steps     = verify_steps;
-        out_stats->prefill_ms       = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        out_stats->decode_ms        = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        out_stats->prefill_ms       = ms(t0, t1);
+        out_stats->decode_ms        = ms(d0, d1);
         out_stats->active_hw_mask   = opts_.hw_mask;
+        if (!itls.empty()) {
+            std::sort(itls.begin(), itls.end());
+            out_stats->itl_p50_ms = itls[itls.size() / 2];
+            out_stats->itl_p95_ms = itls[std::min(itls.size() - 1, (itls.size() * 95) / 100)];
+        }
         if (hetero_planner_) {
             out_stats->gpu_ops     = hetero_planner_->gpu_ops();
             out_stats->total_ops   = hetero_planner_->total_ops();
@@ -1262,7 +1213,7 @@ DREX_API int drex_generate_speculative(drex_runtime_t* h, const uint64_t* prompt
     return drex_c_guard(h, -1, [&]() {
         std::vector<std::size_t> prompt(prompt_tokens, prompt_tokens + prompt_len);
         drex::SamplingParams sp = to_cpp_sampling(sampling);
-        drex::SpeculativeParams spec{true, draft_k > 0 ? draft_k : 4};
+        drex::SpeculativeParams spec{true, draft_k};
         drex::GenerationStats st{};
         std::function<void(std::size_t)> cb;
         if (on_token) {

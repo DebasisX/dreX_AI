@@ -36,6 +36,8 @@ struct ServedSequence {
     std::vector<std::size_t> recent;       // last tokens of prompt and output (repeat penalty)
     std::vector<std::size_t> output;       // last tokens of the output (presence and frequency penalties)
     std::mt19937_64          rng;
+    std::size_t              guesses = 0;  // decode step: this many of the tokens fed after the first are guesses
+    std::vector<std::size_t> tokens;       // out, with guesses: the tokens produced, up to the first that differs from its guess
 
     static constexpr std::size_t kRecent = 256, kOutput = 512;
     void start(std::span<const std::size_t> prompt, std::uint64_t seed) {
@@ -129,10 +131,9 @@ public:
         const RuntimePlanner& planner,
         ThreadPool& pool) = 0;
 
-    // Speculative Decoding Batch Verification:
-    // Evaluates `batch_tokens` = [current_tok, draft_0, ..., draft_{K-1}] in ONE M-token
-    // GEMM pass and returns M target token predictions [pred_0, ..., pred_{M-1}].
-    // Caller checks how many draft_j == pred_j match and calls rewind(seq_before + accepted + 1).
+    // Speculative decoding: feeds `batch_tokens` = [current token, guesses...] in one pass and returns the tokens that decode_next()
+    // would have produced one after the other, up to and including the first that differs from its guess. Penalties and random
+    // numbers follow the same tokens. The cache then holds all fed tokens: the caller rewinds it by the wrong ones.
     virtual bool supports_speculative() const noexcept { return false; }
 
     virtual void rewind(std::size_t new_seq_len) noexcept { (void)new_seq_len; }
@@ -145,13 +146,18 @@ public:
         ThreadPool& pool) {
         std::vector<std::size_t> preds;
         preds.reserve(batch_tokens.size());
-        for (std::size_t t : batch_tokens) {
-            auto r = decode_next(t, sampling, planner, pool);
+        for (std::size_t j = 0; j < batch_tokens.size(); ++j) {
+            auto r = decode_next(batch_tokens[j], sampling, planner, pool);
             if (!r) return std::unexpected(r.error());
             preds.push_back(*r);
+            if (j + 1 < batch_tokens.size() && *r != batch_tokens[j + 1]) break;
         }
         return preds;
     }
+
+    // For draft models: also compute how sure the model is of the token it returns (the softmax probability). -1 = unknown.
+    virtual void track_confidence(bool on) { (void)on; }
+    virtual float confidence() const noexcept { return -1.0f; }
 
     // Extract last-layer hidden states [tokens.size(), hidden_size] BF16 for multimodal conditioning
     virtual Result<aligned_vector<bf16>> encode_hidden_states(

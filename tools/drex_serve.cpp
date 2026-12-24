@@ -204,6 +204,7 @@ void print_help() {
               << "  --port <num>         HTTP port (default: 8000)\n"
               << "  --prompt-step-ms <N> About how long running requests wait for a piece of another prompt (default: 200)\n"
               << "  --no-prefix-cache    Compute every prompt from the start, also when an earlier one began the same way\n"
+              << "  --no-speculative     Do not guess tokens from earlier text (guesses never change an answer, only its speed)\n"
               << "  --max-batch <N>      Max concurrent sequences in continuous batch (default: 8)\n"
               << "  --max-seq <N>        Max context length per slot (default: 4096)\n"
               << "  --kv-blocks <N>      Physical PagedKVCache blocks (default: 1024)\n"
@@ -234,6 +235,7 @@ int main(int argc, char** argv) {
     std::size_t kv_blocks = 1024;
     double max_wait_ms = 200.0;
     bool prefix_cache = true;
+    bool speculate = true;
     std::string kv_dtype_str;
     std::string hw_spec = "all";
     bool no_hetero = false;
@@ -256,6 +258,7 @@ int main(int argc, char** argv) {
         else if (a == "--kv-blocks") kv_blocks = static_cast<std::size_t>(std::strtoull(next_val("--kv-blocks").c_str(), nullptr, 10));
         else if (a == "--prompt-step-ms") max_wait_ms = std::atof(next_val("--prompt-step-ms").c_str());
         else if (a == "--no-prefix-cache") prefix_cache = false;
+        else if (a == "--no-speculative") speculate = false;
         else if (a == "--kv-dtype") kv_dtype_str = next_val("--kv-dtype");
         else if (a == "--hw") hw_spec = next_val("--hw");
         else if (a == "--no-hetero") no_hetero = true;
@@ -348,7 +351,7 @@ int main(int argc, char** argv) {
                << "# TYPE drex_server_strategy_inter_token_ms gauge\ndrex_server_strategy_inter_token_ms " << b->measured.step_ms << "\n";
         return ss.str();
     }();
-    drex::ContinuousBatchScheduler scheduler(&runtime, &tokenizer, max_batch, max_seq, kv_blocks, 16, {max_wait_ms, prefix_cache});
+    drex::ContinuousBatchScheduler scheduler(&runtime, &tokenizer, max_batch, max_seq, kv_blocks, 16, {max_wait_ms, prefix_cache, speculate});
     scheduler.start();
     drex::ThreadPool::unpin_current_thread(); // connection threads start from here and must not share worker 0's core
 
@@ -473,6 +476,8 @@ int main(int argc, char** argv) {
                    << "# TYPE drex_kv_blocks_total gauge\ndrex_kv_blocks_total " << m.kv_blocks_total << "\n"
                    << "# TYPE drex_prompt_tokens_reused_total counter\ndrex_prompt_tokens_reused_total " << m.reused_prompt_tokens << "\n"
                    << "# TYPE drex_requests_paused_total counter\ndrex_requests_paused_total " << m.paused_requests << "\n"
+                   << "# TYPE drex_guessed_tokens_total counter\ndrex_guessed_tokens_total " << m.guessed_tokens << "\n"
+                   << "# TYPE drex_right_guesses_total counter\ndrex_right_guesses_total " << m.right_guesses << "\n"
                    << "# TYPE drex_prefill_tokens_per_second gauge\ndrex_prefill_tokens_per_second " << m.last_prefill_tps << "\n"
                    << "# TYPE drex_decode_tokens_per_second gauge\ndrex_decode_tokens_per_second " << m.last_decode_tps << "\n"
                    << "# TYPE drex_hetero_gpu_row_pct gauge\ndrex_hetero_gpu_row_pct " << m.last_gpu_row_pct << "\n"

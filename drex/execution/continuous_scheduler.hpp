@@ -3,6 +3,7 @@
 #include "drex/loader/tokenizer/bpe_tokenizer.hpp"
 #include "drex/execution/paged_kv_cache.hpp"
 #include "drex/execution/runtime.hpp"
+#include "drex/execution/speculation.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -25,6 +26,7 @@ struct ServingOptions {
     double prompt_step_ms = 200.0; // about how long running requests wait for a piece of another prompt; up to 4 times that
                                        // when more requests wait for their first token than are running
     bool   prefix_cache   = true;  // keep computed prompts for requests that start the same way (CPU only)
+    bool   speculate      = true;  // check guesses from earlier text next to the running sequences when it pays off (CPU only)
 };
 
 // ============================================================================
@@ -62,6 +64,8 @@ public:
         std::uint64_t total_gen_tokens      = 0;
         std::uint64_t reused_prompt_tokens  = 0;   // taken from the prefix cache
         std::uint64_t paused_requests       = 0;   // times a request had to make room and was computed again
+        std::uint64_t guessed_tokens        = 0;   // speculative decoding: guesses checked, and how many were right
+        std::uint64_t right_guesses         = 0;
         double        last_prefill_tps      = 0.0;
         double        last_decode_tps       = 0.0;
         std::uint64_t last_gpu_ops          = 0;
@@ -183,6 +187,8 @@ public:
         m.total_gen_tokens    = total_gen_tokens_;
         m.reused_prompt_tokens = reused_tokens_;
         m.paused_requests      = paused_requests_;
+        m.guessed_tokens       = guessed_tokens_;
+        m.right_guesses        = right_guesses_;
         m.last_prefill_tps    = last_prefill_tps_;
         m.last_decode_tps     = last_decode_tps_;
         if (runtime_ && runtime_->hetero_planner()) {
@@ -248,6 +254,8 @@ private:
         std::vector<std::size_t> output;
         BpeTokenizer::StreamDecoder decoder;
         ServedSequence state;
+        LookupDrafter lookup;
+        std::vector<Guess> guesses;            // fed after pending_tok in this step
         bool prefilling() const noexcept { return past_len < prompt.size(); }
     };
     using ActiveList = std::vector<std::unique_ptr<ActiveSeq>>;
@@ -308,6 +316,7 @@ private:
                 s->prompt_tokens = s->prompt.size();
                 s->max_new = std::min(s->req.max_new_tokens, max_seq_len_ - s->prompt.size() - 1);
                 s->state.start(s->prompt, s->req.sampling.seed);
+                if (speculate_) s->lookup.start(s->prompt);
             }
             const std::size_t blocks = s->prompt.size() / bsize + 1;
             if (blocks > paged_kv_.total_blocks()) { rejected.push_back(std::move(s)); continue; }
@@ -385,6 +394,31 @@ private:
         return step;
     }
 
+    // Guesses for the running sequences of a decode step: over all of them, those most likely to be right, as many as pay off
+    void add_guesses(ActiveList& active, Step& step) {
+        if (step.seqs.size() >= StepCost::kMaxRows) return;
+        std::vector<double> right;
+        for (ActiveSeq* s : step.seqs) {
+            const std::size_t room = std::min(s->max_new - s->gen_cnt, max_seq_len_ - s->past_len - 1); // tokens it may still produce
+            s->lookup.propose(room > 1 ? std::min({room - 1, kMaxGuesses, StepCost::kMaxRows - step.seqs.size()}) : 0, s->guesses);
+            for (const Guess& g : s->guesses) right.push_back(g.right);
+        }
+        std::sort(right.begin(), right.end(), std::greater<>());
+        std::size_t left = guesses_worth_checking(step_cost_, step.seqs.size(), right);
+        const double least = left > 0 ? right[left - 1] : 2.0;
+        std::lock_guard<std::mutex> lk(mu_);
+        for (std::size_t i = 0; i < step.seqs.size(); ++i) {
+            ActiveSeq& s = *step.seqs[i];
+            std::size_t n = 0; // `right` falls along a sequence, so these are its first guesses
+            while (n < s.guesses.size() && n < left && s.guesses[n].right >= least) ++n;
+            // Guesses never take the last blocks: those are for the tokens of the running sequences
+            if (n > 0 && (paged_kv_.free_blocks() < n / paged_kv_.block_size() + 2 + 2 * active.size() || !paged_kv_.reserve_tokens(s.req.id, n))) n = 0;
+            left -= n;
+            s.guesses.resize(n);
+            step.lens[i] += n;
+        }
+    }
+
     // Runs one step and hands out its tokens. False = the model failed; the sequences of the step are finished with an error.
     bool run(ActiveList& active, const Step& step) {
         std::vector<std::size_t> tokens, past;
@@ -401,8 +435,11 @@ private:
                 tokens.insert(tokens.end(), from, from + static_cast<std::ptrdiff_t>(step.lens[i]));
                 s.state.prompt_rows = s.prompt.size();
                 s.state.wants_token = s.past_len + step.lens[i] == s.prompt.size();
+                s.state.guesses = 0;
             } else {
                 tokens.push_back(s.pending_tok);
+                s.state.guesses = step.lens[i] - 1;
+                for (std::size_t j = 0; j < s.state.guesses; ++j) tokens.push_back(s.guesses[j].token);
                 s.state.prompt_rows = 0;
                 s.state.wants_token = true;
             }
@@ -434,31 +471,53 @@ private:
                 last_prefill_tps_ = static_cast<double>(step.prompt_tokens) / std::max(sec, 1e-9);
                 smooth(prompt_tokens_per_s_, last_prefill_tps_);
             } else if (step.prompt_tokens == 0) {
-                last_decode_tps_ = static_cast<double>(step.decode_tokens) / std::max(sec, 1e-9);
+                std::size_t produced = 0, rows = 0;
+                for (const ActiveSeq* s : step.seqs) produced += s->state.guesses > 0 ? s->state.tokens.size() : 1;
+                for (const std::size_t n : step.lens) rows += n;
+                last_decode_tps_ = static_cast<double>(produced) / std::max(sec, 1e-9);
                 smooth(decode_step_s_, sec);
+                step_cost_.observe(rows, sec);
             }
             for (std::size_t i = 0; i < step.seqs.size(); ++i) {
                 ActiveSeq& s = *step.seqs[i];
                 const bool prompt = s.prefilling();
+                if (!prompt && s.state.guesses > 0) {
+                    const std::size_t hits = s.state.tokens.size() - 1; // the last one is not its guess, or comes after all of them
+                    s.lookup.judged(s.guesses, hits);
+                    guessed_tokens_ += s.state.guesses;
+                    right_guesses_  += hits;
+                    s.past_len += hits + 1;
+                    paged_kv_.rewind_sequence(s.req.id, s.past_len);
+                    continue;
+                }
                 s.past_len += step.lens[i];
                 if (prompt && prefix_cache_ && s.prompt.size() >= 2 * kMinPiece) paged_kv_.remember_prefix(s.req.id, s.prompt, s.past_len);
             }
         }
         for (std::size_t i = 0; i < step.seqs.size(); ++i)
-            if (step.seqs[i]->state.wants_token) deliver(active, *step.seqs[i], next[i]);
+            if (ActiveSeq& s = *step.seqs[i]; s.state.guesses > 0) {
+                const std::vector<std::size_t> got = std::move(s.state.tokens);
+                for (const std::size_t tok : got) if (!deliver(active, s, tok)) break;
+            } else if (s.state.wants_token) {
+                (void)deliver(active, s, next[i]);
+            }
         return true;
     }
 
-    void deliver(ActiveList& active, ActiveSeq& s, std::size_t tok) {
-        if (s.max_new == 0) return finish(active, &s, "", "length");
-        if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) return finish(active, &s, "", "stop");
+    // False = that was the last token: `s` is gone
+    bool deliver(ActiveList& active, ActiveSeq& s, std::size_t tok) {
+        const auto end = [&](std::string text, std::string_view reason) { finish(active, &s, std::move(text), reason); return false; };
+        if (s.max_new == 0) return end("", "length");
+        if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) return end("", "stop");
         s.state.produced(tok);
+        if (speculate_) s.lookup.push(tok);
         s.output.push_back(tok);
         ++s.gen_cnt;
         std::string piece = s.decoder.push(*tokenizer_, tok);
-        if (s.gen_cnt >= s.max_new || s.past_len + 1 >= max_seq_len_) return finish(active, &s, std::move(piece), "length");
+        if (s.gen_cnt >= s.max_new || s.prompt_tokens + s.gen_cnt >= max_seq_len_) return end(std::move(piece), "length");
         if (!piece.empty()) notify(s, piece, false, "");
         s.pending_tok = tok;
+        return true;
     }
 
     void paged_worker_loop() {
@@ -466,6 +525,7 @@ private:
         std::deque<std::unique_ptr<ActiveSeq>> paused;
         const bool cpu = runtime_->serves_on_cpu();
         prefix_cache_ = options_.prefix_cache && cpu; // blocks on a device may belong to another plan
+        speculate_    = options_.speculate && cpu && runtime_->model()->supports_speculative();
 
         while (true) {
             std::vector<ActiveSeq*> full;
@@ -503,6 +563,7 @@ private:
             // Tokens first, then a piece of prompt. Two steps, because prompts and single tokens use different kernels. (Sharing one
             // pass over the weights was tried: it saved 3-10% without AMX and nothing with it.)
             const std::size_t running = decode.seqs.size();
+            if (running > 0 && speculate_) add_guesses(active, decode);
             if (running > 0) (void)run(active, decode);
             const Step prompt = prompt_step(active, running, queued);
             if (!prompt.seqs.empty()) (void)run(active, prompt);
@@ -757,7 +818,9 @@ private:
     ServingOptions                options_;
     double                        prompt_step_ms_ = 200.0;
     double                        prompt_tokens_per_s_ = 0.0, decode_step_s_ = 0.0;   // measured, smoothed
-    bool                          prefix_cache_ = false;
+    bool                          prefix_cache_ = false, speculate_ = false;
+    StepCost                      step_cost_;                   // of decode steps, by rows
+    std::uint64_t                 guessed_tokens_ = 0, right_guesses_ = 0;
     std::uint64_t                 reused_tokens_ = 0, paused_requests_ = 0;
     std::thread                   worker_;
     bool                          running_   = false;

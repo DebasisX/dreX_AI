@@ -34,14 +34,24 @@ hidden   = hidden + mlp_out
 ```
 After all layers: `final_norm` -> `LmHead` -> argmax/sample.
 
-## Speculative decoding (lossless speedup)
+## Speculative decoding (same output, faster)
 
-Decode is memory-bound, so verifying K tokens costs almost the same as generating 1.
+One token needs a pass over all weights, and memory sets its speed. Checking a few guessed tokens in the same pass costs little more.
 
-1. A cheap **drafter** proposes up to K tokens: either a small *draft model* (`load_draft_model`), or **n-gram prompt lookup** (search the history for the last 3–4 tokens, copy what followed; zero RAM, `draft_ngram_lookup` in `drex/execution/runtime.cpp`).
-2. The big model runs `forward_verify_batch([cur, d0..dK-1])` as **one** M=K+1 GEMM and returns its own prediction at each position.
-3. Accept draft tokens while `draft[j] == pred[j]`; the first mismatch uses the model's prediction. Then `kv_cache.rewind(...)` discards rejected K/V entries.
-4. Output is **identical** to normal greedy decoding (hence "lossless"). Only models where `supports_speculative()` is true (no DeltaNet recurrent state) can do this.
+1. **Guess.** `LookupDrafter` (`drex/execution/speculation.hpp`) finds the longest earlier match of the last tokens in prompt and output
+   and proposes what followed. With `load_draft_model`, a small model guesses when that promises more.
+2. **Choose how many**, for every step: the number with the most expected tokens per second. It follows from two things measured while
+   running: what a step with n rows costs (`StepCost`) and how often guesses of this kind were right (`HitRate`). It can be zero, for
+   example for free text or on a machine where rows are expensive.
+3. **Check.** `forward_verify_batch([current token, guesses...])` runs all of them in one pass and returns the tokens the model produces,
+   up to the first that differs from its guess. `rewind` drops the rest from the cache.
+
+The output is **identical** to plain decoding, for greedy decoding and for sampling with penalties: rows are computed with the bits of single
+tokens, penalties see the same tokens, and rejected rows draw no random numbers. This needs at most 14 guesses for one sequence (from 16 rows
+on, attention uses the prompt kernels) and 31 rows in a step. Models with recurrent state (`supports_speculative()` false) decode plainly.
+
+It is on by default where the CPU runs the model, in `generate` and in `drex_serve` (guesses share the step with the other running requests).
+On other devices ask for it: `--speculative`, `generate_speculative` or a draft model.
 
 ## Batching (`B >= 1`)
 

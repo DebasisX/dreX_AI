@@ -42,7 +42,7 @@ else `auto`); zero budgets keep the defaults (10 s startup, 900 s deep).
 | `prefill(tokens, temperature=0.0, sampling=None) -> int` | run the prompt, return the first new token |
 | `decode_next(token_id, temperature=0.0, sampling=None) -> int` | one decode step |
 | `generate(prompt_tokens, max_new_tokens=32, temperature=0.0, sampling=None, on_token=None) -> list[int]` | prefill + decode until EOS or the limit; `on_token` is called per token |
-| `generate_speculative(prompt_tokens, max_new_tokens=32, draft_k=4, ...)` | lossless speculative decoding (draft model or n-gram lookup) |
+| `generate_speculative(prompt_tokens, max_new_tokens=32, draft_k=0, ...)` | speculative decoding on any device, with a draft model or earlier text; `draft_k`: most guesses per step, 0 = as many as pay off. `generate` does it by itself on the CPU |
 | `forward_logits(tokens) -> list[float]` | next-token logits (one vocab-sized row) |
 | `prefill_batch(sequences, ...) -> list[int]`, `decode_batch(tokens, ...) -> list[int]` | B sequences at once (B ≤ `max_batch_size`) |
 | `generate_batch(prompts, max_new_tokens=32, ...) -> list[list[int]]` | batched generation |

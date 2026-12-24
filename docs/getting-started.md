@@ -89,7 +89,7 @@ stored in the per-user cache and later starts reuse it. See [drex/tuner](../drex
 | `/models`, `/load <idx\|path>` | list local `.gguf` models and switch without restarting |
 | `/hw <spec>` | device selection: `cpu`, `gpu`, `npu`, `cpu+gpu`, `all` |
 | `/hetero on\|off` | heterogeneous or CPU-only execution |
-| `/spec on\|off` | n-gram speculative decoding |
+| `/spec on\|off` | guess tokens and check several at once (same output) |
 | `/temp <v>`, `/max <N>` | sampling temperature, max tokens per reply |
 | `/clear`, `/help`, `/exit` | clear conversation and KV cache, help, quit |
 

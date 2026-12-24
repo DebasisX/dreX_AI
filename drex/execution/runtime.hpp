@@ -8,6 +8,7 @@
 #include "drex/planner/planner.hpp"
 #include "drex/common/status.hpp"
 #include "drex/execution/dispatcher.hpp"
+#include "drex/execution/speculation.hpp"
 #include "drex/execution/weight_prep.hpp"
 #include "drex/planner/hetero_planner.hpp"
 #include "drex/models/model_base.hpp"
@@ -35,6 +36,7 @@ struct RuntimeOptions {
     std::uint8_t hw_mask       = hal::kMaskAll; // Composable device mask (kMaskCPU | kMaskGPU | kMaskNPU)
     std::optional<strategy::TuneMode> tune;   // empty -> DREX_TUNE (auto|quick|deep|verify|off), else auto
     strategy::TuneOptions tuning;             // startup budget, cache directory, workload hints
+    std::optional<bool> speculate;            // guess tokens from the text so far (empty -> DREX_SPECULATE, else yes when the CPU runs the model)
     std::optional<bool> prepare;              // get everything ready while loading (empty -> DREX_PREPARE, else yes)
 };
 
@@ -46,7 +48,7 @@ struct ReadyReport {
 
 struct SpeculativeParams {
     bool enabled        = false; // Auto-enabled if a draft model is loaded
-    std::size_t draft_k = 4;     // Max draft tokens proposed per verification step
+    std::size_t draft_k = 0;     // most guesses checked per step; 0 = no limit but what pays off (speculation.hpp)
 };
 
 struct GenerationStats {
@@ -143,13 +145,12 @@ public:
         const SamplingParams& sampling = {},
         GenerationStats* out_stats = nullptr);
 
-    // Speculative generation loop: supports BOTH Draft-Model Speculative Decoding
-    // AND Zero-Memory N-Gram / Prompt-Lookup Speculative Decoding!
+    // The same tokens as generate(), with guesses from the draft model (if loaded) and from earlier text, wherever the model runs
     Result<std::vector<std::size_t>> generate_speculative(
         std::span<const std::size_t> prompt_tokens,
         std::size_t max_new_tokens,
         const SamplingParams& sampling = {},
-        const SpeculativeParams& spec = {true, 4},
+        const SpeculativeParams& spec = {true, 0},
         const std::function<void(std::size_t)>& on_token = nullptr,
         GenerationStats* out_stats = nullptr);
 
@@ -212,6 +213,8 @@ private:
     Status begin_request(std::size_t prompt_tokens, std::size_t outputs = 0); // selects the plan of this prompt length
     void   note_prefill(std::size_t tokens, double ms) noexcept;
     void   note_decode(double ms) noexcept;
+    Result<std::vector<std::size_t>> generate_loop(std::span<const std::size_t> prompt, std::size_t max_new_tokens, const SamplingParams& sampling,
+                                                   const SpeculativeParams& spec, const std::function<void(std::size_t)>& on_token, GenerationStats* out_stats);
     void   check_drift();
 
     struct HeteroHookCtx {
@@ -232,6 +235,8 @@ private:
     std::unique_ptr<IModel>                    model_;
     std::unique_ptr<IModel>                    draft_model_;
     std::unique_ptr<strategy::StrategyManager> strategy_;     // refers to model_, planner_, pool_: declared after them
+    StepCost                                   step_cost_;         // of the main model, by rows, measured while generating
+    double                                     draft_step_s_ = 0.0, draft_read_s_ = 0.0; // of the draft model: one token, and per token of a longer text
     bool                                       drift_reported_ = false;
     bool                                      profile_from_json_ = false;
     bool                                       stale_warned_      = false;

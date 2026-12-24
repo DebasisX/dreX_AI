@@ -145,8 +145,9 @@ AMX = tile matrix instructions (`_tile_dpbf16ps`, `_tile_dpbsud`) on Sapphire Ra
 
 ### Native F16 Kernels (`quant_weights.hpp`)
 `F16` (IEEE binary16) weights run without converting to BF16. On AVX-512, AVX2+F16C (`vcvtph2ps`) and ARM64 NEON (native FP16 loads), rows are widened to FP32 inside the kernel:
-- **Decode (`gemv_f16_dispatch` → `gemv_f16_rows`):** compiled variants for 1, 2, 4 and 8 rows × K-unroll × prefetch hint, selected by the F16 policy (this replaced the old fixed one-row `gemv_f16_nr1`); activations can be read as BF16 directly (`direct_bf16_act`) instead of being widened to FP32 first.
-- **Prefill / batches (`gemm_f16_mr_nr4<MR>`):** `MR ∈ {6, 4, 2, 1}` × `NR = 4` register tiles, with `MC` from the policy.
+- **One accumulator per output** in every F16 kernel, so the order of additions is always the same: a token has the same bits alone, next to other rows, in leftover rows and with any number of threads (the tile kernels for prompts are the exception, as for every format).
+- **Decode (`gemv_f16_dispatch` → `gemv_f16_rows`):** 4 or 8 rows × K-unroll × prefetch hint, selected by the F16 policy; activations can be read as BF16 directly (`direct_bf16_act`) instead of being widened to FP32 first.
+- **Batches, guesses and short prompts (`gemm_f16_by_4`):** `MR ∈ {8, 6, 4, 2, 1}` (AVX-512, NEON) or `{3, 2, 1}` (AVX2) × `NR = 4` rows, converting the weights once for all of them, with `MC` from the policy.
 - Every combination is checked against an FP64 reference in `drex_test_kernels_cpu` (`f16_gemv_gemm_all_policy_variants_vs_fp64`).
 
 ### Intel AMX Tile Kernels (`drex/kernels/cpu/amx_kernels.hpp`)

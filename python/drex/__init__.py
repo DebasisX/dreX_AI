@@ -575,7 +575,7 @@ class DrexRuntime:
         self,
         prompt_tokens: Sequence[int],
         max_new_tokens: int = 32,
-        draft_k: int = 4,
+        draft_k: int = 0,  # most guesses per step; 0 = as many as pay off
         temperature: float = 0.0,
         sampling: Optional[SamplingParams] = None,
         on_token: Optional[Callable[[int], None]] = None,

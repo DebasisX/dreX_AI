@@ -33,7 +33,7 @@ signatures; this page explains the conventions and groups the functions.
 | devices | `drex_set_hw_mask`, `drex_get_hw_mask` (`DREX_HW_CPU` 1, `DREX_HW_GPU` 2, `DREX_HW_NPU` 4, `DREX_HW_ALL` 7, OR-able), `drex_get_placement_summary` |
 | models | `drex_load_model(rt, path)` (GGUF file or HF directory), `drex_load_draft_model`, `drex_vocab_size`, `drex_is_eos` |
 | one sequence | `drex_prefill`, `drex_decode_next` (temperature only); `drex_prefill_ex`, `drex_decode_next_ex` (full `drex_sampling_params_t`); `drex_reset` |
-| generation | `drex_generate_stream` (callback per token), `drex_generate_speculative` (draft model or n-gram lookup, `draft_k`), `drex_forward_logits` (next-token logits after the given tokens: one vocab-sized row; returns the vocab size) |
+| generation | `drex_generate_stream` (callback per token), `drex_generate_speculative` (draft model or earlier text; `draft_k`: most guesses per step, 0 = as many as pay off), `drex_forward_logits` (next-token logits after the given tokens: one vocab-sized row; returns the vocab size) |
 | batches (B ≥ 1) | `drex_prefill_batch`, `drex_decode_batch`, `drex_generate_batch` and their `_ex` variants with sampling parameters |
 | statistics | `drex_get_stats` → `drex_stats_t` (tokens, prefill/decode ms and tok/s, ITL p50/p95, GPU share, active mask) |
 | execution strategy | `drex_set_tune_options` (before `drex_load_model`), `drex_tune(rt, mode)` (between requests), `drex_cancel_tuning`, `drex_get_strategy_summary`, `drex_get_strategy_report` (JSON) |

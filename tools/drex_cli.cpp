@@ -225,8 +225,10 @@ void print_usage() {
         "  --pack-b / --no-pack-b   Enable/disable NR-interleaved Pack-B weights\n"
         "  --batch <N>              Batch size B >= 1 (LLM & Qwen-Image-2.1, default from profile)\n"
         "  --draft-model <dir|gguf> Optional draft model for Speculative Decoding (e.g. Q4_0 .gguf)\n"
-        "  --speculative            Enable Speculative Decoding (uses --draft-model or N-gram lookup)\n"
-        "  --draft-k <K>            Draft tokens per speculative step (default: 4)\n"
+        "  --speculative            Guess tokens (from --draft-model or earlier text) and check several at once; same output.\n"
+        "                           Default: on where the CPU runs the model, off in --mode bench\n"
+        "  --no-speculative         Never guess\n"
+        "  --draft-k <K>            Most guesses per step (default: as many as pay off, measured while running)\n"
         "  --tokens <id1,id2,...>   Raw token IDs (bypasses Python tokenizer)\n"
         "  --max-tokens <N>         Max new tokens to generate (default: dynamic until EOS; bench: 64)\n"
         "  --max-seq <N>            KV cache capacity (default: 2048)\n"
@@ -467,7 +469,7 @@ void print_chat_help() {
         "  /load <#|path>   Switch to another model by index (from /models) or path\n"
         "  /hw <spec>       Select hardware: cpu, gpu, npu, cpu+gpu, all\n"
         "  /hetero on|off   Toggle Heterogeneous CPU+GPU+NPU execution\n"
-        "  /spec on|off     Toggle N-gram Speculative Decoding\n"
+        "  /spec on|off     Guess tokens and check several at once (same output)\n"
         "  /temp <val>      Set sampling temperature (0.0 = greedy, 0.7 = creative)\n"
         "  /rep <val>       Set repeat penalty (1.0 = off, default chat: 1.1)\n"
         "  /max <N|auto>    Set max tokens per reply (default: dynamic until EOS)\n"
@@ -533,10 +535,10 @@ int main(int argc, char** argv) {
     drex::SamplingParams sp_cli;
     sp_cli.seed              = seed;
     bool repeat_penalty_explicit = false;
-    bool speculative         = false;
+    std::optional<bool> speculative; // empty: the runtime decides
     bool hw_flag_seen        = false;
     std::uint8_t hw_mask_cli = 0;
-    std::size_t draft_k      = 4;
+    std::size_t draft_k      = 0;
     std::string quant_str;
     std::string kv_dtype_str;
     std::optional<drex::strategy::TuneMode> tune_cli;
@@ -591,6 +593,8 @@ int main(int argc, char** argv) {
             speculative = true;
         } else if (std::strcmp(a, "--speculative") == 0) {
             speculative = true;
+        } else if (std::strcmp(a, "--no-speculative") == 0) {
+            speculative = false;
         } else if (std::strcmp(a, "--draft-k") == 0 && i + 1 < argc) {
             if (!parse_u64_strict(argv[++i], draft_k)) { std::cerr << "Invalid --draft-k\n"; return 1; }
         } else if ((std::strcmp(a, "--quant") == 0 || std::strcmp(a, "--dtype") == 0) && i + 1 < argc) {
@@ -738,6 +742,7 @@ int main(int argc, char** argv) {
         if (tuning.prepare_lengths.empty()) tuning.prepare_lengths.push_back(tuning.prompt_tokens);
     }
     opts.tune            = tune_cli;
+    opts.speculate       = speculative.value_or(mode != "bench"); // the benchmark measures the model, not how repetitive its text is
     opts.tuning          = tuning;
     // After a model is loaded: what was chosen, and optionally the full evidence as JSON
     const auto report_strategy = [&](const drex::DrexRuntime& rt) {
@@ -1031,7 +1036,7 @@ int main(int argc, char** argv) {
             }
             if (line == "/spec on" || line == "/spec off") {
                 speculative = (line == "/spec on");
-                std::cout << "[Speculative Decoding: " << (speculative ? "ON" : "OFF") << "]\n";
+                std::cout << "[Speculative Decoding: " << (*speculative ? "ON" : "OFF") << "]\n";
                 continue;
             }
             if (line.rfind("/temp ", 0) == 0) {
@@ -1116,7 +1121,7 @@ int main(int argc, char** argv) {
             const std::size_t eff_max_new = resolve_max_new(prompt_ids.size(), model_max_pos);
 
             auto gen = speculative
-                ? rt->generate_speculative(prompt_ids, eff_max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
+                ? rt->generate_speculative(prompt_ids, eff_max_new, sp, drex::SpeculativeParams{*speculative, draft_k}, on_tok, &stats)
                 : rt->generate(prompt_ids, eff_max_new, sp, on_tok, &stats);
 
             std::string tail = sdec.flush();
@@ -1292,7 +1297,7 @@ int main(int argc, char** argv) {
         std::cout << "[DREX] Generated token IDs: ";
         auto on_tok = [](std::size_t id) { std::cout << id << " " << std::flush; };
         drex::Result<std::vector<std::size_t>> gen = speculative
-            ? rt.generate_speculative(prompt, eff_max_new, sp, drex::SpeculativeParams{true, draft_k}, on_tok, &stats)
+            ? rt.generate_speculative(prompt, eff_max_new, sp, drex::SpeculativeParams{*speculative, draft_k}, on_tok, &stats)
             : rt.generate(prompt, eff_max_new, sp, on_tok, &stats);
         std::cout << "\n";
 
