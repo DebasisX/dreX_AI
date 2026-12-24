@@ -1678,12 +1678,21 @@ std::string Qwen2Model::placement_summary(const RuntimePlanner* planner) const {
 }
 
 void Qwen2Model::run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
-                            std::span<const std::array<std::size_t, 3>> pos3d) {
-    run_layers_batch(std::span<const std::size_t>(&seq_len, 1), planner, pool, pos3d);
+                            std::span<const std::array<std::size_t, 3>> pos3d, bool single_token_bits) {
+    run_layers_batch(std::span<const std::size_t>(&seq_len, 1), planner, pool, pos3d, single_token_bits);
 }
 
+namespace {
+// Rows of the shortest sequence, or 0 when one of them is a single token (a decode step)
+std::size_t shortest_prompt(std::span<const std::size_t> seq_lens) noexcept {
+    std::size_t n = seq_lens.empty() ? 0 : seq_lens[0];
+    for (const std::size_t s : seq_lens) n = std::min(n, s);
+    return n > 1 ? n : 0;
+}
+} // namespace
+
 void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
-                                  ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d) {
+                                  ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d, bool single_token_bits) {
     const std::size_t B = seq_lens.size();
     std::size_t total_seq = 0;
     for (std::size_t s : seq_lens) total_seq += s;
@@ -1736,6 +1745,7 @@ void Qwen2Model::run_layers_batch(std::span<const std::size_t> seq_lens, const R
     static thread_local std::vector<DeltaNetState*> dn_ptrs;
     if (num_dn_layers_ > 0 && dn_ptrs.size() < B) dn_ptrs.resize(B);
 
+    const tile::PromptScope prompts(single_token_bits ? 0 : shortest_prompt(seq_lens));
     // First active CPU/NPU layer input norm (subsequent layers fuse input_norm with prior layer residual add!)
     layers_[start_layer].input_norm.forward(hidden_c, normed, planner, pool);
 
@@ -2420,7 +2430,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_verify_batch(
         }
     }
     sync_gpu_kv_to_cpu(0);
-    run_layers(M, planner, pool);
+    run_layers(M, planner, pool, {}, true);
     if (auto st = check_kv(); !st) return std::unexpected(st.error());
     cpu_kv_len_ = kv_cache_.seq_len();
 
@@ -2727,6 +2737,8 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
         }
     }
 
+    {
+    const tile::PromptScope prompts(shortest_prompt(seq_lens));
     for (auto& layer : layers_) {
         mdspan2d<bf16>       hidden_2d(hidden_.data(), total_tok, H);
         mdspan2d<const bf16> hidden_c(hidden_.data(), total_tok, H);
@@ -2756,6 +2768,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
             layer.post_ffn_norm.forward(delta_c, delta_2d, planner, pool);
         }
         ops::residual_add_bf16(hidden_2d, delta_c, planner, pool);
+    }
     }
 
     if (norm_buf_.size() < B * H) norm_buf_.resize(B * H);

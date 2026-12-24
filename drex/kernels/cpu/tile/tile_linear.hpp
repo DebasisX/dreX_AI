@@ -43,7 +43,7 @@ inline bool is_dense_format(WeightFormat f) noexcept {
 //
 // Tiles win from 4-16 rows for most formats (drex_kbench), but tile and row kernels round differently, and a
 // decode batch must give each sequence the bits it gets alone. So tiles start at 32 rows, which only prompts and
-// very large batches reach. The exception is BF16_VNNI2 in 16-wide panels on AMX: its row kernel runs even one row
+// very large batches reach, unless the caller says that all rows belong to prompts (PromptScope). The exception is BF16_VNNI2 in 16-wide panels on AMX: its row kernel runs even one row
 // through a tile with the same order of additions, so the bits are equal and it can switch earlier (kernel_for).
 inline constexpr std::size_t kNever = static_cast<std::size_t>(-1);
 inline std::size_t min_rows(const TileKernel& k, WeightFormat f) noexcept {
@@ -57,6 +57,25 @@ inline std::size_t min_rows(const TileKernel& k, WeightFormat f) noexcept {
     }
 }
 
+// Set by the model while it computes nothing but prompts: every sequence has at least `rows` rows. Tiles then start as soon as they
+// win. Only the shortest prompt counts, not the total, so that a prompt gets the same bits alone and next to others.
+inline thread_local std::size_t tls_prompt_rows = 0;
+class PromptScope {
+public:
+    explicit PromptScope(std::size_t rows) noexcept : before_(tls_prompt_rows) { tls_prompt_rows = rows; }
+    ~PromptScope() { tls_prompt_rows = before_; }
+    PromptScope(const PromptScope&) = delete;
+    PromptScope& operator=(const PromptScope&) = delete;
+private:
+    std::size_t before_;
+};
+inline std::size_t min_prompt_rows(const TileKernel& k, WeightFormat f) noexcept {
+    const std::size_t any = min_rows(k, f);
+    if (is_compact(f)) return any;                                                   // the panel kernels are already fast here
+    if (f == WeightFormat::F16) return k.panel == PanelType::Bf16Pairs ? 12 : any;
+    return any == 32 ? (is_dense_format(f) ? 8 : 6) : any;
+}
+
 // Kernel to run M rows of this weight with, or nullptr when the row kernels are the better choice
 inline const TileKernel* kernel_for(const QuantLinearWeight& W, std::size_t M) {
     const TileKernel* k = active_kernel();
@@ -64,7 +83,8 @@ inline const TileKernel* kernel_for(const QuantLinearWeight& W, std::size_t M) {
     // The row kernels are compiled for one instruction set, which can lack the AMX this CPU has
     const bool same_bits = k->panel == PanelType::Bf16Pairs && W.format == WeightFormat::BF16_VNNI2 &&
                            pack::vnni2_amx_rows_ok(W.pack_nr, W.cols, reinterpret_cast<const bf16*>(W.ptr));
-    return M >= (same_bits ? 8 : min_rows(*k, W.format)) ? k : nullptr;
+    const bool prompt = tls_prompt_rows > 0 && std::min(M, tls_prompt_rows) >= min_prompt_rows(*k, W.format);
+    return prompt || M >= (same_bits ? 8 : min_rows(*k, W.format)) ? k : nullptr;
 }
 
 struct NoStrip { void operator()(std::size_t, std::size_t) const noexcept {} };

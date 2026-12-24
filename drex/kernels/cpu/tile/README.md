@@ -43,6 +43,9 @@ and Q4_0 at 4 to 16 rows. The prompt kernels read the layout too; AMX overtakes 
 For one token the AVX-512 kernel reads two panels in turn, the AVX2 kernel one. Both prefetch 2 KB ahead: further ahead, or a
 whole K-quant block at once, was slower.
 
+With more than 12 rows the AVX2 kernels put the weight bits together once per cache pass instead of once per 6 rows, which
+matters most for Q6_K.
+
 To measure what a smaller CPU would do, `DREX_TILE_KERNEL=avx2_avx_vnni` (or `avx2_...`) limits these kernels as well.
 
 **Attention.** With 16 or more queries, keys and values are packed once per KV head and every query block multiplies them.
@@ -54,7 +57,8 @@ mask instead of a widening shuffle; queries, keys, values and sums all use that 
 straight from the cache. Tokens are added in order and every query on its own, so the bits do not depend on the batch, the
 threads or the KV store. Fetching the next tile during the computation was tried and gave nothing on average.
 
-**When they run.** `min_rows()` in `tile_linear.hpp`. Below it, the row kernels in `quant_weights.hpp` and
+**When they run.** `min_rows()` in `tile_linear.hpp`; from fewer rows (`min_prompt_rows()`, 6 for most formats) while the model
+computes only prompts and says so with `PromptScope`. Speculative checks do not: they need the bits of single tokens. Below it, the row kernels in `quant_weights.hpp` and
 `pack_b.hpp` run. `DREX_TILE_KERNEL=off` or a kernel name overrides the choice
 (`amx_bf16_32x32`, `avx512_vnni`, `avx512_f32_14x32`, `avx2_avx_vnni`, `avx2_int4`, `avx2_f32_6x32`).
 

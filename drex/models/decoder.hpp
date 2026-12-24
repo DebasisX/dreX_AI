@@ -220,9 +220,10 @@ private:
     Status check_kv() const;
     void sync_gpu_kv_to_cpu(std::size_t batch_idx = 0);
     void run_layers(std::size_t seq_len, const RuntimePlanner& planner, ThreadPool& pool,
-                    std::span<const std::array<std::size_t, 3>> pos3d = {});
+                    std::span<const std::array<std::size_t, 3>> pos3d = {}, bool single_token_bits = false);
+    // `single_token_bits`: the rows must come out as if computed one by one (speculative checks), not as fast as a prompt
     void run_layers_batch(std::span<const std::size_t> seq_lens, const RuntimePlanner& planner,
-                          ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d = {});
+                          ThreadPool& pool, std::span<const std::array<std::size_t, 3>> pos3d = {}, bool single_token_bits = false);
     void ensure_hidden_scratch(std::size_t seq_len);
     void ensure_batch_capacity(std::size_t batch_size);
     void record_recent_token(std::size_t slot, std::size_t tok);

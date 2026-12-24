@@ -20,6 +20,9 @@
 - **AVX-512 VNNI prompts**: CPUs with AVX-512 but no AMX use integers for quantized weights instead of floats.
 - **Short prompts, decode batches and speculative checks** with Q8_0 and Q4_0 weights: both formats now have compact panels,
   exactly the size of the file. The CPU kernels run 4 to 16 rows 3 to 5 times faster, with the bits of a single row.
+- **Short prompts from weights that are not packed** (F16, BF16, F32, other quantized formats) use the prompt kernels from 6 to 12
+  tokens on instead of 32. A prompt still gives the same tokens alone, in a batch and with speculative decoding.
+- **Fixed:** packed Q6_K was slower than the file layout for long prompts on AVX2.
 - `DREX_TILE_KERNEL=avx2_...` now also limits the kernels for packed weights. Before, a run limited to AVX2 still used
   AVX-512 for packed K-quants.
 - **One-token attention** reads keys and values once for all heads that share them: 1.3 to 2.5 times faster on AVX-512 and AVX2

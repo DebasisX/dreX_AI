@@ -22,8 +22,22 @@ inline void add_scaled(float* out, __m256i total, __m256 scale, float d, __m256 
     _mm256_storeu_ps(out, _mm256_fnmadd_ps(offset, _mm256_set1_ps(d_sum), r));
 }
 
+// The weight bytes of `blocks` blocks of one panel, [blocks][8 groups][8 steps][32]: with many rows, the bits are put together once
+template <WeightFormat F>
+void unpack_steps(const std::uint8_t* p, std::size_t blocks, std::uint8_t* out) {
+    constexpr CompactBlock B = compact_block(F, 8);
+    for (std::size_t b = 0; b < blocks; ++b, p += B.bytes)
+        for (std::size_t g = 0; g < 8; ++g) {
+            const std::uint8_t* at = p + B.groups + g * B.group_bytes;
+            for (std::size_t s = 0; s < 8; ++s, out += 32) _mm256_store_si256(reinterpret_cast<__m256i*>(out), compact_weights<F>(at, at + B.low, s));
+        }
+}
+
+// `bytes`: unpack_steps() of the first panel and, `kUnpacked` later, of the second one; null = read the panels
+constexpr std::size_t kUnpackedBlocks = 4, kUnpacked = kUnpackedBlocks * 8 * 8 * 32;
 template <std::size_t M, bool Two, WeightFormat F>
-void compact_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t* p0, std::size_t panel_bytes, std::size_t blocks, float* c, std::size_t ldc, bool first) {
+void compact_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t* p0, std::size_t panel_bytes, std::size_t blocks, float* c, std::size_t ldc, bool first,
+                  const std::uint8_t* bytes) {
 #define DREX_ROWS(DO) \
     DO(0) if constexpr (M > 1) { DO(1) } if constexpr (M > 2) { DO(2) } if constexpr (M > 3) { DO(3) } if constexpr (M > 4) { DO(4) } if constexpr (M > 5) { DO(5) }
     constexpr CompactBlock B = compact_block(F, 8);
@@ -32,7 +46,7 @@ void compact_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t*
     if (first) for (std::size_t m = 0; m < M; ++m) std::memset(c + m * ldc, 0, (Two ? 16 : 8) * sizeof(float));
     const std::uint8_t* p1 = p0 + panel_bytes;
     for (std::size_t b = 0; b < blocks; ++b, p0 += B.bytes, p1 += B.bytes) {
-        for (std::size_t off = 0; off < B.bytes; off += 64) {
+        if (bytes == nullptr) for (std::size_t off = 0; off < B.bytes; off += 64) {
             _mm_prefetch(reinterpret_cast<const char*>(p0 + 2048 + off), _MM_HINT_T0);
             if constexpr (Two) _mm_prefetch(reinterpret_cast<const char*>(p1 + 2048 + off), _MM_HINT_T0);
         }
@@ -47,8 +61,9 @@ void compact_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t*
                     x##i = Dot::add(x##i, u, q); \
                     if constexpr (Two) y##i = Dot::add(y##i, v, q); }
                 for (std::size_t s = part * per_part; s < (part + 1) * per_part; ++s) {
-                    const __m256i u = compact_weights<F>(p0 + at, p0 + at + B.low, s);
-                    const __m256i v = Two ? compact_weights<F>(p1 + at, p1 + at + B.low, s) : u;
+                    const std::uint8_t* w = bytes + ((b * 8 + g) * 8 + s) * 32;
+                    const __m256i u = bytes != nullptr ? load32(w) : compact_weights<F>(p0 + at, p0 + at + B.low, s);
+                    const __m256i v = !Two ? u : bytes != nullptr ? load32(w + kUnpacked) : compact_weights<F>(p1 + at, p1 + at + B.low, s);
                     DREX_ROWS(DREX_DOT)
                 }
 #undef DREX_DOT
@@ -73,18 +88,27 @@ void compact_rows(const ActBlockQ8* a, std::size_t a_stride, const std::uint8_t*
 
 template <WeightFormat F>
 void run_compact(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc) {
-    using Fn = void (*)(const ActBlockQ8*, std::size_t, const std::uint8_t*, std::size_t, std::size_t, float*, std::size_t, bool);
+    using Fn = void (*)(const ActBlockQ8*, std::size_t, const std::uint8_t*, std::size_t, std::size_t, float*, std::size_t, bool, const std::uint8_t*);
     static constexpr Fn kTwo[kRows + 1] = {nullptr, compact_rows<1, true, F>, compact_rows<2, true, F>, compact_rows<3, true, F>,
                                            compact_rows<4, true, F>, compact_rows<5, true, F>, compact_rows<6, true, F>};
     static constexpr Fn kOne[kRows + 1] = {nullptr, compact_rows<1, false, F>, compact_rows<2, false, F>, compact_rows<3, false, F>,
                                            compact_rows<4, false, F>, compact_rows<5, false, F>, compact_rows<6, false, F>};
-    const std::size_t blocks = nb / 8, bytes = blocks * compact_block(F, 8).bytes, pass = M > 1 ? 8 : blocks;
+    const std::size_t blocks = nb / 8, bytes = blocks * compact_block(F, 8).bytes, one = compact_block(F, 8).bytes;
+    const bool unpack = M > 2 * kRows;
+    const std::size_t pass = unpack ? kUnpackedBlocks : M > 1 ? 8 : blocks;
+    alignas(32) std::uint8_t steps[2 * kUnpacked];
     for (std::size_t n = 0; n < panels;) {
         const bool two = M > 1 && n + 2 <= panels; // one token reads a single stream
-        for (std::size_t k = 0; k < blocks; k += pass)
+        for (std::size_t k = 0; k < blocks; k += pass) {
+            const std::size_t count = blocks - k < pass ? blocks - k : pass;
+            if (unpack) {
+                unpack_steps<F>(p + n * bytes + k * one, count, steps);
+                if (two) unpack_steps<F>(p + (n + 1) * bytes + k * one, count, steps + kUnpacked);
+            }
             for (std::size_t m = 0; m < M; m += kRows)
-                (two ? kTwo : kOne)[M - m < kRows ? M - m : kRows](a + m * nb + 8 * k, nb, p + n * bytes + k * compact_block(F, 8).bytes, bytes,
-                                                                  blocks - k < pass ? blocks - k : pass, c + m * ldc + 8 * n, ldc, k == 0);
+                (two ? kTwo : kOne)[M - m < kRows ? M - m : kRows](a + m * nb + 8 * k, nb, p + n * bytes + k * one, bytes, count,
+                                                                  c + m * ldc + 8 * n, ldc, k == 0, unpack ? steps : nullptr);
+        }
         n += two ? 2 : 1;
     }
 }

@@ -188,6 +188,29 @@ DREX_TEST(draft_model_weights_are_ready_too, "execution,weights,speculative") {
     t.expect(rt.late_work() == SetupWork{}, "nothing was packed or uploaded after loading");
 }
 
+DREX_TEST(short_prompts_give_the_same_tokens_alone_and_in_a_batch, "execution,weights") {
+    const Files files;
+    for (const bool prepare : {true, false}) { // packed panels, and the file layout with tiles from 6 rows on
+        const std::string what = prepare ? "packed: " : "file layout: ";
+        DrexRuntime rt(options(prepare));
+        CHECK(rt.load_model(files.untied).has_value(), "load");
+        std::vector<std::vector<std::size_t>> prompts, single;
+        for (const std::size_t n : {7, 13, 24}) {
+            prompts.push_back(prompt(n, n));
+            const auto g = rt.generate(prompts.back(), 10);
+            CHECK(g.has_value(), "generate");
+            single.push_back(*g);
+            const auto spec = rt.generate_speculative(prompts.back(), 10); // checks several rows at once
+            CHECK(spec.has_value(), "speculative");
+            t.expect(*spec == *g, what + "speculative decoding gives the same tokens after " + std::to_string(n));
+        }
+        const std::vector<std::span<const std::size_t>> spans(prompts.begin(), prompts.end());
+        const auto batch = rt.generate_batch(spans, 10);
+        CHECK(batch.has_value(), "batch");
+        t.expect(*batch == single, what + "the same tokens in a batch");
+    }
+}
+
 DREX_TEST(only_file_pages_are_given_back, "execution,weights") {
     const Files files;
     DrexRuntime rt(options(true));
