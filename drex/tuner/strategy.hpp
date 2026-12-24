@@ -17,7 +17,7 @@
 namespace drex::strategy {
 
 // Bump when kernels or plan semantics change: stored winners then need revalidation
-inline constexpr std::int64_t kKernelRevision = 15;
+inline constexpr std::int64_t kKernelRevision = 16;
 
 enum class Placement : std::uint8_t {
     CpuOnly, GpuResident, NpuResident, GpuPrefillCpuDecode, Tiered,
@@ -62,6 +62,7 @@ struct StrategyPlan {
     bool        shared_decode       = false; // CPU decode may still hand single operators to the accelerator
     std::size_t steal_subchunks     = 0;     // 0 = profile value
     std::size_t prompt_threads      = 0;     // threads for prompts and other work limited by arithmetic; 0 = all cores
+    std::size_t token_threads       = 0;     // threads for the linear layers of single tokens, limited by memory; 0 = all cores
     bool        screened_head       = false; // greedy CPU decoding rules out most LM-head rows first (HeadScreen)
     std::vector<ShapeKernel> kernels;
 
@@ -256,6 +257,7 @@ inline json::Value plan_to_json(const StrategyPlan& p) {
     o["shared_decode"]       = json::Value(p.shared_decode);
     o["steal_subchunks"]     = num(p.steal_subchunks);
     o["prompt_threads"]      = num(p.prompt_threads);
+    o["token_threads"]       = num(p.token_threads);
     o["screened_head"]       = json::Value(p.screened_head);
     o["kernels"]             = json::Value(std::move(kernels));
     return json::Value(std::move(o));
@@ -278,6 +280,7 @@ inline Result<StrategyPlan> plan_from_json(const json::Value& v) {
     p.shared_decode       = r.flag("shared_decode");
     p.steal_subchunks     = r.size("steal_subchunks", 16);
     p.prompt_threads      = r.size("prompt_threads", 4096);
+    p.token_threads       = r.size("token_threads", 4096);
     p.screened_head       = r.flag("screened_head");
     if (p.uses_accelerator() == p.backend.empty()) r.fail_at("backend");
     const auto* kernels = r.child("kernels");

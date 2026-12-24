@@ -93,6 +93,18 @@ std::vector<std::size_t> thread_counts(std::size_t cores, std::size_t fast) {
     return v;
 }
 
+// The same for work that waits for memory: a part of the fast cores is often enough, on servers a quarter of all
+std::vector<std::size_t> token_thread_counts(std::size_t cores, std::size_t fast) {
+    std::vector<std::size_t> v = thread_counts(cores, fast);
+    v.push_back(cores / 4);
+    v.push_back(cores * 3 / 8);
+    if (fast > 2 && fast < cores) { v.push_back(fast - 1); v.push_back(fast * 3 / 4); v.push_back(fast / 2); }
+    std::erase_if(v, [&](std::size_t t) { return t < 2 || t >= cores; });
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
 // The same kernels with the other order of the two matrices
 void add_stream_orders(std::vector<KernelCandidate>& cands, bool all) {
     const std::size_t n = cands.size();
@@ -185,6 +197,7 @@ std::string StrategyManager::plan_label(const StrategyPlan& p) const {
     if (p.shared_decode) s += ", shared decode";
     if (!p.kernels.empty()) s += ", " + std::to_string(p.kernels.size()) + " tuned kernel shape" + (p.kernels.size() > 1 ? "s" : "");
     if (p.prompt_threads > 0) s += ", " + std::to_string(p.prompt_threads) + " prompt threads";
+    if (p.token_threads > 0) s += ", " + std::to_string(p.token_threads) + " decode threads";
     if (p.steal_subchunks > 0) s += ", steal " + std::to_string(p.steal_subchunks);
     if (p.screened_head) s += ", screened LM head";
     return s;
@@ -199,6 +212,7 @@ void StrategyManager::apply(const StrategyPlan& plan) {
     planner_.clear_shape_policies();
     for (const ShapeKernel& k : plan.kernels) planner_.set_shape_policy(k.fmt, k.N, k.K, k.single_token, k.policy);
     planner_.set_prompt_threads(plan.prompt_threads);
+    planner_.set_token_threads(plan.token_threads);
     pool_.set_steal_subchunks(plan.steal_subchunks > 0 ? plan.steal_subchunks : profile_stealing_);
     use_head(plan.screened_head);
     model_.set_strategy(&plan);
@@ -209,6 +223,7 @@ void StrategyManager::swap_kernels(const StrategyPlan& plan) {
     planner_.clear_shape_policies();
     for (const ShapeKernel& k : plan.kernels) planner_.set_shape_policy(k.fmt, k.N, k.K, k.single_token, k.policy);
     planner_.set_prompt_threads(plan.prompt_threads);
+    planner_.set_token_threads(plan.token_threads);
     pool_.set_steal_subchunks(plan.steal_subchunks > 0 ? plan.steal_subchunks : profile_stealing_);
     use_head(plan.screened_head);
     model_.kernels_changed(planner_);
@@ -221,6 +236,7 @@ void StrategyManager::apply_default() {
     planner_.clear_shape_policies();
     planner_.set_head_screen(nullptr);
     planner_.set_prompt_threads(0);
+    planner_.set_token_threads(0);
     pool_.set_steal_subchunks(profile_stealing_);
     model_.set_strategy(nullptr);
     applied_.reset();
@@ -332,6 +348,7 @@ void StrategyManager::on_server_batch() {
         plan.kernels = a->plan.kernels;
         plan.screened_head = a->plan.screened_head;
         plan.prompt_threads = a->plan.prompt_threads;
+        plan.token_threads = a->plan.token_threads;
     }
     apply(plan);
     // The resident copy of the weights only serves the text plan
@@ -670,11 +687,12 @@ TrialOutcome StrategyManager::interleaved_pair(const StrategyPlan& incumbent, co
 // ----------------------------------------------------------------------------
 // Kernel parameters, measured on the model's own weights
 // ----------------------------------------------------------------------------
-std::vector<ShapeKernel> StrategyManager::tune_kernels(bool deep, double deadline_s) {
+std::vector<ShapeKernel> StrategyManager::tune_kernels(std::size_t token_threads, bool deep, double deadline_s) {
     std::vector<ShapeKernel> out;
     RuntimePlanner cpu = planner_; // trial policies must not leak into the planner in use
     cpu.clear_accelerator_hooks();
     cpu.clear_shape_policies();
+    cpu.set_token_threads(token_threads);
     const HardwareProfile& hw = planner_.hw();
 
     const std::vector<std::size_t> order = workload_.by_cost();
@@ -697,8 +715,8 @@ std::vector<ShapeKernel> StrategyManager::tune_kernels(bool deep, double deadlin
         const std::size_t fast = hw.p_core_count; // the pool puts these workers first
         if (op.fmt == WeightFormat::F16) {
             GemvSearchSpace space;
-            if (planned < cores) space.threads = {0, cores};
-            if (fast > 0 && fast < cores && fast != planned) space.threads.push_back(fast);
+            if (planned < cores && token_threads == 0) space.threads = {0, cores}; // else the team was measured already
+            if (fast > 0 && fast < cores && fast != planned && token_threads == 0) space.threads.push_back(fast);
             if (deep) space.distances = {256, 512, 1024};
             if (!deep) {
                 space.unroll = {8}; space.hints = {PrefetchHint::T0}; space.distances = {512};
@@ -710,7 +728,7 @@ std::vector<ShapeKernel> StrategyManager::tune_kernels(bool deep, double deadlin
         } else {
             cands.push_back({incumbent, "incumbent", true});
             for (const std::size_t t : thread_counts(cores, fast)) {
-                if (t == planned) continue; // what the incumbent already does
+                if (t == planned || (!deep && token_threads > 0)) continue; // what the incumbent already does
                 CpuDtypeKernelPolicy p = incumbent;
                 p.gemv_threads = t;
                 if (!(p == incumbent)) cands.push_back({p, "t" + std::to_string(t), false});
@@ -771,6 +789,56 @@ std::size_t StrategyManager::tune_prompt_threads(double deadline_s) {
     return r.completed ? values[r.winner] : 0;
 }
 
+// Threads for the linear layers of single tokens. They all wait for the same memory, so the team is judged on whole layers: measured
+// alone, one operator hides what the next one gains. The output layer is left out, it is one long read that would hide the rest.
+std::size_t StrategyManager::tune_token_threads(double deadline_s, double& token_s) {
+    const HardwareProfile& hw = planner_.hw();
+    const std::size_t cores = std::min(hw.max_tuned_threads(), pool_.num_workers());
+    if (cores < 3) return 0;
+    RuntimePlanner cpu = planner_;
+    cpu.clear_accelerator_hooks();
+    cpu.clear_shape_policies();
+    cpu.set_token_threads(0);
+    double bytes = 0.0; // of one layer
+    std::size_t layers = 0;
+    for (const OperatorShape& op : workload_.ops) {
+        if (op.last_token_only) continue;
+        bytes += op.bytes_per_forward();
+        layers = std::max(layers, op.per_forward);
+    }
+    if (bytes <= 0.0) return 0;
+    layers = std::max<std::size_t>(2, layers);
+    bytes /= static_cast<double>(layers);
+    std::vector<std::size_t> values{0};
+    std::vector<KernelCandidate> cands{{{}, "t" + std::to_string(cores), true}};
+    for (const std::size_t t : token_thread_counts(cores, hw.p_core_count)) { values.push_back(t); cands.push_back({{}, "t" + std::to_string(t), false}); }
+    std::size_t at = 0, n = layers;
+    const auto measure = [&](std::size_t c) {
+        cpu.set_token_threads(values[c]);
+        double s = 0.0;
+        for (std::size_t i = 0; i < n; ++i, ++at)
+            for (const OperatorShape& op : workload_.ops)
+                if (!op.last_token_only && at % layers < op.per_forward) s += model_.time_operator(op, at % layers, 1, cpu, pool_); // what a token reads
+        return s;
+    };
+    (void)measure(0); // loads the weights; not counted
+    // A sample has to be long, the effect is smaller than the noise of a millisecond. And none may find its weights in the cache.
+    const double layer_s = measure(0) / static_cast<double>(layers);
+    const double least = std::max(2.0 * static_cast<double>(hw.l3_bytes) / bytes, layer_s > 0.0 ? 0.02 / layer_s : 0.0);
+    n = std::clamp<std::size_t>(static_cast<std::size_t>(std::ceil(least)), 2, layers);
+    JointSearchOptions search;
+    search.min_gain = 0.01; // cores that add nothing cost power
+    search.finalists = 3;   // neighbours differ by less than the noise of one sample
+    search.final_pairs = 15;
+    search.min_win_ratio = 0.65; // of more pairs: a gain of 5% is as large as the noise of one sample
+    const JointSearchResult r = joint_search(cands, measure, [&] { return deadline_s - now_s(); }, search);
+    report_.kernel_trials += r.trials;
+    // With the output layer, at the same bytes per second
+    token_s = r.median_s[0] / static_cast<double>(n) * static_cast<double>(workload_.decode_bytes()) / bytes;
+    report_.kernels.push_back({"token_threads", cands[r.winner].label, 0, 0, cands.size(), r.trials, r.gain, r.completed});
+    return r.completed ? values[r.winner] : 0;
+}
+
 // A plan that leaves cores out may have been measured while another program was using them. Then nothing gets slower when
 // they are free again, so the drift monitor cannot notice. This does: a few paired samples against all cores, on the
 // operators themselves. At most half a second after the weights are in memory, and nothing for plans that use every core.
@@ -781,9 +849,11 @@ bool StrategyManager::idle_cores_would_help(const StrategyPlan& plan) {
     chosen.clear_accelerator_hooks();
     chosen.clear_shape_policies();
     chosen.set_prompt_threads(plan.prompt_threads);
+    chosen.set_token_threads(plan.token_threads);
     for (const ShapeKernel& k : plan.kernels) chosen.set_shape_policy(k.fmt, k.N, k.K, k.single_token, k.policy);
     RuntimePlanner all = chosen;
     all.set_prompt_threads(0);
+    all.set_token_threads(0);
     for (ShapeKernel k : plan.kernels) {
         if (fewer(k.policy.gemv_threads)) k.policy.gemv_threads = cores;
         all.set_shape_policy(k.fmt, k.N, k.K, k.single_token, k.policy);
@@ -813,6 +883,7 @@ bool StrategyManager::idle_cores_would_help(const StrategyPlan& plan) {
                std::count_if(gains.begin(), gains.end(), [](double g) { return g > 0.0; }) + 1 >= static_cast<std::ptrdiff_t>(gains.size());
     };
     if (fewer(plan.prompt_threads) && clearly_faster(64, [](const OperatorShape& op) { return !op.last_token_only; })) return true;
+    if (fewer(plan.token_threads)) return clearly_faster(1, [](const OperatorShape& op) { return !op.last_token_only; });
     return std::any_of(plan.kernels.begin(), plan.kernels.end(), [&](const ShapeKernel& k) { return fewer(k.policy.gemv_threads); }) &&
            clearly_faster(1, [&](const OperatorShape& op) {
                return std::any_of(plan.kernels.begin(), plan.kernels.end(), [&](const ShapeKernel& k) {
@@ -823,8 +894,9 @@ bool StrategyManager::idle_cores_would_help(const StrategyPlan& plan) {
 
 // Dispatch granularity of the thread pool. It is shared by all operators, so it is judged on a
 // whole forward pass worth of them.
-std::size_t StrategyManager::tune_stealing(const std::vector<ShapeKernel>& kernels, double deadline_s) {
+std::size_t StrategyManager::tune_stealing(const std::vector<ShapeKernel>& kernels, std::size_t token_threads, double deadline_s) {
     RuntimePlanner cpu = planner_;
+    cpu.set_token_threads(token_threads);
     cpu.clear_accelerator_hooks();
     cpu.clear_shape_policies();
     for (const ShapeKernel& k : kernels) cpu.set_shape_policy(k.fmt, k.N, k.K, k.single_token, k.policy);
@@ -849,7 +921,7 @@ std::size_t StrategyManager::tune_stealing(const std::vector<ShapeKernel>& kerne
 }
 
 // Every LM-head row in full, or only the rows that an error bound cannot rule out. Both give the same token.
-bool StrategyManager::tune_head(const std::vector<ShapeKernel>& kernels, bool deep, double deadline_s) {
+bool StrategyManager::tune_head(const std::vector<ShapeKernel>& kernels, std::size_t token_threads, bool deep, double deadline_s) {
     const auto op = std::find_if(workload_.ops.begin(), workload_.ops.end(), [](const OperatorShape& o) { return o.last_token_only; });
     if (op == workload_.ops.end() || now_s() >= deadline_s) return false;
     HeadScreen* screen = model_.head_screen(pool_);
@@ -857,11 +929,19 @@ bool StrategyManager::tune_head(const std::vector<ShapeKernel>& kernels, bool de
     RuntimePlanner cpu = planner_;
     cpu.clear_accelerator_hooks();
     cpu.clear_shape_policies();
+    cpu.set_token_threads(token_threads);
     for (const ShapeKernel& k : kernels) cpu.set_shape_policy(k.fmt, k.N, k.K, k.single_token, k.policy);
+    // The rows a screen leaves depend on the hidden state, so both sides are timed on those of a few generated tokens
+    model_.reset();
+    const double stop = std::min(deadline_s, now_s() + 0.5);
+    auto tok = model_.prefill(std::span(prompt_).first(std::min<std::size_t>(16, prompt_.size())), SamplingParams{}, cpu, pool_);
+    for (int i = 0; i < 7 && tok && now_s() < stop; ++i) tok = model_.decode_next(*tok, SamplingParams{}, cpu, pool_);
+    model_.reset();
     const std::vector<KernelCandidate> cands{{{}, "all rows", true}, {{}, "screened", true}};
+    std::size_t calls[2] = {0, 0};
     const auto measure = [&](std::size_t c) {
         cpu.set_head_screen(c ? screen : nullptr);
-        return model_.time_operator(*op, 0, 1, cpu, pool_);
+        return model_.time_operator(*op, calls[c]++, 1, cpu, pool_);
     };
     JointSearchOptions search;
     search.min_gain = kMinKernelGain;
@@ -1807,12 +1887,21 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
         // Kernel search first: every placement that decodes on the CPU then uses its result
         StrategyPlan tuned = cands[0].plan;
         if (!serving_ && (mask_ & kCpuBit) && decodes_on_cpu(tuned) && !kernels_searched) {
-            const double limit = begin + (deadline - begin) * (deep ? 0.5 : 0.35);
+            // A plan found here still has to be tried against the default. On large models both trials together take most of the
+            // time: search less if that leaves room for them, else search as usual and let the next start try the result.
+            double share = 1.0, token_s = 0.0;
+            const auto until = [&](double part) { return begin + (deadline - begin) * part * share; };
             apply(first);
-            tuned.kernels = tune_kernels(deep, limit);
-            tuned.prompt_threads = tune_prompt_threads(begin + (deadline - begin) * (deep ? 0.55 : 0.5));
-            tuned.steal_subchunks = deep || tuned.kernels.empty() ? tune_stealing(tuned.kernels, limit) : 0;
-            tuned.screened_head = tune_head(tuned.kernels, deep, begin + (deadline - begin) * 0.6);
+            tuned.token_threads = tune_token_threads(until(deep ? 0.1 : 0.2), token_s);
+            const double trial_s = static_cast<double>(kTrialSteps + 14) * token_s; // steps, prompts, numerical checks
+            if (const double left = (deadline - begin - 2.0 * trial_s) / (0.6 * (deadline - begin)); !deep && left >= 0.4) share = std::min(1.0, left);
+            const double limit = until(deep ? 0.5 : 0.35);
+            // In a hurry the output layer goes first: it gains far more than the kernels of single operators
+            if (share < 1.0) tuned.screened_head = tune_head({}, tuned.token_threads, deep, until(0.6));
+            tuned.kernels = tune_kernels(tuned.token_threads, deep, share < 1.0 ? until(0.6) : limit);
+            tuned.prompt_threads = tune_prompt_threads(until(deep ? 0.55 : share < 1.0 ? 0.6 : 0.5));
+            tuned.steal_subchunks = deep || tuned.kernels.empty() ? tune_stealing(tuned.kernels, tuned.token_threads, limit) : 0;
+            if (share == 1.0) tuned.screened_head = tune_head(tuned.kernels, tuned.token_threads, deep, until(0.6));
             if (tuned == cands[0].plan) kernels_searched = true;
             else add(tuned, kKernelKey, true, {});
         }
@@ -1832,6 +1921,7 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
                 c.plan.kernels = tuned.kernels;
                 c.plan.steal_subchunks = tuned.steal_subchunks;
                 c.plan.prompt_threads = tuned.prompt_threads;
+                c.plan.token_threads = tuned.token_threads;
                 c.plan.screened_head = tuned.screened_head;
             }
             if (c.plan.placement == fallback.placement) c.plan.gpu_prefill_min_seq = fallback.gpu_prefill_min_seq;
@@ -1868,8 +1958,16 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
         return {};
     }
 
-    const ValidationResult v = measure(cands, has_incumbent, deadline, std::move(prior), resume);
+    ValidationResult v = measure(cands, has_incumbent, deadline, std::move(prior), resume);
     const auto measured = [&](std::size_t i) { return v.state[i] == CandidateState::Measured; };
+    // The stored plan is only the default, kept because an earlier start had no time to try the other one. It has not earned the
+    // protection of a validated plan: whichever leads clearly is used while the remaining pairs are collected.
+    bool open = false;
+    if (resume && has_incumbent && rec->status != Validation::Validated && v.selected == v.reference && v.challenger != v.reference && measured(v.challenger)) {
+        if (v.pairs.size() >= 2 && v.decision.median_gain >= text_rules().min_gain && v.decision.ci_low > 0.0) v.selected = v.challenger;
+        open = v.selected == v.challenger || v.decision.median_gain > 0.0;
+        if (open) v.status = Validation::Provisional;
+    }
     if (!measured(v.selected)) {
         if (!resume && v.state[v.selected] != CandidateState::NoTimeLeft)
             report_.note = "no candidate could be measured: " + v.error[v.selected];
@@ -1886,7 +1984,7 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
     if (!rec) next.starts = 1;
     const StrategyPlan before = next.plan;
     next.plan     = cands[v.selected].plan;
-    next.status   = v.status == Validation::Validated || (has_incumbent && v.selected == v.reference) ? Validation::Validated
+    next.status   = v.status == Validation::Validated || (has_incumbent && !open && v.selected == v.reference) ? Validation::Validated
                                                                                                       : Validation::Provisional;
     next.measured = v.screening[v.selected];
     if (met && v.selected == v.challenger) {

@@ -5121,6 +5121,69 @@ inline void fused_gate_up_swiglu_quant_bf16(
     else        pool.parallel_for(N, plan.min_grain, plan.num_threads, run_slice);
 }
 
+// The best of the rows [n0, n1) of an LM head. Everything that chooses a token goes through here, so a row has the same value whether
+// all rows are evaluated or only the candidates of a screen (head_screen.hpp). n0 is a multiple of the panel height, or of 4.
+inline void argmax_rows(const QuantLinearWeight& W_vocab, const OpPlan& plan, const float* a_ptr, const vnni::ActBlockQ8* a_q8,
+                        const bf16* hidden_row, std::size_t n0, std::size_t n1, ArgmaxBest& best) {
+    const std::size_t K = W_vocab.cols;
+    ArgmaxRange lb(best);
+    if (detail::is_packed_format(W_vocab.format)) {
+        const std::size_t nb = n1 - n0;
+        auto& vbuf = detail::tls_c_scratch(nb);
+        detail::eval_packed_rows(vbuf.data(), nb, a_ptr, a_q8, 1, K, W_vocab, nullptr, n0, n1, hidden_row, K, plan.kb_blocks);
+        for (std::size_t j = 0; j < nb; ++j) {
+            if (vbuf[j] > lb.val) { lb.val = vbuf[j]; lb.idx = n0 + j; }
+        }
+        return;
+    }
+    alignas(16) float tmp[4];
+#if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
+    if (a_q8 != nullptr && detail::is_act_q8_unpacked_fmt(W_vocab.format, K)) {
+        const std::size_t nb = K / 32;
+        const std::size_t stride = W_vocab.row_bytes();
+        std::size_t n = n0;
+        for (; n + 4 <= n1; n += 4) {
+            detail::eval_dot4_act_q8(W_vocab.format, a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
+            for (std::size_t j = 0; j < 4; ++j) {
+                if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
+            }
+        }
+        for (; n < n1; ++n) {
+            float v = detail::eval_dot1_act_q8(W_vocab.format, a_q8, nb, W_vocab.ptr + n * stride);
+            if (v > lb.val) { lb.val = v; lb.idx = n; }
+        }
+        return;
+    }
+#endif
+    std::size_t n = n0;
+#if defined(DREX_HAS_F16_GEMV_VARIANTS)
+    if (W_vocab.format == WeightFormat::F16) {
+        const std::uint16_t* wv_ptr = reinterpret_cast<const std::uint16_t*>(W_vocab.ptr);
+        constexpr std::size_t kChunk = 256;
+        alignas(64) float vals[kChunk];
+        for (; n < n1; n += kChunk) {
+            const std::size_t e = std::min(n1, n + kChunk);
+            detail::gemv_f16_dispatch<float>(vals, a_ptr, wv_ptr, K, n, e, plan.nr, plan.k_unroll,
+                                             plan.prefetch_hint, plan.prefetch_bytes, nullptr);
+            for (std::size_t j = 0; j < e - n; ++j) {
+                if (vals[j] > lb.val) { lb.val = vals[j]; lb.idx = n + j; }
+            }
+        }
+        return;
+    }
+#endif
+    for (; n + 4 <= n1; n += 4) {
+        dot4_f32_quant_rows(a_ptr, W_vocab, n, nullptr, tmp);
+        for (std::size_t j = 0; j < 4; ++j) {
+            if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
+        }
+    }
+    for (; n < n1; ++n) {
+        float v = dot_f32_quant_row(a_ptr, W_vocab, n);
+        if (v > lb.val) { lb.val = v; lb.idx = n; }
+    }
+}
+
 // ============================================================================
 // Fused Single-Token & Multi-Token (Speculative Batch) LM-Head Argmax
 // Zero [M, vocab_size] logits buffer allocation; streams W_vocab ONCE per batch!
@@ -5169,62 +5232,7 @@ inline std::size_t linear_argmax_quant(
 
     pool.parallel_for_static(V, W_vocab.pack_nr ? W_vocab.pack_nr : 4, plan.num_threads,
         [&](std::size_t n0, std::size_t n1, std::size_t wid) {
-            ArgmaxRange lb(bests[wid]);
-            if (detail::is_packed_format(W_vocab.format)) {
-                const std::size_t nb = n1 - n0;
-                auto& vbuf = detail::tls_c_scratch(nb);
-                detail::eval_packed_rows(vbuf.data(), nb, a_ptr, a_q8, 1, K, W_vocab, nullptr, n0, n1, hidden_row.data(), K, plan.kb_blocks);
-                for (std::size_t j = 0; j < nb; ++j) {
-                    if (vbuf[j] > lb.val) { lb.val = vbuf[j]; lb.idx = n0 + j; }
-                }
-                return;
-            }
-            alignas(16) float tmp[4];
-#if defined(__AVX2__) || defined(__ARM_NEON) || defined(__aarch64__)
-            if (a_q8 != nullptr && detail::is_act_q8_unpacked_fmt(W_vocab.format, K)) {
-                const std::size_t nb = K / 32;
-                const std::size_t stride = W_vocab.row_bytes();
-                std::size_t n = n0;
-                for (; n + 4 <= n1; n += 4) {
-                    detail::eval_dot4_act_q8(W_vocab.format, a_q8, nb, W_vocab.ptr + n * stride, stride, nullptr, tmp);
-                    for (std::size_t j = 0; j < 4; ++j) {
-                        if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
-                    }
-                }
-                for (; n < n1; ++n) {
-                    float v = detail::eval_dot1_act_q8(W_vocab.format, a_q8, nb, W_vocab.ptr + n * stride);
-                    if (v > lb.val) { lb.val = v; lb.idx = n; }
-                }
-                return;
-            }
-#endif
-            std::size_t n = n0;
-#if defined(DREX_HAS_F16_GEMV_VARIANTS)
-            if (W_vocab.format == WeightFormat::F16) {
-                const std::uint16_t* wv_ptr = reinterpret_cast<const std::uint16_t*>(W_vocab.ptr);
-                constexpr std::size_t kChunk = 256;
-                alignas(64) float vals[kChunk];
-                for (; n < n1; n += kChunk) {
-                    const std::size_t e = std::min(n1, n + kChunk);
-                    detail::gemv_f16_dispatch<float>(vals, a_ptr, wv_ptr, K, n, e, plan.nr, plan.k_unroll,
-                                                     plan.prefetch_hint, plan.prefetch_bytes, nullptr);
-                    for (std::size_t j = 0; j < e - n; ++j) {
-                        if (vals[j] > lb.val) { lb.val = vals[j]; lb.idx = n + j; }
-                    }
-                }
-                return;
-            }
-#endif
-            for (; n + 4 <= n1; n += 4) {
-                dot4_f32_quant_rows(a_ptr, W_vocab, n, nullptr, tmp);
-                for (std::size_t j = 0; j < 4; ++j) {
-                    if (tmp[j] > lb.val) { lb.val = tmp[j]; lb.idx = n + j; }
-                }
-            }
-            for (; n < n1; ++n) {
-                float v = dot_f32_quant_row(a_ptr, W_vocab, n);
-                if (v > lb.val) { lb.val = v; lb.idx = n; }
-            }
+            argmax_rows(W_vocab, plan, a_ptr, a_q8, hidden_row.data(), n0, n1, bests[wid]);
         });
 
     ArgmaxBest global_best;

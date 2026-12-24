@@ -105,6 +105,10 @@ public:
     // element-wise operators. 0 = every core. Slow cores can cost more in waiting, power and heat than they add.
     void set_prompt_threads(std::size_t n) noexcept { prompt_threads_ = n; }
     std::size_t prompt_threads() const noexcept { return prompt_threads_; }
+    // Threads for the linear layers of single tokens, which wait for memory. 0 = every core. A few fast cores can saturate the
+    // memory; more of them only add waiting and disturb the order in which it is read. A shape's own policy goes first.
+    void set_token_threads(std::size_t n) noexcept { token_threads_ = n; }
+    std::size_t token_threads() const noexcept { return token_threads_; }
 
     // Keep CPU kernels and packing, but never hand an operator to an accelerator
     void clear_accelerator_hooks() noexcept {
@@ -346,6 +350,7 @@ public:
         if (hw_.optimal_gemv_threads == 0 && hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * row_bytes > hw_.l3_bytes)) {
             max_t = std::max(max_t, hw_.physical_cores);
         }
+        if (token_threads_ > 0) max_t = std::min(max_t, token_threads_);
         const std::size_t bytes = N * row_bytes;
         const std::size_t useful = std::max<std::size_t>(1, N / 16);
         if (hw_.threadpool.barrier_latency_us > 0.0 && hw_.threadpool.single_core_gbps > 0.0) {
@@ -504,6 +509,7 @@ public:
 private:
     std::size_t prompt_team(std::size_t max_t) const noexcept { return prompt_threads_ > 0 ? std::min(max_t, prompt_threads_) : max_t; }
     std::size_t prompt_threads_ = 0;
+    std::size_t token_threads_  = 0;
     bool cpu_weights_prepared_ = false;
     struct ShapePolicy {
         bool         used         = false;

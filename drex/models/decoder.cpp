@@ -1349,6 +1349,9 @@ double Qwen2Model::time_operator(const strategy::OperatorShape& op, std::size_t 
     aligned_vector<bf16> x(batch * op.K), y(batch * std::max<std::size_t>(op.N, 1));
     for (std::size_t i = 0; i < x.size(); ++i) x[i] = bf16::from_float(0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));
     const mdspan2d<const bf16> in(x.data(), batch, op.K);
+    // How many rows a screened head leaves depends on the input: take turns on the hidden states of the last tokens
+    if (calls.back().kind == 4 && hidden_seen_ > 0 && hidden_ring_.size() == kHiddenRing * op.K)
+        std::copy_n(hidden_ring_.data() + first % std::min(hidden_seen_, kHiddenRing) * op.K, op.K, x.data());
     std::size_t sink = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < std::min(instances, calls.size()); ++i) {
@@ -1818,6 +1821,8 @@ std::size_t Qwen2Model::pick_token(const SamplingParams& sampling, const Runtime
     const std::size_t H = cfg_.hidden_size, V = cfg_.vocab_size;
     const std::span<const bf16> hidden(norm_buf_.data(), H);
     const bool greedy = sampling.is_plain_greedy(), softcap = cfg_.final_logit_softcapping > 0.0f;
+    if (hidden_ring_.size() != kHiddenRing * H) hidden_ring_.resize(kHiddenRing * H);
+    std::copy_n(hidden.data(), H, hidden_ring_.data() + hidden_seen_++ % kHiddenRing * H);
     if (!(greedy ? track_confidence_ : softcap))
         return lm_head_.sample(hidden, sampling, rng_, logits_scratch_, planner, pool, recent_tokens_[0], generated_recent(0));
     if (logits_scratch_.size() < V) logits_scratch_.resize(V);

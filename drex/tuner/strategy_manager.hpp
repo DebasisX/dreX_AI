@@ -164,11 +164,12 @@ private:
     TrialOutcome  trial(const StrategyPlan& plan, std::uint32_t window);
     TrialOutcome  interleaved_pair(const StrategyPlan& incumbent, const StrategyPlan& challenger, PairedTrial& p);
     void          swap_kernels(const StrategyPlan& plan);
-    std::vector<ShapeKernel> tune_kernels(bool deep, double deadline_s);
+    std::vector<ShapeKernel> tune_kernels(std::size_t token_threads, bool deep, double deadline_s);
     std::size_t tune_prompt_threads(double deadline_s);
+    std::size_t tune_token_threads(double deadline_s, double& token_s); // token_s: about how long a token takes with every core
     bool        idle_cores_would_help(const StrategyPlan& plan);
-    std::size_t tune_stealing(const std::vector<ShapeKernel>& kernels, double deadline_s);
-    bool        tune_head(const std::vector<ShapeKernel>& kernels, bool deep, double deadline_s);
+    std::size_t tune_stealing(const std::vector<ShapeKernel>& kernels, std::size_t token_threads, double deadline_s);
+    bool        tune_head(const std::vector<ShapeKernel>& kernels, std::size_t token_threads, bool deep, double deadline_s);
     void        use_head(bool screened);
     Status save(StrategyRecord& rec, bool new_plan);
     std::string key_for(std::size_t prompt_tokens, std::optional<std::size_t> steps = {}) const;

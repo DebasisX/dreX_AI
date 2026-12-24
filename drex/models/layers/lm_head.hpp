@@ -62,11 +62,7 @@ public:
             return best_id;
         }
         if (HeadScreen* screen = planner.head_screen(); screen && screen->covers(weight_)) {
-            static thread_local aligned_vector<float> x;
-            if (x.size() < last_hidden.size()) x.resize(last_hidden.size());
-            simd::bf16_to_f32_row(last_hidden.data(), x.data(), last_hidden.size());
-            const std::size_t threads = planner.plan_linear_for_format(1, weight_.rows, weight_.cols, weight_.format, weight_.row_bytes()).num_threads;
-            const std::size_t id = screen->argmax(x.data(), threads, pool);
+            const std::size_t id = screen->argmax(last_hidden, planner, pool);
             if (id != HeadScreen::kNone) return id;
         }
         return ops::linear_argmax_quant(last_hidden, weight_, planner, pool);

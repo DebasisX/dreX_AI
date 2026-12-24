@@ -86,7 +86,7 @@ DREX_TEST(screened_head_is_exact, "core,strategy") {
     const HardwareProfile hw = HardwareProfile::probe_live();
     ThreadPool pool(hw);
     RuntimePlanner planner(hw);
-    constexpr std::size_t V = 6000, K = 264; // K is no multiple of 128, so the kernel tails run as well
+    constexpr std::size_t V = 6001, K = 288; // rows and columns that leave a remainder in the kernels
     std::mt19937 rng(7);
     std::normal_distribution<float> g(0.0f, 1.0f);
     std::vector<std::uint16_t> file(V * K);
@@ -97,7 +97,7 @@ DREX_TEST(screened_head_is_exact, "core,strategy") {
     const QuantLinearWeight w(WeightFormat::F16, reinterpret_cast<const std::uint8_t*>(file.data()), V, K);
     const auto screen = HeadScreen::build(w, pool);
     if (!t.expect(screen != nullptr, "built")) return;
-    t.expect(screen->bytes() < 6 * V * K / 10 * 2, "it is much smaller than the F16 weights");
+    t.expect(screen->bytes() < 8 * V * K / 10, "it is much smaller than the F16 weights");
     const LmHead head(w);
     aligned_vector<bf16> x(K);
     std::size_t wrong = 0, full = 0;
@@ -117,7 +117,7 @@ DREX_TEST(screened_head_is_exact, "core,strategy") {
             ops::detail::gemv_f16_rows<1, 8, 0>(&v, xf.data(), file.data() + n * K, K, K, 0, nullptr);
             if (v > top) { top = v; want = n; }
         }
-        const std::size_t got = screen->argmax(xf.data(), pool.num_workers(), pool);
+        const std::size_t got = screen->argmax(std::span<const bf16>(x.data(), K), planner, pool);
         if (got == HeadScreen::kNone) ++full;
         else wrong += got != want ? 1 : 0;
         planner.set_head_screen(screen.get());
@@ -131,8 +131,52 @@ DREX_TEST(screened_head_is_exact, "core,strategy") {
     t.expect(head.forward_argmax(std::span<const bf16>(x.data(), K), planner, pool) == 0, "all logits equal: the full pass takes over");
     file[5] = 0x7E00; // NaN
     t.expect(HeadScreen::build(w, pool) == nullptr, "non-finite weights are refused");
-    const QuantLinearWeight q8(WeightFormat::GGUF_Q8_0, w.ptr, 16, 256);
-    t.expect(HeadScreen::build(q8, pool) == nullptr, "and so are other formats");
+    const QuantLinearWeight q4(WeightFormat::GGUF_Q4_0, w.ptr, 16, 256);
+    t.expect(HeadScreen::build(q4, pool) == nullptr, "and so are formats that are as small as the copy");
+}
+
+// The same for an 8-bit head, in the layout of the file and packed: the kernels of the full pass decide, whichever layout they read
+DREX_TEST(screened_q8_head_is_exact, "core,strategy") {
+    const HardwareProfile hw = HardwareProfile::probe_live();
+    ThreadPool pool(hw);
+    constexpr std::size_t V = 6000, K = 288, nb = K / 32, stride = nb * 34;
+    std::mt19937 rng(11);
+    std::normal_distribution<float> g(0.0f, 1.0f);
+    aligned_vector<std::uint8_t> file(V * stride);
+    std::vector<float> dense(V * K);
+    for (std::size_t n = 0; n < V; ++n)
+        for (std::size_t b = 0; b < nb; ++b) {
+            std::uint8_t* p = file.data() + n * stride + b * 34;
+            const std::uint16_t d = f32_to_fp16(0.0005f * (1.0f + static_cast<float>(rng() % 8)));
+            std::memcpy(p, &d, 2);
+            for (std::size_t i = 0; i < 32; ++i) p[2 + i] = static_cast<std::uint8_t>(static_cast<std::int8_t>(std::clamp(40.0f * g(rng), -127.0f, 127.0f)));
+        }
+    std::memcpy(file.data() + 900 * stride, file.data() + 17 * stride, stride);  // exact ties
+    std::memcpy(file.data() + 5999 * stride, file.data() + 17 * stride, stride);
+    std::memcpy(file.data() + 5000 * stride, file.data() + 18 * stride, stride); // almost equal
+    file[5000 * stride + 2] ^= 1;
+    std::memset(file.data() + 33 * stride, 0, stride);
+    const QuantLinearWeight w(WeightFormat::GGUF_Q8_0, file.data(), V, K);
+    for (std::size_t n = 0; n < V; ++n) ops::dequantize_row_to_f32(w, n, dense.data() + n * K);
+    const auto screen = HeadScreen::build(w, pool);
+    if (!t.expect(screen != nullptr, "built")) return;
+    t.expect(screen->bytes() < file.size() * 3 / 4, "it is smaller than the weights");
+    const LmHead head(w);
+    RuntimePlanner planner(hw), full(hw);
+    planner.set_head_screen(screen.get());
+    aligned_vector<bf16> x(K);
+    std::size_t wrong = 0, passes = 0;
+    const int rounds = 400;
+    for (int r = 0; r < rounds; ++r) {
+        const std::size_t aim = r % 4 == 0 ? 17 : r % 4 == 1 ? 18 : rng() % V;
+        for (std::size_t k = 0; k < K; ++k) x[k] = bf16::from_float((r % 4 == 3 ? 0.0f : 40.0f * dense[aim * K + k]) + g(rng));
+        const std::span<const bf16> in(x.data(), K);
+        const std::size_t want = head.forward_argmax(in, full, pool);
+        wrong += head.forward_argmax(in, planner, pool) != want ? 1 : 0;
+        passes += screen->last_rescored() == 0 ? 1 : 0;
+    }
+    t.expect(wrong == 0, std::to_string(wrong) + " wrong choices");
+    t.expect(passes < rounds / 2, std::to_string(passes) + " of " + std::to_string(rounds) + " inputs needed the full pass");
 }
 
 DREX_TEST(joint_search_finds_interacting_optimum, "core,strategy") {

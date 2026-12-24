@@ -255,6 +255,9 @@ private:
     std::vector<QwenLayer> layers_;
     RMSNorm         final_norm_;
     LmHead          lm_head_;
+    static constexpr std::size_t kHiddenRing = 8;
+    aligned_vector<bf16> hidden_ring_;     // final hidden states of the last tokens, for timing the LM head on real input
+    std::size_t          hidden_seen_ = 0;
     std::unique_ptr<HeadScreen> head_screen_; // only while a strategy or the tuner uses it
     RotaryEmbedding rope_;
     std::optional<RotaryEmbedding> rope_local_; // Optional Gemma 3 local sliding-window RoPE

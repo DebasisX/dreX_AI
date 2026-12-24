@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Faster generation on the CPU:** 8 to 19% ahead of llama.cpp b13333 at its best thread count (6) on an i7-13700HX with one channel of
+  DDR5-4800, for five models from Q4_0 to F16 (greedy, 64 tokens, medians of 3 alternating rounds; one Q4_K_M round overlaps).
+  Two changes the tuner picks by measuring:
+  - The screened LM head works for Q8_0, Q6_K and F32 heads too, not only F16. It reads a 5-bit copy and evaluates only the few tokens that
+    can still win with the original weights, so the chosen token is the same.
+  - The number of threads for single tokens is measured on whole layers and tries parts of the fast cores. Before, operators were timed one
+    by one, and the gain was lost in the noise.
+- **Tuning of large models:** what gains most is searched first when time is short, and a better plan that clearly leads replaces a default
+  that was never validated at once. Before, a model with 90 ms per token could stay on the slower default for several starts.
+- **Fixed (CUDA):** choosing attention kernels for batches with more rows than the context length read and wrote outside of the KV cache.
+- **Fixed (CUDA):** servers prepare kernels for every batch size at the start. With guessed tokens or late requests, some batches had sizes
+  nobody had prepared, and requests waited for the choice.
 - **Fixed:** MinGW-w64 builds crashed at random. GCC frees `thread_local` memory before the destructors run, and it writes AVX vectors to
   a stack that Windows aligns to 16 bytes only. Both are corrected (`mingw_tls.cpp`, `-muse-unaligned-vector-move`, needs binutils
   2.38). The runtime libraries of MinGW are linked in: the DLLs of Git for Windows stopped every program at the start.

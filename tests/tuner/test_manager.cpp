@@ -42,6 +42,8 @@ public:
     }
     bool wrong_when_tuned = false;
     bool screening_is_faster = false; // the screened LM head halves the decode time
+    double step_ms = 1.0; // of a token with the slow kernel
+    std::size_t best_token_threads = 0; // single tokens run twice as fast with exactly this setting (0 = no setting is faster)
     std::size_t best_prompt_threads = 1; // prompts run twice as fast with exactly this setting (0 = all cores)
     double prompt_ms = 1.0;
     std::size_t paged_forwards = 0;
@@ -60,7 +62,7 @@ public:
     }
     Result<std::size_t> decode_next(std::size_t token, const SamplingParams&, const RuntimePlanner& pl, ThreadPool&) override {
         ++kv_;
-        return next(token, (fast(pl) ? 0.5 : 1.0) * head_factor(pl), pl);
+        return next(token, step_ms * (fast(pl) ? 0.5 : 1.0) * head_factor(pl) * token_factor(pl), pl);
     }
     Result<aligned_vector<float>> forward_logits(std::span<const std::size_t> ids, const RuntimePlanner&, ThreadPool&) override {
         aligned_vector<float> v(1000);
@@ -97,7 +99,7 @@ public:
     }
     double time_operator(const OperatorShape&, std::size_t, std::size_t n, const RuntimePlanner& pl, ThreadPool&, std::size_t batch) override {
         if (batch > 1) return 1e-3 * prompt_factor(pl) * static_cast<double>(n);
-        return (fast(pl) ? 0.5e-3 : 1e-3) * head_factor(pl) * static_cast<double>(n); // simulated, costs no test time
+        return (fast(pl) ? 0.5e-3 : 1e-3) * head_factor(pl) * token_factor(pl) * static_cast<double>(n); // simulated, costs no test time
     }
     HeadScreen* head_screen(ThreadPool& pool) override {
         if (!screen_) screen_ = HeadScreen::build(head_, pool);
@@ -114,6 +116,7 @@ private:
         return (token * 31 + 7 + (wrong_when_tuned && fast(pl) ? 1 : 0)) % 1000;
     }
     double prompt_factor(const RuntimePlanner& pl) const { return pl.prompt_threads() == best_prompt_threads ? 0.5 : 1.0; }
+    double token_factor(const RuntimePlanner& pl) const { return best_token_threads > 0 && pl.token_threads() == best_token_threads ? 0.5 : 1.0; }
     double head_factor(const RuntimePlanner& pl) const { return screening_is_faster && pl.head_screen() ? 0.5 : 1.0; }
     ModelConfig cfg_{};
     std::size_t kv_ = 0;
@@ -232,6 +235,35 @@ DREX_TEST(prompt_threads_follow_the_measurement, "core,strategy,threads") {
     t.expect(f.model.forwards == 0 && planner.prompt_threads() == 0, "and that is stored");
 }
 
+// The memory is often saturated by a part of the fast cores
+DREX_TEST(decode_threads_follow_the_measurement, "core,strategy,threads") {
+    Fixture f("drex_manager_decode_threads");
+    HardwareProfile hw = f.hw;
+    hw.physical_cores = 10; hw.p_core_count = 6; hw.e_core_count = 4;
+    hw.optimal_gemm_threads = hw.optimal_gemv_threads = 10;
+    const CoreInfo first = hw.cores.empty() ? CoreInfo{} : hw.cores[0];
+    hw.cores.assign(10, first);
+    for (std::size_t i = 6; i < 10; ++i) hw.cores[i].kind = CoreKind::Efficiency;
+    RuntimePlanner planner(hw);
+    ThreadPool pool(hw);
+    TuneOptions o;
+    o.cache_dir = f.root;
+    f.model.best_token_threads = 4;
+    StrategyManager m(f.model, planner, pool, nullptr, kCpuBit, o);
+    (void)m.start(TuneMode::Auto);
+    t.expect(m.active() && m.active()->plan.token_threads == 4 && planner.token_threads() == 4, "a part of the fast cores wins: " + m.report().note);
+    t.expect(planner.plan_gemv(65536, 2048).num_threads == 4 && planner.plan_linear_for_format(1, 65536, 2048, WeightFormat::GGUF_Q8_0, 2176).num_threads == 4 &&
+             planner.plan_gemm(512, 2048, 2048).num_threads == 10, "only the linear layers of single tokens use fewer threads");
+    f.model.forwards = 0;
+    (void)m.start(TuneMode::Auto);
+    t.expect(f.model.forwards == 0 && planner.token_threads() == 4, "the next start reuses the choice without measuring");
+    (void)m.start(TuneMode::Off);
+    t.expect(planner.token_threads() == 0, "off uses every core");
+    f.model.best_token_threads = 0;
+    (void)m.start(TuneMode::Auto);
+    t.expect(m.active() && m.active()->plan.token_threads == 4, "nothing is clearly faster: the choice stays");
+}
+
 DREX_TEST(lm_head_is_screened_only_when_that_is_faster, "core,strategy") {
     {
         Fixture f("drex_manager_full_head");
@@ -255,6 +287,41 @@ DREX_TEST(lm_head_is_screened_only_when_that_is_faster, "core,strategy") {
     t.expect(f.model.forwards == 0 && f.planner.head_screen() && f.model.has_screen(), "a cache hit builds it again and measures nothing");
     (void)m.start(TuneMode::Off);
     t.expect(!f.planner.head_screen(), "off evaluates every row");
+}
+
+// A slow model: the first start found a better plan but had no time to try it. The next one has time for a few pairs, too few to
+// validate anything. The default was never validated either, so the plan that clearly leads is used from then on.
+DREX_TEST(an_untried_plan_replaces_a_default_that_was_never_validated, "core,strategy") {
+    Fixture f("drex_manager_untried");
+    f.model.screening_is_faster = true;
+    std::string key;
+    {
+        auto m = f.manager();
+        (void)m.start(TuneMode::Auto);
+        if (!t.expect(m.active() && m.active()->plan.screened_head, "found")) return;
+        key = m.report().key;
+        StrategyRecord r = *m.active();
+        r.rival = r.plan;
+        r.plan = StrategyPlan{};
+        r.contested = r.rival_is_challenger = true;
+        r.explored = false;
+        r.status = Validation::Provisional;
+        r.evidence.clear();
+        r.starts = 1;
+        const StrategyStore store(f.root);
+        t.expect(static_cast<bool>(store.update(key, record_to_json(r), store.load(key).revision)), "stored as a start without time leaves it");
+        std::error_code ec; // a start without time publishes no snapshot of its result either
+        std::filesystem::remove(f.root / "strategies" / (m.prepared_key() + ".json"), ec);
+    }
+    f.model.step_ms = 10.0;
+    TuneOptions o;
+    o.cache_dir = f.root;
+    o.expected_decode_steps = 64;
+    o.startup_budget_s = 1.6; // about three pairs
+    StrategyManager m(f.model, f.planner, f.pool, nullptr, kCpuBit, o);
+    (void)m.start(TuneMode::Auto);
+    if (m.report().decision.pairs < 2) { t.skip("this machine is too busy for two pairs"); return; }
+    t.expect(m.active() && m.active()->plan.screened_head, std::to_string(m.report().decision.pairs) + " pairs: the plan that leads is used");
 }
 
 DREX_TEST(off_measures_and_stores_nothing, "core,strategy") {

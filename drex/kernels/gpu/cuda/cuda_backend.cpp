@@ -7727,7 +7727,10 @@ public:
         // Everything that depends on the size of a step is settled before the first request
         for (std::size_t m = 2; m <= num_slots_; m *= 2) prepare_rows_locked(m);
         prepare_rows_locked(num_slots_);
-        for (const std::size_t m : {64u, 128u, 256u, 512u, 1024u}) if (m <= max_seq_) ensure_tuned_for_seq_locked(m);
+        // Any size can come up: requests join and leave at any time, prompts run in pieces, and guessed tokens add rows
+        for (const std::size_t m : {16u, 32u, 64u, 128u, 256u, 512u, 768u, 1024u}) if (m <= max_seq_ * num_slots_) ensure_tuned_for_seq_locked(m);
+        for (const std::size_t m : {16u, 32u, 64u}) // the output layer; its results need room first
+            if (m <= 4 * num_slots_ && ensure_batch_meta_locked(std::max(max_batch_, m))) ensure_tuned_for_seq_locked(m, true);
         parent_.cuStreamSynchronize_(parent_.stream_);
         return num_slots_;
     }
@@ -9314,7 +9317,9 @@ private:
         if (cached_ok) {
             fa2_cache_[mb] = static_cast<Fa2Kind>(cached);
         } else if (search_->can_tune() && kv_dtype_ == KvCacheDtype::BF16 && parent_.cc_major_ >= 8 && !fa2_cands.empty()) {
-            unsigned int u_past = 0u, u_off = 0u, u_len = static_cast<unsigned int>(seq_len);
+            // The trial is one sequence, and that ends with the cache. More rows than that come from several sequences.
+            const std::size_t trial_len = std::min(seq_len, max_seq_);
+            unsigned int u_past = 0u, u_off = 0u, u_len = static_cast<unsigned int>(trial_len);
             parent_.cuMemcpyHtoDAsync_(d_pos_arr_,  &u_past, sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_offs_, &u_off,  sizeof(unsigned int), parent_.stream_);
             parent_.cuMemcpyHtoDAsync_(d_seq_lens_, &u_len,  sizeof(unsigned int), parent_.stream_);
@@ -9325,7 +9330,7 @@ private:
             cuda_tuning::KernelRace race{search_->incumbent(attn_id)};
             for (auto fk : cands) {
                 const double us = measure_gpu_us_locked([&]() {
-                    return launch_fa2_variant(fk, seq_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
+                    return launch_fa2_variant(fk, trial_len, 1, 0, scale, layers_[0].sliding_window, layers_[0].attn_softcap);
                 }, 1, 3);
                 if (race.leads(us, static_cast<int>(fk))) { best_us = us; fa2_cache_[mb] = fk; }
             }
