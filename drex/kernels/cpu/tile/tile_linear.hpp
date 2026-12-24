@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
+#include <numeric>
 #include <type_traits>
 
 // Included by quant_weights.hpp once QuantLinearWeight and its row decoders are defined; include that header.
@@ -88,6 +90,13 @@ inline const TileKernel* kernel_for(const QuantLinearWeight& W, std::size_t M) {
     return (tls_prompt_rows > 0 ? tls_prompt_rows >= min_prompt_rows(*k, W.format) : M >= min_rows(*k, W.format)) ? k : nullptr;
 }
 
+// The pieces in which a prompt meets the weights. One block of activations, `rows` by `cols`, stays in the second-level cache of every
+// thread while the threads share out all the weights. Wide layers are cut along their columns as well: the sums of a block of
+// rows then wait in memory between the pieces.
+struct Pieces {
+    std::size_t rows = 0, cols = 0;
+};
+
 struct NoStrip { void operator()(std::size_t, std::size_t) const noexcept {} };
 
 // Activations as strips. With few rows every thread packs its own copy: strips written by one core would have
@@ -114,17 +123,21 @@ public:
     }
     std::size_t strip_bytes() const noexcept { return strip_bytes_; }
 
-    // Rows per pass over the weights, bounded by L2. A decoded panel has to be decoded again in the next pass, so those
-    // formats take larger blocks than weights that are read in place.
-    std::size_t block_rows(WeightFormat f, std::size_t l2_bytes) const noexcept {
-        const std::size_t strip = kernel->strip_bytes(k), budget = f == WeightFormat::BF16_VNNI2 ? l2_bytes / 4 : l2_bytes * 5 / 8;
-        const std::size_t n = std::max<std::size_t>(1, budget / std::max<std::size_t>(1, strip));
-        return std::min(rows, std::max<std::size_t>(n, 128 / kernel->mr + 1) * kernel->mr);
+    Pieces pieces(WeightFormat, std::size_t l2_bytes) const noexcept {
+        const std::size_t elem = kernel->strip_bytes(k) / (kernel->mr * k), budget = l2_bytes / 2, want = std::min<std::size_t>(rows, 256);
+        Pieces p{rows, k};
+        if (want * k * elem > budget) p.cols = std::max<std::size_t>(1, budget / (want * elem) / kUnit()) * kUnit();
+        if (p.cols >= k) p.cols = k;
+        p.rows = std::max<std::size_t>(1, budget / (p.cols * elem) / kernel->mr) * kernel->mr;
+        const std::size_t blocks = (rows + p.rows - 1) / p.rows, strips = (rows + kernel->mr - 1) / kernel->mr; // equal blocks, no small rest
+        p.rows = (strips + blocks - 1) / blocks * kernel->mr;
+        return p;
     }
-    // c[mb x nr] = rows [m0, m0 + mb) * W[n .. n + nr)^T; m0 is a multiple of mr. In the last K pass, `before(m, rows)`
+    std::size_t kUnit() const noexcept { return std::lcm(kernel->kc, std::size_t{256}); } // whole K passes and whole blocks of the K-quants
+    // c[mb x nr] = rows [m0, m0 + mb) * W[n .. n + nr)^T for columns [k0, k1), added to c when k0 > 0; m0 is a multiple of mr. In the last K pass, `before(m, rows)`
     // runs ahead of a strip (prefetch its destination) and `after(m, rows)` once it is final (store it while hot).
     template <int Slot, typename Before = NoStrip, typename After = NoStrip>
-    void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, float* c, Before&& before = {}, After&& after = {}) const;
+    void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1, float* c, Before&& before = {}, After&& after = {}) const;
 
     const TileKernel* kernel;
     std::size_t rows, nr, k;
@@ -143,51 +156,55 @@ private:
     const std::uint8_t* shared_ = nullptr;
 };
 
-// The panels holding weight rows [n, n + nr); n is a multiple of nr
+// The panels holding columns [k0, k0 + cols) of weight rows [n, n + nr); n is a multiple of nr, k0 of 256
 template <int Slot>
 class PanelPair {
 public:
-    PanelPair(const TileKernel& k, const QuantLinearWeight& W, std::size_t n) {
-        const std::size_t pk = padded_k(W.cols), bytes = k.panel_bytes(pk);
-        if (k.panel == PanelType::Bf16Pairs && W.format == WeightFormat::BF16_VNNI2 && W.pack_nr == kPanelLanes && W.cols == pk) {
-            b_[0] = W.ptr + n / kPanelLanes * bytes;
-            b_[1] = n + kPanelLanes < W.rows ? b_[0] + bytes : b_[0];
+    PanelPair(const TileKernel& k, const QuantLinearWeight& W, std::size_t n, std::size_t k0, std::size_t cols) {
+        const std::size_t pk = padded_k(cols), bytes = k.panel_bytes(pk);
+        if (k.panel == PanelType::Bf16Pairs && W.format == WeightFormat::BF16_VNNI2 && W.pack_nr == kPanelLanes && W.cols == padded_k(W.cols)) {
+            const std::size_t panel = k.panel_bytes(W.cols);
+            b_[0] = W.ptr + n / kPanelLanes * panel + k.panel_bytes(k0);
+            b_[1] = n + kPanelLanes < W.rows ? b_[0] + panel : b_[0];
             return;
         }
         auto* buf = static_cast<std::uint8_t*>(scratch<Slot>(2 * bytes));
-        load(k, W, n, pk, buf);
+        load(k, W, n, k0, cols, pk, buf);
         b_[0] = b_[1] = buf;
         if (n + kPanelLanes < W.rows) {
-            load(k, W, n + kPanelLanes, pk, buf + bytes);
+            load(k, W, n + kPanelLanes, k0, cols, pk, buf + bytes);
             b_[1] = buf + bytes;
         }
     }
     const std::uint8_t* operator[](std::size_t i) const noexcept { return b_[i]; }
 
 private:
-    static void load(const TileKernel& k, const QuantLinearWeight& W, std::size_t n, std::size_t pk, void* dst) {
-        PanelSource s{W.format, nullptr, 0, std::min(kPanelLanes, W.rows - n), W.cols};
+    static void load(const TileKernel& k, const QuantLinearWeight& W, std::size_t n, std::size_t k0, std::size_t cols, std::size_t pk, void* dst) {
+        PanelSource s{W.format, nullptr, 0, std::min(kPanelLanes, W.rows - n), cols};
         bool direct = false;
         if (is_compact(W.format)) {
-            s.data = W.ptr + n * W.row_bytes();
+            s.data = W.ptr + n * W.row_bytes() + k0 / compact_cols(W.format) * compact_block(W.format, W.pack_nr).bytes;
             direct = W.pack_nr == kPanelLanes;
         } else if (W.format == WeightFormat::Q8_VNNI4 || W.format == WeightFormat::Q4_VNNI4 || W.format == WeightFormat::BF16_VNNI2) {
             if (W.pack_nr == kPanelLanes) {
-                const std::size_t bytes = W.format == WeightFormat::BF16_VNNI2 ? (W.cols + 1) / 2 * 64
-                                        : W.cols / 32 * (W.format == WeightFormat::Q8_VNNI4 ? 576 : 384);
-                s.data = W.ptr + n / kPanelLanes * bytes;
+                const auto bytes = [&](std::size_t c) { return W.format == WeightFormat::BF16_VNNI2 ? (c + 1) / 2 * 64 : c / 32 * (W.format == WeightFormat::Q8_VNNI4 ? 576 : 384); };
+                s.data = W.ptr + n / kPanelLanes * bytes(W.cols) + bytes(k0);
                 direct = true;
             }
         } else if (W.pack_nr == 0 && W.row_scales == nullptr && W.tensor_scale == 1.0f) {
             s.row_bytes = W.row_bytes();
-            s.data = W.ptr + n * s.row_bytes;
+            s.data = W.ptr + n * s.row_bytes + s.row_bytes * k0 / W.cols; // whole blocks: k0 is a multiple of every block length
             direct = true;
         }
         if (direct && k.decode_panel(s, pk, dst)) return;
         // Any other storage format
-        auto* rows = static_cast<float*>(scratch<9>(kPanelLanes * pk * sizeof(float)));
+        auto* rows = static_cast<float*>(scratch<9>((kPanelLanes * pk + W.cols) * sizeof(float)));
+        float* whole = rows + kPanelLanes * pk;
         std::memset(rows, 0, kPanelLanes * pk * sizeof(float));
-        for (std::size_t r = 0; r < s.rows; ++r) ops::dequantize_row_to_f32(W, n + r, rows + r * pk);
+        for (std::size_t r = 0; r < s.rows; ++r) {
+            ops::dequantize_row_to_f32(W, n + r, whole);
+            std::memcpy(rows + r * pk, whole + k0, cols * sizeof(float));
+        }
         k.pack_panel(rows, pk, dst);
     }
     const std::uint8_t* b_[2]{};
@@ -203,13 +220,13 @@ inline void prefetch_write(const void* p) noexcept {
 
 
 template <int Slot, typename Before, typename After>
-inline void PackedRows::multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, float* c, Before&& before, After&& after) const {
+inline void PackedRows::multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, std::size_t from, std::size_t to, float* c, Before&& before, After&& after) const {
     const TileKernel& k = *kernel;
     const PackedRows& A = *this;
-    const PanelPair<Slot> b(k, W, n);
+    const PanelPair<Slot> b(k, W, n, from, std::min(to, W.cols) - from);
     const std::uint8_t* strips = A.local() + m0 / k.mr * A.strip_bytes();
-    for (std::size_t k0 = 0; k0 < A.k; k0 += k.kc) {
-        const std::size_t kb = std::min(k.kc, A.k - k0), a_off = k.strip_bytes(k0), b_off = k.panel_bytes(k0);
+    for (std::size_t k0 = from; k0 < to; k0 += k.kc) {
+        const std::size_t kb = std::min(k.kc, to - k0), a_off = k.strip_bytes(k0), b_off = k.panel_bytes(k0 - from);
         const bool last = k0 + kb == A.k;
         for (std::size_t m = 0; m < mb; m += k.mr) {
             const std::size_t rows = std::min(k.mr, mb - m);
@@ -227,8 +244,24 @@ public:
         if (is_compact(W.format)) return k.panel == PanelType::F32; // AMX decodes them, everything else multiplies them in place
         return k.int8 != nullptr && W.pack_nr == 0 && W.row_scales == nullptr && W.tensor_scale == 1.0f && k.int8->decoded_bytes(W.format, W.cols) != 0;
     }
-    Int8Rows(const TileKernel& kern, const bf16* a, std::size_t lda, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads)
-        : kernel(kern.int8), rows(M), nb_(K / 32) {
+    // `strips`: only for compact weights, whose kernels take interleaved rows
+    Int8Rows(const TileKernel& kern, const bf16* a, std::size_t lda, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads, bool strips)
+        : kernel(kern.int8), rows(M), k(K), nb_(K / 32) {
+        if (strips) {
+            strip_rows_ = compact_kernel()->strip_rows;
+            const std::size_t bytes = strip_bytes(), n = (M + strip_rows_ - 1) / strip_rows_;
+            auto* out = static_cast<std::uint8_t*>(scratch<0>(n * bytes));
+            pool.parallel_for_static(n, 1, threads, [&](std::size_t s0, std::size_t s1, std::size_t) {
+                auto* q = static_cast<ActBlockQ8*>(scratch<4>(strip_rows_ * nb_ * sizeof(ActBlockQ8)));
+                for (std::size_t i = s0; i < s1; ++i) {
+                    const std::size_t m0 = i * strip_rows_, count = std::min(strip_rows_, M - m0);
+                    for (std::size_t m = 0; m < count; ++m) ops::vnni::quantize_bf16_row_act_q8(a + (m0 + m) * lda, q + m * nb_, K);
+                    pack_act_strip(q, nb_, count, strip_rows_, nb_, out + i * bytes);
+                }
+            });
+            strips_ = out;
+            return;
+        }
         auto* dst = static_cast<ActBlockQ8*>(scratch<0>(M * nb_ * sizeof(ActBlockQ8)));
         pool.parallel_for_static(M, 1, threads, [&](std::size_t m0, std::size_t m1, std::size_t) {
             for (std::size_t m = m0; m < m1; ++m) {
@@ -238,15 +271,18 @@ public:
         });
         a_ = dst;
     }
-    std::size_t block_rows(WeightFormat, std::size_t l2_bytes) const noexcept {
+    Pieces pieces(WeightFormat, std::size_t l2_bytes) const noexcept {
         const std::size_t n = l2_bytes / 2 / std::max<std::size_t>(1, nb_ * sizeof(ActBlockQ8));
-        return std::min(rows, std::clamp<std::size_t>(n / 12 * 12, 48, 240));
+        return {std::min(rows, std::clamp<std::size_t>(n / 12 * 12, 48, 240)), k}; // 12: whole strips of every kernel
     }
     template <int Slot, typename Before = NoStrip, typename After = NoStrip>
-    void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, float* c, Before&& before = {}, After&& after = {}) const {
+    void multiply(const QuantLinearWeight& W, std::size_t n, std::size_t m0, std::size_t mb, std::size_t, std::size_t, float* c, Before&& before = {}, After&& after = {}) const {
         if (is_compact(W.format)) {
             before(0, mb);
-            compact_kernel()->run(W.format)(a_ + m0 * nb_, mb, W.ptr + n * W.row_bytes(), (std::min(nr, W.rows - n) + W.pack_nr - 1) / W.pack_nr, nb_, c, nr);
+            const std::uint8_t* p = W.ptr + n * W.row_bytes();
+            const std::size_t panels = (std::min(nr, W.rows - n) + W.pack_nr - 1) / W.pack_nr;
+            if (strips_ != nullptr) compact_kernel()->run_strips(W.format)(strips_ + m0 / strip_rows_ * strip_bytes(), mb, p, panels, nb_, c, nr);
+            else compact_kernel()->run(W.format)(a_ + m0 * nb_, mb, W.ptr + n * W.row_bytes(), (std::min(nr, W.rows - n) + W.pack_nr - 1) / W.pack_nr, nb_, c, nr);
             after(0, mb);
             return;
         }
@@ -261,30 +297,37 @@ public:
     const Int8PanelKernel* kernel;
     std::size_t rows;
     static constexpr std::size_t nr = 16;
+    std::size_t k = 0;   // columns
 
 private:
     std::size_t nb_;
+    std::size_t strip_bytes() const noexcept { return nb_ * ActStrip::block_bytes(strip_rows_); }
     const ActBlockQ8* a_ = nullptr;
+    const std::uint8_t* strips_ = nullptr;
+    std::size_t strip_rows_ = 0;
 };
 
-// Computes A * W[n0 .. n1)^T in cache-sized blocks. `begin(m0, mb, n)` runs before each block of nr columns;
-// sink(m0, rows, n, nv, c, m) gets each finished strip: rows [m0 + m, m0 + m + rows), columns [n, n + nv),
-// c[rows x nr] with row stride nr. `out(m, n)` is the address the sink will write for row m, column n.
-template <typename Rows, typename Out, typename Begin, typename Sink>
-inline void for_blocks(const Rows& A, const QuantLinearWeight& W, std::size_t n0, std::size_t n1, std::size_t l2_bytes,
-                       Out&& out, Begin&& begin, Sink&& sink) {
-    const AmxRelease release_on_exit;
-    const std::size_t mc = A.block_rows(W.format, l2_bytes), nr = A.nr;
-    auto* c = static_cast<float*>(scratch<1>(mc * nr * sizeof(float)));
-    for (std::size_t m0 = 0; m0 < A.rows; m0 += mc) {
-        const std::size_t mb = std::min(mc, A.rows - m0);
-        for (std::size_t n = n0; n < n1; n += nr) {
-            begin(m0, mb, n);
-            A.template multiply<2>(W, n, m0, mb, c,
-                     [&](std::size_t m, std::size_t rows) { for (std::size_t i = 0; i < rows; ++i) prefetch_write(out(m0 + m + i, n)); },
-                     [&](std::size_t m, std::size_t rows) { sink(m0, rows, n, std::min(nr, n1 - n), c + m * nr, m); });
-        }
-    }
+// Runs work(m0, rows, k0, k1, begin, end) for every piece of the activations and, inside a piece, for all of `units` (panel groups
+// of the weights) in ranges of `grain`, shared by the threads. A thread keeps the piece in its cache while it works through its
+// share of the weights; before, it loaded the piece again for every range.
+template <typename Rows, typename Work>
+inline void for_pieces(const Rows& a, Pieces p, std::size_t units, std::size_t grain, ThreadPool& pool, std::size_t threads, Work&& work) {
+    for (std::size_t m0 = 0; m0 < a.rows; m0 += p.rows)
+        for (std::size_t k0 = 0; k0 < a.k; k0 += p.cols)
+            pool.parallel_for(units, grain, threads, [&](std::size_t u0, std::size_t u1, std::size_t) {
+                const AmxRelease release_on_exit;
+                work(m0, std::min(p.rows, a.rows - m0), k0, std::min(a.k, k0 + p.cols), u0, u1);
+            });
+}
+
+// Sums of one tile of outputs: in a thread's scratch memory when the piece has all columns, else in `sums` until the last one
+template <typename Rows>
+inline float* tile_sums(const Rows& a, Pieces p, float* sums, std::size_t group) {
+    return sums != nullptr ? sums + group * p.rows * a.nr : static_cast<float*>(scratch<1>(p.rows * a.nr * sizeof(float)));
+}
+template <typename Rows>
+inline float* shared_sums(const Rows& a, Pieces p, std::size_t groups) {
+    return p.cols < a.k ? static_cast<float*>(scratch<10>(groups * p.rows * a.nr * sizeof(float))) : nullptr;
 }
 
 inline void add_bias(float* c, const float* bias, std::size_t n) noexcept {
@@ -307,24 +350,41 @@ inline void store_block(std::size_t nr, float* c, std::size_t mb, std::size_t nv
     }
 }
 
+enum class RowsAs { Floats, Integers, IntegerStrips };
+inline RowsAs rows_for(const TileKernel& k, std::initializer_list<const QuantLinearWeight*> weights) noexcept {
+    bool integers = true, compact = true;
+    for (const QuantLinearWeight* w : weights) { integers &= Int8Rows::handles(k, *w); compact &= is_compact(w->format); }
+    return !integers ? RowsAs::Floats : compact ? RowsAs::IntegerStrips : RowsAs::Integers;
+}
 // body(rows) with the activations in the form the kernel needs
 template <typename Body>
-inline void with_rows(const TileKernel* k, bool int8, const bf16* A, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads, Body&& body) {
-    if (int8) body(Int8Rows(*k, A, K, M, K, pool, threads));
-    else      body(PackedRows(*k, A, K, M, K, pool, threads));
+inline void with_rows(const TileKernel* k, RowsAs as, const bf16* A, std::size_t M, std::size_t K, ThreadPool& pool, std::size_t threads, Body&& body) {
+    if (as == RowsAs::Floats) body(PackedRows(*k, A, K, M, K, pool, threads));
+    else                      body(Int8Rows(*k, A, K, M, K, pool, threads, as == RowsAs::IntegerStrips));
+}
+
+// One piece of A times one tile of outputs of W, stored to out[M x N] once all columns are done
+template <typename Rows, typename Out>
+inline void linear_tile(const Rows& a, const QuantLinearWeight& W, std::size_t group, std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1,
+                        float* c, const float* bias, Out* out) {
+    const std::size_t N = W.rows, n = group * a.nr, nv = std::min(a.nr, N - n);
+    if (k1 < a.k) return a.template multiply<2>(W, n, m0, mb, k0, k1, c);
+    a.template multiply<2>(W, n, m0, mb, k0, k1, c,
+        [&](std::size_t m, std::size_t rows) { for (std::size_t i = 0; i < rows; ++i) prefetch_write(out + (m0 + m + i) * N + n); },
+        [&](std::size_t m, std::size_t rows) { store_block(a.nr, c + m * a.nr, rows, nv, bias ? bias + n : nullptr, out + (m0 + m) * N + n, N); });
 }
 
 // C[M x N] = A[M x K] * W^T + bias with a given kernel
 template <typename Out>
 inline void linear_with(const TileKernel* k, Out* C, const bf16* A, std::size_t M, std::size_t K, const QuantLinearWeight& W,
                         const float* bias, std::size_t l2_bytes, ThreadPool& pool, std::size_t threads) {
-    const std::size_t N = W.rows;
-    with_rows(k, Int8Rows::handles(*k, W), A, M, K, pool, threads, [&](const auto& a) {
-        pool.parallel_for(N, row_grain(a.nr, N, threads), threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            for_blocks(a, W, n0, n1, l2_bytes, [&](std::size_t m, std::size_t n) { return C + m * N + n; }, [](auto...) {},
-                       [&](std::size_t m0, std::size_t rows, std::size_t n, std::size_t nv, float* c, std::size_t m) {
-                store_block(a.nr, c, rows, nv, bias ? bias + n : nullptr, C + (m0 + m) * N + n, N);
-            });
+    with_rows(k, rows_for(*k, {&W}), A, M, K, pool, threads, [&](const auto& a) {
+        const std::size_t groups = (W.rows + a.nr - 1) / a.nr;
+        const Pieces p = a.pieces(W.format, l2_bytes);
+        float* sums = shared_sums(a, p, groups);
+        for_pieces(a, p, groups, row_grain(a.nr, W.rows, threads) / a.nr, pool, threads,
+                   [&](std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1, std::size_t g0, std::size_t g1) {
+            for (std::size_t g = g0; g < g1; ++g) linear_tile(a, W, g, m0, mb, k0, k1, tile_sums(a, p, sums, g), bias, C);
         });
     });
 }
@@ -343,21 +403,17 @@ inline bool qkv(std::array<bf16*, 3> out, const bf16* A, std::size_t M, std::siz
                 std::array<const float*, 3> bias, std::size_t l2_bytes, ThreadPool& pool, std::size_t threads) {
     const TileKernel* k = kernel_for(*W[0], M);
     if (k == nullptr || kernel_for(*W[1], M) != k || kernel_for(*W[2], M) != k) return false;
-    const bool int8 = Int8Rows::handles(*k, *W[0]) && Int8Rows::handles(*k, *W[1]) && Int8Rows::handles(*k, *W[2]);
-    with_rows(k, int8, A, M, K, pool, threads, [&](const auto& a) {
+    with_rows(k, rows_for(*k, {W[0], W[1], W[2]}), A, M, K, pool, threads, [&](const auto& a) {
         // One index space over whole panels of the three weights
         std::array<std::size_t, 4> first{};
         for (std::size_t i = 0; i < 3; ++i) first[i + 1] = first[i] + (W[i]->rows + a.nr - 1) / a.nr;
-        pool.parallel_for(first[3], row_grain(a.nr, first[3] * a.nr, threads) / a.nr, threads, [&](std::size_t g0, std::size_t g1, std::size_t) {
-            for (std::size_t i = 0; i < 3; ++i) {
-                const std::size_t s = std::max(g0, first[i]), e = std::min(g1, first[i + 1]);
-                if (s >= e) continue;
-                const std::size_t N = W[i]->rows;
-                for_blocks(a, *W[i], (s - first[i]) * a.nr, std::min(N, (e - first[i]) * a.nr), l2_bytes,
-                           [&](std::size_t m, std::size_t n) { return out[i] + m * N + n; }, [](auto...) {},
-                           [&](std::size_t m0, std::size_t rows, std::size_t n, std::size_t nv, float* c, std::size_t m) {
-                    store_block(a.nr, c, rows, nv, bias[i] ? bias[i] + n : nullptr, out[i] + (m0 + m) * N + n, N);
-                });
+        const Pieces p = a.pieces(W[0]->format, l2_bytes);
+        float* sums = shared_sums(a, p, first[3]);
+        for_pieces(a, p, first[3], row_grain(a.nr, first[3] * a.nr, threads) / a.nr, pool, threads,
+                   [&](std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1, std::size_t g0, std::size_t g1) {
+            for (std::size_t g = g0; g < g1; ++g) {
+                const std::size_t i = g < first[1] ? 0 : g < first[2] ? 1 : 2;
+                linear_tile(a, *W[i], g - first[i], m0, mb, k0, k1, tile_sums(a, p, sums, g), bias[i], out[i]);
             }
         });
     });
@@ -371,14 +427,25 @@ inline bool gate_up(bf16* out, const bf16* A, std::size_t M, std::size_t K, cons
     const TileKernel* k = kernel_for(Wg, M);
     if (k == nullptr || kernel_for(Wu, M) != k) return false;
     const std::size_t N = Wg.rows;
-    with_rows(k, Int8Rows::handles(*k, Wg) && Int8Rows::handles(*k, Wu), A, M, K, pool, threads, [&](const auto& a) {
-        pool.parallel_for(N, row_grain(a.nr, N, threads), threads, [&](std::size_t n0, std::size_t n1, std::size_t) {
-            auto* u = static_cast<float*>(scratch<3>(a.block_rows(Wg.format, l2_bytes) * a.nr * sizeof(float)));
-            for_blocks(a, Wg, n0, n1, l2_bytes, [&](std::size_t m, std::size_t n) { return out + m * N + n; },
-                       [&](std::size_t m0, std::size_t mb, std::size_t n) { a.template multiply<2>(Wu, n, m0, mb, u); },
-                       [&](std::size_t m0, std::size_t rows, std::size_t n, std::size_t nv, float* g, std::size_t m) {
-                for (std::size_t i = 0; i < rows; ++i) act(g + i * a.nr, u + (m + i) * a.nr, out + (m0 + m + i) * N + n, nv);
-            });
+    with_rows(k, rows_for(*k, {&Wg, &Wu}), A, M, K, pool, threads, [&](const auto& a) {
+        const std::size_t groups = (N + a.nr - 1) / a.nr;
+        const Pieces p = a.pieces(Wg.format, l2_bytes);
+        float* sums = shared_sums(a, p, 2 * groups);
+        for_pieces(a, p, groups, row_grain(a.nr, N, threads) / a.nr, pool, threads,
+                   [&](std::size_t m0, std::size_t mb, std::size_t k0, std::size_t k1, std::size_t g0, std::size_t g1) {
+            auto* tmp = static_cast<float*>(scratch<3>(p.rows * a.nr * sizeof(float)));
+            for (std::size_t g = g0; g < g1; ++g) {
+                const std::size_t n = g * a.nr, nv = std::min(a.nr, N - n);
+                float* gate = tile_sums(a, p, sums, 2 * g);
+                float* up   = sums != nullptr ? tile_sums(a, p, sums, 2 * g + 1) : tmp;
+                a.template multiply<2>(Wu, n, m0, mb, k0, k1, up);
+                if (k1 < a.k) { a.template multiply<2>(Wg, n, m0, mb, k0, k1, gate); continue; }
+                a.template multiply<2>(Wg, n, m0, mb, k0, k1, gate,
+                    [&](std::size_t m, std::size_t rows) { for (std::size_t i = 0; i < rows; ++i) prefetch_write(out + (m0 + m + i) * N + n); },
+                    [&](std::size_t m, std::size_t rows) {
+                        for (std::size_t i = m; i < m + rows; ++i) act(gate + i * a.nr, up + i * a.nr, out + (m0 + i) * N + n, nv);
+                    });
+            }
         });
     });
     return true;

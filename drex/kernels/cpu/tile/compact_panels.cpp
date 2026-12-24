@@ -1,4 +1,5 @@
 #include "drex/kernels/cpu/tile/compact_panels.hpp"
+#include "drex/kernels/cpu/tile/tile_kernel.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -166,6 +167,26 @@ void unpack_compact_row(WeightFormat gguf, const std::uint8_t* panel, std::size_
             write_group(gguf, row, g, q);
         }
     }
+}
+
+void pack_act_strip(const ActBlockQ8* a, std::size_t stride, std::size_t n, std::size_t rows, std::size_t nb, std::uint8_t* dst) {
+    const std::size_t bytes = ActStrip::block_bytes(rows);
+    if (n < rows) std::memset(dst, 0, nb * bytes);
+    for (std::size_t r = 0; r < n; ++r)
+        for (std::size_t b = 0; b < nb; ++b) {
+            const ActBlockQ8& q = a[r * stride + b];
+            std::uint8_t* d = dst + b * bytes;
+            const float sum = q.d_sum8 * 0.125f;
+            const std::int32_t start4 = -q.sum8, start8 = -q.sum128;
+            std::memcpy(d + (ActStrip::kScale * rows + r) * 4, &q.d, 4);
+            std::memcpy(d + (ActStrip::kStart4 * rows + r) * 4, &start4, 4);
+            std::memcpy(d + (ActStrip::kStart8 * rows + r) * 4, &start8, 4);
+            std::memcpy(d + (ActStrip::kScaledSum * rows + r) * 4, &sum, 4);
+            std::memcpy(d + (ActStrip::kHalf0 * rows + r) * 4, &q.d_half[0], 4);
+            std::memcpy(d + (ActStrip::kHalf1 * rows + r) * 4, &q.d_half[1], 4);
+            d += ActStrip::kFields * rows * 4;
+            for (std::size_t s = 0; s < 8; ++s) std::memcpy(d + (s * rows + r) * 4, q.qs + 4 * s, 4);
+        }
 }
 
 const CompactKernel* compact_kernel() {

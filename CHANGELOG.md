@@ -18,6 +18,9 @@
 - **Compact panels for Q4_K, Q5_K and Q6_K**: the same bits as the file, about 3% larger, in the order the kernels read them.
   Used where measured faster. The file pages they replace are given back.
 - **AVX-512 VNNI prompts**: CPUs with AVX-512 but no AMX use integers for quantized weights instead of floats.
+- **Faster prompts**: the prompt drivers keep a piece of the prompt in each core's cache while they work through all the weights, and
+  cut wide layers along their columns. Quantized weights are decoded 30% faster for AMX, and the integer kernels read
+  interleaved activations.
 - **Serving on the CPU** (`drex_serve`): a long prompt is computed in pieces between the tokens of running requests, so it no longer
   freezes them for seconds. Repeated prompt beginnings are computed once (prefix cache). When the cache is full, a request is
   paused and finished later; before, running requests were cut off with finish reason `length`. An answer no longer depends on

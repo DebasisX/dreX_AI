@@ -28,6 +28,19 @@ large output tile in registers, so the machine is limited by its multipliers ins
 cache, used for a whole block of rows, and dropped. The cost of decoding is shared by all rows, so Q4_K runs
 nearly as fast as BF16.
 
+**Order of the loops.** A prompt is cut into pieces of about 256 rows that fill half of the second-level cache. Within a piece the
+threads share out *all* the weights, so each of them loads the piece once. Handing out ranges of weights first made every thread
+load it again for every range, and the shared cache became the limit. Layers too wide for that (the last one of the
+feed-forward block) are cut along their columns too; the sums of a piece then wait in memory between the cuts. Neither changes the
+order of additions. Working buffers of this size use 2 MB pages.
+
+**Interleaved activations.** For many rows the integer panel kernels read strips of 12 (AVX-512) or 6 (AVX2) rows side by side
+(`ActStrip`) instead of separate rows, with the same bits: 8-16% faster on AVX-512 VNNI, 2-6% on AVX-VNNI.
+
+**Tried and not used.** AMX-INT8 on the packed weights: a scale for every 32 columns leaves the tiles half empty and needs a float
+update per tile, 230 against 900 GMAC/s per core for BF16. Prefetching, longer K passes and other load orders in the BF16 tile loop: no
+gain; it runs at 82% of its speed with everything in the first-level cache.
+
 **Integer weights on AVX2.** Integer instructions do far more work per cycle than AVX2 floats. The kernels `avx2_avx_vnni`
 and `avx2_int4` therefore keep quantized weights as bytes: 16 rows at a time are decoded into byte panels, activations are
 quantized to 8 bits, and each block of 32 values (16 for Q6_K) is summed in integers. This beats both the float kernel and

@@ -66,6 +66,16 @@ inline constexpr CompactBlock compact_block(WeightFormat panels, std::size_t lan
 
 struct ActBlockQ8;
 
+// Activation rows interleaved for many rows. A strip holds `rows` rows; per 32 columns: 6 numbers per row (see fields), then the
+// 8 steps [rows][4 bytes]. Read next to each other as separate rows, 12 rows of 4 KB would all fall into one set of the
+// first-level cache.
+struct ActStrip {
+    enum Field : std::size_t { kScale, kStart4, kStart8, kScaledSum, kHalf0, kHalf1, kFields }; // d, -8 and -128 * sum (int), d * sum, d * sums of 16
+    static constexpr std::size_t block_bytes(std::size_t rows) noexcept { return rows * (kFields * 4 + 32); }
+};
+// Rows [0, n) of `a` (nb blocks each, `stride` blocks apart) -> one strip of `rows` rows; missing rows become zeros
+void pack_act_strip(const ActBlockQ8* a, std::size_t stride, std::size_t n, std::size_t rows, std::size_t nb, std::uint8_t* dst);
+
 // Kernels for compact panels. The bits of a row do not depend on how many rows are computed together.
 struct CompactKernel {
     const char* name;
@@ -73,9 +83,18 @@ struct CompactKernel {
     // c[M x lanes * panels] = activations * consecutive panels; `a` holds nb = cols / 32 blocks per row
     using Run = void (*)(const ActBlockQ8* a, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc);
     Run q4, q5, q6, q8_0, q4_0;   // nullptr = format not handled
-    Run run(WeightFormat panels) const noexcept {
-        return panels == WeightFormat::Q4_K_PANELS ? q4 : panels == WeightFormat::Q5_K_PANELS ? q5 : panels == WeightFormat::Q6_K_PANELS ? q6
-             : panels == WeightFormat::Q8_0_PANELS ? q8_0 : panels == WeightFormat::Q4_0_PANELS ? q4_0 : nullptr;
+    Run run(WeightFormat panels) const noexcept { return pick(panels, q4, q5, q6, q8_0, q4_0); }
+
+    // The same from strips of `strip_rows` rows, with the same bits
+    using RunStrips = void (*)(const std::uint8_t* strips, std::size_t M, const std::uint8_t* p, std::size_t panels, std::size_t nb, float* c, std::size_t ldc);
+    std::size_t strip_rows;
+    RunStrips s4, s5, s6, s8_0, s4_0;
+    RunStrips run_strips(WeightFormat panels) const noexcept { return pick(panels, s4, s5, s6, s8_0, s4_0); }
+
+    template <typename F>
+    static F pick(WeightFormat f, F a, F b, F c, F d, F e) noexcept {
+        return f == WeightFormat::Q4_K_PANELS ? a : f == WeightFormat::Q5_K_PANELS ? b : f == WeightFormat::Q6_K_PANELS ? c
+             : f == WeightFormat::Q8_0_PANELS ? d : f == WeightFormat::Q4_0_PANELS ? e : nullptr;
     }
 };
 

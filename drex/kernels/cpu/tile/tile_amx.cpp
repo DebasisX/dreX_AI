@@ -98,10 +98,11 @@ void run(float* c, std::size_t ldc, const void* strip, std::size_t m, const void
     if (two) { _tile_stored(2, c + 16 * ldc, cs); _tile_stored(3, c + 16 * ldc + 16, cs); }
 }
 
-inline void store_pairs(std::uint16_t* d, __m512 even, __m512 odd) { // lanes of (k, k+1)
-    const __m512i e = _mm512_cvtepu16_epi32(reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(even)));
-    const __m512i o = _mm512_cvtepu16_epi32(reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(odd)));
-    _mm512_store_si512(d, _mm512_or_si512(e, _mm512_slli_epi32(o, 16)));
+// Lanes of (k, k + 1) as bf16 pairs. Rounding with integers (to nearest, ties up) takes half the work of the conversion instructions.
+inline void store_pairs(std::uint16_t* d, __m512 even, __m512 odd) {
+    const __m512i half = _mm512_set1_epi32(0x8000);
+    const __m512i e = _mm512_srli_epi32(_mm512_add_epi32(_mm512_castps_si512(even), half), 16), o = _mm512_add_epi32(_mm512_castps_si512(odd), half);
+    _mm512_store_si512(d, _mm512_mask_blend_epi16(0xAAAAAAAAu, e, o));
 }
 
 bool decode_panel(const PanelSource& src, std::size_t padded_k, void* dst) {
