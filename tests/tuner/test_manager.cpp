@@ -42,6 +42,8 @@ public:
     }
     bool wrong_when_tuned = false;
     bool screening_is_faster = false; // the screened LM head halves the decode time
+    std::size_t best_prompt_threads = 1; // prompts run twice as fast with exactly this setting (0 = all cores)
+    double prompt_ms = 1.0;
     std::size_t paged_forwards = 0;
     std::size_t forwards = 0;
     std::function<void()> on_forward;
@@ -54,7 +56,7 @@ public:
     const ModelConfig& config() const noexcept override { return cfg_; }
     Result<std::size_t> prefill(std::span<const std::size_t> tokens, const SamplingParams&, const RuntimePlanner& pl, ThreadPool&) override {
         kv_ = tokens.size();
-        return next(tokens.back(), 1.0, pl);
+        return next(tokens.back(), prompt_ms * prompt_factor(pl), pl);
     }
     Result<std::size_t> decode_next(std::size_t token, const SamplingParams&, const RuntimePlanner& pl, ThreadPool&) override {
         ++kv_;
@@ -93,7 +95,8 @@ public:
         w.add(o);
         return w;
     }
-    double time_operator(const OperatorShape&, std::size_t, std::size_t n, const RuntimePlanner& pl, ThreadPool&) override {
+    double time_operator(const OperatorShape&, std::size_t, std::size_t n, const RuntimePlanner& pl, ThreadPool&, std::size_t batch) override {
+        if (batch > 1) return 1e-3 * prompt_factor(pl) * static_cast<double>(n);
         return (fast(pl) ? 0.5e-3 : 1e-3) * head_factor(pl) * static_cast<double>(n); // simulated, costs no test time
     }
     HeadScreen* head_screen(ThreadPool& pool) override {
@@ -110,6 +113,7 @@ private:
         spin_ms(short_error && executing == Placement::GpuResident ? ms * 0.1 : ms);
         return (token * 31 + 7 + (wrong_when_tuned && fast(pl) ? 1 : 0)) % 1000;
     }
+    double prompt_factor(const RuntimePlanner& pl) const { return pl.prompt_threads() == best_prompt_threads ? 0.5 : 1.0; }
     double head_factor(const RuntimePlanner& pl) const { return screening_is_faster && pl.head_screen() ? 0.5 : 1.0; }
     ModelConfig cfg_{};
     std::size_t kv_ = 0;
@@ -171,6 +175,61 @@ DREX_TEST(cold_start_finds_stores_and_reuses_the_winner, "core,strategy") {
     t.expect(static_cast<bool>(m.start(TuneMode::Auto)), "second start");
     t.expect(m.report().from_cache && !m.report().measured && f.model.forwards == 0, "a cache hit measures nothing");
     t.expect(MockModel::fast(f.planner), "the stored kernel is installed");
+}
+
+// A machine with 6 fast and 4 slow cores: the slow ones only help when they are measured to help
+DREX_TEST(prompt_threads_follow_the_measurement, "core,strategy,threads") {
+    const auto hybrid = [](Fixture& f) {
+        HardwareProfile hw = f.hw;
+        hw.physical_cores = 10; hw.p_core_count = 6; hw.e_core_count = 4;
+        hw.optimal_gemm_threads = hw.optimal_gemv_threads = 10;
+        const CoreInfo first = hw.cores.empty() ? CoreInfo{} : hw.cores[0];
+        hw.cores.assign(10, first); // all on one CPU: the mock's timings are simulated, only the count matters
+        for (std::size_t i = 6; i < 10; ++i) hw.cores[i].kind = CoreKind::Efficiency;
+        return hw;
+    };
+    {
+        Fixture f("drex_manager_all_cores");
+        RuntimePlanner planner(hybrid(f));
+        ThreadPool pool(planner.hw());
+        StrategyManager m(f.model, planner, pool, nullptr, kCpuBit, [&] { TuneOptions o; o.cache_dir = f.root; return o; }());
+        (void)m.start(TuneMode::Auto);
+        t.expect(m.active() && m.active()->plan.prompt_threads == 0 && planner.prompt_threads() == 0, "no gain: every core works on prompts");
+        const auto& tried = m.report().kernels;
+        t.expect(std::any_of(tried.begin(), tried.end(), [](const auto& k) { return k.role == "prompt_threads" && k.completed && k.candidates >= 5; }),
+                 "but fewer were tried");
+    }
+    Fixture f("drex_manager_fast_cores");
+    f.model.best_prompt_threads = 6;
+    f.model.prompt_ms = 20.0;
+    RuntimePlanner planner(hybrid(f));
+    ThreadPool pool(planner.hw());
+    TuneOptions o;
+    o.cache_dir = f.root;
+    o.expected_decode_steps = 4;
+    {
+        StrategyManager m(f.model, planner, pool, nullptr, kCpuBit, o);
+        (void)m.start(TuneMode::Auto);
+        t.expect(m.active() && m.active()->plan.prompt_threads == 6 && planner.prompt_threads() == 6, "the fast cores alone win: " + m.report().note);
+    }
+    t.expect(planner.plan_gemm(512, 2048, 2048).num_threads == 6 && planner.plan_elementwise(512, 2048).num_threads == 6 &&
+             planner.plan_attention(4096, 512).num_threads == 6, "prompt work is planned for 6 threads");
+    t.expect(planner.plan_gemv(65536, 2048).num_threads == 10, "single tokens keep their own choice");
+    planner.set_prompt_threads(0);
+    f.model.forwards = 0;
+    StrategyManager m(f.model, planner, pool, nullptr, kCpuBit, o);
+    (void)m.start(TuneMode::Auto);
+    t.expect(f.model.forwards == 0 && planner.prompt_threads() == 6, "the next start reuses the choice without measuring");
+    (void)m.start(TuneMode::Off);
+    t.expect(planner.prompt_threads() == 0, "off uses every core");
+
+    // The slow cores were only busy with another program: once they are free, the next start finds out
+    f.model.best_prompt_threads = 0;
+    (void)m.start(TuneMode::Auto);
+    t.expect(m.report().measured && m.active() && m.active()->plan.prompt_threads == 0, "all cores win again: " + m.report().note);
+    f.model.forwards = 0;
+    (void)m.start(TuneMode::Auto);
+    t.expect(f.model.forwards == 0 && planner.prompt_threads() == 0, "and that is stored");
 }
 
 DREX_TEST(lm_head_is_screened_only_when_that_is_faster, "core,strategy") {

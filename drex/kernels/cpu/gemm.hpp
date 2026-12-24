@@ -503,6 +503,21 @@ inline void fused_gate_up_swiglu_bf16(
         });
 }
 
+// Largest value of a range and its index. A worker can take over a lower range after a higher one, so results are merged
+// with the tie rule instead of in the order of the work: the lowest index wins, whatever the threads did.
+struct alignas(64) ArgmaxBest {
+    float val = -std::numeric_limits<float>::max();
+    std::size_t idx = 0;
+    void merge(float v, std::size_t i) noexcept { if (v > val || (v == val && i < idx)) { val = v; idx = i; } }
+};
+struct ArgmaxRange : ArgmaxBest { // the best of one range, merged into the worker's when the range ends
+    explicit ArgmaxRange(ArgmaxBest& worker) noexcept : into(worker) {}
+    ~ArgmaxRange() { into.merge(val, idx); }
+    ArgmaxRange(const ArgmaxRange&) = delete;
+    ArgmaxRange& operator=(const ArgmaxRange&) = delete;
+    ArgmaxBest& into;
+};
+
 // ============================================================================
 // Fused LM-Head Argmax (decode M=1): zero logits buffer write, zero copies!
 // Directly streams W_lm_head[vocab, hidden] from mmap and reduces max in parallel.
@@ -524,22 +539,18 @@ inline std::size_t linear_argmax_bf16(
     const float* a_ptr  = a_f32.data();
     const bf16*  w_base = W_vocab.data_handle();
 
-    struct alignas(64) LocalBest {
-        float val = -std::numeric_limits<float>::max();
-        std::size_t idx = 0;
-    };
     const std::size_t nw = std::max<std::size_t>(1, pool.num_workers());
-    LocalBest stack_bests[64];
-    static thread_local std::vector<LocalBest> heap_bests;
-    LocalBest* bests = stack_bests;
+    ArgmaxBest stack_bests[64];
+    static thread_local std::vector<ArgmaxBest> heap_bests;
+    ArgmaxBest* bests = stack_bests;
     if (nw > 64) {
-        heap_bests.assign(nw, LocalBest{});
+        heap_bests.assign(nw, ArgmaxBest{});
         bests = heap_bests.data();
     }
 
     pool.parallel_for_static(V, plan.nr, plan.num_threads,
         [&](std::size_t n0, std::size_t n1, std::size_t wid) {
-            auto& lb = bests[wid];
+            ArgmaxRange lb(bests[wid]);
             alignas(64) float tmp[8];
             std::size_t n = n0;
             if (plan.nr >= 8) {
@@ -562,10 +573,8 @@ inline std::size_t linear_argmax_bf16(
             }
         });
 
-    LocalBest global_best;
-    for (std::size_t w = 0; w < nw; ++w) {
-        if (bests[w].val > global_best.val) global_best = bests[w];
-    }
+    ArgmaxBest global_best;
+    for (std::size_t w = 0; w < nw; ++w) global_best.merge(bests[w].val, bests[w].idx);
     return global_best.idx;
 }
 

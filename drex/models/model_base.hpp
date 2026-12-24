@@ -192,11 +192,11 @@ public:
     virtual HeadScreen* head_screen(ThreadPool& pool) { (void)pool; return nullptr; }
     virtual void release_head_screen() noexcept {}
 
-    // Seconds for up to `instances` executions of `op` with M = 1 on this model's real weights,
+    // Seconds for up to `instances` executions of `op` on `batch` rows with this model's real weights,
     // starting at the `first`-th occurrence (wraps around). <= 0 = the model has no such operator.
     virtual double time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
-                                 const RuntimePlanner& planner, ThreadPool& pool) {
-        (void)op; (void)first; (void)instances; (void)planner; (void)pool;
+                                 const RuntimePlanner& planner, ThreadPool& pool, std::size_t batch = 1) {
+        (void)op; (void)first; (void)instances; (void)planner; (void)pool; (void)batch;
         return 0.0;
     }
     virtual std::size_t vocab_size() const noexcept { return config().vocab_size; }

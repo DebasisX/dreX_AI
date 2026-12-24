@@ -988,3 +988,22 @@ DREX_TEST(flash_gqa_tile_bc_and_split_kv_variants_vs_fp64, "core,attention,v6") 
             }
     t.expect(true, "flash_gqa: B_c {16,32,64} x prefill B_c {legacy,16,64} x split-KV {on,off} cases checked");
 }
+
+// Equal logits: the lowest index wins, whichever thread computed which part (work stealing changes that every time)
+DREX_TEST(argmax_ties_do_not_depend_on_threads, "core,threads") {
+    auto& e = env();
+    const std::size_t V = 4096, K = 256;
+    std::vector<bf16> zero(3 * K, bf16::from_float(0.0f));
+    std::size_t wrong = 0;
+    for (const WeightFormat f : {WeightFormat::F16, WeightFormat::BF16, WeightFormat::GGUF_Q8_0}) {
+        std::vector<std::uint8_t> raw(V * (f == WeightFormat::GGUF_Q8_0 ? K / 32 * 34 : 2 * K), 0);
+        const QuantLinearWeight w(f, raw.data(), V, K);
+        for (int i = 0; i < 300; ++i) {
+            wrong += ops::linear_argmax_quant(std::span<const bf16>(zero.data(), K), w, e.planner, e.pool) != 0;
+            std::size_t ids[3] = {1, 1, 1};
+            ops::linear_batch_argmax_quant(mdspan2d<const bf16>(zero.data(), 3, K), ids, w, e.planner, e.pool);
+            wrong += (ids[0] != 0) + (ids[1] != 0) + (ids[2] != 0);
+        }
+    }
+    t.expect(wrong == 0, std::to_string(wrong) + " results were not the first row");
+}

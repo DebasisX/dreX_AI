@@ -26,6 +26,20 @@ a planner read; a new placement kind needs a candidate in `strategy_optimizer.hp
 default so unprobed machines behave the same. **Tests:** [`tests/tuner/`](../../tests/tuner/) (records and
 promotion, kernel search and screened LM head, full cycle on a simulated model, archived A100/i7 profiles).
 
+## Thread choice
+
+The number of threads is measured on the model's own operators when a model is tuned, never taken from the core count alone.
+
+| Work | Limited by | Setting | Candidates |
+|---|---|---|---|
+| one token (`gemv_threads` per weight shape) | memory | `ShapeKernel::policy` | planner's estimate, half, 3/4, all but one, all, fast cores, fast + half of the slow cores |
+| prompts and large batches (`StrategyPlan::prompt_threads`) | arithmetic | `RuntimePlanner::set_prompt_threads` | the same; 0 = every core |
+
+A smaller team must be at least 3% faster in paired samples, and the whole plan must then win against the default end to end.
+A plan that leaves cores out may have been measured while another program used them. Each start with such a plan therefore spends
+up to half a second comparing it with all cores, and reopens the comparison when all cores are clearly faster
+(`idle_cores_would_help`). `drex_kbench --only threads` prints the scaling of a machine.
+
 ## Execution Strategies (`drex/tuner/strategy*.hpp`, `drex/tuner/strategy_manager.cpp`)
 
 The profile describes the machine. A **strategy** is the plan for one model on that machine: where prefill and decode run, where the LM head runs, which kernel each weight-matrix shape uses, and how many threads. DREX finds it by measuring the loaded model, stores it, and reuses it.

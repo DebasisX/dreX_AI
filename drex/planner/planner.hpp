@@ -100,6 +100,11 @@ public:
         }
         return false;
     }
+    // Threads for work limited by arithmetic: linear layers of prompts and large batches, attention and
+    // element-wise operators. 0 = every core. Slow cores can cost more in waiting, power and heat than they add.
+    void set_prompt_threads(std::size_t n) noexcept { prompt_threads_ = n; }
+    std::size_t prompt_threads() const noexcept { return prompt_threads_; }
+
     // Keep CPU kernels and packing, but never hand an operator to an accelerator
     void clear_accelerator_hooks() noexcept {
         set_hetero_hook(nullptr, nullptr);
@@ -294,6 +299,7 @@ public:
         if (hw_.optimal_gemm_threads == 0 && hw_.machine_tier == cfg::MachineTier::HighEndServer && (N * K * 2 > hw_.l3_bytes)) {
             max_t = std::max(max_t, hw_.physical_cores);
         }
+        if (p.compute_bound) max_t = prompt_team(max_t);
         if (flops < 2e5) {
             p.num_threads = 1;
         } else {
@@ -400,6 +406,7 @@ public:
         p.split_kv_min_len    = std::max<std::size_t>(64, hw_.attention.split_kv_min_len);
         p.split_kv_max_splits = std::clamp<std::size_t>(hw_.attention.split_kv_max_splits, 2, 64);
         std::size_t max_t = hw_.optimal_gemm_threads > 0 ? hw_.optimal_gemm_threads : hw_.physical_cores;
+        max_t = prompt_team(max_t);
         const std::size_t kv_ops = num_heads * std::max<std::size_t>(1, seq_len);
         const double attn_gf = hw_.attention.cpu_attn_gflops(head_dim > 0 ? head_dim : 128);
         if (hw_.threadpool.barrier_latency_us > 0.0 && attn_gf > 0.0 && head_dim > 0) {
@@ -430,7 +437,7 @@ public:
 
     OpPlan plan_elementwise(std::size_t rows, std::size_t cols) const noexcept {
         OpPlan p;
-        std::size_t max_t = hw_.physical_cores;
+        const std::size_t max_t = prompt_team(std::max<std::size_t>(1, hw_.physical_cores));
         if (rows <= 1 || rows * cols < 16384) {
             p.num_threads = 1;
         } else {
@@ -490,6 +497,8 @@ public:
     }
 
 private:
+    std::size_t prompt_team(std::size_t max_t) const noexcept { return prompt_threads_ > 0 ? std::min(max_t, prompt_threads_) : max_t; }
+    std::size_t prompt_threads_ = 0;
     struct ShapePolicy {
         bool         used         = false;
         bool         single_token = false;

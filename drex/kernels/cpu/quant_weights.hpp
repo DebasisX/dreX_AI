@@ -5106,22 +5106,18 @@ inline std::size_t linear_argmax_quant(
         a_q8 = qbuf.data();
     }
 
-    struct alignas(64) LocalBest {
-        float val = -std::numeric_limits<float>::max();
-        std::size_t idx = 0;
-    };
     const std::size_t nw = std::max<std::size_t>(1, pool.num_workers());
-    LocalBest stack_bests[64];
-    static thread_local std::vector<LocalBest> heap_bests;
-    LocalBest* bests = stack_bests;
+    ArgmaxBest stack_bests[64];
+    static thread_local std::vector<ArgmaxBest> heap_bests;
+    ArgmaxBest* bests = stack_bests;
     if (nw > 64) {
-        heap_bests.assign(nw, LocalBest{});
+        heap_bests.assign(nw, ArgmaxBest{});
         bests = heap_bests.data();
     }
 
     pool.parallel_for_static(V, W_vocab.pack_nr ? W_vocab.pack_nr : 4, plan.num_threads,
         [&](std::size_t n0, std::size_t n1, std::size_t wid) {
-            auto& lb = bests[wid];
+            ArgmaxRange lb(bests[wid]);
             if (detail::is_packed_format(W_vocab.format)) {
                 const std::size_t nb = n1 - n0;
                 auto& vbuf = detail::tls_c_scratch(nb);
@@ -5179,13 +5175,8 @@ inline std::size_t linear_argmax_quant(
             }
         });
 
-    LocalBest global_best;
-    for (std::size_t w = 0; w < nw; ++w) {
-        const auto& lb = bests[w];
-        if (lb.val > global_best.val || (lb.val == global_best.val && lb.idx < global_best.idx)) {
-            global_best = lb;
-        }
-    }
+    ArgmaxBest global_best;
+    for (std::size_t w = 0; w < nw; ++w) global_best.merge(bests[w].val, bests[w].idx);
     return global_best.idx;
 }
 
@@ -5222,14 +5213,12 @@ inline void linear_batch_argmax_quant(
     }
 
     const std::size_t nw = pool.num_workers();
-    std::vector<float> best_vals(nw * M, -std::numeric_limits<float>::max());
-    std::vector<std::size_t> best_idxs(nw * M, 0);
+    std::vector<ArgmaxBest> bests(nw * M);
 
     const std::size_t arg_g = W_vocab.pack_nr ? W_vocab.pack_nr : std::max<std::size_t>(4, plan.nr);
     pool.parallel_for_static(V, arg_g, plan.num_threads,
         [&](std::size_t n0, std::size_t n1, std::size_t wid) {
-            float* bval = best_vals.data() + wid * M;
-            std::size_t* bidx = best_idxs.data() + wid * M;
+            ArgmaxBest* best = bests.data() + wid * M;
 
             if (detail::is_packed_format(W_vocab.format)) {
                 const std::size_t nb = n1 - n0;
@@ -5238,7 +5227,7 @@ inline void linear_batch_argmax_quant(
                 for (std::size_t m = 0; m < M; ++m) {
                     for (std::size_t j = 0; j < nb; ++j) {
                         float v = c_tile[m * nb + j];
-                        if (v > bval[m]) { bval[m] = v; bidx[m] = n0 + j; }
+                        best[m].merge(v, n0 + j);
                     }
                 }
                 return;
@@ -5256,7 +5245,7 @@ inline void linear_batch_argmax_quant(
                     for (std::size_t m = 0; m < M; ++m) {
                         for (std::size_t j = 0; j < 4; ++j) {
                             float v = c_tile[m * 4 + j];
-                            if (v > bval[m]) { bval[m] = v; bidx[m] = n + j; }
+                            best[m].merge(v, n + j);
                         }
                     }
                 }
@@ -5268,7 +5257,7 @@ inline void linear_batch_argmax_quant(
                     for (std::size_t m = 0; m < M; ++m) {
                         for (std::size_t j = 0; j < nt; ++j) {
                             float v = c_tile[m * nt + j];
-                            if (v > bval[m]) { bval[m] = v; bidx[m] = n + j; }
+                            best[m].merge(v, n + j);
                         }
                     }
                 }
@@ -5286,14 +5275,14 @@ inline void linear_batch_argmax_quant(
                     for (std::size_t m = 0; m < M; ++m) {
                         detail::eval_dot4_act_q8(W_vocab.format, a_q8 + m * nbk, nbk, W_vocab.ptr + n * stride, stride, nullptr, tmp4);
                         for (std::size_t j = 0; j < 4; ++j) {
-                            if (tmp4[j] > bval[m]) { bval[m] = tmp4[j]; bidx[m] = n + j; }
+                            best[m].merge(tmp4[j], n + j);
                         }
                     }
                 }
                 for (; n < n1; ++n) {
                     for (std::size_t m = 0; m < M; ++m) {
                         const float v = detail::eval_dot1_act_q8(W_vocab.format, a_q8 + m * nbk, nbk, W_vocab.ptr + n * stride);
-                        if (v > bval[m]) { bval[m] = v; bidx[m] = n; }
+                        best[m].merge(v, n);
                     }
                 }
                 return;
@@ -5306,30 +5295,22 @@ inline void linear_batch_argmax_quant(
                 for (std::size_t m = 0; m < M; ++m) {
                     const float* row4 = c_m4.data() + m * 4;
                     for (std::size_t j = 0; j < 4; ++j) {
-                        if (row4[j] > bval[m]) { bval[m] = row4[j]; bidx[m] = n + j; }
+                        best[m].merge(row4[j], n + j);
                     }
                 }
             }
             for (; n < n1; ++n) {
                 for (std::size_t m = 0; m < M; ++m) {
                     float v = dot_f32_quant_row(a_ptr + m * K, W_vocab, n);
-                    if (v > bval[m]) { bval[m] = v; bidx[m] = n; }
+                    best[m].merge(v, n);
                 }
             }
         });
 
     for (std::size_t m = 0; m < M; ++m) {
-        float gv = -std::numeric_limits<float>::max();
-        std::size_t gi = 0;
-        for (std::size_t w = 0; w < nw; ++w) {
-            float v = best_vals[w * M + m];
-            std::size_t idx = best_idxs[w * M + m];
-            if (v > gv || (v == gv && idx < gi)) {
-                gv = v;
-                gi = idx;
-            }
-        }
-        out_ids[m] = gi;
+        ArgmaxBest top;
+        for (std::size_t w = 0; w < nw; ++w) top.merge(bests[w * M + m].val, bests[w * M + m].idx);
+        out_ids[m] = top.idx;
     }
 }
 

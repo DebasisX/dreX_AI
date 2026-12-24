@@ -161,6 +161,8 @@ private:
     TrialOutcome  interleaved_pair(const StrategyPlan& incumbent, const StrategyPlan& challenger, PairedTrial& p);
     void          swap_kernels(const StrategyPlan& plan);
     std::vector<ShapeKernel> tune_kernels(bool deep, double deadline_s);
+    std::size_t tune_prompt_threads(double deadline_s);
+    bool        idle_cores_would_help(const StrategyPlan& plan);
     std::size_t tune_stealing(const std::vector<ShapeKernel>& kernels, double deadline_s);
     bool        tune_head(const std::vector<ShapeKernel>& kernels, bool deep, double deadline_s);
     void        use_head(bool screened);

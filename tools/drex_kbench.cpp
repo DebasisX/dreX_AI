@@ -34,7 +34,7 @@ struct Args {
     std::size_t head_dim = 64, heads = 16, kv_heads = 4;
     double sample_ms = 8.0;
     int samples = 5;
-    bool linear = true, attention = true;
+    bool linear = true, attention = true, threads_sweep = true;
     std::string json, isa;
 };
 
@@ -53,7 +53,7 @@ std::vector<std::size_t> split_n(const std::string& s) {
 void usage() {
     std::puts("drex_kbench [--dtypes a,b] [--batch 1,16,64] [--rows N] [--cols K] [--threads T]\n"
               "            [--context 512,2048] [--head-dim D] [--heads H] [--kv-heads G]\n"
-              "            [--only peaks|linear|attention] [--isa avx2|avx_vnni|avx512] [--samples N] [--json out.json]\n"
+              "            [--only peaks|linear|attention|threads] [--isa avx2|avx_vnni|avx512] [--samples N] [--json out.json]\n"
               "--isa measures as if the CPU had nothing newer; combine it with a build for that DREX_ISA.\n"
               "Reports every CPU operator as a percentage of the measured instruction and memory ceilings.");
 }
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
         else if (k == "--samples") a.samples = std::max(1, std::atoi(v.c_str()));
         else if (k == "--json") a.json = v;
         else if (k == "--isa") a.isa = v;
-        else if (k == "--only") { a.linear = v == "linear"; a.attention = v == "attention"; }
+        else if (k == "--only") { a.linear = v == "linear"; a.attention = v == "attention"; a.threads_sweep = v == "threads"; }
         else { usage(); return 2; }
     }
     if (a.rows == 0 || a.cols == 0 || a.heads == 0 || a.kv_heads == 0 || a.heads % a.kv_heads != 0) { usage(); return 2; }
@@ -222,6 +222,43 @@ int main(int argc, char** argv) {
                     first = false;
                 }
             }
+        }
+    }
+    js << "],\"threads\":[";
+
+    // Speed against the number of threads. The pool puts fast cores first, so the slow ones join last.
+    if (a.threads_sweep && nt > 1) {
+        const std::size_t N = 16384, K = 2048, M = 128;
+        std::vector<std::size_t> teams;
+        for (std::size_t n = 1; n < nt; n = n < 8 ? n + 1 : n + n / 4) teams.push_back(n);
+        if (hw.p_core_count > 0 && hw.p_core_count < nt) teams.push_back(hw.p_core_count);
+        teams.push_back(nt);
+        std::sort(teams.begin(), teams.end());
+        teams.erase(std::unique(teams.begin(), teams.end()), teams.end());
+        std::printf("\nThreads: Q4_K weights %zu x %zu, %zu fast and %zu slow cores\n%8s %22s %22s\n", N, K, hw.p_core_count, hw.e_core_count, "threads",
+                    "prompt (M=128) Gop/s", "one token (M=1) Gop/s");
+        std::vector<aligned_vector<std::uint8_t>> arena;
+        const QuantLinearWeight w = autotune_v6::make_weight(WeightFormat::GGUF_Q4_K, N, K, arena, &pool);
+        const aligned_vector<bf16> x(M * K, bf16::from_float(0.01f));
+        aligned_vector<bf16> y(M * N);
+        std::vector<std::function<void()>> variants;
+        for (const std::size_t m : {M, std::size_t{1}})
+            for (const std::size_t n : teams) {
+                RuntimePlanner team = planner;
+                team.set_prompt_threads(n);
+                CpuDtypeKernelPolicy pol = team.policy(WeightFormat::GGUF_Q4_K);
+                pol.gemv_threads = n;
+                (void)team.set_shape_policy(WeightFormat::GGUF_Q4_K, N, K, true, pol);
+                variants.push_back([&, team, m] {
+                    ops::linear_quant_bf16_out(mdspan2d<bf16>(y.data(), m, N), mdspan2d<const bf16>(x.data(), m, K), w, nullptr, team, pool);
+                });
+            }
+        const auto times = measure(variants, a);
+        for (std::size_t i = 0; i < teams.size(); ++i) {
+            const double ops1 = 2.0 * static_cast<double>(N * K) / 1e9, prompt = ops1 * static_cast<double>(M) / times[i].seconds,
+                         token = ops1 / times[i + teams.size()].seconds;
+            std::printf("%8zu %22.1f %22.1f\n", teams[i], prompt, token);
+            js << (i ? "," : "") << "{\"threads\":" << teams[i] << ",\"prompt_gops\":" << prompt << ",\"token_gops\":" << token << "}";
         }
     }
     js << "],\"attention\":[";

@@ -9,6 +9,9 @@
 - **Prompt attention** runs as two matrix products on the same tile kernels, for contiguous, paged and quantized KV.
 - **Decode of quantized weights** prefetches the next row group: 45-80% more throughput on weights in DRAM (4-core Xeon),
   same results.
+- **Thread choice for prompts**: tuning measures how many threads prompts should use (all cores, fast cores only, ...) and stores it
+  with the strategy. Generation also tries the fast cores alone. A choice made while other programs were busy is checked again.
+  Stored strategies from older versions are measured again, because the kernels changed.
 - **True ceilings**: `drex/profiler/probes` measures instruction and memory peaks with bare loops, and `drex_kbench`
   reports each CPU kernel as a percentage of them. It also runs without probes (MSVC) and can pretend to be an older CPU
   (`--isa`).
@@ -16,6 +19,8 @@
   its own settings and its own random generator. `forward_paged_batch` takes one `SamplingParams` per sequence.
 - **Fixed:** the paged path counted every sampled token twice in the repeat-penalty window.
 - **Fixed:** 16-wide `BF16_VNNI2` weights on AVX2 builds gave different bits for one row than for a batch.
+- **Fixed:** with tied scores, greedy decoding could return a different token from run to run on several threads. The lowest
+  index now always wins.
 - **Fixed:** `drex_cli --mode bench` ignored `--tokens`.
 - **Docs:** removed claims about AMX-INT8, `smmla` and `bfmmla` kernels, which did not exist.
 

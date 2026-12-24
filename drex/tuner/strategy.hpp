@@ -17,7 +17,7 @@
 namespace drex::strategy {
 
 // Bump when kernels or plan semantics change: stored winners then need revalidation
-inline constexpr std::int64_t kKernelRevision = 7;
+inline constexpr std::int64_t kKernelRevision = 8;
 
 enum class Placement : std::uint8_t {
     CpuOnly, GpuResident, NpuResident, GpuPrefillCpuDecode, Tiered,
@@ -61,6 +61,7 @@ struct StrategyPlan {
     bool        lm_head_on_gpu      = false;
     bool        shared_decode       = false; // CPU decode may still hand single operators to the accelerator
     std::size_t steal_subchunks     = 0;     // 0 = profile value
+    std::size_t prompt_threads      = 0;     // threads for prompts and other work limited by arithmetic; 0 = all cores
     bool        screened_head       = false; // greedy CPU decoding rules out most LM-head rows first (HeadScreen)
     std::vector<ShapeKernel> kernels;
 
@@ -75,9 +76,9 @@ inline bool same_prefill(const StrategyPlan& a, const StrategyPlan& b) noexcept 
         for (const ShapeKernel& k : p.kernels) if (!k.single_token) return false;
         return true;
     };
-    // The dispatch granularity also affects a prompt that runs on the CPU
+    // The dispatch granularity and the thread count also affect a prompt that runs on the CPU
     const bool known = a.placement == Placement::GpuPrefillCpuDecode ||
-                       (a.placement == Placement::CpuOnly && a.steal_subchunks == b.steal_subchunks);
+                       (a.placement == Placement::CpuOnly && a.steal_subchunks == b.steal_subchunks && a.prompt_threads == b.prompt_threads);
     return known && b.placement == a.placement && a.backend == b.backend &&
            a.device_index == b.device_index && a.gpu_layers == b.gpu_layers && a.gpu_prefill_min_seq == b.gpu_prefill_min_seq &&
            a.lm_head_on_gpu == b.lm_head_on_gpu && a.shared_decode == b.shared_decode && single(a) && single(b);
@@ -254,7 +255,8 @@ inline json::Value plan_to_json(const StrategyPlan& p) {
     o["lm_head_on_gpu"]      = json::Value(p.lm_head_on_gpu);
     o["shared_decode"]       = json::Value(p.shared_decode);
     o["steal_subchunks"]     = num(p.steal_subchunks);
-    o["screened_head"]     = json::Value(p.screened_head);
+    o["prompt_threads"]      = num(p.prompt_threads);
+    o["screened_head"]       = json::Value(p.screened_head);
     o["kernels"]             = json::Value(std::move(kernels));
     return json::Value(std::move(o));
 }
@@ -275,6 +277,7 @@ inline Result<StrategyPlan> plan_from_json(const json::Value& v) {
     p.lm_head_on_gpu      = r.flag("lm_head_on_gpu");
     p.shared_decode       = r.flag("shared_decode");
     p.steal_subchunks     = r.size("steal_subchunks", 16);
+    p.prompt_threads      = r.size("prompt_threads", 4096);
     p.screened_head       = r.flag("screened_head");
     if (p.uses_accelerator() == p.backend.empty()) r.fail_at("backend");
     const auto* kernels = r.child("kernels");

@@ -145,7 +145,7 @@ public:
     strategy::Placement executed_placement() const noexcept override { return executed_; }
     std::string fallback_reason() const override { return fallback_reason_; }
     double time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
-                         const RuntimePlanner& planner, ThreadPool& pool) override;
+                         const RuntimePlanner& planner, ThreadPool& pool, std::size_t batch = 1) override;
 
     HeadScreen* head_screen(ThreadPool& pool) override {
         if (!head_screen_) head_screen_ = HeadScreen::build(lm_head_.weight(), pool);

@@ -1297,7 +1297,7 @@ strategy::ModelWorkload Qwen2Model::describe_workload() const {
 }
 
 double Qwen2Model::time_operator(const strategy::OperatorShape& op, std::size_t first, std::size_t instances,
-                                 const RuntimePlanner& planner, ThreadPool& pool) {
+                                 const RuntimePlanner& planner, ThreadPool& pool, std::size_t batch) {
     struct Call { int kind; std::size_t layer; }; // 0 qkv, 1 attn_out, 2 gate+up, 3 down, 4 lm_head
     std::vector<Call> calls;
     const auto is = [&](const QuantLinearWeight& m, std::size_t n, bool last) {
@@ -1315,11 +1315,11 @@ double Qwen2Model::time_operator(const strategy::OperatorShape& op, std::size_t 
         if (!fused_stride && is(f.w_down, f.w_down.rows, false))                 calls.push_back({3, l});
     }
     if (is(lm_head_.weight(), lm_head_.weight().rows, true)) calls.push_back({4, 0});
-    if (calls.empty() || instances == 0) return 0.0;
+    if (calls.empty() || instances == 0 || batch == 0) return 0.0;
 
-    aligned_vector<bf16> x(op.K), y(std::max<std::size_t>(op.N, 1));
-    for (std::size_t i = 0; i < op.K; ++i) x[i] = bf16::from_float(0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));
-    const mdspan2d<const bf16> in(x.data(), 1, op.K);
+    aligned_vector<bf16> x(batch * op.K), y(batch * std::max<std::size_t>(op.N, 1));
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = bf16::from_float(0.01f * static_cast<float>(static_cast<int>(i % 17) - 8));
+    const mdspan2d<const bf16> in(x.data(), batch, op.K);
     std::size_t sink = 0;
     const auto t0 = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < std::min(instances, calls.size()); ++i) {
@@ -1327,12 +1327,12 @@ double Qwen2Model::time_operator(const strategy::OperatorShape& op, std::size_t 
         if (c.kind == 4) { sink += lm_head_.forward_argmax(std::span<const bf16>(x.data(), op.K), planner, pool); continue; }
         const auto& g = layers_[c.layer].full_attn.weights();
         const auto& f = layers_[c.layer].dense_ffn.weights();
-        const mdspan2d<bf16> out(y.data(), 1, op.N);
+        const mdspan2d<bf16> out(y.data(), batch, op.N);
         switch (c.kind) {
             case 0:
                 ops::fused_qkv_quant_bf16_out(
-                    mdspan2d<bf16>(y.data(), 1, g.wq.rows), mdspan2d<bf16>(y.data() + g.wq.rows, 1, g.wk.rows),
-                    mdspan2d<bf16>(y.data() + g.wq.rows + g.wk.rows, 1, g.wv.rows), in,
+                    mdspan2d<bf16>(y.data(), batch, g.wq.rows), mdspan2d<bf16>(y.data() + batch * g.wq.rows, batch, g.wk.rows),
+                    mdspan2d<bf16>(y.data() + batch * (g.wq.rows + g.wk.rows), batch, g.wv.rows), in,
                     g.wq, g.bq, g.wk, g.bk, g.wv, g.bv, planner, pool);
                 break;
             case 1: ops::linear_quant_bf16_out(out, in, g.wo, nullptr, planner, pool); break;
