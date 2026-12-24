@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <cstring>
 #include <span>
+#include <vector>
+#include <utility>
 
 namespace drex {
 
@@ -376,17 +378,16 @@ public:
         }
         mdspan2d<bf16> Q(scratch.q_buf.data(), total_tok, q_dim);
 
-        std::size_t offset = 0;
-        for (std::size_t b = 0; b < B; ++b) {
-            const std::size_t seq_b = seq_lens[b];
-            const std::size_t past  = past_lens[b];
-            const std::uint32_t* bt = block_tables.data() + b * max_blocks_per_seq;
-            for (std::size_t t = 0; t < seq_b; ++t) {
-                const std::size_t gt   = offset + t;
-                const std::size_t pos  = past + t;
-                const std::uint32_t blk = bt[pos / bsize];
-                const std::size_t boff = pos % bsize;
-
+        // Sequence and position of every row
+        static thread_local std::vector<std::pair<std::uint32_t, std::uint32_t>> where;
+        where.clear();
+        for (std::size_t b = 0; b < B; ++b)
+            for (std::size_t t = 0; t < seq_lens[b]; ++t) where.emplace_back(static_cast<std::uint32_t>(b), static_cast<std::uint32_t>(past_lens[b] + t));
+        pool.parallel_for(total_tok, 1, planner.plan_elementwise(total_tok, q_dim).num_threads,
+            [&, rows = where.data()](std::size_t r0, std::size_t r1, std::size_t) {
+            for (std::size_t gt = r0; gt < r1; ++gt) {
+                const std::size_t pos = rows[gt].second, boff = pos % bsize;
+                const std::uint32_t blk = block_tables[rows[gt].first * max_blocks_per_seq + pos / bsize];
                 for (std::size_t h = 0; h < num_heads_; ++h) {
                     std::span<bf16> qh(Q.data_handle() + gt * q_dim + h * head_dim_, head_dim_);
                     if (w_.q_norm.valid()) w_.q_norm.apply_in_place(qh);
@@ -396,14 +397,12 @@ public:
                     std::span<bf16> kh(K.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_);
                     if (w_.k_norm.valid()) w_.k_norm.apply_in_place(kh);
                     rope.apply_head(kh, pos);
-
                     std::memcpy(paged_kv.k_slot(blk, kv_layer_idx, kvh, boff), kh.data(), head_dim_ * sizeof(bf16));
                     std::memcpy(paged_kv.v_slot(blk, kv_layer_idx, kvh, boff),
                                 V.data_handle() + gt * kv_dim + kvh * head_dim_, head_dim_ * sizeof(bf16));
                 }
             }
-            offset += seq_b;
-        }
+        });
 
         ops::flash_gqa_paged_bf16(
             A,

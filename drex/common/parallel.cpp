@@ -63,6 +63,25 @@ inline void disable_win_power_throttling_thread() noexcept {
 
 namespace drex {
 
+#if defined(__linux__)
+namespace {
+// CPUs this process may use, read before the first thread is pinned
+const cpu_set_t& process_cpus() noexcept {
+    static const cpu_set_t set = [] { cpu_set_t s; CPU_ZERO(&s); (void)sched_getaffinity(0, sizeof(s), &s); return s; }();
+    return set;
+}
+} // namespace
+#endif
+
+thread_local std::uint64_t tls_pinned_pool_id = 0;
+
+void ThreadPool::unpin_current_thread() noexcept {
+#if defined(__linux__)
+    if (CPU_COUNT(&process_cpus()) > 0) (void)sched_setaffinity(0, sizeof(cpu_set_t), &process_cpus());
+#endif
+    tls_pinned_pool_id = 0;
+}
+
 void ThreadPool::pin_current_thread(std::uint32_t os_cpu_id, std::uint16_t processor_group) noexcept {
 #if defined(_WIN32)
     disable_win_power_throttling_thread();
@@ -145,6 +164,9 @@ ThreadPool::ThreadPool(const HardwareProfile& hw)
         }
     }
 
+#if defined(__linux__)
+    (void)process_cpus();
+#endif
     // Pin caller thread (worker 0) to the fastest physical P-core so Windows never
     // schedules worker 0 onto an SMT hyperthread sibling of workers 1..N-1!
     pin_current_thread(workers_[0].os_cpu_id, workers_[0].processor_group);
@@ -173,7 +195,6 @@ void ThreadPool::dispatch_team(std::size_t active_threads, TaskFn fn, void* ctx)
         fn(ctx, 0);
         return;
     }
-    thread_local std::uint64_t tls_pinned_pool_id = 0;
     if (tls_pinned_pool_id != pool_id_ && !workers_.empty()) {
         pin_current_thread(workers_[0].os_cpu_id, workers_[0].processor_group);
         tls_pinned_pool_id = pool_id_;

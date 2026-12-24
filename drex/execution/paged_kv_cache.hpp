@@ -8,6 +8,7 @@
 #include <cstring>
 #include <functional>
 #include <span>
+#include <list>
 #include <unordered_map>
 #include <vector>
 
@@ -57,6 +58,49 @@ public:
         }
     }
 
+    // ---- Prefix cache ----
+    // Full blocks of computed prompts stay findable by their tokens, also after their sequence is gone. A block nobody uses is
+    // free all the same: allocation takes empty blocks first, then the cached block that was used longest ago.
+
+    // Start `seq_id` (just allocated) with the cached blocks of its first tokens, at most `max_tokens`. Returns the tokens covered.
+    std::size_t reuse_prefix(std::uint64_t seq_id, std::span<const std::size_t> tokens, std::size_t max_tokens) {
+        const auto it = seqs_.find(seq_id);
+        if (it == seqs_.end() || it->second.seq_len != 0) return 0;
+        std::uint64_t parent = 0;
+        for (std::size_t at = 0; at + block_size_ <= std::min(tokens.size(), max_tokens); at += block_size_) {
+            const auto part = tokens.subspan(at, block_size_);
+            const auto hit = cached_.find(chain(parent, part));
+            if (hit == cached_.end()) break;
+            CachedBlock& c = cache_info_[hit->second];
+            if (c.parent != parent || !std::equal(part.begin(), part.end(), c.tokens.begin(), c.tokens.end())) break;
+            if (block_refcounts_[hit->second]++ == 0) idle_.erase(c.idle);
+            it->second.block_table.push_back(hit->second);
+            it->second.seq_len += block_size_;
+            parent = hit->first;
+        }
+        return it->second.seq_len;
+    }
+    // The first `count` tokens of `seq_id` are `tokens` and their keys and values are computed: remember the full blocks
+    void remember_prefix(std::uint64_t seq_id, std::span<const std::size_t> tokens, std::size_t count) {
+        const SeqState* st = sequence(seq_id);
+        if (st == nullptr) return;
+        if (cache_info_.empty()) cache_info_.resize(num_blocks_);
+        std::uint64_t parent = 0;
+        for (std::size_t at = 0; at + block_size_ <= std::min(count, tokens.size()) && at / block_size_ < st->block_table.size(); at += block_size_) {
+            const auto part = tokens.subspan(at, block_size_);
+            const std::uint64_t key = chain(parent, part);
+            const std::uint32_t blk = st->block_table[at / block_size_];
+            if (cache_info_[blk].key == 0 && cached_.emplace(key, blk).second) cache_info_[blk] = {key, parent, {part.begin(), part.end()}, {}};
+            parent = key;
+        }
+    }
+    void forget_prefixes() {
+        for (const std::uint32_t blk : idle_) free_blocks_.push_back(blk);
+        idle_.clear();
+        cached_.clear();
+        cache_info_.clear();
+    }
+
     bool allocate_sequence(std::uint64_t seq_id) {
         if (seqs_.find(seq_id) != seqs_.end()) return false;
         seqs_.emplace(seq_id, SeqState{});
@@ -88,18 +132,16 @@ public:
         const std::size_t offset = pos % block_size_;
 
         if (blk_i >= st.block_table.size()) {
-            if (free_blocks_.empty()) return false;
-            std::uint32_t new_blk = free_blocks_.back();
-            free_blocks_.pop_back();
+            std::uint32_t new_blk = 0;
+            if (!take_block(new_blk)) return false;
             block_refcounts_[new_blk] = 1;
             st.block_table.push_back(new_blk);
         } else {
             // Copy-on-Write if this tail block is shared across forked sequences
             std::uint32_t cur_blk = st.block_table[blk_i];
             if (cur_blk < block_refcounts_.size() && block_refcounts_[cur_blk] > 1) {
-                if (free_blocks_.empty()) return false;
-                std::uint32_t cow_blk = free_blocks_.back();
-                free_blocks_.pop_back();
+                std::uint32_t cow_blk = 0;
+                if (!take_block(cow_blk)) return false;
                 if (block_elems_ > 0) {
                     const std::size_t src_off = static_cast<std::size_t>(cur_blk) * block_elems_;
                     const std::size_t dst_off = static_cast<std::size_t>(cow_blk) * block_elems_;
@@ -133,7 +175,7 @@ public:
             const std::uint32_t tail_blk = st.block_table.back();
             if (tail_blk < block_refcounts_.size() && block_refcounts_[tail_blk] > 1) cow_blocks = 1;
         }
-        if (free_blocks_.size() < new_blocks + cow_blocks) return false;
+        if (free_blocks() < new_blocks + cow_blocks) return false;
         for (std::size_t i = 0; i < count; ++i) {
             if (!append_token_slot(seq_id)) return false;
         }
@@ -143,11 +185,14 @@ public:
     void free_sequence(std::uint64_t seq_id) {
         auto it = seqs_.find(seq_id);
         if (it == seqs_.end()) return;
-        for (std::uint32_t blk : it->second.block_table) {
+        // Last block first: a prefix is worth more than what follows it, so it should be evicted later
+        for (auto b = it->second.block_table.rbegin(); b != it->second.block_table.rend(); ++b) {
+            const std::uint32_t blk = *b;
             if (blk < block_refcounts_.size() && block_refcounts_[blk] > 0) {
                 --block_refcounts_[blk];
                 if (block_refcounts_[blk] == 0) {
-                    free_blocks_.push_back(blk);
+                    if (blk < cache_info_.size() && cache_info_[blk].key != 0) cache_info_[blk].idle = idle_.insert(idle_.end(), blk);
+                    else free_blocks_.push_back(blk);
                 }
             }
         }
@@ -224,8 +269,9 @@ public:
     std::size_t num_kv_heads() const noexcept { return num_kv_heads_; }
     std::size_t head_dim() const noexcept     { return head_dim_; }
     std::size_t total_blocks() const noexcept { return num_blocks_; }
-    std::size_t free_blocks() const noexcept  { return free_blocks_.size(); }
-    std::size_t used_blocks() const noexcept  { return num_blocks_ - free_blocks_.size(); }
+    std::size_t free_blocks() const noexcept  { return free_blocks_.size() + idle_.size(); } // cached blocks nobody uses are free
+    std::size_t cached_blocks() const noexcept { return cached_.size(); }
+    std::size_t used_blocks() const noexcept  { return num_blocks_ - free_blocks(); }
     std::size_t block_size() const noexcept   { return block_size_; }
     std::size_t active_sequences() const noexcept { return seqs_.size(); }
     double      memory_utilization() const noexcept {
@@ -238,6 +284,36 @@ public:
     }
 
 private:
+    struct CachedBlock {
+        std::uint64_t key = 0, parent = 0;     // hash of all tokens up to and including this block, and before it; key 0 = not cached
+        std::vector<std::size_t> tokens;       // this block's tokens: a hash alone could collide
+        std::list<std::uint32_t>::iterator idle{};
+    };
+    static std::uint64_t chain(std::uint64_t parent, std::span<const std::size_t> tokens) noexcept {
+        std::uint64_t h = parent ^ 0x9E3779B97F4A7C15ull;
+        for (const std::size_t t : tokens) {
+            h = (h ^ t) * 0xFF51AFD7ED558CCDull;
+            h ^= h >> 32;
+        }
+        return h == 0 ? 1 : h;
+    }
+    bool take_block(std::uint32_t& blk) {
+        if (!free_blocks_.empty()) {
+            blk = free_blocks_.back();
+            free_blocks_.pop_back();
+            return true;
+        }
+        if (idle_.empty()) return false;
+        blk = idle_.front();
+        idle_.pop_front();
+        cached_.erase(cache_info_[blk].key);
+        cache_info_[blk] = {};
+        return true;
+    }
+
+    std::unordered_map<std::uint64_t, std::uint32_t> cached_; // key -> block
+    std::vector<CachedBlock>   cache_info_;                   // per block, empty until something is cached
+    std::list<std::uint32_t>   idle_;                         // cached blocks without a user, longest unused first
     std::size_t num_layers_   = 0;
     std::size_t num_kv_heads_ = 0;
     std::size_t head_dim_     = 0;

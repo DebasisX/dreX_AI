@@ -53,4 +53,5 @@ Full tables, conditions and PDFs: [benchmarks/](../benchmarks/README.md). Engine
 
 **Batching.** Batched decode (`prefill_batch`/`decode_batch`), continuous batching (`drex_serve`) and the
 paged KV cache are implemented and tested for exactness (batched decode equals single-sequence decode token
-for token). Their throughput has not been benchmarked yet; the harness measures it with `--batch-sizes`.
+for token). `drex_servebench` measures continuous batching under load; the harness measures batched decode with
+`--batch-sizes`.

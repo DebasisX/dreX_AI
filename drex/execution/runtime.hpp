@@ -120,7 +120,13 @@ public:
         std::span<const std::uint32_t> block_tables,
         std::size_t max_blocks_per_seq,
         PagedKVCache& paged_kv,
-        std::span<const SamplingParams> sampling = {});
+        std::span<const SamplingParams> sampling = {},
+        std::span<ServedSequence* const> sequences = {});
+    // For callers that pass `sequences`: no sequence is in flight, so the plan for serving may be applied now
+    void begin_server_batch();
+    std::size_t prompt_class(std::size_t prompt_tokens) const { return model_ ? model_->prompt_class(prompt_tokens, *planner_) : 0; }
+    // Every step of a served batch runs on the CPU
+    bool serves_on_cpu() const noexcept { return planner_->hetero_planner_ptr() == nullptr; }
 
     // Standard generation loop (automatically uses draft_model_ if loaded!)
     Result<std::vector<std::size_t>> generate(

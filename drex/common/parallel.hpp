@@ -38,6 +38,11 @@ public:
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     std::size_t   num_workers() const noexcept  { return workers_.size(); }
+
+    // The thread that creates a pool or runs work on it is pinned to the fastest core, and on Linux every thread it starts later
+    // inherits that. Call this in a thread that is done with the engine, before it starts others: they would all compete with
+    // worker 0. Running work on a pool pins the thread again.
+    static void unpin_current_thread() noexcept;
     bool          no_sleep() const noexcept     { return no_sleep_; }
     std::size_t   steal_subchunks() const noexcept { return steal_subchunks_; }
     void          set_steal_subchunks(std::size_t n) noexcept { steal_subchunks_ = n < 1 ? 1 : (n > 16 ? 16 : n); }

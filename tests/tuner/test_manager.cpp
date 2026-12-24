@@ -72,7 +72,7 @@ public:
     bool supports_paged_attention() const noexcept override { return true; }
     Result<std::vector<std::size_t>> forward_paged_batch(
         std::span<const std::size_t> tokens, std::span<const std::size_t> lens, std::span<const std::size_t>,
-        std::span<const std::uint32_t>, std::size_t, PagedKVCache&, std::span<const SamplingParams>, const RuntimePlanner&, ThreadPool&) override {
+        std::span<const std::uint32_t>, std::size_t, PagedKVCache&, std::span<const SamplingParams>, std::span<ServedSequence* const>, const RuntimePlanner&, ThreadPool&) override {
         ++paged_forwards;
         spin_ms(0.2);
         std::vector<std::size_t> out;

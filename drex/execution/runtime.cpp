@@ -617,16 +617,19 @@ Result<std::vector<std::size_t>> DrexRuntime::forward_paged_batch(
     std::span<const std::uint32_t> block_tables,
     std::size_t max_blocks_per_seq,
     PagedKVCache& paged_kv,
-    std::span<const SamplingParams> sampling)
+    std::span<const SamplingParams> sampling,
+    std::span<ServedSequence* const> sequences)
 {
     if (!model_) return fail(ErrorCode::NotInitialized, "No model loaded");
     // Plans change only when no sequence is in flight
-    if (strategy_ && std::all_of(past_lens.begin(), past_lens.end(), [](std::size_t p) { return p == 0; }))
+    if (sequences.empty() && strategy_ && std::all_of(past_lens.begin(), past_lens.end(), [](std::size_t p) { return p == 0; }))
         strategy_->on_server_batch();
     return model_->forward_paged_batch(
         tokens_packed, seq_lens, past_lens, block_tables, max_blocks_per_seq,
-        paged_kv, sampling, *planner_, *pool_);
+        paged_kv, sampling, sequences, *planner_, *pool_);
 }
+
+void DrexRuntime::begin_server_batch() { if (strategy_) strategy_->on_server_batch(); }
 
 Result<std::vector<std::vector<std::size_t>>> DrexRuntime::generate_batch(
     std::span<const std::span<const std::size_t>> prompt_sequences,

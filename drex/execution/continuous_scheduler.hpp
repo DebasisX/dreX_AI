@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -19,6 +20,12 @@
 #include <vector>
 
 namespace drex {
+
+struct ServingOptions {
+    double prompt_step_ms = 200.0; // about how long running requests wait for a piece of another prompt; up to 4 times that
+                                       // when more requests wait for their first token than are running
+    bool   prefix_cache   = true;  // keep computed prompts for requests that start the same way (CPU only)
+};
 
 // ============================================================================
 // ContinuousBatchScheduler — Iteration-Level Server Scheduler + Paged KV Pool
@@ -53,6 +60,8 @@ public:
         std::size_t   kv_blocks_total       = 0;
         std::uint64_t total_prompt_tokens   = 0;
         std::uint64_t total_gen_tokens      = 0;
+        std::uint64_t reused_prompt_tokens  = 0;   // taken from the prefix cache
+        std::uint64_t paused_requests       = 0;   // times a request had to make room and was computed again
         double        last_prefill_tps      = 0.0;
         double        last_decode_tps       = 0.0;
         std::uint64_t last_gpu_ops          = 0;
@@ -66,7 +75,8 @@ public:
                              std::size_t max_active_seqs = 8,
                              std::size_t max_seq_len = 2048,
                              std::size_t num_kv_blocks = 1024,
-                             std::size_t kv_block_size = 16)
+                             std::size_t kv_block_size = 16,
+                             ServingOptions options = {})
         : runtime_(runtime),
           tokenizer_(tokenizer),
           max_active_seqs_(std::max<std::size_t>(1, max_active_seqs)),
@@ -76,7 +86,9 @@ public:
               (runtime && runtime->model()) ? runtime->model()->config().num_key_value_heads : 1,
               (runtime && runtime->model()) ? runtime->model()->config().head_dim : 64,
               (!runtime || !runtime->model() || runtime->model()->supports_paged_attention()) ? num_kv_blocks : 0,
-              kv_block_size) {}
+              kv_block_size),
+          options_(options),
+          prompt_step_ms_(std::max(1.0, options.prompt_step_ms)) {}
 
     ~ContinuousBatchScheduler() { stop(); }
 
@@ -169,6 +181,8 @@ public:
         m.kv_blocks_total     = paged_kv_.total_blocks();
         m.total_prompt_tokens = total_prompt_tokens_;
         m.total_gen_tokens    = total_gen_tokens_;
+        m.reused_prompt_tokens = reused_tokens_;
+        m.paused_requests      = paused_requests_;
         m.last_prefill_tps    = last_prefill_tps_;
         m.last_decode_tps     = last_decode_tps_;
         if (runtime_ && runtime_->hetero_planner()) {
@@ -220,237 +234,278 @@ private:
         }
     }
 
-    void paged_worker_loop() {
-        struct ActiveSeq {
-            GenerationRequest req;
-            std::vector<std::size_t> prompt;
-            std::size_t max_new = 0;
-            std::size_t past_len = 0;
-            std::size_t pending_tok = 0;
-            bool is_prefill = true;
-            std::size_t gen_cnt = 0;
-            BpeTokenizer::StreamDecoder decoder;
-        };
-        struct PendingNotice {
-            GenerationRequest req;
-            std::string text;
-            std::string reason;
-            std::size_t prompt_toks = 0;
-            std::size_t gen_toks    = 0;
-        };
+    static constexpr std::size_t kMinPiece = 32, kMaxPiece = 1024; // tokens of prompt per step
+    static constexpr double kMaxShare = 4.0;                      // running requests never wait longer than this many prompt_step_ms
 
-        std::vector<ActiveSeq> active;
+    struct ActiveSeq {
+        GenerationRequest req;
+        std::vector<std::size_t> prompt;       // tokens to compute before the next one is generated (after a pause: with the output so far)
+        std::size_t prompt_tokens = 0;         // of the request, for reports
+        std::size_t max_new = 0;
+        std::size_t past_len = 0;              // tokens whose keys and values are in the cache
+        std::size_t pending_tok = 0;           // generated, not yet fed to the model
+        std::size_t gen_cnt = 0;
+        std::vector<std::size_t> output;
+        BpeTokenizer::StreamDecoder decoder;
+        ServedSequence state;
+        bool prefilling() const noexcept { return past_len < prompt.size(); }
+    };
+    using ActiveList = std::vector<std::unique_ptr<ActiveSeq>>;
+
+    // One forward pass: sequences and how many tokens each one feeds
+    struct Step {
+        std::vector<ActiveSeq*> seqs;
+        std::vector<std::size_t> lens;
+        std::size_t prompt_tokens = 0, decode_tokens = 0;
+        void add(ActiveSeq& s, std::size_t n) {
+            seqs.push_back(&s);
+            lens.push_back(n);
+            (s.prefilling() ? prompt_tokens : decode_tokens) += n;
+        }
+    };
+
+    static void notify(ActiveSeq& s, std::string_view text, bool finished, std::string_view reason) {
+        if (s.req.on_delta) s.req.on_delta(text, finished, reason, s.prompt_tokens, s.gen_cnt);
+    }
+
+    // A sequence is over: give its blocks back and tell the client
+    void finish(ActiveList& active, ActiveSeq* s, std::string text, std::string_view reason) {
+        const auto it = std::find_if(active.begin(), active.end(), [s](const auto& p) { return p.get() == s; });
+        std::unique_ptr<ActiveSeq> own = std::move(*it);
+        active.erase(it);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            paged_kv_.free_sequence(own->req.id);
+            ++completed_requests_;
+            if (reason != "error" && reason != "cancelled") { total_prompt_tokens_ += own->prompt_tokens; total_gen_tokens_ += own->gen_cnt; }
+            active_requests_ = active.size();
+        }
+        text += own->decoder.flush();
+        notify(*own, text, true, reason);
+    }
+
+    // Admit waiting requests while there is room: paused ones first, then in order of arrival. Needs mu_.
+    void admit(ActiveList& active, std::deque<std::unique_ptr<ActiveSeq>>& paused, ActiveList& rejected) {
         const std::size_t bsize = std::max<std::size_t>(1, paged_kv_.block_size());
-
-        while (true) {
-            std::vector<std::size_t> tokens_packed;
-            std::vector<std::uint64_t> seq_ids;
-            std::vector<std::size_t> seq_lens, past_lens;
-            std::vector<bool> step_is_prefill;
-            std::vector<PendingNotice> notices;
-            PagedKVCache::PagedBatchView view;
-            std::vector<SamplingParams> step_sampling;   // one per sequence
-            bool should_break = false;
-
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() { return stop_flag_ || !queue_.empty() || !active.empty(); });
-                if (stop_flag_) {
-                    for (auto& s : active) {
-                        paged_kv_.free_sequence(s.req.id);
-                        ++completed_requests_;
-                        notices.push_back({std::move(s.req), s.decoder.flush(), "cancelled", s.prompt.size(), s.gen_cnt});
-                    }
-                    active.clear();
-                    while (!queue_.empty()) {
-                        auto qreq = std::move(queue_.front());
-                        queue_.pop_front();
-                        ++completed_requests_;
-                        const std::size_t pt = qreq.prompt_tokens.size();
-                        notices.push_back({std::move(qreq), "", "cancelled", pt, 0});
-                    }
-                    active_requests_ = 0;
-                    should_break = true;
-                } else {
-                    while (!queue_.empty() && active.size() < max_active_seqs_) {
-                        // The device holding the running sequences cannot sample: let them finish first
-                        if (!active.empty() && !queue_.front().sampling.is_plain_greedy() && runtime_->model()->paged_batch_is_greedy_only()) break;
-                        GenerationRequest qreq = std::move(queue_.front());
-                        queue_.pop_front();
-
-                        std::vector<std::size_t> prompt = qreq.prompt_tokens;
-                        if (prompt.empty()) prompt.push_back(tokenizer_->eos_id());
-                        if (prompt.size() + 8 >= max_seq_len_) {
-                            const std::size_t keep = max_seq_len_ > 128 ? (max_seq_len_ - 128) : (max_seq_len_ / 2);
-                            prompt.erase(prompt.begin(), prompt.end() - static_cast<std::ptrdiff_t>(keep));
-                        }
-                        const std::size_t req_blocks = (prompt.size() + bsize) / bsize;
-                        if (req_blocks > paged_kv_.total_blocks()) {
-                            ++completed_requests_;
-                            const std::size_t pt = prompt.size();
-                            notices.push_back({std::move(qreq), "", "error", pt, 0});
-                            continue;
-                        }
-                        if (paged_kv_.free_blocks() < req_blocks && !active.empty()) {
-                            queue_.push_front(std::move(qreq));
-                            break;
-                        }
-                        if (!paged_kv_.allocate_sequence(qreq.id) ||
-                            !paged_kv_.reserve_tokens(qreq.id, prompt.size())) {
-                            paged_kv_.free_sequence(qreq.id);
-                            ++completed_requests_;
-                            const std::size_t pt = prompt.size();
-                            notices.push_back({std::move(qreq), "", "error", pt, 0});
-                            continue;
-                        }
-
-                        ActiveSeq slot;
-                        slot.max_new = std::min(qreq.max_new_tokens, max_seq_len_ - prompt.size() - 1);
-                        slot.req     = std::move(qreq);
-                        slot.prompt  = std::move(prompt);
-                        active.push_back(std::move(slot));
-                    }
-
-                    if (!active.empty()) {
-                        for (std::size_t i = 0; i < active.size();) {
-                            auto& s = active[i];
-                            if (!s.is_prefill && !paged_kv_.append_token_slot(s.req.id)) {
-                                std::string tail = s.decoder.flush();
-                                paged_kv_.free_sequence(s.req.id);
-                                ++completed_requests_;
-                                notices.push_back({std::move(s.req), std::move(tail), "length", s.prompt.size(), s.gen_cnt});
-                                active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
-                                continue;
-                            }
-                            seq_ids.push_back(s.req.id);
-                            step_sampling.push_back(s.req.sampling);
-                            if (s.is_prefill) {
-                                past_lens.push_back(0);
-                                seq_lens.push_back(s.prompt.size());
-                                tokens_packed.insert(tokens_packed.end(), s.prompt.begin(), s.prompt.end());
-                                step_is_prefill.push_back(true);
-                            } else {
-                                past_lens.push_back(s.past_len);
-                                seq_lens.push_back(1);
-                                tokens_packed.push_back(s.pending_tok);
-                                step_is_prefill.push_back(false);
-                            }
-                            ++i;
-                        }
-                    }
-                    if (active.empty() || !paged_kv_.build_batch_view(seq_ids, seq_lens, past_lens, view)) {
-                        active_requests_ = 0;
-                    } else {
-                        active_requests_ = active.size();
-                    }
+        while (active.size() < max_active_seqs_ && (!paused.empty() || !queue_.empty())) {
+            std::unique_ptr<ActiveSeq> s;
+            const bool resumed = !paused.empty();
+            if (resumed) {
+                s = std::move(paused.front());
+                paused.pop_front();
+            } else {
+                // The device holding the running sequences cannot sample: let them finish first
+                if (!active.empty() && !queue_.front().sampling.is_plain_greedy() && runtime_->model()->paged_batch_is_greedy_only()) return;
+                s = std::make_unique<ActiveSeq>();
+                s->req = std::move(queue_.front());
+                queue_.pop_front();
+                s->prompt = s->req.prompt_tokens;
+                if (s->prompt.empty()) s->prompt.push_back(tokenizer_->eos_id());
+                if (s->prompt.size() + 8 >= max_seq_len_) {
+                    const std::size_t keep = max_seq_len_ > 128 ? (max_seq_len_ - 128) : (max_seq_len_ / 2);
+                    s->prompt.erase(s->prompt.begin(), s->prompt.end() - static_cast<std::ptrdiff_t>(keep));
                 }
+                s->prompt_tokens = s->prompt.size();
+                s->max_new = std::min(s->req.max_new_tokens, max_seq_len_ - s->prompt.size() - 1);
+                s->state.start(s->prompt, s->req.sampling.seed);
             }
-
-            for (auto& n : notices) {
-                if (n.req.on_delta) n.req.on_delta(n.text, true, n.reason, n.prompt_toks, n.gen_toks);
+            const std::size_t blocks = s->prompt.size() / bsize + 1;
+            if (blocks > paged_kv_.total_blocks()) { rejected.push_back(std::move(s)); continue; }
+            // Leave the running sequences some blocks to grow into, or this one would soon be paused
+            if (!active.empty() && paged_kv_.free_blocks() < blocks + 2 * active.size()) {
+                if (resumed) paused.push_front(std::move(s));
+                else         queue_.push_front(std::move(s->req));
+                return;
             }
-            if (should_break) break;
-            if (active.empty() || view.seq_lens.empty()) continue;
-
-            using clock = std::chrono::steady_clock;
-            auto st0 = clock::now();
-            auto res = runtime_->forward_paged_batch(
-                tokens_packed, view.seq_lens, view.past_lens, view.block_tables,
-                view.max_blocks_per_seq, paged_kv_, step_sampling);
-            auto st1 = clock::now();
-            const double step_sec = std::chrono::duration<double>(st1 - st0).count();
-
-            if (!res || res->size() != active.size()) {
-                std::vector<PendingNotice> err_notices;
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    for (auto& s : active) {
-                        paged_kv_.free_sequence(s.req.id);
-                        ++completed_requests_;
-                        err_notices.push_back({std::move(s.req), "", "error", s.prompt.size(), s.gen_cnt});
-                    }
-                    active.clear();
-                    active_requests_ = 0;
-                }
-                for (auto& n : err_notices) {
-                    if (n.req.on_delta) n.req.on_delta(n.text, true, n.reason, n.prompt_toks, n.gen_toks);
-                }
+            bool ok = paged_kv_.allocate_sequence(s->req.id);
+            if (ok && prefix_cache_ && s->prompt.size() >= 2 * kMinPiece) {
+                s->past_len = paged_kv_.reuse_prefix(s->req.id, s->prompt, s->prompt.size() - kMinPiece);
+                reused_tokens_ += s->past_len;
+            }
+            if (!ok || !paged_kv_.reserve_tokens(s->req.id, s->prompt.size() - s->past_len)) {
+                paged_kv_.free_sequence(s->req.id);
+                rejected.push_back(std::move(s));
                 continue;
             }
+            active.push_back(std::move(s));
+        }
+    }
 
-            std::vector<ActiveSeq> next_active;
-            next_active.reserve(active.size());
-            std::size_t step_prefill_toks = 0, step_dec_toks = 0;
-
-            for (std::size_t i = 0; i < active.size(); ++i) {
-                auto& s = active[i];
-                const std::size_t tok = (*res)[i];
-                s.past_len += view.seq_lens[i];
-                if (step_is_prefill[i]) {
-                    step_prefill_toks += view.seq_lens[i];
-                } else {
-                    ++step_dec_toks;
+    // A cache slot for the next token of every running sequence. When the cache is full, the sequence admitted last is paused:
+    // its blocks go to the others and it is computed again later, output included. Needs mu_.
+    void grow(ActiveList& active, std::deque<std::unique_ptr<ActiveSeq>>& paused, std::vector<ActiveSeq*>& full) {
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            ActiveSeq& s = *active[i];
+            if (s.prefilling()) continue;
+            while (!paged_kv_.append_token_slot(s.req.id)) {
+                if (active.size() == 1) { full.push_back(&s); break; } // nobody left to make room
+                std::unique_ptr<ActiveSeq> last = std::move(active.back());
+                active.pop_back();
+                paged_kv_.free_sequence(last->req.id);
+                if (!last->prefilling()) {
+                    last->prompt.resize(last->prompt_tokens);
+                    last->prompt.insert(last->prompt.end(), last->output.begin(), last->output.end());
                 }
-                s.is_prefill = false;
-
-                if (s.max_new == 0) {
-                    std::string tail = s.decoder.flush();
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        paged_kv_.free_sequence(s.req.id);
-                        ++completed_requests_;
-                        total_prompt_tokens_ += s.prompt.size();
-                    }
-                    if (s.req.on_delta) s.req.on_delta(tail, true, "length", s.prompt.size(), 0);
-                    continue;
-                }
-                if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) {
-                    std::string tail = s.decoder.flush();
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        paged_kv_.free_sequence(s.req.id);
-                        ++completed_requests_;
-                        total_prompt_tokens_ += s.prompt.size();
-                        total_gen_tokens_    += s.gen_cnt;
-                    }
-                    if (s.req.on_delta) s.req.on_delta(tail, true, "stop", s.prompt.size(), s.gen_cnt);
-                    continue;
-                }
-
-                ++s.gen_cnt;
-                std::string piece = s.decoder.push(*tokenizer_, tok);
-                const bool reached_end = (s.gen_cnt >= s.max_new) || (s.past_len + 1 >= max_seq_len_);
-                if (reached_end) {
-                    piece += s.decoder.flush();
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        paged_kv_.free_sequence(s.req.id);
-                        ++completed_requests_;
-                        total_prompt_tokens_ += s.prompt.size();
-                        total_gen_tokens_    += s.gen_cnt;
-                    }
-                    if (s.req.on_delta) s.req.on_delta(piece, true, "length", s.prompt.size(), s.gen_cnt);
-                } else {
-                    if (!piece.empty() && s.req.on_delta) {
-                        s.req.on_delta(piece, false, "", s.prompt.size(), s.gen_cnt);
-                    }
-                    s.pending_tok = tok;
-                    next_active.push_back(std::move(s));
-                }
+                last->past_len = 0;
+                ++paused_requests_;
+                const bool self = last.get() == &s;
+                paused.push_front(std::move(last));
+                if (self) return;
             }
+        }
+    }
 
+    // A step of prompts only. When sequences are running, it may take prompt_step_ms_. If more requests wait for their first token
+    // than run, those few wait longer instead: decode steps in between would each serve almost nobody. In any case the step takes
+    // at least four times as long as a decode step, which is one pass over the weights: smaller pieces would mostly pay for that pass.
+    // A piece is never shorter than kMinPiece, so that every piece runs on the kernels of the whole prompt.
+    Step prompt_step(ActiveList& active, std::size_t running, std::size_t queued) {
+        Step step;
+        std::size_t budget = kMaxPiece;
+        if (running > 0) {
+            const double share = static_cast<double>(active.size() - running + queued) / static_cast<double>(running);
+            const double wanted = std::max(prompt_step_ms_ / 1e3 * std::clamp(share, 1.0, kMaxShare), 4.0 * decode_step_s_);
+            const double sec = std::min(wanted, kMaxShare * prompt_step_ms_ / 1e3);
+            const double tokens = prompt_tokens_per_s_ > 0.0 ? prompt_tokens_per_s_ * sec : 4.0 * kMinPiece;
+            budget = std::clamp(static_cast<std::size_t>(tokens) / 16 * 16, kMinPiece, kMaxPiece);
+        }
+        std::size_t kind = 0;
+        for (const auto& p : active) {
+            ActiveSeq& s = *p;
+            if (!s.prefilling()) continue;
+            const std::size_t left = s.prompt.size() - s.past_len, c = runtime_->prompt_class(s.prompt.size());
+            if (step.seqs.empty()) kind = c;
+            else if (c != kind) continue;
+            const std::size_t n = left < budget + kMinPiece ? left : budget; // no short rest
+            if (n < left && n < kMinPiece) break;
+            step.add(s, n);
+            budget -= std::min(budget, n);
+            if (budget == 0) break;
+        }
+        return step;
+    }
+
+    // Runs one step and hands out its tokens. False = the model failed; the sequences of the step are finished with an error.
+    bool run(ActiveList& active, const Step& step) {
+        std::vector<std::size_t> tokens, past;
+        std::vector<std::uint64_t> ids;
+        std::vector<SamplingParams> sampling;
+        std::vector<ServedSequence*> states;
+        for (std::size_t i = 0; i < step.seqs.size(); ++i) {
+            ActiveSeq& s = *step.seqs[i];
+            ids.push_back(s.req.id);
+            past.push_back(s.past_len);
+            sampling.push_back(s.req.sampling);
+            if (s.prefilling()) {
+                const auto from = s.prompt.begin() + static_cast<std::ptrdiff_t>(s.past_len);
+                tokens.insert(tokens.end(), from, from + static_cast<std::ptrdiff_t>(step.lens[i]));
+                s.state.prompt_rows = s.prompt.size();
+                s.state.wants_token = s.past_len + step.lens[i] == s.prompt.size();
+            } else {
+                tokens.push_back(s.pending_tok);
+                s.state.prompt_rows = 0;
+                s.state.wants_token = true;
+            }
+            states.push_back(&s.state);
+        }
+        PagedKVCache::PagedBatchView view;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ok = paged_kv_.build_batch_view(ids, step.lens, past, view);
+        }
+        std::vector<std::size_t> next;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (ok) {
+            auto r = runtime_->forward_paged_batch(tokens, view.seq_lens, view.past_lens, view.block_tables, view.max_blocks_per_seq,
+                                                   paged_kv_, sampling, states);
+            ok = r && r->size() == step.seqs.size();
+            if (ok) next = std::move(*r);
+        }
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (!ok) {
+            for (ActiveSeq* s : step.seqs) finish(active, s, "", "error");
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const auto smooth = [](double& x, double now) { x = x > 0.0 ? 0.7 * x + 0.3 * now : now; };
+            if (step.decode_tokens == 0) {
+                last_prefill_tps_ = static_cast<double>(step.prompt_tokens) / std::max(sec, 1e-9);
+                smooth(prompt_tokens_per_s_, last_prefill_tps_);
+            } else if (step.prompt_tokens == 0) {
+                last_decode_tps_ = static_cast<double>(step.decode_tokens) / std::max(sec, 1e-9);
+                smooth(decode_step_s_, sec);
+            }
+            for (std::size_t i = 0; i < step.seqs.size(); ++i) {
+                ActiveSeq& s = *step.seqs[i];
+                const bool prompt = s.prefilling();
+                s.past_len += step.lens[i];
+                if (prompt && prefix_cache_ && s.prompt.size() >= 2 * kMinPiece) paged_kv_.remember_prefix(s.req.id, s.prompt, s.past_len);
+            }
+        }
+        for (std::size_t i = 0; i < step.seqs.size(); ++i)
+            if (step.seqs[i]->state.wants_token) deliver(active, *step.seqs[i], next[i]);
+        return true;
+    }
+
+    void deliver(ActiveList& active, ActiveSeq& s, std::size_t tok) {
+        if (s.max_new == 0) return finish(active, &s, "", "length");
+        if (tokenizer_->is_stop_token(tok) || runtime_->model()->is_eos(tok)) return finish(active, &s, "", "stop");
+        s.state.produced(tok);
+        s.output.push_back(tok);
+        ++s.gen_cnt;
+        std::string piece = s.decoder.push(*tokenizer_, tok);
+        if (s.gen_cnt >= s.max_new || s.past_len + 1 >= max_seq_len_) return finish(active, &s, std::move(piece), "length");
+        if (!piece.empty()) notify(s, piece, false, "");
+        s.pending_tok = tok;
+    }
+
+    void paged_worker_loop() {
+        ActiveList active, rejected;
+        std::deque<std::unique_ptr<ActiveSeq>> paused;
+        const bool cpu = runtime_->serves_on_cpu();
+        prefix_cache_ = options_.prefix_cache && cpu; // blocks on a device may belong to another plan
+
+        while (true) {
+            std::vector<ActiveSeq*> full;
+            bool stopping = false;
+            std::size_t queued = 0;
             {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (step_sec > 0.0) {
-                    if (step_prefill_toks > 0 && step_dec_toks == 0) {
-                        last_prefill_tps_ = static_cast<double>(step_prefill_toks) / step_sec;
-                    } else if (step_dec_toks > 0 && step_prefill_toks == 0) {
-                        last_decode_tps_ = static_cast<double>(step_dec_toks) / step_sec;
-                    }
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_flag_ || !queue_.empty() || !active.empty() || !paused.empty(); });
+                stopping = stop_flag_;
+                if (!stopping) {
+                    if (active.empty() && paused.empty()) runtime_->begin_server_batch();
+                    grow(active, paused, full);
+                    admit(active, paused, rejected);
+                    queued = std::min(queue_.size() + paused.size(), max_active_seqs_ - active.size());
+                    active_requests_ = active.size();
                 }
-                active_requests_ = next_active.size();
+                completed_requests_ += rejected.size();
             }
-            active = std::move(next_active);
+            for (auto& s : rejected) notify(*s, "", true, "error");
+            rejected.clear();
+            if (stopping) {
+                while (!active.empty()) finish(active, active.back().get(), "", "cancelled");
+                for (auto& s : paused) { active.push_back(std::move(s)); finish(active, active.back().get(), "", "cancelled"); }
+                return; // stop() has already answered the queue
+            }
+            for (ActiveSeq* s : full) finish(active, s, "", "length");
+
+            Step decode;
+            for (const auto& s : active) if (!s->prefilling()) decode.add(*s, 1);
+            if (!cpu) { // accelerators: prompts whole, in one step with the running sequences
+                for (const auto& s : active) if (s->prefilling()) decode.add(*s, s->prompt.size() - s->past_len);
+                if (!decode.seqs.empty()) (void)run(active, decode);
+                continue;
+            }
+            // Tokens first, then a piece of prompt. Two steps, because prompts and single tokens use different kernels. (Sharing one
+            // pass over the weights was tried: it saved 3-10% without AMX and nothing with it.)
+            const std::size_t running = decode.seqs.size();
+            if (running > 0) (void)run(active, decode);
+            const Step prompt = prompt_step(active, running, queued);
+            if (!prompt.seqs.empty()) (void)run(active, prompt);
         }
     }
 
@@ -699,6 +754,11 @@ private:
     std::condition_variable       cv_;
     std::deque<GenerationRequest> queue_;
     PagedKVCache                  paged_kv_;
+    ServingOptions                options_;
+    double                        prompt_step_ms_ = 200.0;
+    double                        prompt_tokens_per_s_ = 0.0, decode_step_s_ = 0.0;   // measured, smoothed
+    bool                          prefix_cache_ = false;
+    std::uint64_t                 reused_tokens_ = 0, paused_requests_ = 0;
     std::thread                   worker_;
     bool                          running_   = false;
     bool                          stop_flag_ = false;

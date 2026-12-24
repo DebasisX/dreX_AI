@@ -6,6 +6,7 @@
 #include "drex/planner/backend_select.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <string>
 
@@ -2632,6 +2633,20 @@ void Qwen2Model::reset() noexcept {
     cpu_kv_len_      = 0;
 }
 
+// Prompt lengths that every weight of the model runs with the same kernels
+std::size_t Qwen2Model::prompt_class(std::size_t prompt_tokens, const RuntimePlanner& planner) const {
+    std::array<bool, kNumWeightFormats> used{};
+    for_each_weight([&](const QuantLinearWeight& w, std::size_t, WeightUse use) {
+        if (use != WeightUse::Multiply || !w.valid()) return;
+        const void* p = planner.cpu_weights_prepared() ? planner.resolve_cpu_vnni(&w, prompt_tokens, nullptr) : &w;
+        used[static_cast<std::size_t>(static_cast<const QuantLinearWeight*>(p)->format)] = true;
+    });
+    const tile::TileKernel* k = tile::active_kernel();
+    std::size_t passed = prompt_tokens >= tile::kMinQueries ? 1 : 0; // thresholds at or below this length: equal counts, equal decisions
+    for (std::size_t f = 0; k != nullptr && f < used.size(); ++f) passed += used[f] && prompt_tokens >= tile::min_prompt_rows(*k, static_cast<WeightFormat>(f));
+    return passed;
+}
+
 Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     std::span<const std::size_t> tokens_packed,
     std::span<const std::size_t> seq_lens,
@@ -2640,6 +2655,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     std::size_t max_blocks_per_seq,
     PagedKVCache& paged_kv,
     std::span<const SamplingParams> sampling,
+    std::span<ServedSequence* const> sequences,
     const RuntimePlanner& planner_in,
     ThreadPool& pool)
 {
@@ -2666,6 +2682,9 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     if (sampling.size() > 1 && sampling.size() != B) {
         return fail(ErrorCode::InvalidArgument, "sampling must hold one entry per sequence in forward_paged_batch");
     }
+    if (!sequences.empty() && sequences.size() != B) {
+        return fail(ErrorCode::InvalidArgument, "sequences must hold one entry per sequence in forward_paged_batch");
+    }
     static const SamplingParams kGreedy{};
     const auto sampling_of = [&](std::size_t b) -> const SamplingParams& {
         return sampling.empty() ? kGreedy : sampling[sampling.size() == 1 ? 0 : b];
@@ -2683,7 +2702,7 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
 
     const std::size_t H = cfg_.hidden_size;
     ensure_hidden_scratch(total_tok);
-    {
+    if (sequences.empty()) {
         std::size_t tok_off = 0;
         for (std::size_t b = 0; b < B; ++b) {
             const std::uint32_t skey = seq_key_for(b);
@@ -2738,16 +2757,21 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
     }
 
     {
-    const tile::PromptScope prompts(shortest_prompt(seq_lens));
-    for (auto& layer : layers_) {
+    std::size_t prompt_rows = shortest_prompt(seq_lens);
+    if (!sequences.empty()) {
+        prompt_rows = sequences[0]->prompt_rows;
+        for (const ServedSequence* q : sequences) prompt_rows = std::min(prompt_rows, q->prompt_rows);
+    }
+    const tile::PromptScope prompts(prompt_rows);
+    layers_[0].input_norm.forward(mdspan2d<const bf16>(hidden_.data(), total_tok, H), mdspan2d<bf16>(norm_buf_.data(), total_tok, H), planner, pool);
+    for (std::size_t l = 0; l < layers_.size(); ++l) {
+        auto& layer = layers_[l];
         mdspan2d<bf16>       hidden_2d(hidden_.data(), total_tok, H);
-        mdspan2d<const bf16> hidden_c(hidden_.data(), total_tok, H);
         mdspan2d<bf16>       normed_2d(norm_buf_.data(), total_tok, H);
         mdspan2d<const bf16> normed_c(norm_buf_.data(), total_tok, H);
         mdspan2d<bf16>       delta_2d(delta_buf_.data(), total_tok, H);
         mdspan2d<const bf16> delta_c(delta_buf_.data(), total_tok, H);
 
-        layer.input_norm.forward(hidden_c, normed_2d, planner, pool);
         const RotaryEmbedding& layer_rope =
             (rope_local_.has_value() && layer.full_attn.weights().sliding_window > 0) ? *rope_local_ : rope_;
         layer.full_attn.forward_paged(
@@ -2767,40 +2791,48 @@ Result<std::vector<std::size_t>> Qwen2Model::forward_paged_batch(
         if (layer.post_ffn_norm.valid()) {
             layer.post_ffn_norm.forward(delta_c, delta_2d, planner, pool);
         }
-        ops::residual_add_bf16(hidden_2d, delta_c, planner, pool);
+        if (l + 1 < layers_.size()) layers_[l + 1].input_norm.forward_fused_residual(hidden_2d, delta_c, normed_2d, planner, pool);
+        else                        ops::residual_add_bf16(hidden_2d, delta_c, planner, pool);
     }
     }
 
-    if (norm_buf_.size() < B * H) norm_buf_.resize(B * H);
-    std::size_t off = 0;
-    for (std::size_t b = 0; b < B; ++b) {
-        const std::size_t last_idx = off + seq_lens[b] - 1;
-        final_norm_.forward(
-            mdspan2d<const bf16>(hidden_.data() + last_idx * H, 1, H),
-            mdspan2d<bf16>(norm_buf_.data() + b * H, 1, H),
-            planner, pool);
+    // Only the last token of a sequence that wants one goes through the LM head
+    std::vector<std::size_t> out;
+    for (std::size_t b = 0; b < B; ++b) if (sequences.empty() || sequences[b]->wants_token) out.push_back(b);
+    std::vector<std::size_t> next_tokens(B, 0);
+    if (out.empty()) return next_tokens;
+    const std::size_t rows = out.size();
+    if (norm_buf_.size() < rows * H) norm_buf_.resize(rows * H);
+    for (std::size_t b = 0, off = 0, i = 0; b < B; ++b) {
         off += seq_lens[b];
+        if (i == rows || out[i] != b) continue;
+        final_norm_.forward(mdspan2d<const bf16>(hidden_.data() + (off - 1) * H, 1, H), mdspan2d<bf16>(norm_buf_.data() + i * H, 1, H), planner, pool);
+        ++i;
     }
 
-    std::vector<std::size_t> next_tokens(B);
     if (is_greedy) {
-        lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), B, H), next_tokens, planner, pool);
+        std::vector<std::size_t> best(rows);
+        lm_head_.forward_batch_argmax(mdspan2d<const bf16>(norm_buf_.data(), rows, H), best, planner, pool);
+        for (std::size_t i = 0; i < rows; ++i) next_tokens[out[i]] = best[i];
         return next_tokens;
     }
 
     const std::size_t V = cfg_.vocab_size;
-    if (logits_scratch_.size() < B * V) logits_scratch_.resize(B * V);
+    if (logits_scratch_.size() < rows * V) logits_scratch_.resize(rows * V);
     lm_head_.forward_batch_logits(
-        mdspan2d<const bf16>(norm_buf_.data(), B, H),
-        mdspan2d<float>(logits_scratch_.data(), B, V), planner, pool);
-    apply_final_softcap(std::span<float>(logits_scratch_.data(), B * V));
-    for (std::size_t b = 0; b < B; ++b) {
+        mdspan2d<const bf16>(norm_buf_.data(), rows, H),
+        mdspan2d<float>(logits_scratch_.data(), rows, V), planner, pool);
+    apply_final_softcap(std::span<float>(logits_scratch_.data(), rows * V));
+    for (std::size_t i = 0; i < rows; ++i) {
+        const std::size_t b = out[i];
+        const std::span<const float> logits(logits_scratch_.data() + i * V, V);
+        if (!sequences.empty()) {
+            ServedSequence& q = *sequences[b];
+            next_tokens[b] = lm_head_.sample_from_logits(logits, sampling_of(b), q.rng, q.recent, q.output);
+            continue;
+        }
         const std::uint32_t skey = seq_key_for(b);
-        next_tokens[b] = lm_head_.sample_from_logits(
-            std::span<const float>(logits_scratch_.data() + b * V, V), sampling_of(b), paged_rng_[skey],
-            paged_recent_tokens_[skey], paged_generated_tokens_[skey]);
-        // Sampled tokens are this sequence's output (a sample taken at the end of a non-final prefill chunk is
-        // discarded by the scheduler but still counted here; at most one token per chunk).
+        next_tokens[b] = lm_head_.sample_from_logits(logits, sampling_of(b), paged_rng_[skey], paged_recent_tokens_[skey], paged_generated_tokens_[skey]);
         auto& gen = paged_generated_tokens_[skey];
         gen.push_back(next_tokens[b]);
         if (gen.size() > 512) gen.erase(gen.begin(), gen.begin() + static_cast<std::ptrdiff_t>(gen.size() - 512));

@@ -11,7 +11,7 @@ pipelines. Every front end (`drex_cli`, `drex_serve`, Python, Android) goes thro
 | `dispatcher.hpp` | `MultiDeviceDispatcher`: runs planned row slices on CPU/GPU/NPU concurrently and reports timings to the calibrator; `WeightShardCache` (per-device weight shards) |
 | `weight_prep.hpp`, `weight_prep.cpp` | `PreparedWeights`: chooses, packs and pages in the CPU weights while the model loads |
 | `continuous_scheduler.hpp` | `ContinuousBatchScheduler`: iteration-level batching over the paged KV cache (`drex_serve`) |
-| `paged_kv_cache.hpp` | `PagedKVCache`: 16-token blocks, copy-on-write prefix sharing, quantized KV |
+| `paged_kv_cache.hpp` | `PagedKVCache`: 16-token blocks, copy-on-write sharing, prefix cache |
 | `perf_monitor.hpp` | latency recording and drift detection for the active strategy |
 | `npu_cache.hpp` | `NpuBinaryCache`: compiled NPU graphs on disk |
 
@@ -22,6 +22,24 @@ stats, images. **Depends on:** every earlier stage. **Used by:** `tools/`, `pyth
 functions binary compatible. **Tests:** [`tests/execution/`](../../tests/execution/) (runtime, dispatcher, paged
 KV), `python/tests/test_shared_lib.py` (C ABI through Python), `python/tests/test_serve.py` (server).
 Reference: [docs/reference/c-api.md](../../docs/reference/c-api.md), [docs/reference/python-sdk.md](../../docs/reference/python-sdk.md).
+
+## Serving on the CPU
+
+`ContinuousBatchScheduler` repeats three things: give every running sequence a cache slot, admit waiting requests, run one step.
+
+* **A step** is one token for every running sequence, then a piece of prompt. A piece takes about `prompt_step_ms`, or longer when
+  more requests wait for their first token than run (at most 4 times), and is never so small that the fixed cost of a pass over
+  the weights (measured on decode steps) is more than a quarter of it..
+* **The load does not change an answer.** Kernels are chosen by the length of a request's own prompt, not by the piece or its
+  neighbours, and prompts of different kernel classes do not share a step. (Batches of 32 or more running sequences and prompts
+  that had to be computed again after a pause can differ in the last bits.)
+* **Full cache.** The request admitted last is paused: its blocks go to the others, and it is computed again when there is room.
+  Only a request that is alone and fills the whole cache ends early.
+* **Prefix cache.** Full blocks of computed prompts stay findable by their tokens until the space is needed; the block unused for
+  longest goes first. At least 32 tokens of every prompt are computed, so a reused prefix gives the same bits.
+* **With accelerators** the older scheme runs: whole prompts in one step with the running sequences, without prefix cache.
+
+`drex_servebench` measures all of this without HTTP.
 
 ## Startup and generation
 

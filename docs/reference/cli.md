@@ -70,6 +70,8 @@ drex_serve --model <path.gguf|hf_dir> [options]
   --max-batch <N>      concurrent sequences in the continuous batch (default: 8)
   --max-seq <N>        context length per slot (default: 4096)
   --kv-blocks <N>      physical paged-KV blocks (default: 1024)
+  --prompt-step-ms <N> about how long running requests wait for a piece of another prompt (default: 200; CPU serving)
+  --no-prefix-cache    compute every prompt from the start, also when an earlier one began the same way
   --kv-dtype <fmt>     bf16 | int8 | fp8 | q4_0 (default: bf16)
   --hw <mask>          all | cpu | gpu | npu | cpu+gpu | cuda | rocm (default: all)
   --no-hetero          CPU only
@@ -87,3 +89,12 @@ drex_serve --model <path.gguf|hf_dir> [options]
 | `GET /metrics` | Prometheus: tok/s, KV blocks, GPU/NPU split |
 
 `scripts/run/serve.sh` builds it on first use and passes the repository's profile.
+
+## drex_servebench
+
+Load generator for the same scheduler, without HTTP. `drex_servebench --help` lists all options.
+
+```
+drex_servebench --model <file> --hw cpu --clients 1,4,16 --prompt 128 --gen 64
+drex_servebench --model <file> --hw cpu --rate 2 --requests 32 --spread 0.5
+```

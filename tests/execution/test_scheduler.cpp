@@ -1,0 +1,158 @@
+// ContinuousBatchScheduler: an answer does not depend on the load, on how a prompt is cut into pieces, or on cached prefixes,
+// and a full cache pauses requests instead of cutting them short.
+#include "framework/drex_test.hpp"
+#include "framework/fixtures.hpp"
+#include "framework/tiny_gguf.hpp"
+
+#include "drex/execution/continuous_scheduler.hpp"
+#include "drex/execution/runtime.hpp"
+
+#include <condition_variable>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using namespace drex;
+using namespace drex_test::tiny;
+
+namespace {
+
+struct Ask { std::vector<std::size_t> prompt; std::size_t gen = 24; SamplingParams sampling{}; };
+struct Answer {
+    std::string text, reason;
+    std::size_t tokens = 0;
+    bool operator==(const Answer&) const = default;
+};
+struct Outcome { std::vector<Answer> answers; ContinuousBatchScheduler::SchedulerMetrics metrics; };
+
+class Server {
+public:
+    explicit Server(const fs::path& model) {
+        RuntimeOptions o;
+        o.max_seq_len = 256;
+        o.max_batch_size = 8;
+        o.hw_mask = hal::kMaskCPU;
+        o.enable_hetero = false;
+        o.tune = strategy::TuneMode::Off;
+        rt_ = std::make_unique<DrexRuntime>(o);
+        auto archive = GgufArchive::open(model);
+        ok = rt_->load_model(model).has_value() && archive && tok_.load_from_gguf(*archive);
+    }
+    // `at_once`: send everything together, else one after the other
+    Outcome serve(const std::vector<Ask>& asks, bool at_once, ServingOptions opt, std::size_t blocks = 512) {
+        Outcome out;
+        out.answers.resize(asks.size());
+        std::mutex mu;
+        std::condition_variable cv;
+        std::size_t done = 0;
+        ContinuousBatchScheduler s(rt_.get(), &tok_, 8, 256, blocks, 16, opt);
+        s.start();
+        for (std::size_t i = 0; i < asks.size(); ++i) {
+            ContinuousBatchScheduler::GenerationRequest r;
+            r.prompt_tokens = asks[i].prompt;
+            r.max_new_tokens = asks[i].gen;
+            r.sampling = asks[i].sampling;
+            r.on_delta = [&, i](std::string_view text, bool finished, std::string_view reason, std::size_t, std::size_t n) {
+                std::lock_guard<std::mutex> lk(mu);
+                out.answers[i].text += text;
+                out.answers[i].tokens = n;
+                if (finished) { out.answers[i].reason = std::string(reason); ++done; cv.notify_all(); }
+            };
+            (void)s.submit(std::move(r));
+            if (!at_once) { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return done == i + 1; }); }
+        }
+        { std::unique_lock<std::mutex> lk(mu); cv.wait(lk, [&] { return done == asks.size(); }); }
+        out.metrics = s.metrics();
+        s.stop();
+        return out;
+    }
+    bool ok = false;
+
+private:
+    std::unique_ptr<DrexRuntime> rt_;
+    BpeTokenizer tok_;
+};
+
+std::vector<std::size_t> tokens(std::size_t n, std::size_t seed, std::size_t same = 0) {
+    std::vector<std::size_t> p(n);
+    for (std::size_t i = 0; i < n; ++i) p[i] = i < same ? (i * 13 + 3) % kVocab : (i * 37 + seed * 101 + 5) % kVocab;
+    return p;
+}
+
+} // namespace
+
+DREX_TEST(answers_do_not_depend_on_the_load, "execution,scheduler") {
+    const Files files;
+    Server server(files.untied);
+    CHECK(server.ok, "load");
+    std::vector<Ask> asks;
+    std::size_t seed = 0;
+    for (const std::size_t n : {7, 150, 20, 64, 33, 100, 12, 190}) {
+        Ask a{tokens(n, ++seed)};
+        if (seed % 2 == 0) { a.sampling.temperature = 0.9f; a.sampling.seed = seed; a.sampling.repeat_penalty = 1.2f; a.sampling.presence_penalty = 0.4f; }
+        asks.push_back(a);
+    }
+    const Outcome alone = server.serve(asks, false, {1000.0, false});
+    for (const Answer& a : alone.answers) t.expect(a.reason == "length" && a.tokens == 24 && !a.text.empty(), "a complete answer, not '" + a.reason + "' after " + std::to_string(a.tokens));
+    for (std::size_t i = 1; i < alone.answers.size(); ++i) t.expect(alone.answers[i].text != alone.answers[i - 1].text, "different prompts, different answers");
+    std::printf("  e.g. %s\n", alone.answers[1].text.c_str());
+    t.expect(server.serve(asks, true, {1000.0, false}).answers == alone.answers, "the same answers for eight requests at once");
+    t.expect(server.serve(asks, true, {0.001, false}).answers == alone.answers, "the same answers when prompts are cut into the smallest pieces");
+    t.expect(server.serve(asks, true, {0.001, true}).answers == alone.answers, "the same answers with the prefix cache");
+}
+
+DREX_TEST(shared_prefixes_are_computed_once, "execution,scheduler") {
+    const Files files;
+    Server server(files.untied);
+    CHECK(server.ok, "load");
+    std::vector<Ask> asks;
+    for (std::size_t i = 0; i < 4; ++i) asks.push_back({tokens(150 + 5 * i, i, 100)});
+    asks.push_back(asks[1]); // the very same prompt again
+    const Outcome cold = server.serve(asks, false, {100.0, false}), warm = server.serve(asks, false, {100.0, true});
+    t.expect(warm.answers == cold.answers, "the same answers");
+    t.expect(cold.metrics.reused_prompt_tokens == 0, "nothing is reused when the cache is off");
+    // three times the 96 tokens in whole blocks, then the repeated prompt of 155 except for at least 32 tokens
+    t.expect(warm.metrics.reused_prompt_tokens == 3 * 96 + 112, "reused " + std::to_string(warm.metrics.reused_prompt_tokens) + " tokens");
+}
+
+DREX_TEST(a_full_cache_pauses_requests, "execution,scheduler") {
+    const Files files;
+    Server server(files.untied);
+    CHECK(server.ok, "load");
+    std::vector<Ask> asks;
+    for (std::size_t i = 0; i < 6; ++i) asks.push_back({tokens(30, i), 90});
+    const Outcome out = server.serve(asks, true, {100.0, true}, 20); // 320 tokens for six requests of 120
+    for (const Answer& a : out.answers) t.expect(a.reason == "length" && a.tokens == 90, "a complete answer, not " + std::to_string(a.tokens) + " tokens");
+    t.expect(out.metrics.paused_requests > 0, "requests had to make room");
+    t.expect(out.metrics.kv_blocks_used == 0, "every block came back");
+    const Outcome one = server.serve({{tokens(30, 1), 200}}, true, {100.0, true}, 8);
+    t.expect(one.answers[0].reason == "length" && one.answers[0].tokens > 90, "a request that is alone ends when it fills the whole cache");
+}
+
+DREX_TEST(prefix_cache_evicts_what_was_used_longest_ago, "execution,kv") {
+    PagedKVCache kv(1, 1, 8, 4, 4);
+    const auto a = tokens(8, 1), b = tokens(8, 2);
+    const auto put = [&](std::uint64_t id, const std::vector<std::size_t>& p) {
+        t.expect(kv.allocate_sequence(id), "allocate");
+        const std::size_t have = kv.reuse_prefix(id, p, 8);
+        t.expect(kv.reserve_tokens(id, 8 - have), "reserve");
+        kv.remember_prefix(id, p, 8);
+        return have;
+    };
+    t.expect(put(1, a) == 0 && put(2, a) == 8 && kv.used_blocks() == 2, "a second user shares the blocks");
+    kv.free_sequence(1);
+    t.expect(kv.used_blocks() == 2, "shared blocks stay while somebody uses them");
+    kv.free_sequence(2);
+    t.expect(kv.used_blocks() == 0 && kv.free_blocks() == 4 && kv.cached_blocks() == 2, "cached blocks count as free");
+    t.expect(put(3, b) == 0 && kv.cached_blocks() == 4, "empty blocks are taken first");
+    kv.free_sequence(3);
+    t.expect(put(4, a) == 8, "still there");
+    kv.free_sequence(4);
+    t.expect(put(5, tokens(8, 3)) == 0, "a third prompt fits");
+    kv.free_sequence(5);
+    t.expect(put(6, a) == 8, "the prompt used last survived");
+    kv.free_sequence(6);
+    t.expect(put(7, b) == 0, "the older one was evicted");
+    kv.free_sequence(7);
+}

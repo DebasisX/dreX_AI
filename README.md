@@ -46,7 +46,7 @@ and how to extend it; [docs/architecture.md](docs/architecture.md) shows how the
 
 ```
 drex/          the engine: common, profiler, tuner, planner, loader, models, kernels/{cpu,gpu,npu}, hal, execution
-tools/         drex_probe, drex_cli, drex_serve
+tools/         drex_probe, drex_cli, drex_serve, drex_servebench
 tests/         C++ test suites, mirroring drex/
 python/        drex/ (SDK), models/ (validation and conversion), tests/, benchmarks/ (harness, LaTeX/PDF reports)
 scripts/       setup/, build/, run/, codegen/, tools/ (repo checks, guide generator)

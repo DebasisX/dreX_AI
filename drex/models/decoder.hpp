@@ -180,6 +180,7 @@ public:
     KvCacheDtype kv_dtype() const noexcept override { return kv_cache_.dtype(); }
     bool supports_paged_attention() const noexcept override { return dn_states_.empty() && num_mla_layers_ == 0; }
 
+    std::size_t prompt_class(std::size_t prompt_tokens, const RuntimePlanner& planner) const override;
     bool paged_batch_is_greedy_only() const noexcept override { return paged_kv_on_gpu_; }
     Result<std::vector<std::size_t>> forward_paged_batch(
         std::span<const std::size_t> tokens_packed,
@@ -189,6 +190,7 @@ public:
         std::size_t max_blocks_per_seq,
         PagedKVCache& paged_kv,
         std::span<const SamplingParams> sampling,
+        std::span<ServedSequence* const> sequences,
         const RuntimePlanner& planner,
         ThreadPool& pool) override;
     bool is_eos(std::size_t token_id) const noexcept override {

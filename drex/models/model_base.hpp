@@ -16,6 +16,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <algorithm>
+#include <random>
 #include <memory>
 #include <span>
 #include <string>
@@ -27,6 +29,30 @@ namespace drex {
 // ============================================================================
 // Generic Model Interface (extendable to Llama, Mistral, Gemma, Qwen3, etc.)
 // ============================================================================
+// What a model needs to know about one served sequence besides its KV blocks. The scheduler owns it.
+struct ServedSequence {
+    std::size_t prompt_rows = 0;           // length of the whole prompt while a step computes a part of it; 0 = decode step
+    bool        wants_token = true;        // false: more of the prompt follows, so nothing is sampled
+    std::vector<std::size_t> recent;       // last tokens of prompt and output (repeat penalty)
+    std::vector<std::size_t> output;       // last tokens of the output (presence and frequency penalties)
+    std::mt19937_64          rng;
+
+    static constexpr std::size_t kRecent = 256, kOutput = 512;
+    void start(std::span<const std::size_t> prompt, std::uint64_t seed) {
+        recent.assign(prompt.end() - static_cast<std::ptrdiff_t>(std::min(prompt.size(), kRecent)), prompt.end());
+        output.clear();
+        rng.seed(seed);
+    }
+    void produced(std::size_t token) {
+        const auto keep = [token](std::vector<std::size_t>& v, std::size_t n) {
+            v.push_back(token);
+            if (v.size() > n) v.erase(v.begin(), v.end() - static_cast<std::ptrdiff_t>(n));
+        };
+        keep(recent, kRecent);
+        keep(output, kOutput);
+    }
+};
+
 enum class WeightUse : std::uint8_t { Multiply, Lookup };
 
 class IModel {
@@ -146,10 +172,13 @@ public:
 
     // True while the running paged sequences live on a device that can only pick tokens greedily. A request with other
     // sampling settings must then wait until they have finished.
+    // Prompts of the same class use the same kernels, so they can share a step without changing each other's bits
+    virtual std::size_t prompt_class(std::size_t prompt_tokens, const RuntimePlanner& planner) const { (void)planner; return prompt_tokens >= 32 ? 1 : 0; }
     virtual bool paged_batch_is_greedy_only() const noexcept { return false; }
 
     // One step for a mixed batch of prompts and running sequences. `sampling` holds one entry per sequence, one
-    // entry for all of them, or nothing (greedy).
+    // entry for all of them, or nothing (greedy). `sequences`: one per sequence, or nothing; without them the model keeps the
+    // sampling state itself, by first KV block, and takes past_len 0 as the start of a new sequence.
     virtual Result<std::vector<std::size_t>> forward_paged_batch(
         std::span<const std::size_t> tokens_packed,
         std::span<const std::size_t> seq_lens,
@@ -158,9 +187,11 @@ public:
         std::size_t max_blocks_per_seq,
         PagedKVCache& paged_kv,
         std::span<const SamplingParams> sampling,
+        std::span<ServedSequence* const> sequences,
         const RuntimePlanner& planner,
         ThreadPool& pool)
     {
+        (void)sequences;
         (void)tokens_packed; (void)seq_lens; (void)past_lens;
         (void)block_tables; (void)max_blocks_per_seq; (void)paged_kv;
         (void)sampling; (void)planner; (void)pool;

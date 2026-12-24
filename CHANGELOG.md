@@ -18,6 +18,14 @@
 - **Compact panels for Q4_K, Q5_K and Q6_K**: the same bits as the file, about 3% larger, in the order the kernels read them.
   Used where measured faster. The file pages they replace are given back.
 - **AVX-512 VNNI prompts**: CPUs with AVX-512 but no AMX use integers for quantized weights instead of floats.
+- **Serving on the CPU** (`drex_serve`): a long prompt is computed in pieces between the tokens of running requests, so it no longer
+  freezes them for seconds. Repeated prompt beginnings are computed once (prefix cache). When the cache is full, a request is
+  paused and finished later; before, running requests were cut off with finish reason `length`. An answer no longer depends on
+  which other requests are running.
+- `drex_servebench`: load generator for the scheduler (clients or random arrivals), without HTTP.
+- **Fixed:** sampled requests in a batch could share penalties and random numbers when they shared cache blocks.
+- **Fixed:** on Linux, the connection threads of `drex_serve` were all tied to the core of the engine's busiest thread.
+- `forward_paged_batch` takes an optional `ServedSequence` per sequence, which holds its sampling state.
 - **Short prompts, decode batches and speculative checks** with Q8_0 and Q4_0 weights: both formats now have compact panels,
   exactly the size of the file. The CPU kernels run 4 to 16 rows 3 to 5 times faster, with the bits of a single row.
 - **Short prompts from weights that are not packed** (F16, BF16, F32, other quantized formats) use the prompt kernels from 6 to 12

@@ -57,8 +57,9 @@ inline std::size_t min_rows(const TileKernel& k, WeightFormat f) noexcept {
     }
 }
 
-// Set by the model while it computes nothing but prompts: every sequence has at least `rows` rows. Tiles then start as soon as they
-// win. Only the shortest prompt counts, not the total, so that a prompt gets the same bits alone and next to others.
+// Set by the model while it computes nothing but prompts, or pieces of prompts, of at least `rows` tokens in all. Tiles then start as
+// soon as they win. The length of the shortest prompt decides, not the number of rows at hand: a prompt gets the same bits alone,
+// next to others, and in pieces.
 inline thread_local std::size_t tls_prompt_rows = 0;
 class PromptScope {
 public:
@@ -83,8 +84,8 @@ inline const TileKernel* kernel_for(const QuantLinearWeight& W, std::size_t M) {
     // The row kernels are compiled for one instruction set, which can lack the AMX this CPU has
     const bool same_bits = k->panel == PanelType::Bf16Pairs && W.format == WeightFormat::BF16_VNNI2 &&
                            pack::vnni2_amx_rows_ok(W.pack_nr, W.cols, reinterpret_cast<const bf16*>(W.ptr));
-    const bool prompt = tls_prompt_rows > 0 && std::min(M, tls_prompt_rows) >= min_prompt_rows(*k, W.format);
-    return prompt || M >= (same_bits ? 8 : min_rows(*k, W.format)) ? k : nullptr;
+    if (same_bits && M >= 8) return k;
+    return (tls_prompt_rows > 0 ? tls_prompt_rows >= min_prompt_rows(*k, W.format) : M >= min_rows(*k, W.format)) ? k : nullptr;
 }
 
 struct NoStrip { void operator()(std::size_t, std::size_t) const noexcept {} };
