@@ -1621,6 +1621,12 @@ Loaded dynamically via `libamdhip64.so` / `amdhip64.dll` + `libhiprtc.so` + `lib
 
 Loads `libcuda`/`nvcuda.dll`, NVRTC and cuBLAS/cuBLASLt with `dlopen`/`LoadLibrary`; no CUDA SDK at build time. `scripts/setup/machine_setup.*` stages NVRTC and cuBLAS into `lib/`. Every raw string literal in `cuda_fast_kernels.hpp` must stay under 16,380 bytes (MSVC C2026). `DREX_CUDA_TUNE_LOG=1` logs the kernel choices. Case study: [docs/case-studies/cuda-engine-vs-vllm.md](#guide-docs-case-studies-cuda-engine-vs-vllm-md).
 
+**Numbers in F16** end at 65504. BF16 weights never use it. F16 weights go through cuBLAS, which reads and writes F16: with sums in F32, inputs and results are
+stored divided by 64, which moves the end to 4.2 million. Sums in F16 are only tried for steps of more than 64 rows, where they are faster
+(`half_sums()`). `drex_all_finite` then looks at the hidden state after the last layer, inside the recorded graph. An overflow stays visible there as infinite
+or not a number: the step runs again in F32, and so does everything after it. Q and K could hide one and need a proof from the length of the weight rows
+(`drex/hal/f16_sums.hpp`). Test: `long_prompts_survive_sums_beyond_f16`.
+
 Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTransformer`; registered in
 `drex/hal/backend_registry.cpp`. Overview and kernel details: [`../README.md`](#guide-drex-kernels-gpu-readme-md). Tests: `tests/hal/`.
 
@@ -1673,10 +1679,12 @@ and compute wrong numbers, so never skip the check, and run `serving_slots_match
 them once at load time and keeps the F16 copies in video memory, for at most half of what is left. Single tokens read the original. Without
 room for a copy `drex_unpack_f16.comp` runs in every step. The copies are dropped when serving slots need the space.
 
-**Sums in F16** are up to twice as fast as in F32 and end at 65504. `half_sums()` allows them for Q and K only with a proof from the length of the weight rows,
-because an overflow there could go unnoticed. Everywhere else `drex_all_finite.comp` looks at the hidden state after the step: an overflow stays
-visible as infinite or not a number, the step runs again in F32, and so does everything after it. `long_prompts_survive_sums_beyond_f16` tests
-this with a model that goes far beyond the range.
+**Numbers in F16** end at 65504. The matrix units multiply F16, and long prompts are also summed in it, which is up to twice as fast as F32. So
+`drex_all_finite.comp` looks at the hidden state after every step of more than one token: an overflow stays visible there as infinite or not a number. The
+step then runs again, and everything after it: sums in F32, and the older shaders for attention and for the two matrices whose inputs are not
+normalized (`wide()`). An overflow in Q or K could go unnoticed, so they need a proof from the length of the weight rows (`drex/hal/f16_sums.hpp`).
+Without one their sums are in F32 and attention uses the older shaders. The `*_f16` shaders for GPUs without matrix units have no such check: they
+clamp activations at 65500. `long_prompts_survive_sums_beyond_f16` tests large sums, activations and keys.
 
 **Activations in F16:** norms, activation functions and attention write F16 when all matrices that read the result take it (`half_input_pipe()`), which saves a
 conversion in every tile and keeps three more bits.
@@ -1826,6 +1834,7 @@ talk only to these interfaces; the implementations live in `drex/kernels/gpu/` a
 | `buffer.hpp` | `DeviceBuffer`: device memory and UMA zero-copy |
 | `resident_engine.hpp` | `IResidentTransformer`: the whole forward pass on one device (KV cache, norms, RoPE, attention, argmax) |
 | `kernel_search.hpp` | `KernelSearch`: per-model kernel choices that backends keep across placement changes |
+| `f16_sums.hpp` | which matrices of a model provably stay in the range of F16, so that GPUs may sum their products in it |
 
 **Depends on:** common, kernels/cpu (host reference ops), models (resident engines take the model config).
 **Used by:** profiler (accelerator probing), planner, tuner, execution, every GPU/NPU backend.

@@ -17,10 +17,12 @@ and compute wrong numbers, so never skip the check, and run `serving_slots_match
 them once at load time and keeps the F16 copies in video memory, for at most half of what is left. Single tokens read the original. Without
 room for a copy `drex_unpack_f16.comp` runs in every step. The copies are dropped when serving slots need the space.
 
-**Sums in F16** are up to twice as fast as in F32 and end at 65504. `half_sums()` allows them for Q and K only with a proof from the length of the weight rows,
-because an overflow there could go unnoticed. Everywhere else `drex_all_finite.comp` looks at the hidden state after the step: an overflow stays
-visible as infinite or not a number, the step runs again in F32, and so does everything after it. `long_prompts_survive_sums_beyond_f16` tests
-this with a model that goes far beyond the range.
+**Numbers in F16** end at 65504. The matrix units multiply F16, and long prompts are also summed in it, which is up to twice as fast as F32. So
+`drex_all_finite.comp` looks at the hidden state after every step of more than one token: an overflow stays visible there as infinite or not a number. The
+step then runs again, and everything after it: sums in F32, and the older shaders for attention and for the two matrices whose inputs are not
+normalized (`wide()`). An overflow in Q or K could go unnoticed, so they need a proof from the length of the weight rows (`drex/hal/f16_sums.hpp`).
+Without one their sums are in F32 and attention uses the older shaders. The `*_f16` shaders for GPUs without matrix units have no such check: they
+clamp activations at 65500. `long_prompts_survive_sums_beyond_f16` tests large sums, activations and keys.
 
 **Activations in F16:** norms, activation functions and attention write F16 when all matrices that read the result take it (`half_input_pipe()`), which saves a
 conversion in every tile and keeps three more bits.

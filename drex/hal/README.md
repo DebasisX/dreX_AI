@@ -11,6 +11,7 @@ talk only to these interfaces; the implementations live in `drex/kernels/gpu/` a
 | `buffer.hpp` | `DeviceBuffer`: device memory and UMA zero-copy |
 | `resident_engine.hpp` | `IResidentTransformer`: the whole forward pass on one device (KV cache, norms, RoPE, attention, argmax) |
 | `kernel_search.hpp` | `KernelSearch`: per-model kernel choices that backends keep across placement changes |
+| `f16_sums.hpp` | which matrices of a model provably stay in the range of F16, so that GPUs may sum their products in it |
 
 **Depends on:** common, kernels/cpu (host reference ops), models (resident engines take the model config).
 **Used by:** profiler (accelerator probing), planner, tuner, execution, every GPU/NPU backend.

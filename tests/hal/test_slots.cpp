@@ -23,6 +23,10 @@ namespace {
 
 constexpr std::size_t H = 256, I = 512, V = 328, kHeads = 4, kKvHeads = 2, kHead = 64, kLayers = 2, kMaxSeq = 96, kSlots = 16;
 
+// How large the numbers of a model get: the activations of the feed-forward block, how much its last product adds to that, and the keys, which attention
+// scales down again
+struct Loud { const char* name = ""; float up = 1.0f, down = 1.0f, keys = 1.0f; };
+
 struct Model {
     ResidentModelDesc desc;
     std::list<std::vector<std::uint8_t>> bytes; // stable addresses
@@ -67,8 +71,7 @@ struct Model {
     }
     const bf16* ones(std::size_t n) { return halves.emplace_back(n, bf16::from_float(1.0f)).data(); }
 
-    // `loud`: the last product of the feed-forward block adds up to about this much
-    explicit Model(WeightFormat fmt, float loud = 1.0f) {
+    explicit Model(WeightFormat fmt, const Loud& loud = Loud()) {
         desc.hidden_size = H; desc.intermediate_size = I; desc.vocab_size = V; desc.num_heads = kHeads; desc.num_kv_heads = kKvHeads;
         desc.head_dim = desc.rotary_dim = kHead; desc.max_seq_len = kMaxSeq; desc.max_batch_size = 1;
         desc.has_lm_head = true; desc.final_norm_eps = 1e-5f; desc.final_norm_w = ones(H); desc.lm_head_w = weight(fmt, V, H);
@@ -83,12 +86,13 @@ struct Model {
         for (std::size_t l = 0; l < kLayers; ++l) {
             ResidentLayerDesc d;
             d.norm_eps = 1e-5f; d.in_norm_w = ones(H); d.post_norm_w = ones(H);
-            d.wq = weight(fmt, kHeads * kHead, H); d.wk = weight(fmt, kKvHeads * kHead, H); d.wv = weight(fmt, kKvHeads * kHead, H);
+            d.wq = weight(fmt, kHeads * kHead, H); d.wk = weight(fmt, kKvHeads * kHead, H, loud.keys); d.wv = weight(fmt, kKvHeads * kHead, H);
             d.wo = weight(fmt, H, kHeads * kHead);
-            d.w_gate = weight(fmt, I, H); d.w_up = weight(fmt, I, H, std::sqrt(loud)); d.w_down = weight(fmt, H, I, std::sqrt(loud));
+            d.w_gate = weight(fmt, I, H); d.w_up = weight(fmt, I, H, loud.up); d.w_down = weight(fmt, H, I, loud.down);
             d.bq = floats.emplace_back(kHeads * kHead, 0.05f).data();
             d.bk = floats.emplace_back(kKvHeads * kHead, -0.03f).data();
             d.bv = floats.emplace_back(kKvHeads * kHead, 0.02f).data();
+            if (loud.keys != 1.0f) d.attn_scale_override = 1.0f / (loud.keys * std::sqrt(static_cast<float>(kHead)));
             desc.layers.push_back(d);
         }
     }
@@ -234,49 +238,96 @@ DREX_TEST(serving_slots_match_single_requests, "hal,hardware,resident,serving") 
     if (engines == 0) t.skip("no GPU here has serving slots");
 }
 
-// Long prompts may be summed in F16, which ends at 65504. This model goes far beyond that: a prompt in one step must give what it gives in pieces
-// of 16 tokens, which are summed in F32.
+// Matrix units multiply F16, which ends at 65504, and long prompts may be summed in it too. These models go far beyond that: a prompt in one step must
+// give what it gives in pieces of 16 tokens, and so must every other way to run a prompt. Large results show in the hidden state. Large keys do not: a
+// score of minus infinity just removes a token, so an engine has to know about them before.
 DREX_TEST(long_prompts_survive_sums_beyond_f16, "hal,hardware,resident,serving") {
     std::size_t engines = 0;
     for (auto& gpu : gpus()) {
         for (const WeightFormat fmt : {WeightFormat::GGUF_Q4_0, WeightFormat::GGUF_Q8_0, WeightFormat::F16, WeightFormat::BF16}) {
-            for (const float loud : {1.0f, 3.0e5f}) {
-                // Known gap: with F16 weights the CUDA engine sums prompts in F16 without looking for an overflow, and fails here
-                if (loud > 1.0f && gpu->kind() != BackendKind::Vulkan) continue;
+            for (const Loud& loud : {Loud{}, Loud{", large sums", 550.0f, 550.0f}, Loud{", large activations", 1.0e5f}, Loud{", large keys", 1.0f, 1.0f, 5.0e4f}}) {
                 Model model(fmt, loud);
-                const std::string what = std::string(backend_kind_name(gpu->kind())) + " " + name_of(fmt) + (loud > 1.0f ? ", sums beyond F16" : "");
+                const std::string what = std::string(backend_kind_name(gpu->kind())) + " " + name_of(fmt) + loud.name;
                 Sequence s{kMaxSeq - 4, {}, {}};
                 std::normal_distribution<float> normal(0.0f, 1.0f);
                 s.hidden.resize((s.prompt + 1) * H);
                 for (bf16& x : s.hidden) x = bf16::from_float(normal(model.rng));
                 const auto search = std::make_shared<strategy::KernelSearch>();
-                const auto make = [&] {
+                const auto make = [&](std::size_t slots) {
                     Engine x;
                     model.desc.kernel_search = search;
                     if (auto e = gpu->create_resident_transformer(model.desc)) x.e = std::move(*e);
-                    if (x.e && x.e->reserve_slots(2) != 2) x.e.reset();
+                    if (x.e && slots > 0 && x.e->reserve_slots(slots) != slots) x.e.reset();
                     return x;
                 };
-                Engine x = make();
+                Engine x = make(2);
                 if (!x.e) continue;
                 ++engines;
-                // A model as small as this one may well be fastest with shaders that sum in F32. Vulkan: take the first tile that sums in F16
-                // wherever there is one (`VulkanResidentTransformer::kernel_choice`: 5 tiles for few rows, then 10 matrix tiles, then the same 10 for copies)
+                // A model as small as this one may well be fastest with kernels that sum in F32. So take one that uses F16 wherever there is one.
+                // Vulkan (`kernel_choice`): 5 kernels for few rows, then 10 matrix tiles, then the same 10 for copies; the first is for 16 rows, the fifth
+                // sums in F16.
+                // CUDA (`GemmPlan`): mode * 256 + algorithm 99; mode 5 and 9 sum in F16, 6 sums in F32 and stores F16.
                 (void)x.step({{&s, 1, 0, s.prompt, true}});
                 std::size_t forced = 0;
-                for (auto& [id, choice] : search->choices)
+                for (auto& [id, choice] : search->choices) {
+                    const bool half = id.ends_with(".half") || id.find(".half.") != std::string::npos;
                     if (id.starts_with("vulkan.") && id.find(".128.half") != std::string::npos) { choice = id.ends_with(".copy") ? 15 + 4 : 5 + 4; ++forced; }
-                if (forced > 0) x = make();
+                    if (id.starts_with("vulkan.") && (id.ends_with(".16") || id.find(".16.half") != std::string::npos)) { choice = 5; ++forced; }
+                    if (id.starts_with("cuda.") && half) { choice = (fmt == WeightFormat::F16 ? 5 : 9) * 256 + 99; ++forced; }
+                    if (id.starts_with("cuda.") && !half && fmt == WeightFormat::F16 && choice >= 256) { choice = 6 * 256 + 99; ++forced; }
+                }
+                if (gpu->kind() == BackendKind::CUDA && fmt != WeightFormat::BF16) t.expect(forced > 0, what + ": no kernel with sums in F16 to test");
+                if (forced > 0) x = make(2);
                 std::vector<std::vector<float>> pieces;
                 for (std::size_t at = 0; at < s.prompt; at += 16) pieces = x.step({{&s, 0, at, std::min(at + 16, s.prompt), at + 16 >= s.prompt}});
                 const auto after_pieces = x.step({{&s, 0, s.prompt, s.prompt + 1, true}});
+                if (!t.expect(pieces.size() == 1 && after_pieces.size() == 1, what + ": " + x.error)) continue;
+                double worst = 0.0;
+                const auto compare = [&](const std::vector<float>& got, const std::vector<float>& want, const std::string& how) {
+                    const double d = difference(got, want);
+                    worst = std::max(worst, d);
+                    t.expect(d < 0.05, what + how + ": differs by " + std::to_string(100.0 * d) + "%");
+                };
                 for (int again = 0; again < 2; ++again) {
                     const auto whole = x.step({{&s, 1, 0, s.prompt, true}});
                     const auto after = x.step({{&s, 1, s.prompt, s.prompt + 1, true}}); // reads the keys and values of the prompt
-                    if (!t.expect(whole.size() == 1 && after.size() == 1 && pieces.size() == 1 && after_pieces.size() == 1, what + ": " + x.error)) break;
-                    const double d = std::max(difference(whole[0], pieces[0]), difference(after[0], after_pieces[0]));
-                    t.expect(d < 0.05, what + ": differs by " + std::to_string(100.0 * d) + "%");
+                    if (!t.expect(whole.size() == 1 && after.size() == 1, what + ": " + x.error)) break;
+                    compare(whole[0], pieces[0], "");
+                    compare(after[0], after_pieces[0], ", next token");
                 }
+                if (!*loud.name) { std::printf("  %-32s largest difference %.2f%%\n", what.c_str(), 100.0 * worst); continue; }
+                // The other ways, each with an engine that has not seen an overflow
+                const std::size_t best = static_cast<std::size_t>(std::max_element(pieces[0].begin(), pieces[0].end()) - pieces[0].begin());
+                const std::size_t lens[1] = {s.prompt}, past[1] = {0};
+                std::uint64_t ops = 0, rows = 0;
+                if (Engine y = make(0); y.e) {
+                    std::vector<float> logits(V);
+                    const auto st = y.e->forward_logits(s.hidden.data(), lens, past, logits.data(), ops, rows);
+                    t.expect(st.has_value(), what + ", logits");
+                    compare(logits, pieces[0], ", logits");
+                }
+                if (Engine y = make(0); y.e) {
+                    const auto r = y.e->forward_greedy(s.hidden.data(), s.prompt, 0, ops, rows);
+                    t.expect(r && *r == best, what + ", greedy");
+                }
+                if (Engine y = make(0); y.e) {
+                    const auto r = y.e->forward_batch_greedy(s.hidden.data(), lens, past, ops, rows);
+                    t.expect(r && r->size() == 1 && (*r)[0] == best, what + ", batch");
+                }
+                if (Engine y = make(0); y.e) {
+                    const auto r = y.e->forward_verify_greedy(s.hidden.data(), s.prompt, 0, ops, rows);
+                    t.expect(r && r->size() == s.prompt && r->back() == best, what + ", verify");
+                }
+                if (Engine y = make(0); y.e) { // in place: the input is gone when the result arrives
+                    std::vector<bf16> io(s.hidden.begin(), s.hidden.begin() + static_cast<std::ptrdiff_t>(s.prompt * H)), other(io.size());
+                    const auto a = y.e->forward_layers(io.data(), io.data(), lens, past, ops, rows);
+                    const auto b = y.e->forward_layers(s.hidden.data(), other.data(), lens, past, ops, rows); // the engine sums in F32 by now
+                    std::vector<float> u, v;
+                    for (std::size_t i = 0; i < io.size(); ++i) { u.push_back(io[i].to_float()); v.push_back(other[i].to_float()); }
+                    t.expect(a.has_value() && b.has_value(), what + ", layers");
+                    compare(u, v, ", layers in place");
+                }
+                std::printf("  %-32s largest difference %.2f%%\n", what.c_str(), 100.0 * worst);
             }
         }
     }

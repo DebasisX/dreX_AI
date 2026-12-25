@@ -3038,22 +3038,22 @@ __global__ void drex_fused_gu_act_f16_vec4(
 }
 
 __global__ void drex_bf16_to_f16_vec4(
-    const unsigned short* __restrict__ src, unsigned short* __restrict__ dst, unsigned long long n8)
+    const unsigned short* __restrict__ src, unsigned short* __restrict__ dst, unsigned long long n8, float scale)
 {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n8) return;
     uint4 v = reinterpret_cast<const uint4*>(src)[i], out;
     float a, b;
-    bf16x2_to_f32x2_fast(v.x, a, b); out.x = f32x2_to_f16x2_hw(a, b);
-    bf16x2_to_f32x2_fast(v.y, a, b); out.y = f32x2_to_f16x2_hw(a, b);
-    bf16x2_to_f32x2_fast(v.z, a, b); out.z = f32x2_to_f16x2_hw(a, b);
-    bf16x2_to_f32x2_fast(v.w, a, b); out.w = f32x2_to_f16x2_hw(a, b);
+    bf16x2_to_f32x2_fast(v.x, a, b); out.x = f32x2_to_f16x2_hw(a * scale, b * scale);
+    bf16x2_to_f32x2_fast(v.y, a, b); out.y = f32x2_to_f16x2_hw(a * scale, b * scale);
+    bf16x2_to_f32x2_fast(v.z, a, b); out.z = f32x2_to_f16x2_hw(a * scale, b * scale);
+    bf16x2_to_f32x2_fast(v.w, a, b); out.w = f32x2_to_f16x2_hw(a * scale, b * scale);
     reinterpret_cast<uint4*>(dst)[i] = out;
 }
 
 __global__ void drex_f16_to_bf16_inplace_vec4(
     unsigned short* __restrict__ XY, const float* __restrict__ bias,
-    unsigned int M, unsigned int N, int has_bias)
+    unsigned int M, unsigned int N, int has_bias, float scale)
 {
     unsigned int n8 = N >> 3;
     unsigned int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3065,17 +3065,30 @@ __global__ void drex_f16_to_bf16_inplace_vec4(
     if (has_bias) {
         const float4* b4 = reinterpret_cast<const float4*>(bias + c * 8u);
         float4 b0 = __ldg(&b4[0]), b1 = __ldg(&b4[1]);
-        f16x2_to_f32x2_hw(v.x, a, b); out.x = f32x2_to_bf16x2_hw(a + b0.x, b + b0.y);
-        f16x2_to_f32x2_hw(v.y, a, b); out.y = f32x2_to_bf16x2_hw(a + b0.z, b + b0.w);
-        f16x2_to_f32x2_hw(v.z, a, b); out.z = f32x2_to_bf16x2_hw(a + b1.x, b + b1.y);
-        f16x2_to_f32x2_hw(v.w, a, b); out.w = f32x2_to_bf16x2_hw(a + b1.z, b + b1.w);
+        f16x2_to_f32x2_hw(v.x, a, b); out.x = f32x2_to_bf16x2_hw(a * scale + b0.x, b * scale + b0.y);
+        f16x2_to_f32x2_hw(v.y, a, b); out.y = f32x2_to_bf16x2_hw(a * scale + b0.z, b * scale + b0.w);
+        f16x2_to_f32x2_hw(v.z, a, b); out.z = f32x2_to_bf16x2_hw(a * scale + b1.x, b * scale + b1.y);
+        f16x2_to_f32x2_hw(v.w, a, b); out.w = f32x2_to_bf16x2_hw(a * scale + b1.z, b * scale + b1.w);
     } else {
-        f16x2_to_f32x2_hw(v.x, a, b); out.x = f32x2_to_bf16x2_hw(a, b);
-        f16x2_to_f32x2_hw(v.y, a, b); out.y = f32x2_to_bf16x2_hw(a, b);
-        f16x2_to_f32x2_hw(v.z, a, b); out.z = f32x2_to_bf16x2_hw(a, b);
-        f16x2_to_f32x2_hw(v.w, a, b); out.w = f32x2_to_bf16x2_hw(a, b);
+        f16x2_to_f32x2_hw(v.x, a, b); out.x = f32x2_to_bf16x2_hw(a * scale, b * scale);
+        f16x2_to_f32x2_hw(v.y, a, b); out.y = f32x2_to_bf16x2_hw(a * scale, b * scale);
+        f16x2_to_f32x2_hw(v.z, a, b); out.z = f32x2_to_bf16x2_hw(a * scale, b * scale);
+        f16x2_to_f32x2_hw(v.w, a, b); out.w = f32x2_to_bf16x2_hw(a * scale, b * scale);
     }
     p[c] = out;
+}
+
+// Sets a flag in main memory when one of `n4` groups of 16 bytes holds an infinite value or one that is not a number (`wide`: F32, otherwise BF16)
+__global__ void drex_all_finite(const uint4* __restrict__ x, unsigned int n4, int wide, unsigned int* __restrict__ found)
+{
+    const unsigned int inf = 0x7F800000u, low = wide ? 0u : 0x7F80u;
+    bool bad = false;
+    for (unsigned int i = blockIdx.x * 4096u + threadIdx.x, end = min(n4, (blockIdx.x + 1u) * 4096u); i < end; i += blockDim.x) {
+        const uint4 v = x[i];
+        bad = bad || (v.x & inf) == inf || (v.y & inf) == inf || (v.z & inf) == inf || (v.w & inf) == inf;
+        if (low) bad = bad || (v.x & low) == low || (v.y & low) == low || (v.z & low) == low || (v.w & low) == low;
+    }
+    if (bad) *found = 1u;
 }
 
 __global__ void drex_embed_lookup_f16(

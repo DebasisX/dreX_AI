@@ -51,8 +51,11 @@
   RTX 5050: about 420 instead of 320 tokens/s (llama.cpp's Vulkan build: 358).
 - **Fixed (benchmarks):** llama.cpp's serving runs on a GPU included the compilation of its Vulkan shaders. Every number of clients runs twice now,
   and the second time counts.
-- **Known gap (CUDA):** with F16 weights the CUDA engine sums prompts in F16 too, but does not look for an overflow. A model whose sums go beyond 65504
-  would give wrong results there. None of the tested models does.
+- **Fixed: wrong results on GPUs when numbers go beyond the range of F16 (65504).** None of the tested models gets there, larger ones may.
+  - CUDA: with F16, Q8_0 and Q4_0 weights, long prompts are summed in F16. The engine now looks for an overflow after such a step and runs it again in F32.
+    Smaller steps with F16 weights summed in F32, but stored inputs and results in F16: that range now ends at 4.2 million.
+  - Vulkan, matrix units: attention and the inputs of two matrices had the same limit. Both are covered by the check, from two tokens on.
+  - Queries and keys could hide an overflow. They use F16 only with a proof from the size of the weights (`drex/hal/f16_sums.hpp`, both backends).
 - **Fixed: the Python module could not use CUDA** when NVIDIA's compiler and BLAS were only reachable through PATH, which Python does not
   search. It quietly ran on Vulkan. It adds their folders now.
 - **Vulkan shaders for a few rows** (running requests, short prompts): every weight is read once for up to 16 rows, instead of 64-row tiles that

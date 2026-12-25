@@ -1,11 +1,11 @@
 #include "drex/hal/backend.hpp"
+#include "drex/hal/f16_sums.hpp"
 #include "drex/hal/resident_engine.hpp"
 #include "vulkan_dyn.hpp"
 #include "vulkan_spirv.hpp"
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -13,14 +13,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <span>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1293,14 +1291,15 @@ private:
 
     // Profile-driven pipeline selection: decode = GEMV shader up to the measured `gemv_max_m`
     // (or the tiled GEMM when "tile" won the decode sweep); prefill = the measured fastest of
-    // DP4A / FP16 / FP32 tiles. Without a tuned profile: DP4A > FP16 > FP32 as before.
+    // DP4A / FP16 / FP32 tiles. Without a tuned profile: DP4A > FP16 > FP32 as before. `wide`: activations may be beyond the range of F16.
     bool select_linear_pipe(const QuantLinearWeight& w, std::size_t M, std::size_t K,
                             VkPipeline& pipe, LinDispatch& disp, bool& is_scaled,
-                            bool& supports_out_bf16, bool& needs_q8_x) const noexcept {
+                            bool& supports_out_bf16, bool& needs_q8_x, bool wide = false) const noexcept {
         disp = LinDispatch::Tile16x16;
         is_scaled = false;
         supports_out_bf16 = false;
         needs_q8_x = false;
+        const bool fp16 = has_fp16_compute_ && !wide;
         const GpuDtypeKernelPolicy* pol = tuned_policy(w.format);
         const std::string dec_v = pol ? pol->decode_variant : std::string();
         const std::string pre_v = pol ? pol->prefill_variant : std::string();
@@ -1313,7 +1312,7 @@ private:
                 pipe = pipe_gemv_bf16_;
                 disp = LinDispatch::Gemv1Row;
                 supports_out_bf16 = false;
-            } else if (has_fp16_compute_ && pipe_bf16_f16_ && want("fp16")) {
+            } else if (fp16 && pipe_bf16_f16_ && want("fp16")) {
                 pipe = pipe_bf16_f16_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
@@ -1340,7 +1339,7 @@ private:
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
                 needs_q8_x = true;
-            } else if (has_fp16_compute_ && pipe_q4_f16_ && (want("fp16") || pre_v == "dp4a")) {
+            } else if (fp16 && pipe_q4_f16_ && (want("fp16") || pre_v == "dp4a")) {
                 pipe = pipe_q4_f16_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
@@ -1383,7 +1382,7 @@ private:
                 pipe = pipe_gemv_f16_;
                 disp = LinDispatch::Gemv4Row;
                 supports_out_bf16 = true;
-            } else if (has_fp16_compute_ && pipe_f16_f16_ && want("fp16")) {
+            } else if (fp16 && pipe_f16_f16_ && want("fp16")) {
                 pipe = pipe_f16_f16_;
                 disp = LinDispatch::Tile64x64;
                 supports_out_bf16 = true;
@@ -2518,84 +2517,37 @@ private:
         copies_.clear();
     }
 
-    // ---- Sums in F16 ----
-    // The tiles for long prompts can sum products in F16, which is up to twice as fast as F32, but ends at 65504. A sum beyond that becomes infinite, and
-    // what follows infinite or not a number, up to the hidden state after the last layer. drex_all_finite looks there after every such step. If it finds
-    // something, the step runs again with sums in F32, and so does everything after it.
-    // Only Q and K could hide it: a score of minus infinity just removes a token. They need a proof. Their inputs are normalized, so the length of an input
-    // is at most sqrt(H) times the largest weight of the norm, and no sum, complete or not, exceeds that length times the length of the weight row.
+    // ---- Numbers in F16 ----
+    // The matrix units multiply F16, and the tiles for long prompts sum in it too (drex/hal/f16_sums.hpp). That ends at 65504. drex_all_finite looks at the
+    // hidden state after every step that can use them. If a number left the range, the step runs again without, and so does everything after it: sums in
+    // F32, and the older shaders for attention and for the two matrices whose inputs are not normalized (`wide`). Q and K need a proof instead.
     bool half_sums(const QuantLinearWeight& w) const noexcept { return proven_.count(&w) != 0 || (!overflowed_ && unproven_.count(&w) == 0); }
+    bool wide(const QuantLinearWeight& w) const noexcept { return overflowed_ && w.format != WeightFormat::BF16 && any_input_.count(&w) != 0; }
+    VkPipeline tile_pipe(const QuantLinearWeight& w, std::size_t i, bool half, bool unpacked = false) const noexcept { return wide(w) ? 0 : backend_.matrix_pipe(w, i, half, unpacked); }
+    bool attention_fits(const LayerBufs& l) const noexcept { return !overflowed_ && proven_.count(&l.q_meta) != 0 && proven_.count(&l.k_meta) != 0; }
     void prove_half_sums(const ResidentModelDesc& desc) {
-        constexpr double kLargest = 60000.0; // the rest is for rounding
-        const std::size_t H = desc.hidden_size, L = std::min(layers_.size(), desc.layers.size());
-        std::vector<std::array<char, 2>> safe(L);
-        const auto one = [&](std::size_t i) {
-            const auto& d = desc.layers[i];
-            double most = 0.0;
-            for (std::size_t k = 0; d.in_norm_w && k < H; ++k) most = std::max(most, std::abs((d.norm_zero_centered ? 1.0 : 0.0) + static_cast<double>(d.in_norm_w[k].to_float())));
-            const auto check = [&](const QuantLinearWeight& used, const QuantLinearWeight& file, const float* bias) {
-                double extra = 0.0;
-                for (std::size_t n = 0; bias && n < file.rows; ++n) extra = std::max(extra, std::abs(static_cast<double>(bias[n])));
-                return d.in_norm_w && file.ptr && file.format == used.format && file.cols == H && !file.row_scales && file.tensor_scale == 1.0f &&
-                       most * std::sqrt(static_cast<double>(H)) * longest_row(file) + extra < kLargest;
-            };
-            safe[i] = {check(layers_[i].q_meta, d.wq, d.bq), check(layers_[i].k_meta, d.wk, d.bk)};
-        };
-        std::atomic<std::size_t> next{0};
-        std::vector<std::thread> team;
-        const auto work = [&] { for (std::size_t i; (i = next.fetch_add(1)) < L;) one(i); };
-        for (std::size_t t = 1; t < std::min<std::size_t>({8, L, std::max(1u, std::thread::hardware_concurrency())}); ++t) team.emplace_back(work);
-        work();
-        for (std::thread& t : team) t.join();
+        const auto safe = f16_sums::proven_qkv(desc);
         for (std::size_t i = 0; i < layers_.size(); ++i) {
-            (i < L && safe[i][0] ? proven_ : unproven_).insert(&layers_[i].q_meta);
-            (i < L && safe[i][1] ? proven_ : unproven_).insert(&layers_[i].k_meta);
+            const LayerBufs& l = layers_[i];
+            (i < safe.size() && safe[i][0] && desc.layers[i].wq.format == l.q_meta.format ? proven_ : unproven_).insert(&l.q_meta);
+            (i < safe.size() && safe[i][1] && desc.layers[i].wk.format == l.k_meta.format ? proven_ : unproven_).insert(&l.k_meta);
+            any_input_.insert({&l.o_meta, &l.down_meta});
         }
         unproven_.insert(&lm_head_meta_); // nothing looks at logits
     }
-    // At least the length of the longest row; infinite for formats that the matrix shaders do not read. Q8_0 and Q4_0: from the scales alone.
-    static double longest_row(const QuantLinearWeight& w) noexcept {
-        double longest = 0.0;
-        if (unpacks(w)) {
-            const bool eight = w.format == WeightFormat::GGUF_Q8_0;
-            const std::size_t block = eight ? 34 : 18, blocks = w.cols / 32;
-            for (std::size_t n = 0; n < w.rows; ++n) {
-                double sum = 0.0;
-                for (std::size_t b = 0; b < blocks; ++b) {
-                    std::uint16_t bits;
-                    std::memcpy(&bits, w.ptr + (n * blocks + b) * block, 2);
-                    const double d = fp16_to_f32(bits);
-                    sum += d * d;
-                }
-                longest = std::max(longest, sum);
-            }
-            return std::sqrt(longest * 32.0) * (eight ? 128.0 : 8.0); // no value is larger, in units of the scale
-        }
-        if (w.format != WeightFormat::F16 && w.format != WeightFormat::BF16) return std::numeric_limits<double>::infinity();
-        for (std::size_t n = 0; n < w.rows; ++n) {
-            const auto* row = reinterpret_cast<const std::uint16_t*>(w.ptr) + n * w.cols;
-            float sum = 0.0f;
-            for (std::size_t k = 0; k < w.cols; ++k) {
-                const float v = w.format == WeightFormat::F16 ? fp16_to_f32(row[k]) : std::bit_cast<float>(static_cast<std::uint32_t>(row[k]) << 16);
-                sum += v * v;
-            }
-            longest = std::max(longest, static_cast<double>(sum));
-        }
-        return 1.01 * std::sqrt(longest);
-    }
 
     std::uint64_t shape_key(const QuantLinearWeight& w, std::size_t bucket) const noexcept {
-        return static_cast<std::uint64_t>(half_sums(w)) << 25 | static_cast<std::uint64_t>(copied(w)) << 24 | static_cast<std::uint64_t>(w.format) << 58 | static_cast<std::uint64_t>(std::countr_zero(bucket)) << 52 |
+        return static_cast<std::uint64_t>(wide(w)) << 23 | static_cast<std::uint64_t>(half_sums(w)) << 25 | static_cast<std::uint64_t>(copied(w)) << 24 | static_cast<std::uint64_t>(w.format) << 58 | static_cast<std::uint64_t>(std::countr_zero(bucket)) << 52 |
                static_cast<std::uint64_t>(w.rows) << 26 | static_cast<std::uint64_t>(w.cols);
     }
     // 0 = the older shaders, then kFewRows, then kMatrixTiles, then the same on unpacked weights
     int kernel_choice(const QuantLinearWeight& w, std::size_t M) const noexcept {
         if (const auto it = kernels_.find(shape_key(w, row_bucket(M))); it != kernels_.end() && (it->second < static_cast<int>(kUnpackFirst) || d_unpacked_.buf || copied(w))) return it->second;
-        if (M > 32 && copied(w) && backend_.matrix_pipe(w, 3, false, true)) return static_cast<int>(kUnpackFirst + 3);
+        if (M > 32 && copied(w) && tile_pipe(w, 3, false, true)) return static_cast<int>(kUnpackFirst + 3);
         if (M == 1) return 0;
         const bool blocks = w.format == WeightFormat::GGUF_Q8_0 || w.format == WeightFormat::GGUF_Q4_0;
         const std::size_t tile = M > 32 ? 3 : M > 16 ? 2 : blocks ? 0 : 1; // blocks: unpacking favours small tiles
-        if (backend_.matrix_pipe(w, tile, half_sums(w))) return static_cast<int>(kMatrixFirst + tile);
+        if (tile_pipe(w, tile, half_sums(w))) return static_cast<int>(kMatrixFirst + tile);
         if (M > 16) return 0;
         for (std::size_t i = 0; i < std::size(VulkanBackend::kFewRows); ++i)
             if (VulkanBackend::kFewRows[i] >= M) return backend_.few_rows_pipe(w, i) ? static_cast<int>(i + 1) : 0;
@@ -2606,7 +2558,7 @@ private:
         if (choice >= static_cast<int>(kMatrixFirst)) {
             const bool unpacked = choice >= static_cast<int>(kUnpackFirst);
             const std::size_t tile = static_cast<std::size_t>(choice) - (unpacked ? kUnpackFirst : kMatrixFirst);
-            if (const VkPipeline p = backend_.matrix_pipe(w, tile, half_sums(w), unpacked); p) {
+            if (const VkPipeline p = tile_pipe(w, tile, half_sums(w), unpacked); p) {
                 pipe = p;
                 disp = static_cast<LinDispatch>(static_cast<std::size_t>(LinDispatch::Matrix0) + tile);
                 is_scaled = needs_q8 = false;
@@ -2623,7 +2575,7 @@ private:
                 return true;
             }
         }
-        return backend_.select_linear_pipe(w, M, w.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8);
+        return backend_.select_linear_pipe(w, M, w.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8, wide(w));
     }
     bool select_pipe(const QuantLinearWeight& w, std::size_t M, VkPipeline& pipe, LinDispatch& disp, bool& is_scaled, bool& supports_out_bf16,
                      bool& needs_q8) const noexcept {
@@ -2698,16 +2650,16 @@ private:
         for (const auto& [key, weights] : shapes) {
             const QuantLinearWeight& w = *weights[0].w;
             const std::string id = "vulkan." + std::to_string(backend_.caps_.device_index) + "." + std::to_string(static_cast<int>(w.format)) + "." +
-                                   std::to_string(w.rows) + "." + std::to_string(w.cols) + "." + std::to_string(bucket) + (half_sums(w) ? ".half" : "") + (copied(w) ? ".copy" : "");
+                                   std::to_string(w.rows) + "." + std::to_string(w.cols) + "." + std::to_string(bucket) + (wide(w) ? ".wide" : half_sums(w) ? ".half" : "") + (copied(w) ? ".copy" : "");
             std::vector<int> cands{0};
             for (std::size_t i = 0; bucket <= kMostFewRows && i < std::size(VulkanBackend::kFewRows); ++i)
                 if (backend_.few_rows_pipe(w, i) && (VulkanBackend::kFewRows[i] == 1) == (bucket == 1) && (i < 2 || VulkanBackend::kFewRows[i - 1] < bucket))
                     cands.push_back(static_cast<int>(kFewFirst + i));
             for (std::size_t i = 0; bucket > 1 && i < std::size(VulkanBackend::kMatrixTiles); ++i) // neither mostly empty tiles nor tiny ones for long prompts
-                if (VulkanBackend::kMatrixTiles[i].rows <= std::max<std::size_t>(16, bucket) && VulkanBackend::kMatrixTiles[i].rows * 16 >= bucket && backend_.matrix_pipe(w, i, bucket > kMostFewRows && half_sums(w))) cands.push_back(static_cast<int>(kMatrixFirst + i));
+                if (VulkanBackend::kMatrixTiles[i].rows <= std::max<std::size_t>(16, bucket) && VulkanBackend::kMatrixTiles[i].rows * 16 >= bucket && tile_pipe(w, i, bucket > kMostFewRows && half_sums(w))) cands.push_back(static_cast<int>(kMatrixFirst + i));
             const bool copy = copied(w);
             for (std::size_t i = 0; bucket >= (copy ? 32 : 2 * kMostFewRows) && weights[0].product && i < std::size(VulkanBackend::kMatrixTiles); ++i)
-                if (VulkanBackend::kMatrixTiles[i].rows >= (copy ? 16 : 64) && VulkanBackend::kMatrixTiles[i].rows * 16 >= bucket && VulkanBackend::kMatrixTiles[i].rows <= bucket && backend_.matrix_pipe(w, i, bucket > kMostFewRows && half_sums(w), true)) cands.push_back(static_cast<int>(kUnpackFirst + i));
+                if (VulkanBackend::kMatrixTiles[i].rows >= (copy ? 16 : 64) && VulkanBackend::kMatrixTiles[i].rows * 16 >= bucket && VulkanBackend::kMatrixTiles[i].rows <= bucket && tile_pipe(w, i, bucket > kMostFewRows && half_sums(w), true)) cands.push_back(static_cast<int>(kUnpackFirst + i));
             if (cands.size() == 1 || !search_) continue;
             if (const int stored = search_->lookup(id); std::find(cands.begin(), cands.end(), stored) != cands.end()) { kernels_[key] = stored; forget_recorded_locked(); continue; }
             if (!search_->can_tune()) { chosen_.erase(bucket * 2 + (head ? 1 : 0)); return; }
@@ -3214,7 +3166,7 @@ private:
         }
         for (std::size_t i = 0; run && i < n_out; ++i) lidx[i] = static_cast<std::uint32_t>(run->out_rows[i]);
 
-        const bool guarded = total_tok > 64 && !overflowed_ && backend_.has_coopmat_ && backend_.pipe_all_finite_;
+        const bool guarded = total_tok > 1 && !overflowed_ && backend_.has_coopmat_ && backend_.pipe_all_finite_;
         auto* overflow = static_cast<volatile std::uint32_t*>(d_overflow_.mapped);
         *overflow = 0u;
         // The shape of this step
@@ -3383,7 +3335,7 @@ private:
                 constexpr std::size_t kLeastQueries = 16;
                 const bool long_enough = std::all_of(seq_lens.begin(), seq_lens.end(), [](std::size_t n) { return n >= kLeastQueries; });
                 const bool in_range = static_cast<std::uint64_t>(B) * desc_layers_ * desc_nkv_ * desc_max_ * desc_hd_ < (std::uint64_t{1} << 32);
-                if (const VkPipeline p = long_enough && in_range ? backend_.matrix_attention_pipe(desc_hd_) : 0; p) {
+                if (const VkPipeline p = long_enough && in_range && attention_fits(l) ? backend_.matrix_attention_pipe(desc_hd_) : 0; p) {
                     const std::size_t tile = VulkanBackend::attention_tile(desc_hd_)->queries;
                     half_o = want_half({&l.o_meta});
                     backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
@@ -3465,7 +3417,6 @@ private:
             }
         }
 
-        // Tiles that sum in F16 are only tried for more than 64 rows
         if (guarded && rec_ok) {
             const VkResArgmaxPC pc{static_cast<std::uint32_t>(total_tok * desc_H_ / 2), 0u};
             backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_all_finite_);
@@ -3535,7 +3486,7 @@ private:
 
         if (guarded && *overflow != 0u) {
             overflowed_ = again = true;
-            if (std::getenv("DREX_VULKAN_TUNE_LOG")) std::fprintf(stderr, "[DREX Vulkan Tune] a sum left the range of F16: sums in F32 from now on\n");
+            if (std::getenv("DREX_VULKAN_TUNE_LOG")) std::fprintf(stderr, "[DREX Vulkan Tune] a number left the range of F16: F32 from now on\n");
             chosen_.clear();
             forget_recorded_locked();
             return {};
@@ -3588,8 +3539,8 @@ private:
     QuantLinearWeight lm_head_meta_{};
     std::shared_ptr<strategy::KernelSearch> search_;
     std::unordered_map<const QuantLinearWeight*, VkBufAlloc> copies_; // the same weights in F16
-    std::set<const QuantLinearWeight*>      proven_, unproven_;  // see half_sums()
-    bool                                    overflowed_ = false; // a sum left the range of F16: F32 from then on
+    std::set<const QuantLinearWeight*>      proven_, unproven_, any_input_; // see half_sums() and wide()
+    bool                                    overflowed_ = false; // a number left the range of F16: F32 from then on
     double                                  tokens_per_s_ = 0.0; // of the last long steps, see step_tokens()
     std::unordered_map<std::uint64_t, int>  kernels_;   // shape and rows -> kernel_choice()
     std::set<std::size_t>                   chosen_;    // buckets that were measured, times two, plus one for the output layer
