@@ -120,13 +120,17 @@ DREX_TEST(guesses_do_not_change_an_answer, "execution,scheduler,speculative") {
     }
     const Outcome plain = server.serve(asks, false, {100.0, true, false});
     t.expect(plain.metrics.guessed_tokens == 0, "no guesses when switched off");
-    for (const bool at_once : {false, true}) {
+    // How many guesses are made follows from measured times: few on a busy machine. Go on until right and wrong ones were seen.
+    std::size_t right = 0, wrong = 0;
+    for (int run = 0; run < 2 || (run < 12 && (right == 0 || wrong == 0)); ++run) {
+        const bool at_once = run % 2 != 0;
         const Outcome out = server.serve(asks, at_once, {100.0, true, true});
         t.expect(out.answers == plain.answers, at_once ? "the same answers together" : "the same answers one by one");
-        t.expect(out.metrics.right_guesses > 0 && out.metrics.right_guesses < out.metrics.guessed_tokens,
-                 std::to_string(out.metrics.right_guesses) + " of " + std::to_string(out.metrics.guessed_tokens) + " guesses right: both kinds are covered");
         t.expect(out.metrics.kv_blocks_used == 0, "every block came back");
+        right += out.metrics.right_guesses;
+        wrong += out.metrics.guessed_tokens - out.metrics.right_guesses;
     }
+    t.expect(right > 0 && wrong > 0, std::to_string(right) + " right and " + std::to_string(wrong) + " wrong guesses: both kinds are covered");
     // A cache that is too small: guesses give way to the running requests, and paused requests start again
     const Outcome tight = server.serve(asks, true, {100.0, true, true}, 24);
     for (const Answer& a : tight.answers) t.expect(a.reason == "length" && a.tokens == 90, "a complete answer, not " + std::to_string(a.tokens) + " tokens");

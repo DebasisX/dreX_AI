@@ -36,8 +36,10 @@
   fell back to single operators. Such matrices are decoded to F16 for the device now (OpenCL too). Qwen2.5-0.5B Q4_0 on an RTX 5050
   through Vulkan: 353 instead of 16 tokens/s.
 - **Serving on Vulkan GPUs** works like on CUDA: a place in GPU memory for every request, sampled requests, prompt pieces, shared prefixes,
-  pausing and guesses. Total speed with 1 to 8 clients is 2.2 to 5 times that of the old path (three models, one run each). With several
-  clients llama.cpp's Vulkan server still generates faster in most cases: dreX needs better shaders for 2 to 64 rows.
+  pausing and guesses. Total speed with 1 to 8 clients is 2.2 to 5 times that of the old path (three models, one run each).
+- **Vulkan shaders for a few rows** (running requests, short prompts): every weight is read once for up to 16 rows, instead of 64-row tiles that
+  are mostly empty. A layer runs 2 to 4 times faster with 2 to 16 rows, and 8 clients get 2.3 to 2.4 times the output on an RTX 5050. The
+  engine times the variants for each shape and number of rows on the GPU at hand and stores the choice.
 - **Fixed (benchmarks):** llama.cpp's "CPU" runs used the GPU when its build had one, `-ngl 0` or not. They run with `-dev none` now, and with
   the thread counts and attention mode that a short trial, forwards and backwards, finds fastest. Earlier CPU-only comparisons are marked in the README.
 - **CI** keeps the Windows folder for every CPU as a download for 14 days.

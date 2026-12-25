@@ -1,0 +1,172 @@
+#version 450
+// A few rows of activations times a matrix: what a server does for its running requests, and short prompts.
+//
+// Memory is the limit: every weight is read once and multiplied with up to ROWS rows of activations, which stay in the cache of the
+// GPU. The tile shaders load 64 rows at a time and do mostly empty work here. A workgroup computes 16 outputs for ROWS rows:
+// 8 pairs of outputs (y) times 8 lanes (x) that share out the columns. The grid is (outputs / 16, rows / ROWS).
+//
+// compile_vulkan_shaders.py builds one variant per weight format (Q8_0, Q4_0, F16, BF16) and number of rows.
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#if defined(WEIGHTS_Q8_0) || defined(WEIGHTS_Q4_0)
+#define INTEGERS
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#ifdef INTEGERS
+layout(std430, binding = 0) readonly  buffer XBuf { uint x_u32[]; };  // drex_quantize_q8_1: 9 words per block of 32 columns
+layout(std430, binding = 1) readonly  buffer WBuf { uint w_u32[]; };  // GGUF blocks of 34 or 18 bytes
+#else
+layout(std430, binding = 0) readonly  buffer XBuf { uvec4 x_v4[]; };  // BF16, 8 columns each
+layout(std430, binding = 1) readonly  buffer WBuf { uvec4 w_v4[]; };
+#endif
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { uint y_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+    int  out_bf16;
+} pc;
+
+shared float smem[8][8];
+
+uint f32_to_bf16_u16(float f) {
+    uint u = floatBitsToUint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+    return ((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u) & 0xFFFFu;
+}
+
+#ifdef INTEGERS
+struct Block { int q[8]; float scale; };
+
+#ifdef WEIGHTS_Q8_0
+Block load_block(uint n, uint b, uint nb) {
+    uint at = (n * nb + b) * 34u, wi = at >> 2u;
+    uint w[9];
+    [[unroll]] for (uint i = 0u; i < 9u; ++i) w[i] = w_u32[wi + i];
+    bool low = (at & 2u) == 0u;
+    Block r;
+    r.scale = unpackHalf2x16(low ? w[0] & 0xFFFFu : w[0] >> 16u).x;
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) r.q[i] = int(low ? (w[i] >> 16u) | (w[i + 1u] << 16u) : w[i + 1u]);
+    return r;
+}
+#else
+Block load_block(uint n, uint b, uint nb) {
+    uint at = (n * nb + b) * 18u, wi = at >> 2u;
+    uint w[5];
+    [[unroll]] for (uint i = 0u; i < 5u; ++i) w[i] = w_u32[wi + i];
+    bool low = (at & 2u) == 0u;
+    Block r;
+    r.scale = unpackHalf2x16(low ? w[0] & 0xFFFFu : w[0] >> 16u).x;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        uint q = low ? (w[i] >> 16u) | (w[i + 1u] << 16u) : w[i + 1u];
+        r.q[i]      = int(((q & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);          // nibble - 8 in every byte
+        r.q[i + 4u] = int((((q >> 4u) & 0x0F0F0F0Fu) + 0x78787878u) ^ 0x80808080u);
+    }
+    return r;
+}
+#endif
+#else
+vec4 evens(uvec4 w) { return uintBitsToFloat(w << 16u); }
+vec4 odds(uvec4 w)  { return uintBitsToFloat(w & 0xFFFF0000u); }
+#ifdef WEIGHTS_F16
+void load_weights(uint at, out vec4 even, out vec4 odd) {
+    uvec4 w = w_v4[at];
+    vec2 p0 = unpackHalf2x16(w.x), p1 = unpackHalf2x16(w.y), p2 = unpackHalf2x16(w.z), p3 = unpackHalf2x16(w.w);
+    even = vec4(p0.x, p1.x, p2.x, p3.x);
+    odd  = vec4(p0.y, p1.y, p2.y, p3.y);
+}
+#else
+void load_weights(uint at, out vec4 even, out vec4 odd) { uvec4 w = w_v4[at]; even = evens(w); odd = odds(w); }
+#endif
+#endif
+
+// Sum over the 8 lanes of a pair of outputs, valid in lane 0
+float lanes_sum(float v, uint lx, uint ly) {
+    if (gl_SubgroupSize >= 8u) {
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        return v;
+    }
+    smem[ly][lx] = v;
+    barrier();
+    if (lx < 4u) smem[ly][lx] += smem[ly][lx + 4u];
+    barrier();
+    if (lx < 2u) smem[ly][lx] += smem[ly][lx + 2u];
+    barrier();
+    v = smem[ly][0] + smem[ly][1];
+    barrier();
+    return v;
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+    uint n_a = gl_WorkGroupID.x * 16u + ly * 2u, n_b = n_a + 1u;
+    uint m0 = gl_WorkGroupID.y * uint(ROWS), rows = min(pc.M - m0, uint(ROWS));
+    bool on_a = n_a < pc.N_slice, on_b = n_b < pc.N_slice;
+
+    float a[ROWS], b[ROWS];
+    [[unroll]] for (uint m = 0u; m < uint(ROWS); ++m) { a[m] = 0.0; b[m] = 0.0; }
+
+#ifdef INTEGERS
+    uint nb = (pc.K + 31u) / 32u;
+    if (on_a) for (uint k = lx; k < nb; k += 8u) {
+        Block wa = load_block(n_a, k, nb);
+        Block wb = load_block(on_b ? n_b : n_a, k, nb);
+        [[unroll]] for (uint m = 0u; m < uint(ROWS); ++m) {
+            if (m < rows) {
+                uint at = ((m0 + m) * nb + k) * 9u;
+                int sa = 0, sb = 0;
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                    int x = int(x_u32[at + i]);
+                    sa += dotPacked4x8EXT(wa.q[i], x);
+                    sb += dotPacked4x8EXT(wb.q[i], x);
+                }
+                float d = uintBitsToFloat(x_u32[at + 8u]);
+                a[m] = fma(wa.scale * d, float(sa), a[m]);
+                b[m] = fma(wb.scale * d, float(sb), b[m]);
+            }
+        }
+    }
+#else
+    uint kv = pc.K >> 3u; // K is a multiple of 8
+    if (on_a) for (uint k = lx; k < kv; k += 8u) {
+        vec4 ae, ao, be, bo;
+        load_weights(n_a * kv + k, ae, ao);
+        load_weights((on_b ? n_b : n_a) * kv + k, be, bo);
+        [[unroll]] for (uint m = 0u; m < uint(ROWS); ++m) {
+            if (m < rows) {
+                uvec4 xw = x_v4[(m0 + m) * kv + k];
+                vec4 xe = evens(xw), xo = odds(xw);
+                a[m] += dot(ae, xe) + dot(ao, xo);
+                b[m] += dot(be, xe) + dot(bo, xo);
+            }
+        }
+    }
+#endif
+
+    float bias_a = pc.has_bias != 0 && on_a ? bias[pc.row_begin + n_a] : 0.0;
+    float bias_b = pc.has_bias != 0 && on_b ? bias[pc.row_begin + n_b] : 0.0;
+    bool pairs = pc.out_bf16 != 0 && (pc.N_slice & 1u) == 0u;
+    [[unroll]] for (uint m = 0u; m < uint(ROWS); ++m) {
+        if (m < rows) {
+            float ya = lanes_sum(a[m], lx, ly) + bias_a, yb = lanes_sum(b[m], lx, ly) + bias_b;
+            if (lx == 0u) {
+                uint at = (m0 + m) * pc.N_slice;
+                if (pairs) {
+                    if (on_b) y_u32[(at + n_a) >> 1u] = f32_to_bf16_u16(ya) | (f32_to_bf16_u16(yb) << 16u);
+                } else {
+                    if (on_a) y_u32[at + n_a] = floatBitsToUint(ya);
+                    if (on_b) y_u32[at + n_b] = floatBitsToUint(yb);
+                }
+            }
+        }
+    }
+}

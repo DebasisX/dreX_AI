@@ -1660,6 +1660,10 @@ Implements `hal::IComputeBackend` (`drex/hal/backend.hpp`) and `hal::IResidentTr
 
 After editing a shader run `python3 scripts/codegen/compile_vulkan_shaders.py` (needs `glslc`, optional `spirv-val`) and commit the regenerated `vulkan_spirv.hpp`. Runs on Mesa lavapipe for CI parity tests.
 
+**Few rows:** `drex_few_rows.comp` multiplies up to 64 rows (running requests, short prompts) with a matrix and reads every weight once for 1, 4,
+8 or 16 of them. The compile script builds one variant per weight format and number of rows (`VARIANTS`). The engine times them against the older
+shaders for every shape and power of two of rows when it first needs them, and stores the choice; `DREX_VULKAN_TUNE_LOG=1` prints the times.
+
 **Serving:** `forward_slots()` runs a batch with one contiguous KV cache per request. The shaders look the sequence of a row up in a table of
 offsets and lengths, so the batch index is the slot and a request that sits out a step has length 0. A step of one request binds only its
 part of the cache and takes the faster prompt shaders. Long steps are cut into several submissions, because Windows resets a GPU that works

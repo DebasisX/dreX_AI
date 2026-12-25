@@ -27,6 +27,14 @@ STEM_TO_SYMBOL: Dict[str, str] = {
     "drex_gemm_int8": "drex_gemm_int8_scaled",
 }
 
+# Sources that are compiled several times: symbol suffix -> preprocessor definitions
+VARIANTS: Dict[str, Dict[str, List[str]]] = {
+    "drex_few_rows": {
+        f"{fmt}_{rows}": [f"WEIGHTS_{fmt.upper()}", f"ROWS={rows}"]
+        for fmt in ("q8_0", "q4_0", "f16", "bf16") for rows in (1, 4, 8, 16)
+    },
+}
+
 
 def find_vulkan_tool(name: str) -> Optional[Path]:
     found = shutil.which(name)
@@ -47,9 +55,11 @@ def compile_shader(
     spirv_val: Optional[Path],
     src_path: Path,
     tmp_dir: Path,
+    defines: List[str],
 ) -> List[int]:
     stem = src_path.stem
-    target_env = "vulkan1.2" if (stem.endswith("_f16") or stem.endswith("_dp4a")) else "vulkan1.1"
+    dot = stem.endswith("_dp4a") or any(d in ("WEIGHTS_Q8_0", "WEIGHTS_Q4_0") for d in defines)
+    target_env = "vulkan1.2" if (stem.endswith("_f16") or dot) else "vulkan1.1"
     spv_path = tmp_dir / f"{stem}.spv"
 
     cmd = [
@@ -57,6 +67,7 @@ def compile_shader(
         f"--target-env={target_env}",
         "-O",
         "-fshader-stage=compute",
+        *(f"-D{d}" for d in defines),
         str(src_path),
         "-o",
         str(spv_path),
@@ -120,11 +131,13 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         tmp_dir = Path(td)
         for src in comp_files:
-            sym = STEM_TO_SYMBOL.get(src.stem, src.stem)
-            words = compile_shader(glslc, spirv_val, src, tmp_dir)
-            print(f"[Vulkan SPIR-V] {src.name} -> k_{sym} ({len(words) * 4} bytes)", flush=True)
-            blocks.append(format_u32_array(sym, words))
-            blocks.append("")
+            stem = STEM_TO_SYMBOL.get(src.stem, src.stem)
+            for suffix, defines in VARIANTS.get(src.stem, {"": []}).items():
+                sym = f"{stem}_{suffix}" if suffix else stem
+                words = compile_shader(glslc, spirv_val, src, tmp_dir, defines)
+                print(f"[Vulkan SPIR-V] {src.name} -> k_{sym} ({len(words) * 4} bytes)", flush=True)
+                blocks.append(format_u32_array(sym, words))
+                blocks.append("")
 
     blocks.append("} // namespace drex::hal::vkspirv")
     blocks.append("")

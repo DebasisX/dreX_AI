@@ -4,12 +4,19 @@
 #include "vulkan_spirv.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace drex::hal {
@@ -54,6 +61,10 @@ enum class LinDispatch : std::uint8_t {
     Gemv1Row   = 3,
     Gemv8Row   = 4,
     Tile64x128 = 5,
+    FewRows1   = 6,  // drex_few_rows: 16 outputs, by rows of activations per workgroup
+    FewRows4   = 7,
+    FewRows8   = 8,
+    FewRows16  = 9,
 };
 
 struct VkLinearScaledPC {
@@ -1337,6 +1348,19 @@ private:
         return false;
     }
 
+    // drex_few_rows for a weight format and its variant i (kFewRows[i] rows at a time), 0 = not available
+    static constexpr std::size_t kFewRows[] = {1, 4, 8, 16};
+    VkPipeline few_rows_pipe(const QuantLinearWeight& w, std::size_t i) const noexcept {
+        if (w.row_scales || w.tensor_scale != 1.0f || i >= std::size(kFewRows)) return 0;
+        switch (w.format) {
+            case WeightFormat::GGUF_Q8_0: return w.cols % 32 == 0 ? pipe_few_rows_[0][i] : 0;
+            case WeightFormat::GGUF_Q4_0: return w.cols % 32 == 0 ? pipe_few_rows_[1][i] : 0;
+            case WeightFormat::F16:       return w.cols % 8 == 0 ? pipe_few_rows_[2][i] : 0;
+            case WeightFormat::BF16:      return w.cols % 8 == 0 ? pipe_few_rows_[3][i] : 0;
+            default:                      return 0;
+        }
+    }
+
     void dispatch_linear_grid(VkCommandBuffer cmd, LinDispatch disp, std::size_t N, std::size_t M) const noexcept {
         switch (disp) {
             case LinDispatch::Tile64x128:
@@ -1356,6 +1380,14 @@ private:
             case LinDispatch::Gemv1Row:
                 vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>(N), 1, 1);
                 break;
+            case LinDispatch::FewRows1:
+            case LinDispatch::FewRows4:
+            case LinDispatch::FewRows8:
+            case LinDispatch::FewRows16: {
+                const std::size_t rows = kFewRows[static_cast<std::size_t>(disp) - static_cast<std::size_t>(LinDispatch::FewRows1)];
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 15) / 16), static_cast<std::uint32_t>((M + rows - 1) / rows), 1);
+                break;
+            }
             case LinDispatch::Tile16x16:
             default:
                 vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 15) / 16),
@@ -1586,6 +1618,15 @@ private:
                 has_dp4a_ = false;
             }
         }
+#define DREX_FEW_ROWS(at, fmt) \
+        pipe_few_rows_[at][0] = make_pipe(vkspirv::k_drex_few_rows_##fmt##_1, vkspirv::k_drex_few_rows_##fmt##_1_bytes, pl_4_); \
+        pipe_few_rows_[at][1] = make_pipe(vkspirv::k_drex_few_rows_##fmt##_4, vkspirv::k_drex_few_rows_##fmt##_4_bytes, pl_4_); \
+        pipe_few_rows_[at][2] = make_pipe(vkspirv::k_drex_few_rows_##fmt##_8, vkspirv::k_drex_few_rows_##fmt##_8_bytes, pl_4_); \
+        pipe_few_rows_[at][3] = make_pipe(vkspirv::k_drex_few_rows_##fmt##_16, vkspirv::k_drex_few_rows_##fmt##_16_bytes, pl_4_);
+        if (has_dp4a_ && pipe_quant_q8_1_) { DREX_FEW_ROWS(0, q8_0) DREX_FEW_ROWS(1, q4_0) }
+        DREX_FEW_ROWS(2, f16)
+        DREX_FEW_ROWS(3, bf16)
+#undef DREX_FEW_ROWS
         pipe_q5_0_      = make_pipe(vkspirv::k_drex_gemm_q5_0, vkspirv::k_drex_gemm_q5_0_bytes, pl_4_);
         pipe_q4k_       = make_pipe(vkspirv::k_drex_gemm_q4_k, vkspirv::k_drex_gemm_q4_k_bytes, pl_4_);
         pipe_q5k_       = make_pipe(vkspirv::k_drex_gemm_q5_k, vkspirv::k_drex_gemm_q5_k_bytes, pl_4_);
@@ -1702,6 +1743,7 @@ private:
             dp(pipe_q4_); dp(pipe_q4_f16_); dp(pipe_q4_dp4a_);
             dp(pipe_gemv_q4_); dp(pipe_gemv_q4_q8_dp4a_); dp(pipe_quant_q8_1_);
             dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
+            for (auto& format : pipe_few_rows_) for (VkPipeline& p : format) dp(p);
             dp(pipe_f16_); dp(pipe_f16_f16_); dp(pipe_gemv_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
             dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_flash_gqa_prefill_); dp(pipe_res_flash_gqa_prefill_f16_); dp(pipe_res_flash_gqa_prefill_hd_); dp(pipe_res_argmax_);
             auto dpl = [&](VkPipelineLayout& l) { if (l) { vk_.vkDestroyPipelineLayout(dev_, l, nullptr); l = 0; } };
@@ -1745,6 +1787,7 @@ private:
     VkPipeline pipe_q4_ = 0, pipe_q4_f16_ = 0, pipe_q4_dp4a_ = 0, pipe_gemv_q4_ = 0;
     VkPipeline pipe_gemv_q4_q8_dp4a_ = 0, pipe_quant_q8_1_ = 0;
     VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
+    VkPipeline pipe_few_rows_[4][4] = {}; // [Q8_0, Q4_0, F16, BF16][kFewRows]
     VkPipeline pipe_f16_ = 0, pipe_f16_f16_ = 0, pipe_gemv_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
     VkPipeline pipe_res_rmsnorm_ = 0, pipe_res_elemwise_ = 0, pipe_res_rope_kv_ = 0;
     VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_flash_gqa_prefill_ = 0, pipe_res_flash_gqa_prefill_f16_ = 0, pipe_res_flash_gqa_prefill_hd_ = 0, pipe_res_argmax_ = 0;
@@ -1790,6 +1833,7 @@ public:
             return fail(ErrorCode::InvalidArgument, "Invalid ResidentModelDesc geometry for Vulkan");
         }
 
+        search_    = desc.kernel_search;
         desc_H_    = desc.hidden_size;
         desc_I_    = desc.intermediate_size;
         desc_V_    = desc.vocab_size;
@@ -2073,6 +2117,11 @@ public:
             num_slots_ = n;
         }
         if (!ensure_scratch_locked(std::max<std::size_t>(step_tokens(), tok_cap_), num_slots_, 4 * num_slots_)) num_slots_ = 0;
+        // No client waits for a measurement
+        for (std::size_t m = 1; num_slots_ > 0 && m <= kMostFewRows; m *= 2) {
+            choose_kernels_locked(m, false);
+            if (m <= 4 * num_slots_) choose_kernels_locked(m, true);
+        }
         return num_slots_;
     }
 
@@ -2223,6 +2272,120 @@ private:
         std::span<const std::size_t> slots, out_rows;
         const float**                mapped_logits = nullptr; // set to the logits in the device's own buffer
     };
+
+    // ---- Kernels for up to 64 rows ----
+    // Each shape of the model has two or more kernels that could be the fastest: the shaders for single rows and for tiles, and
+    // drex_few_rows for 1, 4, 8 or 16 rows at a time. Which one is depends on the GPU, so they are timed when a number of rows (rounded up to a power of
+    // two) is first met, and the choice is stored with the other kernels of the model. Without time for that a rule of thumb decides.
+    static constexpr std::size_t kMostFewRows = 64;
+    static std::size_t row_bucket(std::size_t M) noexcept { return std::bit_ceil(std::max<std::size_t>(1, M)); }
+    static std::uint64_t shape_key(const QuantLinearWeight& w, std::size_t bucket) noexcept {
+        return static_cast<std::uint64_t>(w.format) << 58 | static_cast<std::uint64_t>(std::countr_zero(bucket)) << 52 |
+               static_cast<std::uint64_t>(w.rows) << 26 | static_cast<std::uint64_t>(w.cols);
+    }
+    // 0 = the older shaders, i = kFewRows[i - 1] rows at a time
+    int kernel_choice(const QuantLinearWeight& w, std::size_t M) const noexcept {
+        if (M > kMostFewRows) return 0;
+        if (const auto it = kernels_.find(shape_key(w, row_bucket(M))); it != kernels_.end()) return it->second;
+        if (M == 1 || M > 16) return 0;
+        for (std::size_t i = 0; i < std::size(VulkanBackend::kFewRows); ++i)
+            if (VulkanBackend::kFewRows[i] >= M) return backend_.few_rows_pipe(w, i) ? static_cast<int>(i + 1) : 0;
+        return 0;
+    }
+    bool pipe_of(int choice, const QuantLinearWeight& w, std::size_t M, VkPipeline& pipe, LinDispatch& disp, bool& is_scaled,
+                 bool& supports_out_bf16, bool& needs_q8) const noexcept {
+        if (choice > 0) {
+            if (const VkPipeline p = backend_.few_rows_pipe(w, static_cast<std::size_t>(choice - 1)); p) {
+                pipe = p;
+                disp = static_cast<LinDispatch>(static_cast<int>(LinDispatch::FewRows1) + choice - 1);
+                is_scaled = false;
+                supports_out_bf16 = true;
+                needs_q8 = w.format == WeightFormat::GGUF_Q8_0 || w.format == WeightFormat::GGUF_Q4_0;
+                return true;
+            }
+        }
+        return backend_.select_linear_pipe(w, M, w.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8);
+    }
+    bool select_pipe(const QuantLinearWeight& w, std::size_t M, VkPipeline& pipe, LinDispatch& disp, bool& is_scaled, bool& supports_out_bf16,
+                     bool& needs_q8) const noexcept {
+        return pipe_of(kernel_choice(w, M), w, M, pipe, disp, is_scaled, supports_out_bf16, needs_q8);
+    }
+
+    struct TrialWeight { const QuantLinearWeight* w; VkDescriptorSet bf16, f32, q8_bf16, q8_f32; };
+    // Seconds for one pass over `weights` (all of one shape) with M rows; negative = not possible
+    double time_kernel_locked(std::span<const TrialWeight> weights, std::size_t M, int choice, int repeat) {
+        VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
+        bool is_scaled = false, out_bf16 = false, needs_q8 = false;
+        if (!pipe_of(choice, *weights[0].w, M, pipe, disp, is_scaled, out_bf16, needs_q8) || is_scaled || !begin_locked()) return -1.0;
+        for (int r = 0; r < repeat; ++r)
+            for (const TrialWeight& t : weights) {
+                const VkDescriptorSet ds = needs_q8 ? (out_bf16 ? t.q8_bf16 : t.q8_f32) : (out_bf16 ? t.bf16 : t.f32);
+                const VkLinearPC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(t.w->rows), static_cast<std::uint32_t>(t.w->cols), 0u, 0, out_bf16 ? 1 : 0};
+                backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_4_, 0, 1, &ds, 0, nullptr);
+                backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_4_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                backend_.dispatch_linear_grid(res_cmd_, disp, t.w->rows, M);
+                const VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+                backend_.vk_.vkCmdPipelineBarrier(res_cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            }
+        backend_.vk_.vkEndCommandBuffer(res_cmd_);
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!submit_locked()) return -1.0;
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / repeat;
+    }
+
+    // Times the kernels of every shape of the layers (or of the output layer) for the bucket of M, once. Scratch must hold that many rows.
+    void choose_kernels_locked(std::size_t M, bool head) {
+        const std::size_t bucket = row_bucket(M);
+        if (M > kMostFewRows || (head ? !has_lm_head_ : layers_.empty()) || !chosen_.insert(bucket * 2 + (head ? 1 : 0)).second) return;
+        std::map<std::uint64_t, std::vector<TrialWeight>> shapes;
+        const auto add = [&](const QuantLinearWeight& w, VkDescriptorSet bf, VkDescriptorSet f, VkDescriptorSet qb, VkDescriptorSet qf) {
+            if (auto& v = shapes[shape_key(w, bucket)]; v.size() < 6) v.push_back({&w, bf, f, qb, qf});
+        };
+        if (head) add(lm_head_meta_, ds_lm_head_bf16_, ds_lm_head_f32_, ds_lm_head_q8_bf16_, ds_lm_head_q8_f32_);
+        else for (std::size_t i = 0; i < layers_.size(); ++i) {
+            const auto& l = layers_[i]; const auto& d = layer_dsets_[i];
+            add(l.q_meta, d.wq_bf16, d.wq_f32, d.wq_q8_bf16, d.wq_q8_f32);
+            add(l.k_meta, d.wk_bf16, d.wk_f32, d.wk_q8_bf16, d.wk_q8_f32);
+            add(l.v_meta, d.wv_bf16, d.wv_f32, d.wv_q8_bf16, d.wv_q8_f32);
+            add(l.o_meta, d.wo_bf16, d.wo_f32, d.wo_q8_bf16, d.wo_q8_f32);
+            add(l.gate_meta, d.w_gate_bf16, d.w_gate_f32, d.w_gate_q8_bf16, d.w_gate_q8_f32);
+            add(l.up_meta, d.w_up_bf16, d.w_up_f32, d.w_up_q8_bf16, d.w_up_q8_f32);
+            add(l.down_meta, d.w_down_bf16, d.w_down_f32, d.w_down_q8_bf16, d.w_down_q8_f32);
+        }
+        for (const auto& [key, weights] : shapes) {
+            const QuantLinearWeight& w = *weights[0].w;
+            const std::string id = "vulkan." + std::to_string(backend_.caps_.device_index) + "." + std::to_string(static_cast<int>(w.format)) + "." +
+                                   std::to_string(w.rows) + "." + std::to_string(w.cols) + "." + std::to_string(bucket);
+            std::vector<int> cands{0};
+            for (std::size_t i = 0; i < std::size(VulkanBackend::kFewRows); ++i)
+                if (backend_.few_rows_pipe(w, i) && (VulkanBackend::kFewRows[i] == 1) == (bucket == 1) && (i < 2 || VulkanBackend::kFewRows[i - 1] < bucket))
+                    cands.push_back(static_cast<int>(i + 1));
+            if (cands.size() == 1 || !search_) continue;
+            if (const int stored = search_->lookup(id); std::find(cands.begin(), cands.end(), stored) != cands.end()) { kernels_[key] = stored; continue; }
+            if (!search_->can_tune()) { chosen_.erase(bucket * 2 + (head ? 1 : 0)); return; }
+            // Long enough for the clock of the host, then in turns
+            const std::size_t rows = std::min(bucket, head ? verify_cap_ : tok_cap_);
+            const double once = std::max(1e-6, time_kernel_locked(weights, rows, cands.back(), 1));
+            const int repeat = std::clamp(static_cast<int>(1.5e-3 / once), 1, 32);
+            std::vector<double> total(cands.size(), 0.0);
+            for (int round = 0; round < 4; ++round)
+                for (std::size_t i = 0; i < cands.size(); ++i) {
+                    const double s = time_kernel_locked(weights, rows, cands[i], repeat);
+                    ++search_->trials;
+                    if (s < 0.0) total[i] = 1e9;
+                    else if (round > 0) total[i] += s; // the first round wakes the GPU up
+                }
+            const std::size_t best = static_cast<std::size_t>(std::min_element(total.begin(), total.end()) - total.begin());
+            kernels_[key] = search_->choices[id] = cands[best];
+            if (std::getenv("DREX_VULKAN_TUNE_LOG")) {
+                std::fprintf(stderr, "[DREX Vulkan Tune] %3zu rows, format %d, %6zu x %5zu:", bucket, static_cast<int>(w.format), w.rows, w.cols);
+                for (std::size_t i = 0; i < cands.size(); ++i) std::fprintf(stderr, "  %s%d %.0f us%s", cands[i] ? "few" : "old", cands[i] ? static_cast<int>(VulkanBackend::kFewRows[cands[i] - 1]) : 0,
+                                                                            1e6 * total[i] / 3 / static_cast<double>(weights.size()), i == best ? "*" : "");
+                std::fprintf(stderr, "\n");
+            }
+        }
+    }
 
     std::size_t slot_bytes() const noexcept { return desc_layers_ * desc_nkv_ * desc_max_ * desc_hd_ * sizeof(bf16); } // of keys, and again of values
 
@@ -2600,6 +2763,8 @@ private:
         if (!ensure_scratch_locked(total_tok, B, std::max<std::size_t>(1, n_out))) {
             return fail(ErrorCode::OutOfDeviceMemory, "Vulkan resident scratch expansion failed");
         }
+        choose_kernels_locked(total_tok, false);
+        if (n_out > 0) choose_kernels_locked(n_out, true);
 
         std::memcpy(d_hidden_.mapped, hidden_in, total_tok * desc_H_ * sizeof(bf16));
         auto* meta = static_cast<std::uint32_t*>(d_meta_u32_.mapped);
@@ -2657,7 +2822,7 @@ private:
         auto op_needs_q8 = [&](const QuantLinearWeight& wmeta, std::size_t M) -> bool {
             VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
             bool is_scaled = false, supports_out_bf16 = false, needs_q8 = false;
-            return backend_.select_linear_pipe(wmeta, M, wmeta.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8) && needs_q8;
+            return select_pipe(wmeta, M, pipe, disp, is_scaled, supports_out_bf16, needs_q8) && needs_q8;
         };
         auto rec_quant_q8 = [&](VkDescriptorSet ds, std::size_t M, std::size_t K) {
             if (!rec_ok || !ds || !backend_.pipe_quant_q8_1_) { rec_ok = false; return; }
@@ -2678,7 +2843,7 @@ private:
             if (!rec_ok) return;
             VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
             bool is_scaled = false, supports_out_bf16 = false, needs_q8 = false;
-            if (!backend_.select_linear_pipe(wmeta, M, wmeta.cols, pipe, disp, is_scaled, supports_out_bf16, needs_q8)) {
+            if (!select_pipe(wmeta, M, pipe, disp, is_scaled, supports_out_bf16, needs_q8)) {
                 rec_ok = false;
                 return;
             }
@@ -2880,6 +3045,9 @@ private:
     std::size_t tok_cap_ = 0, b_cap_ = 0, verify_cap_ = 0;
 
     QuantLinearWeight lm_head_meta_{};
+    std::shared_ptr<strategy::KernelSearch> search_;
+    std::unordered_map<std::uint64_t, int>  kernels_;   // shape and rows -> kernel_choice()
+    std::set<std::size_t>                   chosen_;    // buckets that were measured, times two, plus one for the output layer
     std::vector<LayerDescSets> layer_dsets_;
     std::vector<SlotDescSets>  slot_dsets_;    // [slots, layers]; empty = every step runs as a batch of all slots
     std::size_t                num_slots_ = 0;
