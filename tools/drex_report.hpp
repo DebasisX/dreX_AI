@@ -266,16 +266,20 @@ inline void run_llama(Engine& e, const Options& o, const std::vector<Workload>& 
         if (const auto* v = r.get("backends"); v && v->is_string() && !e.meta.count("backends")) e.meta["backends"] = Value{v->as_string()};
     }
     if (!serve) return;
+    // On a GPU every number of clients runs twice, and the first pass is dropped: Vulkan compiles its shaders in there
+    const std::string clients = gpu ? npl + "," + npl : npl;
+    std::size_t warm_up = gpu ? static_cast<std::size_t>(std::count(npl.begin(), npl.end(), ',')) + 1 : 0;
     const std::string jl = run_program(llama_program(o.llama_dir, "llama-batched-bench"),
                                        "-m \"" + o.model.string() + "\" -ngl " + (gpu ? "99" : "0 -dev none") + " -t " + std::to_string(s.decode) + " -tb " +
                                            std::to_string(s.prompt) + (gpu || s.flash ? " -fa on" : " -fa off") + " -c " + std::to_string(max_ctx + 64) + " -npp " +
-                                           std::to_string(serve->prompt) + " -ntg " + std::to_string(serve->output) + " -npl " + npl + " --output-format jsonl");
+                                           std::to_string(serve->prompt) + " -ntg " + std::to_string(serve->output) + " -npl " + clients + " --output-format jsonl");
     std::istringstream lines(jl);
     for (std::string line; std::getline(lines, line);) {
         const auto b = line.find('{');
         if (b == std::string::npos) continue;
         auto r = drex::json::Parser(std::string_view(line).substr(b)).parse();
         if (!r || !r->get("speed")) continue;
+        if (warm_up > 0) { --warm_up; continue; }
         const Workload w{"serve", static_cast<std::size_t>(num(*r, "pp")), static_cast<std::size_t>(num(*r, "tg")), static_cast<std::size_t>(num(*r, "pl"))};
         e.add(w.name(), num(*r, "speed"));
         if (const double t = num(*r, "t_pp"); t > 0.0) e.add(w.first_name(), 1.0 / t);

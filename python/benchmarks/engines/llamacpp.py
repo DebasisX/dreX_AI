@@ -244,7 +244,8 @@ class LlamaCppEngine(Engine):
         cmd = [str(self.tools / _exe("llama-batched-bench")), "-m", str(self._model), "-c", str(ctx),
                "-ngl", str(self.ngl), *self.device, "-t", str(self._threads(cfg)), "-tb", str(self._threads(cfg, "pp")),
                "-fa", "on" if self.fa else "off",
-               "-npp", ",".join(map(str, npp)), "-ntg", ",".join(map(str, ntg)), "-npl", ",".join(map(str, npl)),
+               # On a GPU each batch size runs twice in one process and the second time counts: Vulkan compiles its shaders in the first
+               "-npp", ",".join(map(str, npp)), "-ntg", ",".join(map(str, ntg)), "-npl", ",".join(map(str, npl * (1 if self.config == "cpu" else 2))),
                "--output-format", "jsonl"]
         out: Dict[str, List[float]] = {}
         log(f"[llama.cpp] {self.label}: {' '.join(cmd[1:])}")
@@ -258,15 +259,18 @@ class LlamaCppEngine(Engine):
                 continue
             rows = _json_rows(proc.stdout + "\n" + proc.stderr)  # llama.cpp's LOG() stream varies by build
             for w in ws:
+                speed: Optional[float] = None
                 for r in rows:
                     if int(r.get("pl", 0)) != w.batch:
                         continue
                     if w.kind == "pp" and int(r["pp"]) == w.input_len and int(r["tg"]) == ntg[0]:
-                        out.setdefault(w.name, []).append(float(r["speed_pp"]))
+                        speed = float(r["speed_pp"])
                     elif w.kind == "tg" and int(r["pp"]) == 1 and int(r["tg"]) == w.output_len:
-                        out.setdefault(w.name, []).append(float(r["speed_tg"]))
+                        speed = float(r["speed_tg"])
                     elif w.kind == "pg" and int(r["pp"]) == w.input_len and int(r["tg"]) == w.output_len:
-                        out.setdefault(w.name, []).append(float(r["speed"]))
+                        speed = float(r["speed"])
+                if speed is not None:
+                    out.setdefault(w.name, []).append(speed)
         return out
 
 

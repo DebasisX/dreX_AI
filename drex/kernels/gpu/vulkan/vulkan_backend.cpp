@@ -2529,7 +2529,7 @@ private:
             for (std::size_t i = 0; bucket > kMostFewRows && weights[0].unpack && unpacks(w) && i < std::size(VulkanBackend::kMatrixTiles); ++i)
                 if (VulkanBackend::kMatrixTiles[i].rows >= 64 && VulkanBackend::kMatrixTiles[i].rows <= bucket && backend_.matrix_pipe(w, i, half_sums_, true)) cands.push_back(static_cast<int>(kUnpackFirst + i));
             if (cands.size() == 1 || !search_) continue;
-            if (const int stored = search_->lookup(id); std::find(cands.begin(), cands.end(), stored) != cands.end()) { kernels_[key] = stored; continue; }
+            if (const int stored = search_->lookup(id); std::find(cands.begin(), cands.end(), stored) != cands.end()) { kernels_[key] = stored; forget_recorded_locked(); continue; }
             if (!search_->can_tune()) { chosen_.erase(bucket * 2 + (head ? 1 : 0)); return; }
             // Long enough for the clock of the host, then in turns
             const std::size_t rows = std::min(bucket, head ? verify_cap_ : tok_cap_);
@@ -2545,6 +2545,7 @@ private:
                 }
             const std::size_t best = static_cast<std::size_t>(std::min_element(total.begin(), total.end()) - total.begin());
             kernels_[key] = search_->choices[id] = cands[best];
+            forget_recorded_locked(); // steps of this many rows may have been recorded with the rule of thumb
             if (std::getenv("DREX_VULKAN_TUNE_LOG")) {
                 std::fprintf(stderr, "[DREX Vulkan Tune] %3zu rows, format %d, %6zu x %5zu:", bucket, static_cast<int>(w.format), w.rows, w.cols);
                 for (std::size_t i = 0; i < cands.size(); ++i) std::fprintf(stderr, "  %s%zu %.0f us%s", cands[i] == 0 ? "old" : cands[i] < static_cast<int>(kMatrixFirst) ? "few" : cands[i] < static_cast<int>(kUnpackFirst) ? "matrix" : "unpack",
@@ -2568,6 +2569,7 @@ private:
     }
 
     bool make_desc_pool_locked(std::size_t slots) {
+        forget_recorded_locked();
         if (res_desc_pool_) backend_.vk_.vkDestroyDescriptorPool(backend_.dev_, res_desc_pool_, nullptr);
         res_desc_pool_ = 0;
         const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * (58 + 2 * slots) + 48));
@@ -2590,12 +2592,32 @@ private:
         return false;
     }
 
-    bool begin_locked() {
-        if (backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) != VK_SUCCESS || backend_.vk_.vkResetFences(backend_.dev_, 1, &res_fence_) != VK_SUCCESS) return false;
-        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    bool begin_locked(bool once = true) {
+        if (backend_.vk_.vkResetCommandBuffer(res_cmd_, 0) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo cbbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, once ? VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT : 0u, nullptr};
         return backend_.vk_.vkBeginCommandBuffer(res_cmd_, &cbbi) == VK_SUCCESS;
     }
+
+    // ---- Recorded steps ----
+    // Recording a step costs the CPU more than half a millisecond, for every token. The commands of two steps with the same shape are the same,
+    // because everything that depends on the position is in the table of the step (d_meta_u32_). So they are kept and submitted again.
+    // They name descriptor sets and pipelines: forget them when those change.
+    struct Recorded { VkCommandBuffer cmd = nullptr; std::uint64_t ops = 0, rows = 0; const void* readable = nullptr; };
+    static constexpr std::size_t kMostRecorded = 64;
+    std::map<std::vector<std::uint32_t>, Recorded> recorded_;
+    void forget_recorded_locked() noexcept {
+        for (auto& [key, r] : recorded_)
+            if (r.cmd) backend_.vk_.vkFreeCommandBuffers(backend_.dev_, backend_.cmd_pool_, 1, &r.cmd);
+        recorded_.clear();
+    }
+    VkCommandBuffer new_command_buffer_locked() {
+        VkCommandBuffer cmd = nullptr;
+        const VkCommandBufferAllocateInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, backend_.cmd_pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        return backend_.vk_.vkAllocateCommandBuffers(backend_.dev_, &info, &cmd) == VK_SUCCESS ? cmd : nullptr;
+    }
+
     bool submit_locked() {
+        if (backend_.vk_.vkResetFences(backend_.dev_, 1, &res_fence_) != VK_SUCCESS) return false;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &res_cmd_, 0, nullptr};
         return backend_.vk_.vkQueueSubmit(backend_.queue_, 1, &si, res_fence_) == VK_SUCCESS &&
                backend_.vk_.vkWaitForFences(backend_.dev_, 1, &res_fence_, 1, UINT64_MAX) == VK_SUCCESS;
@@ -2623,6 +2645,7 @@ private:
 
     bool rebuild_desc_sets_locked() {
         if (!res_desc_pool_) return false;
+        forget_recorded_locked();
         if (backend_.vk_.vkResetDescriptorPool(backend_.dev_, res_desc_pool_, 0) != VK_SUCCESS) return false;
 
         auto alloc_update = [&](VkDescriptorSetLayout dsl, const VkBufAlloc* bufs, int n) -> VkDescriptorSet {
@@ -2845,6 +2868,7 @@ private:
     }
 
     void free_scratch_locked() noexcept {
+        if (backend_.dev_) forget_recorded_locked();
         backend_.free_buf(d_hidden_);
         backend_.free_buf(d_host_);
         backend_.free_buf(d_unpacked_);
@@ -2870,6 +2894,7 @@ private:
 
     void destroy_locked() noexcept {
         if (backend_.dev_) {
+            forget_recorded_locked();
             if (res_fence_)     { backend_.vk_.vkDestroyFence(backend_.dev_, res_fence_, nullptr); res_fence_ = 0; }
             if (res_cmd_)       { backend_.vk_.vkFreeCommandBuffers(backend_.dev_, backend_.cmd_pool_, 1, &res_cmd_); res_cmd_ = nullptr; }
             if (res_desc_pool_) { backend_.vk_.vkDestroyDescriptorPool(backend_.dev_, res_desc_pool_, nullptr); res_desc_pool_ = 0; }
@@ -2974,7 +2999,29 @@ private:
         }
         for (std::size_t i = 0; run && i < n_out; ++i) lidx[i] = static_cast<std::uint32_t>(run->out_rows[i]);
 
-        if (!begin_locked()) return fail(ErrorCode::InternalError, "Vulkan resident reset failed");
+        // The shape of this step
+        std::vector<std::uint32_t> key{static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(n_out),
+                                       (hidden_out ? 1u : 0u) | (logits_out || (run && run->mapped_logits) ? 2u : 0u) | (tokens_out ? 4u : 0u) | (verify_all ? 8u : 0u) | (alone ? 16u : 0u) | (run ? 32u : 0u)};
+        for (std::size_t i = 0; i < seq_lens.size(); ++i) {
+            key.push_back(static_cast<std::uint32_t>(seq_lens[i]));
+            if (run) key.push_back(static_cast<std::uint32_t>(run->slots[i]));
+        }
+        Recorded step;
+        bool replay = false;
+        if (const auto it = recorded_.find(key); it != recorded_.end()) { step = it->second; replay = true; }
+        // Records into a command buffer of its own; res_cmd_ is what every helper writes to
+        struct Swap {
+            VkCommandBuffer& slot; VkCommandBuffer own;
+            ~Swap() { slot = own; }
+        } swap{res_cmd_, res_cmd_};
+        if (!replay) {
+            if (recorded_.size() >= kMostRecorded) forget_recorded_locked();
+            step.cmd = new_command_buffer_locked();
+            if (step.cmd) recorded_[key] = step; // owned by the cache from here on
+        }
+        if (step.cmd) res_cmd_ = step.cmd;
+        if (!replay && !begin_locked(step.cmd == nullptr)) { forget_recorded_locked(); return fail(ErrorCode::InternalError, "Vulkan resident reset failed"); }
+        if (!replay) {
 
         auto barrier = [&]() {
             VkMemoryBarrier mb{
@@ -3215,7 +3262,7 @@ private:
             }
         }
 
-        const void* readable = nullptr; // hidden states or logits
+        const void*& readable = step.readable; // hidden states or logits
         if (hidden_out || (run_lm_head && want_logits)) {
             const VkBufAlloc& from = hidden_out ? d_hidden_ : d_tmp_f32_;
             readable = from.mapped;
@@ -3228,9 +3275,17 @@ private:
             }
         }
         backend_.vk_.vkEndCommandBuffer(res_cmd_);
+        step.ops = ops;
+        step.rows = rows;
         if (!rec_ok) {
+            if (step.cmd) backend_.vk_.vkFreeCommandBuffers(backend_.dev_, backend_.cmd_pool_, 1, &step.cmd);
+            recorded_.erase(key);
             return fail(ErrorCode::InternalError, "Vulkan resident command recording failed");
         }
+        if (step.cmd) recorded_[key] = step;
+        }
+        const void* const readable = step.readable;
+        const bool want_logits = logits_out != nullptr || (run && run->mapped_logits);
 
         if (!submit_locked()) return fail(ErrorCode::DeviceLost, "Vulkan resident queue submit/wait failed");
 
@@ -3252,8 +3307,8 @@ private:
             for (std::size_t i = 0; i < n_out; ++i) (*tokens_out)[i] = static_cast<std::size_t>(ids[i]);
         }
 
-        out_linear_ops += ops;
-        out_linear_rows += rows;
+        out_linear_ops += step.ops;
+        out_linear_rows += step.rows;
         return {};
     }
 

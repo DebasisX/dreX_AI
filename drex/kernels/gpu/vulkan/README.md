@@ -4,6 +4,10 @@
 
 After editing a shader run `python3 scripts/codegen/compile_vulkan_shaders.py` (needs `glslc`, optional `spirv-val`) and commit the regenerated `vulkan_spirv.hpp`. Runs on Mesa lavapipe for CI parity tests.
 
+**Recorded steps:** `run_impl()` keeps the command buffer of every step shape (`recorded_`) and submits it again. So nothing that changes from token to
+token may go into a push constant or a dispatch size: it belongs into the table of the step (`d_meta_u32_`). Whatever replaces descriptor
+sets, buffers or kernel choices calls `forget_recorded_locked()`.
+
 **Matrix units:** `drex_gemm_coopmat.comp` uses `VK_NV_cooperative_matrix2`. `kMatrixTiles` in the engine and `VARIANTS` in the compile script list the same
 tile sizes. `matrix_tile_allowed()` compares each with what the driver reports: outputs and rows must be multiples of granularities
 that depend on the invocations of a workgroup (16 and 16 with 64, 32 and 16 with 128, 32 and 32 with 256 on an RTX 5050). Drivers accept a shader that breaks this

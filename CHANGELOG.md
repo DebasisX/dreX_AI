@@ -44,6 +44,10 @@
 - **Vulkan keeps its working buffers in video memory.** The hidden state lived in system memory, so every layer read it over the bus.
   With all of this, prompts of 1024 tokens on an RTX 5050 run at 23200 tokens/s for Qwen2.5-0.5B Q4_0 (before: 7500, llama.cpp's Vulkan
   build: 19500), 9100 for Gemma-3-1B Q8_0 (4500, 11700) and 9800 for Llama-3.2-1B F16 (6100, 11800).
+- **Vulkan submits recorded steps again** instead of recording hundreds of commands for every token. Generation with Qwen2.5-0.5B Q4_0 on an
+  RTX 5050: about 420 instead of 320 tokens/s (llama.cpp's Vulkan build: 358).
+- **Fixed (benchmarks):** llama.cpp's serving runs on a GPU included the compilation of its Vulkan shaders. Every number of clients runs twice now,
+  and the second time counts.
 - **Fixed: the Python module could not use CUDA** when NVIDIA's compiler and BLAS were only reachable through PATH, which Python does not
   search. It quietly ran on Vulkan. It adds their folders now.
 - **Vulkan shaders for a few rows** (running requests, short prompts): every weight is read once for up to 16 rows, instead of 64-row tiles that

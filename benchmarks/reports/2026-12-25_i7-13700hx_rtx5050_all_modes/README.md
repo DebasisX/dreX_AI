@@ -77,4 +77,21 @@ llama.cpp on the CPU: 24 threads for prompts, 6 for generation, flash attention 
 
 - One laptop. Its cooling matters: after about ten seconds of full load the CPU loses a fifth of its speed, for every engine alike.
 - The ties are mostly Llama F16, where memory speed limits both engines, and Gemma prompts of 512 tokens on the GPU.
-- Vulkan is not part of this report. With several clients llama.cpp's Vulkan build still generates faster than dreX in most cases.
+- Vulkan is not part of the report above, see the next section.
+
+## Vulkan, later the same day
+
+The same laptop without CUDA, with the Vulkan engine after its rewrite for matrix units. Total tokens per second (prompts of 128, 64 tokens
+each), means of three rounds in turns with `llama-batched-bench` of llama.cpp b13333, Vulkan build; its first pass, which compiles its shaders, is not
+counted. These numbers come from a separate script, so they are not in `win_matrix.json`.
+
+| Clients | Qwen dreX | llama.cpp | | Gemma dreX | llama.cpp | | Llama dreX | llama.cpp | |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1,069 | 1,000 | +7% | 492 | 475 | +4% | 346 | 340 | +2% |
+| 2 | 1,904 | 1,573 | +21% | 942 | 855 | +10% | 655 | 631 | +4% |
+| 4 | 3,448 | 2,126 | +62% | 1,757 | 1,192 | +47% | 1,193 | 1,106 | +8% |
+| 8 | 5,681 | 4,357 | +30% | 2,805 | 2,523 | +11% | 2,114 | 2,168 | -2% |
+| 16 | 7,702 | 6,748 | +14% | 3,806 | 3,860 | -1% | 3,387 | 3,554 | -5% |
+
+Lost: Llama F16 with 16 clients. The first token also comes later than with llama.cpp for Gemma and Llama (223 against about 160 ms with 16
+clients), because prompts of these two models still run 20 to 25% slower.
