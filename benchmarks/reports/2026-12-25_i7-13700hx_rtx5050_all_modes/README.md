@@ -81,17 +81,26 @@ llama.cpp on the CPU: 24 threads for prompts, 6 for generation, flash attention 
 
 ## Vulkan, later the same day
 
-The same laptop without CUDA, with the Vulkan engine after its rewrite for matrix units. Total tokens per second (prompts of 128, 64 tokens
-each), means of three rounds in turns with `llama-batched-bench` of llama.cpp b13333, Vulkan build; its first pass, which compiles its shaders, is not
-counted. These numbers come from a separate script, so they are not in `win_matrix.json`.
+The same laptop without CUDA, with the Vulkan engine after its rewrite for matrix units. Means of three rounds in turns with llama.cpp b13333, Vulkan
+build, whose first pass (it compiles its shaders) is not counted. These numbers come from separate scripts, so they are not in `win_matrix.json`.
 
-| Clients | Qwen dreX | llama.cpp | | Gemma dreX | llama.cpp | | Llama dreX | llama.cpp | |
+**Prompts**, tokens per second (`llama-bench -fa 1`):
+
+| Tokens | Gemma dreX | llama.cpp | | Llama dreX | llama.cpp | | Qwen dreX | llama.cpp | |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1,069 | 1,000 | +7% | 492 | 475 | +4% | 346 | 340 | +2% |
-| 2 | 1,904 | 1,573 | +21% | 942 | 855 | +10% | 655 | 631 | +4% |
-| 4 | 3,448 | 2,126 | +62% | 1,757 | 1,192 | +47% | 1,193 | 1,106 | +8% |
-| 8 | 5,681 | 4,357 | +30% | 2,805 | 2,523 | +11% | 2,114 | 2,168 | -2% |
-| 16 | 7,702 | 6,748 | +14% | 3,806 | 3,860 | -1% | 3,387 | 3,554 | -5% |
+| 128 | 9,544 | 9,299 | +3% | 7,933 | 8,154 | -3% | 15,674 | 13,531 | +16% |
+| 512 | 15,227 | 12,506 | +22% | 12,114 | 11,758 | +3% | 25,801 | 21,016 | +23% |
+| 1024 | 16,297 | 11,751 | +39% | 13,192 | 11,573 | +14% | 28,769 | 19,321 | +49% |
+| 2048 | 15,241 | 11,180 | +36% | 12,095 | 10,491 | +15% | 25,362 | 18,711 | +36% |
 
-Lost: Llama F16 with 16 clients. The first token also comes later than with llama.cpp for Gemma and Llama (223 against about 160 ms with 16
-clients), because prompts of these two models still run 20 to 25% slower.
+**Serving**, total tokens per second (prompts of 128, 64 tokens each, `llama-batched-bench -fa on`):
+
+| Clients | Gemma dreX | llama.cpp | | Llama dreX | llama.cpp | | Qwen dreX | llama.cpp | |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 519 | 506 | +3% | 348 | 336 | +4% | 1,179 | 1,009 | +17% |
+| 4 | 1,946 | 1,218 | +60% | 1,301 | 1,115 | +17% | 4,031 | 2,217 | +82% |
+| 8 | 3,518 | 2,574 | +37% | 2,473 | 2,143 | +15% | 6,282 | 4,077 | +54% |
+| 16 | 4,952 | 3,840 | +29% | 4,374 | 3,558 | +23% | 9,424 | 6,669 | +41% |
+
+Lost: Llama F16 with prompts of 128 tokens. Repeated measurements of that case, and of Gemma at the same length, varied between -7% and +3%. In
+an earlier set of rounds for Gemma one round with 8 and 16 clients ran at a third of the speed; ten runs after that did not repeat it.

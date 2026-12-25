@@ -42,12 +42,17 @@
   tile sizes per shape and number of rows, and asks the driver which ones it allows: a tile that breaks its rules gives wrong
   numbers, not an error.
 - **Vulkan keeps its working buffers in video memory.** The hidden state lived in system memory, so every layer read it over the bus.
-  With all of this, prompts of 1024 tokens on an RTX 5050 run at 23200 tokens/s for Qwen2.5-0.5B Q4_0 (before: 7500, llama.cpp's Vulkan
-  build: 19500), 9100 for Gemma-3-1B Q8_0 (4500, 11700) and 9800 for Llama-3.2-1B F16 (6100, 11800).
+- **Prompts on Vulkan:** Q8_0 and Q4_0 weights are unpacked once at load time and stay in video memory as F16 next to the original, if there is room.
+  Sums of long prompts run in F16, with a check after every step and F32 as the fallback. Pieces of a prompt follow the measured speed of the GPU instead
+  of a fixed limit. On an RTX 5050, 1024 tokens: 16300
+  tokens/s for Gemma-3-1B Q8_0 (4500 before the matrix units, llama.cpp's Vulkan build: 11800), 13200 for Llama-3.2-1B F16 (6100, 11600) and
+  28800 for Qwen2.5-0.5B Q4_0 (7500, 19300).
 - **Vulkan submits recorded steps again** instead of recording hundreds of commands for every token. Generation with Qwen2.5-0.5B Q4_0 on an
   RTX 5050: about 420 instead of 320 tokens/s (llama.cpp's Vulkan build: 358).
 - **Fixed (benchmarks):** llama.cpp's serving runs on a GPU included the compilation of its Vulkan shaders. Every number of clients runs twice now,
   and the second time counts.
+- **Known gap (CUDA):** with F16 weights the CUDA engine sums prompts in F16 too, but does not look for an overflow. A model whose sums go beyond 65504
+  would give wrong results there. None of the tested models does.
 - **Fixed: the Python module could not use CUDA** when NVIDIA's compiler and BLAS were only reachable through PATH, which Python does not
   search. It quietly ran on Vulkan. It adds their folders now.
 - **Vulkan shaders for a few rows** (running requests, short prompts): every weight is read once for up to 16 rows, instead of 64-row tiles that

@@ -13,6 +13,18 @@ tile sizes. `matrix_tile_allowed()` compares each with what the driver reports: 
 that depend on the invocations of a workgroup (16 and 16 with 64, 32 and 16 with 128, 32 and 32 with 256 on an RTX 5050). Drivers accept a shader that breaks this
 and compute wrong numbers, so never skip the check, and run `serving_slots_match_single_requests` after changing a tile.
 
+**Quantized weights in prompts:** unpacking a Q8_0 or Q4_0 matrix takes as long as multiplying a few hundred rows with it, so `copy_weights_locked()` unpacks
+them once at load time and keeps the F16 copies in video memory, for at most half of what is left. Single tokens read the original. Without
+room for a copy `drex_unpack_f16.comp` runs in every step. The copies are dropped when serving slots need the space.
+
+**Sums in F16** are up to twice as fast as in F32 and end at 65504. `half_sums()` allows them for Q and K only with a proof from the length of the weight rows,
+because an overflow there could go unnoticed. Everywhere else `drex_all_finite.comp` looks at the hidden state after the step: an overflow stays
+visible as infinite or not a number, the step runs again in F32, and so does everything after it. `long_prompts_survive_sums_beyond_f16` tests
+this with a model that goes far beyond the range.
+
+**Activations in F16:** norms, activation functions and attention write F16 when all matrices that read the result take it (`half_input_pipe()`), which saves a
+conversion in every tile and keeps three more bits.
+
 `drex_res_attention_coopmat.comp` does the attention of prompts with two such products per 64 tokens, for one or more sequences in a step. Sequences with
 fewer than 16 new tokens, heads of other sizes than 64, 128 and 256, and GPUs without these units use the older attention shaders.
 

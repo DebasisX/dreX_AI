@@ -4,7 +4,7 @@
 // A workgroup owns one tile of BM rows and BN outputs and walks through the columns BK at a time. The driver spreads tiles, loads and
 // products over its LANES invocations; elements beyond the end of a tensor read as zero and are not stored. (Layouts without this
 // clamping were slower on an RTX 5050.) Activations are BF16. They become F16 for F16 and quantized weights, which holds every BF16 value in
-// the range of a normalized activation.
+// the range of a normalized activation. With X_F16 they are F16 already.
 //
 // The product is weights * activations^T, so the weights are read in the order they are stored. The other way round was 10 to 28% slower,
 // and so were plain loads (coopMatLoad).
@@ -33,7 +33,12 @@ struct Block { float16_t d; int8_t q[32]; };
 struct Block { float16_t d; uint8_t q[16]; };
 #endif
 
-layout(std430, binding = 0) readonly  buffer XBuf { bfloat16_t x[]; };
+#ifdef X_F16
+#define X_TYPE float16_t // the step before wrote F16: nothing to convert, and three more bits
+#else
+#define X_TYPE bfloat16_t
+#endif
+layout(std430, binding = 0) readonly  buffer XBuf { X_TYPE x[]; };
 #if defined(WEIGHTS_F16)
 layout(std430, binding = 1) readonly  buffer WBuf { float16_t w[]; };
 #elif defined(WEIGHTS_BF16)
@@ -85,7 +90,7 @@ void main() {
 
     coopmat<SUM, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator> sum = coopmat<SUM, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator>(0.0);
     for (uint k = 0u; k < pc.K; k += uint(BK)) {
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, BK, BM, gl_MatrixUseB> xb;
+        coopmat<X_TYPE, gl_ScopeWorkgroup, BK, BM, gl_MatrixUseB> xb;
         coopMatLoadTensorNV(xb, x, 0, sliceTensorLayoutNV(rows, m0, BM, k, BK), transposed);
 #if defined(WEIGHTS_BF16)
         coopmat<bfloat16_t, gl_ScopeWorkgroup, BN, BK, gl_MatrixUseA> a;

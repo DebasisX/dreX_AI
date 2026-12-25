@@ -9,7 +9,7 @@ layout(std430, binding = 3) writeonly buffer B3  { uint buf3[]; };
 layout(push_constant) uniform PC {
     uint n_items;
     uint param1;
-    uint mode; // 0=res_add, 1=swiglu, 2=gather_last, 3=f32_to_bf16, 4=bf16_to_f32, 5=geglu
+    uint mode; // 0=res_add, 1=swiglu, 2=gather_last, 3=f32_to_bf16, 4=bf16_to_f32, 5=geglu, 6=swiglu and 7=geglu with F16 output
 } pc;
 
 vec2 unpack_bf16x2(uint w) {
@@ -54,10 +54,11 @@ void main() {
 
     if (pc.mode == 0u) {
         buf0[gid] = pack_bf16x2(unpack_bf16x2(buf0[gid]) + unpack_bf16x2(buf1[gid]));
-    } else if (pc.mode == 1u) {
+    } else if (pc.mode == 1u || pc.mode == 6u) {
         vec2 g = unpack_bf16x2(buf0[gid]);
         vec2 u = unpack_bf16x2(buf1[gid]);
-        buf0[gid] = pack_bf16x2(vec2(silu_f32(g.x) * u.x, silu_f32(g.y) * u.y));
+        vec2 y = vec2(silu_f32(g.x) * u.x, silu_f32(g.y) * u.y);
+        buf0[gid] = pc.mode == 6u ? packHalf2x16(y) : pack_bf16x2(y);
     } else if (pc.mode == 3u) {
         float f0 = uintBitsToFloat(buf1[gid * 2u]);
         float f1 = uintBitsToFloat(buf1[gid * 2u + 1u]);
@@ -66,9 +67,10 @@ void main() {
         uint w = buf1[gid >> 1u];
         uint bits = ((gid & 1u) == 0u) ? (w & 0xFFFFu) : (w >> 16u);
         buf3[gid] = bits << 16u;
-    } else if (pc.mode == 5u) {
+    } else if (pc.mode == 5u || pc.mode == 7u) {
         vec2 g = unpack_bf16x2(buf0[gid]);
         vec2 u = unpack_bf16x2(buf1[gid]);
-        buf0[gid] = pack_bf16x2(vec2(geglu_f32(g.x) * u.x, geglu_f32(g.y) * u.y));
+        vec2 y = vec2(geglu_f32(g.x) * u.x, geglu_f32(g.y) * u.y);
+        buf0[gid] = pc.mode == 7u ? packHalf2x16(y) : pack_bf16x2(y);
     }
 }

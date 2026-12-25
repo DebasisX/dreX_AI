@@ -41,8 +41,8 @@ VARIANTS: Dict[str, Dict[str, List[str]]] = {
     # By tile: rows, outputs, columns, invocations, type of the sums. Must match VulkanBackend::kMatrixTiles, which asks the driver whether it
     # allows them: a tile that breaks its rules (16 rows with 128 invocations, on an RTX 5050) gives wrong numbers, not an error.
     "drex_gemm_coopmat": {
-        f"{fmt}_{i}": [f"WEIGHTS_{fmt.upper()}", f"BM={bm}", f"BN={bn}", f"BK={bk}", f"LANES={lanes}", f"SUM={total if fmt != 'bf16' else 'float'}"]
-        for fmt in ("q8_0", "q4_0", "f16", "bf16")
+        f"{fmt}_{i}{x}": [f"WEIGHTS_{fmt.upper()}", f"BM={bm}", f"BN={bn}", f"BK={bk}", f"LANES={lanes}", f"SUM={total if fmt != 'bf16' else 'float'}", *(["X_F16"] if x else [])]
+        for fmt in ("q8_0", "q4_0", "f16", "bf16") for x in ("", "h")
         for i, (bm, bn, bk, lanes, total) in enumerate((
             (16, 16, 64, 64, "float"),
             (16, 64, 64 if fmt.startswith("q") else 128, 128, "float"),
@@ -51,7 +51,11 @@ VARIANTS: Dict[str, Dict[str, List[str]]] = {
             (128, 128, 64, 128, "float16_t"),
             (128, 128, 32, 128, "float16_t"),
             (256, 128, 32, 128, "float16_t"),
+            (64, 128, 64, 128, "float16_t"),
+            (128, 256, 32, 128, "float16_t"),
+            (64, 64, 64, 128, "float16_t"),
         ))
+        if not x or (total != "float" and fmt != "bf16")  # "h": activations in F16, for the tiles that sum in F16
     },
 }
 

@@ -30,8 +30,8 @@ struct Model {
     std::list<std::vector<bf16>> halves;
     std::mt19937 rng{7};
 
-    QuantLinearWeight weight(WeightFormat fmt, std::size_t rows, std::size_t cols) {
-        std::normal_distribution<float> normal(0.0f, 1.0f / std::sqrt(static_cast<float>(cols)));
+    QuantLinearWeight weight(WeightFormat fmt, std::size_t rows, std::size_t cols, float scale = 1.0f) {
+        std::normal_distribution<float> normal(0.0f, scale / std::sqrt(static_cast<float>(cols)));
         std::vector<float> w(rows * cols);
         for (float& x : w) x = normal(rng);
         if (fmt == WeightFormat::BF16) {
@@ -67,7 +67,8 @@ struct Model {
     }
     const bf16* ones(std::size_t n) { return halves.emplace_back(n, bf16::from_float(1.0f)).data(); }
 
-    explicit Model(WeightFormat fmt) {
+    // `loud`: the last product of the feed-forward block adds up to about this much
+    explicit Model(WeightFormat fmt, float loud = 1.0f) {
         desc.hidden_size = H; desc.intermediate_size = I; desc.vocab_size = V; desc.num_heads = kHeads; desc.num_kv_heads = kKvHeads;
         desc.head_dim = desc.rotary_dim = kHead; desc.max_seq_len = kMaxSeq; desc.max_batch_size = 1;
         desc.has_lm_head = true; desc.final_norm_eps = 1e-5f; desc.final_norm_w = ones(H); desc.lm_head_w = weight(fmt, V, H);
@@ -84,7 +85,7 @@ struct Model {
             d.norm_eps = 1e-5f; d.in_norm_w = ones(H); d.post_norm_w = ones(H);
             d.wq = weight(fmt, kHeads * kHead, H); d.wk = weight(fmt, kKvHeads * kHead, H); d.wv = weight(fmt, kKvHeads * kHead, H);
             d.wo = weight(fmt, H, kHeads * kHead);
-            d.w_gate = weight(fmt, I, H); d.w_up = weight(fmt, I, H); d.w_down = weight(fmt, H, I);
+            d.w_gate = weight(fmt, I, H); d.w_up = weight(fmt, I, H, std::sqrt(loud)); d.w_down = weight(fmt, H, I, std::sqrt(loud));
             d.bq = floats.emplace_back(kHeads * kHead, 0.05f).data();
             d.bk = floats.emplace_back(kKvHeads * kHead, -0.03f).data();
             d.bv = floats.emplace_back(kKvHeads * kHead, 0.02f).data();
@@ -228,6 +229,55 @@ DREX_TEST(serving_slots_match_single_requests, "hal,hardware,resident,serving") 
             }
             t.expect(x.error.empty(), x.error);
             std::printf("  %-12s largest difference %.2f%%\n", what.c_str(), 100.0 * worst);
+        }
+    }
+    if (engines == 0) t.skip("no GPU here has serving slots");
+}
+
+// Long prompts may be summed in F16, which ends at 65504. This model goes far beyond that: a prompt in one step must give what it gives in pieces
+// of 16 tokens, which are summed in F32.
+DREX_TEST(long_prompts_survive_sums_beyond_f16, "hal,hardware,resident,serving") {
+    std::size_t engines = 0;
+    for (auto& gpu : gpus()) {
+        for (const WeightFormat fmt : {WeightFormat::GGUF_Q4_0, WeightFormat::GGUF_Q8_0, WeightFormat::F16, WeightFormat::BF16}) {
+            for (const float loud : {1.0f, 3.0e5f}) {
+                // Known gap: with F16 weights the CUDA engine sums prompts in F16 without looking for an overflow, and fails here
+                if (loud > 1.0f && gpu->kind() != BackendKind::Vulkan) continue;
+                Model model(fmt, loud);
+                const std::string what = std::string(backend_kind_name(gpu->kind())) + " " + name_of(fmt) + (loud > 1.0f ? ", sums beyond F16" : "");
+                Sequence s{kMaxSeq - 4, {}, {}};
+                std::normal_distribution<float> normal(0.0f, 1.0f);
+                s.hidden.resize((s.prompt + 1) * H);
+                for (bf16& x : s.hidden) x = bf16::from_float(normal(model.rng));
+                const auto search = std::make_shared<strategy::KernelSearch>();
+                const auto make = [&] {
+                    Engine x;
+                    model.desc.kernel_search = search;
+                    if (auto e = gpu->create_resident_transformer(model.desc)) x.e = std::move(*e);
+                    if (x.e && x.e->reserve_slots(2) != 2) x.e.reset();
+                    return x;
+                };
+                Engine x = make();
+                if (!x.e) continue;
+                ++engines;
+                // A model as small as this one may well be fastest with shaders that sum in F32. Vulkan: take the first tile that sums in F16
+                // wherever there is one (`VulkanResidentTransformer::kernel_choice`: 5 tiles for few rows, then 10 matrix tiles, then the same 10 for copies)
+                (void)x.step({{&s, 1, 0, s.prompt, true}});
+                std::size_t forced = 0;
+                for (auto& [id, choice] : search->choices)
+                    if (id.starts_with("vulkan.") && id.find(".128.half") != std::string::npos) { choice = id.ends_with(".copy") ? 15 + 4 : 5 + 4; ++forced; }
+                if (forced > 0) x = make();
+                std::vector<std::vector<float>> pieces;
+                for (std::size_t at = 0; at < s.prompt; at += 16) pieces = x.step({{&s, 0, at, std::min(at + 16, s.prompt), at + 16 >= s.prompt}});
+                const auto after_pieces = x.step({{&s, 0, s.prompt, s.prompt + 1, true}});
+                for (int again = 0; again < 2; ++again) {
+                    const auto whole = x.step({{&s, 1, 0, s.prompt, true}});
+                    const auto after = x.step({{&s, 1, s.prompt, s.prompt + 1, true}}); // reads the keys and values of the prompt
+                    if (!t.expect(whole.size() == 1 && after.size() == 1 && pieces.size() == 1 && after_pieces.size() == 1, what + ": " + x.error)) break;
+                    const double d = std::max(difference(whole[0], pieces[0]), difference(after[0], after_pieces[0]));
+                    t.expect(d < 0.05, what + ": differs by " + std::to_string(100.0 * d) + "%");
+                }
+            }
         }
     }
     if (engines == 0) t.skip("no GPU here has serving slots");

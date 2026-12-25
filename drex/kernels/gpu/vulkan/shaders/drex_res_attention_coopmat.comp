@@ -21,6 +21,7 @@ layout(std430, binding = 0) readonly  buffer QBuf { bfloat16_t q[]; };
 layout(std430, binding = 1) readonly  buffer KCB  { bfloat16_t k_cache[]; };
 layout(std430, binding = 2) readonly  buffer VCB  { bfloat16_t v_cache[]; };
 layout(std430, binding = 3) writeonly buffer OBuf { bfloat16_t o[]; };
+layout(std430, binding = 3) writeonly buffer OBufH { float16_t o_half[]; };
 layout(std430, binding = 4) readonly  buffer MTB  { uint meta_u32[]; };
 
 layout(push_constant) uniform PC {
@@ -35,6 +36,7 @@ layout(push_constant) uniform PC {
     float scale;
     uint  sliding_window;
     uint  seq;            // which sequence of the table
+    uint  half_out;       // write F16 instead of BF16
 } pc;
 
 #define ACC(R, C) coopmat<float, gl_ScopeWorkgroup, R, C, gl_MatrixUseAccumulator>
@@ -105,5 +107,6 @@ void main() {
     ACC(G, D) weight_d;
     coopMatReduceNV(weight_d, weight, gl_CooperativeMatrixReduceRowNV, larger);
     coopMatPerElementNV(sum, sum, over, weight_d);
-    coopMatStoreTensorNV(coopmat<bfloat16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseAccumulator>(sum), o, 0, queries);
+    if (pc.half_out != 0u) coopMatStoreTensorNV(coopmat<float16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseAccumulator>(sum), o_half, 0, queries);
+    else coopMatStoreTensorNV(coopmat<bfloat16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseAccumulator>(sum), o, 0, queries);
 }

@@ -11,7 +11,7 @@ layout(push_constant) uniform PC {
     uint  D;
     float eps;
     int   zero_centered;
-    uint  mode; // 0 = rmsnorm(delta -> out), 1 = res += delta; out = rmsnorm(res)
+    uint  mode; // bit 0: 0 = rmsnorm(delta -> out), 1 = res += delta; out = rmsnorm(res). Bit 1: write F16 instead of BF16
 } pc;
 
 shared float smem[64];
@@ -40,7 +40,7 @@ void main() {
     float ss = 0.0;
     for (uint p = tid; p < n_pairs; p += 64u) {
         vec2 x = unpack_bf16x2(delta_u32[row_p + p]);
-        if (pc.mode != 0u) {
+        if ((pc.mode & 1u) != 0u) {
             vec2 r = unpack_bf16x2(res_u32[row_p + p]) + x;
             uint rw = pack_bf16x2(r);
             res_u32[row_p + p] = rw;
@@ -57,9 +57,10 @@ void main() {
     }
     float inv = inversesqrt(smem[0] / float(pc.D) + pc.eps);
     for (uint p = tid; p < n_pairs; p += 64u) {
-        vec2 x = unpack_bf16x2(pc.mode != 0u ? res_u32[row_p + p] : delta_u32[row_p + p]);
+        vec2 x = unpack_bf16x2((pc.mode & 1u) != 0u ? res_u32[row_p + p] : delta_u32[row_p + p]);
         vec2 g = unpack_bf16x2(gamma_u32[p]);
         vec2 sc = (pc.zero_centered != 0) ? (vec2(1.0) + g) : g;
-        out_u32[row_p + p] = pack_bf16x2(x * inv * sc);
+        vec2 y = x * inv * sc;
+        out_u32[row_p + p] = (pc.mode & 2u) != 0u ? packHalf2x16(y) : pack_bf16x2(y);
     }
 }

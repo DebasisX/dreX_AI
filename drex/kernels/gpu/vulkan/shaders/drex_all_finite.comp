@@ -1,0 +1,21 @@
+#version 450
+// Sets a flag when one of `words` pairs of BF16 is infinite or not a number. After a step that summed products in F16: a sum that left the range of
+// F16 is infinite, and neither additions nor norms can turn that into a finite number again.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { uint x_u32[]; };
+layout(std430, binding = 1) buffer FBuf { uint found; };
+
+layout(push_constant) uniform PC {
+    uint words;
+    uint unused;
+} pc;
+
+void main() {
+    bool bad = false;
+    for (uint i = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x, end = min(pc.words, (gl_WorkGroupID.x + 1u) * 1024u); i < end; i += 64u) {
+        uint w = x_u32[i];
+        bad = bad || (w & 0x7F800000u) == 0x7F800000u || (w & 0x7F80u) == 0x7F80u;
+    }
+    if (bad) atomicOr(found, 1u);
+}
