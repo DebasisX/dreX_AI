@@ -37,6 +37,14 @@
   through Vulkan: 353 instead of 16 tokens/s.
 - **Serving on Vulkan GPUs** works like on CUDA: a place in GPU memory for every request, sampled requests, prompt pieces, shared prefixes,
   pausing and guesses. Total speed with 1 to 8 clients is 2.2 to 5 times that of the old path (three models, one run each).
+- **Vulkan uses the matrix units of NVIDIA GPUs** (`VK_NV_cooperative_matrix2`, `VK_KHR_shader_bfloat16`) for prompts and for 2 and more
+  running requests. Q8_0 and Q4_0 layers can be unpacked once per step instead of once per tile. The engine times tile sizes per shape and number
+  of rows, and asks the driver which ones it allows: a tile that breaks its rules gives wrong numbers, not an error.
+- **Vulkan keeps its working buffers in video memory.** The hidden state lived in system memory, so every layer read it over the bus.
+  Together with the matrix units, prompts of 512 tokens on an RTX 5050 run at 17000 tokens/s for Qwen2.5-0.5B Q4_0 and about 9000 for
+  Gemma-3-1B Q8_0 and Llama-3.2-1B F16. llama.cpp's Vulkan build is still faster there (20400, 12300, 11800).
+- **Fixed: the Python module could not use CUDA** when NVIDIA's compiler and BLAS were only reachable through PATH, which Python does not
+  search. It quietly ran on Vulkan. It adds their folders now.
 - **Vulkan shaders for a few rows** (running requests, short prompts): every weight is read once for up to 16 rows, instead of 64-row tiles that
   are mostly empty. A layer runs 2 to 4 times faster with 2 to 16 rows, and 8 clients get 2.3 to 2.4 times the output on an RTX 5050. The
   engine times the variants for each shape and number of rows on the GPU at hand and stores the choice.

@@ -65,6 +65,13 @@ enum class LinDispatch : std::uint8_t {
     FewRows4   = 7,
     FewRows8   = 8,
     FewRows16  = 9,
+    Matrix0    = 10, // drex_gemm_coopmat, by tile size (kMatrixTiles)
+    Matrix1    = 11,
+    Matrix2    = 12,
+    Matrix3    = 13,
+    Matrix4    = 14,
+    Matrix5    = 15,
+    Matrix6    = 16,
 };
 
 struct VkLinearScaledPC {
@@ -240,6 +247,7 @@ public:
 
         // Probe VK_KHR_shader_float16_int8 + VK_KHR_16bit_storage + VK_KHR_shader_integer_dot_product
         bool has_ext_f16i8 = false, has_ext_16bit = false, has_ext_dp4a = false;
+        int  matrix_exts = 0; // of the three that drex_gemm_coopmat needs
         if (vk_.vkEnumerateDeviceExtensionProperties) {
             std::uint32_t ext_cnt = 0;
             if (vk_.vkEnumerateDeviceExtensionProperties(phys_, nullptr, &ext_cnt, nullptr) == VK_SUCCESS && ext_cnt > 0) {
@@ -249,6 +257,8 @@ public:
                         if (std::strcmp(ex.extensionName, "VK_KHR_shader_float16_int8") == 0) has_ext_f16i8 = true;
                         else if (std::strcmp(ex.extensionName, "VK_KHR_16bit_storage") == 0) has_ext_16bit = true;
                         else if (std::strcmp(ex.extensionName, "VK_KHR_shader_integer_dot_product") == 0) has_ext_dp4a = true;
+                        else if (std::strcmp(ex.extensionName, "VK_KHR_cooperative_matrix") == 0 || std::strcmp(ex.extensionName, "VK_NV_cooperative_matrix2") == 0 ||
+                                 std::strcmp(ex.extensionName, "VK_KHR_shader_bfloat16") == 0) ++matrix_exts;
                     }
                 }
             }
@@ -263,6 +273,16 @@ public:
         s16_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
         s16_feats.pNext = &f16_feats;
 
+        VkPhysicalDeviceCooperativeMatrix2FeaturesNV cm2_feats{};
+        cm2_feats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm_feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR, &cm2_feats, 0, 0};
+        VkPhysicalDeviceBufferDeviceAddressFeatures address_feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, &cm_feats, 0, 0, 0};
+        VkPhysicalDeviceVulkanMemoryModelFeatures memory_feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES, &address_feats, 0, 0, 0};
+        VkPhysicalDevice8BitStorageFeatures s8_feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, &memory_feats, 0, 0, 0};
+        VkPhysicalDeviceShaderBfloat16FeaturesKHR bf16_feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR, &s8_feats, 0, 0, 0};
+        const bool ask_matrix = matrix_exts == 3 && chosen_props.apiVersion >= VK_API_VERSION_1_3;
+        if (ask_matrix) dot_feats.pNext = &bf16_feats;
+
         if (vk_.vkGetPhysicalDeviceFeatures2 &&
             ((chosen_props.apiVersion >= VK_API_VERSION_1_2) || (has_ext_f16i8 && has_ext_16bit) || has_ext_dp4a)) {
             VkPhysicalDeviceFeatures2 f2{};
@@ -271,8 +291,13 @@ public:
             vk_.vkGetPhysicalDeviceFeatures2(phys_, &f2);
             if (f16_feats.shaderFloat16 != 0 && s16_feats.storageBuffer16BitAccess != 0) {
                 has_fp16_compute_ = true;
+                has_coopmat_ = ask_matrix && dot_feats.shaderIntegerDotProduct && f16_feats.shaderInt8 && bf16_feats.shaderBFloat16Type &&
+                    bf16_feats.shaderBFloat16CooperativeMatrix && s8_feats.storageBuffer8BitAccess && memory_feats.vulkanMemoryModel &&
+                    address_feats.bufferDeviceAddress && cm_feats.cooperativeMatrix && cm2_feats.cooperativeMatrixWorkgroupScope &&
+                    cm2_feats.cooperativeMatrixFlexibleDimensions && cm2_feats.cooperativeMatrixPerElementOperations &&
+                    cm2_feats.cooperativeMatrixTensorAddressing && cm2_feats.cooperativeMatrixBlockLoads;
                 f16_feats.shaderFloat16 = VK_TRUE;
-                f16_feats.shaderInt8 = VK_FALSE;
+                f16_feats.shaderInt8 = has_coopmat_ ? VK_TRUE : VK_FALSE;
                 s16_feats.storageBuffer16BitAccess = VK_TRUE;
                 s16_feats.uniformAndStorageBuffer16BitAccess = VK_FALSE;
                 s16_feats.storagePushConstant16 = VK_FALSE;
@@ -286,7 +311,11 @@ public:
         if (has_fp16_compute_) {
             s16_feats.pNext = &f16_feats;
             f16_feats.pNext = has_dp4a_ ? &dot_feats : nullptr;
-            dot_feats.pNext = nullptr;
+            dot_feats.pNext = has_coopmat_ ? &bf16_feats : nullptr;
+            cm_feats.cooperativeMatrixRobustBufferAccess = VK_FALSE;
+            cm2_feats.cooperativeMatrixReductions = VK_FALSE;
+            address_feats.bufferDeviceAddressCaptureReplay = address_feats.bufferDeviceAddressMultiDevice = VK_FALSE;
+            s8_feats.uniformAndStorageBuffer8BitAccess = s8_feats.storagePushConstant8 = VK_FALSE;
         } else if (has_dp4a_) {
             dot_feats.pNext = nullptr;
         }
@@ -299,6 +328,8 @@ public:
         if (has_dp4a_ && chosen_props.apiVersion < VK_API_VERSION_1_3 && has_ext_dp4a) {
             dev_exts.push_back("VK_KHR_shader_integer_dot_product");
         }
+        if (has_coopmat_)
+            for (const char* e : {"VK_KHR_cooperative_matrix", "VK_NV_cooperative_matrix2", "VK_KHR_shader_bfloat16"}) dev_exts.push_back(e);
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -320,6 +351,7 @@ public:
             if (has_fp16_compute_ || has_dp4a_) {
                 has_fp16_compute_ = false;
                 has_dp4a_ = false;
+                has_coopmat_ = false;
                 dci.pNext = nullptr;
                 dci.enabledExtensionCount = 0;
                 dci.ppEnabledExtensionNames = nullptr;
@@ -330,6 +362,13 @@ public:
             }
         }
         vk_.vkGetDeviceQueue(dev_, queue_family_, 0, &queue_);
+        matrix_dims_.clear();
+        if (std::uint32_t n = 0; has_coopmat_ && vk_.vkGetMatrixDimensionsNV && vk_.vkGetMatrixDimensionsNV(phys_, &n, nullptr) == VK_SUCCESS && n > 0) {
+            VkCooperativeMatrixFlexibleDimensionsPropertiesNV empty{};
+            empty.sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV;
+            matrix_dims_.assign(n, empty);
+            if (vk_.vkGetMatrixDimensionsNV(phys_, &n, matrix_dims_.data()) != VK_SUCCESS) matrix_dims_.clear();
+        }
 
         VkCommandPoolCreateInfo cpci{};
         cpci.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -1348,6 +1387,44 @@ private:
         return false;
     }
 
+    // drex_gemm_coopmat for a weight format and tile size, 0 = not available. Built when first asked for: a driver compiles them for some
+    // tenths of a second, and most models need one format.
+    struct MatrixTile { std::size_t rows, outputs; bool half_sums; std::uint32_t cols, lanes, dense_lanes; }; // dense: F16 and BF16
+    static constexpr MatrixTile kMatrixTiles[] = {{16, 16, false, 64, 64, 64},     {16, 32, false, 64, 64, 64},    {32, 64, false, 64, 128, 128}, {128, 128, false, 32, 256, 256},
+                                                  {64, 128, true, 64, 256, 256},   {128, 128, true, 32, 256, 256}, {256, 128, true, 32, 256, 128}};
+    // Does the driver allow this tile? A shader that breaks its rules is accepted, and computes wrong numbers.
+    bool matrix_tile_allowed(const MatrixTile& t, bool dense, bool bf16) const noexcept {
+        const std::int32_t in = bf16 ? VK_COMPONENT_TYPE_BFLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT16_KHR;
+        const std::int32_t sums = t.half_sums && !bf16 ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT32_KHR;
+        return std::any_of(matrix_dims_.begin(), matrix_dims_.end(), [&](const VkCooperativeMatrixFlexibleDimensionsPropertiesNV& d) {
+            return d.scope == VK_SCOPE_WORKGROUP_KHR && d.workgroupInvocations == (dense ? t.dense_lanes : t.lanes) && d.AType == in && d.BType == in &&
+                   d.CType == sums && d.ResultType == sums && !d.saturatingAccumulation && d.MGranularity && d.NGranularity && d.KGranularity &&
+                   t.rows % d.MGranularity == 0 && t.outputs % d.NGranularity == 0 && t.cols % d.KGranularity == 0;
+        });
+    }
+    // `unpacked`: for weights that drex_unpack_f16 wrote to a buffer
+    VkPipeline matrix_pipe(const QuantLinearWeight& w, std::size_t i, bool half_sums, bool unpacked = false) noexcept {
+        if (!has_coopmat_ || (i < std::size(kMatrixTiles) && kMatrixTiles[i].half_sums && !half_sums) || w.row_scales || w.tensor_scale != 1.0f || i >= std::size(kMatrixTiles)) return 0;
+        std::size_t f = 0;
+        switch (unpacked ? WeightFormat::F16 : w.format) {
+            case WeightFormat::GGUF_Q8_0: if (w.cols % 32) return 0; f = 0; break;
+            case WeightFormat::GGUF_Q4_0: if (w.cols % 32) return 0; f = 1; break;
+            case WeightFormat::F16:       f = 2; break;
+            case WeightFormat::BF16:      f = 3; break;
+            default:                      return 0;
+        }
+        if (matrix_built_[f][i]) return pipe_matrix_[f][i];
+        matrix_built_[f][i] = true;
+        if (!matrix_tile_allowed(kMatrixTiles[i], f >= 2, f == 3)) return 0;
+        struct Code { const std::uint32_t* words; std::size_t bytes; };
+#define DREX_MATRIX(fmt, tile) {vkspirv::k_drex_gemm_coopmat_##fmt##_##tile, vkspirv::k_drex_gemm_coopmat_##fmt##_##tile##_bytes}
+#define DREX_MATRICES(fmt) {DREX_MATRIX(fmt, 0), DREX_MATRIX(fmt, 1), DREX_MATRIX(fmt, 2), DREX_MATRIX(fmt, 3), DREX_MATRIX(fmt, 4), DREX_MATRIX(fmt, 5), DREX_MATRIX(fmt, 6)}
+        static constexpr Code kCode[4][std::size(kMatrixTiles)] = {DREX_MATRICES(q8_0), DREX_MATRICES(q4_0), DREX_MATRICES(f16), DREX_MATRICES(bf16)};
+#undef DREX_MATRICES
+#undef DREX_MATRIX
+        return pipe_matrix_[f][i] = make_pipe(kCode[f][i].words, kCode[f][i].bytes, pl_4_);
+    }
+
     // drex_few_rows for a weight format and its variant i (kFewRows[i] rows at a time), 0 = not available
     static constexpr std::size_t kFewRows[] = {1, 4, 8, 16};
     VkPipeline few_rows_pipe(const QuantLinearWeight& w, std::size_t i) const noexcept {
@@ -1386,6 +1463,17 @@ private:
             case LinDispatch::FewRows16: {
                 const std::size_t rows = kFewRows[static_cast<std::size_t>(disp) - static_cast<std::size_t>(LinDispatch::FewRows1)];
                 vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((N + 15) / 16), static_cast<std::uint32_t>((M + rows - 1) / rows), 1);
+                break;
+            }
+            case LinDispatch::Matrix0:
+            case LinDispatch::Matrix1:
+            case LinDispatch::Matrix2:
+            case LinDispatch::Matrix3:
+            case LinDispatch::Matrix4:
+            case LinDispatch::Matrix5:
+            case LinDispatch::Matrix6: {
+                const MatrixTile& t = kMatrixTiles[static_cast<std::size_t>(disp) - static_cast<std::size_t>(LinDispatch::Matrix0)];
+                vk_.vkCmdDispatch(cmd, static_cast<std::uint32_t>((M + t.rows - 1) / t.rows), static_cast<std::uint32_t>((N + t.outputs - 1) / t.outputs), 1);
                 break;
             }
             case LinDispatch::Tile16x16:
@@ -1603,6 +1691,7 @@ private:
                 has_fp16_compute_ = false;
             }
         }
+        pipe_unpack_f16_ = make_pipe(vkspirv::k_drex_unpack_f16, vkspirv::k_drex_unpack_f16_bytes, pl_argmax_2_);
         pipe_quant_q8_1_ = make_pipe(vkspirv::k_drex_quantize_q8_1, vkspirv::k_drex_quantize_q8_1_bytes, pl_argmax_2_);
         if (has_dp4a_) {
             pipe_q4_dp4a_         = make_pipe(vkspirv::k_drex_gemm_q4_0_dp4a, vkspirv::k_drex_gemm_q4_0_dp4a_bytes, pl_4_);
@@ -1744,6 +1833,9 @@ private:
             dp(pipe_gemv_q4_); dp(pipe_gemv_q4_q8_dp4a_); dp(pipe_quant_q8_1_);
             dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
             for (auto& format : pipe_few_rows_) for (VkPipeline& p : format) dp(p);
+            dp(pipe_unpack_f16_);
+            for (auto& format : pipe_matrix_) for (VkPipeline& p : format) dp(p);
+            for (auto& format : matrix_built_) for (bool& b : format) b = false;
             dp(pipe_f16_); dp(pipe_f16_f16_); dp(pipe_gemv_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
             dp(pipe_res_rmsnorm_); dp(pipe_res_elemwise_); dp(pipe_res_rope_kv_); dp(pipe_res_flash_gqa_); dp(pipe_res_flash_gqa_prefill_); dp(pipe_res_flash_gqa_prefill_f16_); dp(pipe_res_flash_gqa_prefill_hd_); dp(pipe_res_argmax_);
             auto dpl = [&](VkPipelineLayout& l) { if (l) { vk_.vkDestroyPipelineLayout(dev_, l, nullptr); l = 0; } };
@@ -1788,6 +1880,11 @@ private:
     VkPipeline pipe_gemv_q4_q8_dp4a_ = 0, pipe_quant_q8_1_ = 0;
     VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
     VkPipeline pipe_few_rows_[4][4] = {}; // [Q8_0, Q4_0, F16, BF16][kFewRows]
+    VkPipeline pipe_unpack_f16_     = 0;
+    VkPipeline pipe_matrix_[4][7]   = {}; // [the same][kMatrixTiles]
+    bool       matrix_built_[4][7]  = {};
+    std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV> matrix_dims_; // what the driver allows
+    bool       has_coopmat_         = false; // VK_NV_cooperative_matrix2 with all that drex_gemm_coopmat uses
     VkPipeline pipe_f16_ = 0, pipe_f16_f16_ = 0, pipe_gemv_f16_ = 0, pipe_fp8_ = 0, pipe_int8_ = 0, pipe_flash_gqa_ = 0;
     VkPipeline pipe_res_rmsnorm_ = 0, pipe_res_elemwise_ = 0, pipe_res_rope_kv_ = 0;
     VkPipeline pipe_res_flash_gqa_ = 0, pipe_res_flash_gqa_prefill_ = 0, pipe_res_flash_gqa_prefill_f16_ = 0, pipe_res_flash_gqa_prefill_hd_ = 0, pipe_res_argmax_ = 0;
@@ -1929,6 +2026,8 @@ public:
                 if (!lb.qk_norm.buf) { destroy_locked(); return fail(ErrorCode::OutOfDeviceMemory, "Vulkan qk_norm alloc failed"); }
             }
         }
+
+        half_sums_ = desc.embed_scale <= 2.0f && std::none_of(layers_.begin(), layers_.end(), [](const LayerBufs& l) { return l.has_pre_ffn_norm || l.has_post_ffn_norm; });
 
         if (has_lm_head_) {
             d_final_norm_ = up_raw(desc.final_norm_w, desc_H_ * sizeof(bf16));
@@ -2118,7 +2217,7 @@ public:
         }
         if (!ensure_scratch_locked(std::max<std::size_t>(step_tokens(), tok_cap_), num_slots_, 4 * num_slots_)) num_slots_ = 0;
         // No client waits for a measurement
-        for (std::size_t m = 1; num_slots_ > 0 && m <= kMostFewRows; m *= 2) {
+        for (std::size_t m = 1; num_slots_ > 0 && m <= step_tokens(); m *= 2) {
             choose_kernels_locked(m, false);
             if (m <= 4 * num_slots_) choose_kernels_locked(m, true);
         }
@@ -2273,28 +2372,46 @@ private:
         const float**                mapped_logits = nullptr; // set to the logits in the device's own buffer
     };
 
-    // ---- Kernels for up to 64 rows ----
-    // Each shape of the model has two or more kernels that could be the fastest: the shaders for single rows and for tiles, and
-    // drex_few_rows for 1, 4, 8 or 16 rows at a time. Which one is depends on the GPU, so they are timed when a number of rows (rounded up to a power of
-    // two) is first met, and the choice is stored with the other kernels of the model. Without time for that a rule of thumb decides.
-    static constexpr std::size_t kMostFewRows = 64;
-    static std::size_t row_bucket(std::size_t M) noexcept { return std::bit_ceil(std::max<std::size_t>(1, M)); }
+    // ---- Choice of kernels ----
+    // Each shape of the model has several kernels that could be the fastest: the older shaders for single rows and for tiles, drex_few_rows
+    // for 1, 4, 8 or 16 rows at a time, and drex_gemm_coopmat with four tile sizes. Which one is depends on the GPU, so they are timed when a
+    // number of rows (rounded up to a power of two) is first met, and the choice is stored with the other kernels of the model.
+    // Without time for that a rule of thumb decides.
+    static constexpr std::size_t kMostFewRows = 64, kLargestBucket = 1024, kFewFirst = 1, kMatrixFirst = kFewFirst + std::size(VulkanBackend::kFewRows),
+                                 kUnpackFirst = kMatrixFirst + std::size(VulkanBackend::kMatrixTiles);
+    static bool unpacks(const QuantLinearWeight& w) noexcept {
+        return (w.format == WeightFormat::GGUF_Q8_0 || w.format == WeightFormat::GGUF_Q4_0) && w.cols % 32 == 0 && !w.row_scales && w.tensor_scale == 1.0f;
+    }
+    static std::size_t row_bucket(std::size_t M) noexcept { return std::min(kLargestBucket, std::bit_ceil(std::max<std::size_t>(1, M))); }
     static std::uint64_t shape_key(const QuantLinearWeight& w, std::size_t bucket) noexcept {
         return static_cast<std::uint64_t>(w.format) << 58 | static_cast<std::uint64_t>(std::countr_zero(bucket)) << 52 |
                static_cast<std::uint64_t>(w.rows) << 26 | static_cast<std::uint64_t>(w.cols);
     }
-    // 0 = the older shaders, i = kFewRows[i - 1] rows at a time
+    // 0 = the older shaders, then kFewRows, then kMatrixTiles, then the same on unpacked weights
     int kernel_choice(const QuantLinearWeight& w, std::size_t M) const noexcept {
-        if (M > kMostFewRows) return 0;
-        if (const auto it = kernels_.find(shape_key(w, row_bucket(M))); it != kernels_.end()) return it->second;
-        if (M == 1 || M > 16) return 0;
+        if (const auto it = kernels_.find(shape_key(w, row_bucket(M))); it != kernels_.end() && (it->second < static_cast<int>(kUnpackFirst) || d_unpacked_.buf)) return it->second;
+        if (M == 1) return 0;
+        const bool blocks = w.format == WeightFormat::GGUF_Q8_0 || w.format == WeightFormat::GGUF_Q4_0;
+        const std::size_t tile = M > 32 ? 3 : M > 16 ? 2 : blocks ? 0 : 1; // blocks: unpacking favours small tiles
+        if (backend_.matrix_pipe(w, tile, half_sums_)) return static_cast<int>(kMatrixFirst + tile);
+        if (M > 16) return 0;
         for (std::size_t i = 0; i < std::size(VulkanBackend::kFewRows); ++i)
             if (VulkanBackend::kFewRows[i] >= M) return backend_.few_rows_pipe(w, i) ? static_cast<int>(i + 1) : 0;
         return 0;
     }
     bool pipe_of(int choice, const QuantLinearWeight& w, std::size_t M, VkPipeline& pipe, LinDispatch& disp, bool& is_scaled,
                  bool& supports_out_bf16, bool& needs_q8) const noexcept {
-        if (choice > 0) {
+        if (choice >= static_cast<int>(kMatrixFirst)) {
+            const bool unpacked = choice >= static_cast<int>(kUnpackFirst);
+            const std::size_t tile = static_cast<std::size_t>(choice) - (unpacked ? kUnpackFirst : kMatrixFirst);
+            if (const VkPipeline p = backend_.matrix_pipe(w, tile, half_sums_, unpacked); p) {
+                pipe = p;
+                disp = static_cast<LinDispatch>(static_cast<std::size_t>(LinDispatch::Matrix0) + tile);
+                is_scaled = needs_q8 = false;
+                supports_out_bf16 = true;
+                return true;
+            }
+        } else if (choice > 0) {
             if (const VkPipeline p = backend_.few_rows_pipe(w, static_cast<std::size_t>(choice - 1)); p) {
                 pipe = p;
                 disp = static_cast<LinDispatch>(static_cast<int>(LinDispatch::FewRows1) + choice - 1);
@@ -2311,7 +2428,20 @@ private:
         return pipe_of(kernel_choice(w, M), w, M, pipe, disp, is_scaled, supports_out_bf16, needs_q8);
     }
 
-    struct TrialWeight { const QuantLinearWeight* w; VkDescriptorSet bf16, f32, q8_bf16, q8_f32; };
+    bool unpacks_first(const QuantLinearWeight& w, std::size_t M) const noexcept { return kernel_choice(w, M) >= static_cast<int>(kUnpackFirst); }
+    // Records drex_unpack_f16 and the wait for it
+    void unpack_locked(const QuantLinearWeight& w, VkDescriptorSet ds) {
+        const std::uint32_t blocks = static_cast<std::uint32_t>(w.rows * w.cols / 32);
+        const VkQuantQ8PC pc{blocks, w.format == WeightFormat::GGUF_Q8_0 ? 1u : 0u};
+        backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_unpack_f16_);
+        backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_argmax_2_, 0, 1, &ds, 0, nullptr);
+        backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_argmax_2_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        backend_.vk_.vkCmdDispatch(res_cmd_, (blocks + 63u) / 64u, 1, 1);
+        const VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+        backend_.vk_.vkCmdPipelineBarrier(res_cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+
+    struct TrialWeight { const QuantLinearWeight* w; VkDescriptorSet bf16, f32, q8_bf16, q8_f32, unpack = 0, product = 0; };
     // Seconds for one pass over `weights` (all of one shape) with M rows; negative = not possible
     double time_kernel_locked(std::span<const TrialWeight> weights, std::size_t M, int choice, int repeat) {
         VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
@@ -2319,7 +2449,9 @@ private:
         if (!pipe_of(choice, *weights[0].w, M, pipe, disp, is_scaled, out_bf16, needs_q8) || is_scaled || !begin_locked()) return -1.0;
         for (int r = 0; r < repeat; ++r)
             for (const TrialWeight& t : weights) {
-                const VkDescriptorSet ds = needs_q8 ? (out_bf16 ? t.q8_bf16 : t.q8_f32) : (out_bf16 ? t.bf16 : t.f32);
+                const bool unpacked = choice >= static_cast<int>(kUnpackFirst);
+                if (unpacked) unpack_locked(*t.w, t.unpack);
+                const VkDescriptorSet ds = unpacked ? t.product : needs_q8 ? (out_bf16 ? t.q8_bf16 : t.q8_f32) : (out_bf16 ? t.bf16 : t.f32);
                 const VkLinearPC pc{static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(t.w->rows), static_cast<std::uint32_t>(t.w->cols), 0u, 0, out_bf16 ? 1 : 0};
                 backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
                 backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_4_, 0, 1, &ds, 0, nullptr);
@@ -2337,30 +2469,34 @@ private:
     // Times the kernels of every shape of the layers (or of the output layer) for the bucket of M, once. Scratch must hold that many rows.
     void choose_kernels_locked(std::size_t M, bool head) {
         const std::size_t bucket = row_bucket(M);
-        if (M > kMostFewRows || (head ? !has_lm_head_ : layers_.empty()) || !chosen_.insert(bucket * 2 + (head ? 1 : 0)).second) return;
+        if ((head ? !has_lm_head_ : layers_.empty()) || !chosen_.insert(bucket * 2 + (head ? 1 : 0)).second) return;
         std::map<std::uint64_t, std::vector<TrialWeight>> shapes;
-        const auto add = [&](const QuantLinearWeight& w, VkDescriptorSet bf, VkDescriptorSet f, VkDescriptorSet qb, VkDescriptorSet qf) {
-            if (auto& v = shapes[shape_key(w, bucket)]; v.size() < 6) v.push_back({&w, bf, f, qb, qf});
+        const auto add = [&](const QuantLinearWeight& w, VkDescriptorSet bf, VkDescriptorSet f, VkDescriptorSet qb, VkDescriptorSet qf, VkDescriptorSet unpack = 0, VkDescriptorSet product = 0) {
+            if (auto& v = shapes[shape_key(w, bucket)]; v.size() < (bucket > kMostFewRows ? 2u : 6u)) v.push_back({&w, bf, f, qb, qf, unpack, product});
         };
         if (head) add(lm_head_meta_, ds_lm_head_bf16_, ds_lm_head_f32_, ds_lm_head_q8_bf16_, ds_lm_head_q8_f32_);
         else for (std::size_t i = 0; i < layers_.size(); ++i) {
             const auto& l = layers_[i]; const auto& d = layer_dsets_[i];
-            add(l.q_meta, d.wq_bf16, d.wq_f32, d.wq_q8_bf16, d.wq_q8_f32);
-            add(l.k_meta, d.wk_bf16, d.wk_f32, d.wk_q8_bf16, d.wk_q8_f32);
-            add(l.v_meta, d.wv_bf16, d.wv_f32, d.wv_q8_bf16, d.wv_q8_f32);
-            add(l.o_meta, d.wo_bf16, d.wo_f32, d.wo_q8_bf16, d.wo_q8_f32);
-            add(l.gate_meta, d.w_gate_bf16, d.w_gate_f32, d.w_gate_q8_bf16, d.w_gate_q8_f32);
-            add(l.up_meta, d.w_up_bf16, d.w_up_f32, d.w_up_q8_bf16, d.w_up_q8_f32);
-            add(l.down_meta, d.w_down_bf16, d.w_down_f32, d.w_down_q8_bf16, d.w_down_q8_f32);
+            add(l.q_meta, d.wq_bf16, d.wq_f32, d.wq_q8_bf16, d.wq_q8_f32, d.unpack[0], d.product[0]);
+            add(l.k_meta, d.wk_bf16, d.wk_f32, d.wk_q8_bf16, d.wk_q8_f32, d.unpack[1], d.product[1]);
+            add(l.v_meta, d.wv_bf16, d.wv_f32, d.wv_q8_bf16, d.wv_q8_f32, d.unpack[2], d.product[2]);
+            add(l.o_meta, d.wo_bf16, d.wo_f32, d.wo_q8_bf16, d.wo_q8_f32, d.unpack[3], d.product[3]);
+            add(l.gate_meta, d.w_gate_bf16, d.w_gate_f32, d.w_gate_q8_bf16, d.w_gate_q8_f32, d.unpack[4], d.product[4]);
+            add(l.up_meta, d.w_up_bf16, d.w_up_f32, d.w_up_q8_bf16, d.w_up_q8_f32, d.unpack[5], d.product[5]);
+            add(l.down_meta, d.w_down_bf16, d.w_down_f32, d.w_down_q8_bf16, d.w_down_q8_f32, d.unpack[6], d.product[6]);
         }
         for (const auto& [key, weights] : shapes) {
             const QuantLinearWeight& w = *weights[0].w;
             const std::string id = "vulkan." + std::to_string(backend_.caps_.device_index) + "." + std::to_string(static_cast<int>(w.format)) + "." +
                                    std::to_string(w.rows) + "." + std::to_string(w.cols) + "." + std::to_string(bucket);
             std::vector<int> cands{0};
-            for (std::size_t i = 0; i < std::size(VulkanBackend::kFewRows); ++i)
+            for (std::size_t i = 0; bucket <= kMostFewRows && i < std::size(VulkanBackend::kFewRows); ++i)
                 if (backend_.few_rows_pipe(w, i) && (VulkanBackend::kFewRows[i] == 1) == (bucket == 1) && (i < 2 || VulkanBackend::kFewRows[i - 1] < bucket))
-                    cands.push_back(static_cast<int>(i + 1));
+                    cands.push_back(static_cast<int>(kFewFirst + i));
+            for (std::size_t i = 0; bucket > 1 && i < std::size(VulkanBackend::kMatrixTiles); ++i) // neither mostly empty tiles nor tiny ones for long prompts
+                if (VulkanBackend::kMatrixTiles[i].rows <= std::max<std::size_t>(16, bucket) && VulkanBackend::kMatrixTiles[i].rows * 16 >= bucket && backend_.matrix_pipe(w, i, half_sums_)) cands.push_back(static_cast<int>(kMatrixFirst + i));
+            for (std::size_t i = 0; bucket > kMostFewRows && weights[0].unpack && unpacks(w) && i < std::size(VulkanBackend::kMatrixTiles); ++i)
+                if (VulkanBackend::kMatrixTiles[i].rows >= 64 && VulkanBackend::kMatrixTiles[i].rows <= bucket && backend_.matrix_pipe(w, i, half_sums_, true)) cands.push_back(static_cast<int>(kUnpackFirst + i));
             if (cands.size() == 1 || !search_) continue;
             if (const int stored = search_->lookup(id); std::find(cands.begin(), cands.end(), stored) != cands.end()) { kernels_[key] = stored; continue; }
             if (!search_->can_tune()) { chosen_.erase(bucket * 2 + (head ? 1 : 0)); return; }
@@ -2380,7 +2516,8 @@ private:
             kernels_[key] = search_->choices[id] = cands[best];
             if (std::getenv("DREX_VULKAN_TUNE_LOG")) {
                 std::fprintf(stderr, "[DREX Vulkan Tune] %3zu rows, format %d, %6zu x %5zu:", bucket, static_cast<int>(w.format), w.rows, w.cols);
-                for (std::size_t i = 0; i < cands.size(); ++i) std::fprintf(stderr, "  %s%d %.0f us%s", cands[i] ? "few" : "old", cands[i] ? static_cast<int>(VulkanBackend::kFewRows[cands[i] - 1]) : 0,
+                for (std::size_t i = 0; i < cands.size(); ++i) std::fprintf(stderr, "  %s%zu %.0f us%s", cands[i] == 0 ? "old" : cands[i] < static_cast<int>(kMatrixFirst) ? "few" : cands[i] < static_cast<int>(kUnpackFirst) ? "matrix" : "unpack",
+                                                                            cands[i] == 0 ? 0 : cands[i] < static_cast<int>(kMatrixFirst) ? VulkanBackend::kFewRows[cands[i] - 1] : VulkanBackend::kMatrixTiles[(cands[i] - kMatrixFirst) % std::size(VulkanBackend::kMatrixTiles)].rows,
                                                                             1e6 * total[i] / 3 / static_cast<double>(weights.size()), i == best ? "*" : "");
                 std::fprintf(stderr, "\n");
             }
@@ -2402,7 +2539,7 @@ private:
     bool make_desc_pool_locked(std::size_t slots) {
         if (res_desc_pool_) backend_.vk_.vkDestroyDescriptorPool(backend_.dev_, res_desc_pool_, nullptr);
         res_desc_pool_ = 0;
-        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * (44 + 2 * slots) + 48));
+        const std::uint32_t max_sets = std::max<std::uint32_t>(1024u, static_cast<std::uint32_t>(desc_layers_ * (58 + 2 * slots) + 48));
         VkDescriptorPoolSize dps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets * 8u};
         VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, max_sets, 1, &dps};
         return backend_.vk_.vkCreateDescriptorPool(backend_.dev_, &dpci, nullptr, &res_desc_pool_) == VK_SUCCESS;
@@ -2449,6 +2586,8 @@ private:
         VkDescriptorSet swiglu = 0;
         VkDescriptorSet w_down_f32 = 0, w_down_bf16 = 0, w_down_q8_f32 = 0, w_down_q8_bf16 = 0;
         VkDescriptorSet res_add = 0, rmsnorm_post_ffn = 0, res_add_post_ffn = 0;
+        // Weights that are unpacked first: q, k, v, o, gate, up, down -> d_unpacked_, and the products with them
+        VkDescriptorSet unpack[7] = {}, product[7] = {};
     };
 
     bool rebuild_desc_sets_locked() {
@@ -2523,6 +2662,17 @@ private:
             ds.w_up_bf16      = mk4(d_normed_, l.w_up,   d_dummy_,    d_up_);
             ds.w_up_q8_f32    = mk4(d_xq8_,    l.w_up,   d_dummy_,    d_tmp_f32_);
             ds.w_up_q8_bf16   = mk4(d_xq8_,    l.w_up,   d_dummy_,    d_up_);
+            if (d_unpacked_.buf) {
+                const VkBufAlloc* from[7] = {&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down};
+                const VkBufAlloc* in[7]   = {&d_normed_, &d_normed_, &d_normed_, &d_attn_, &d_normed_, &d_normed_, &d_gate_};
+                const VkBufAlloc* add[7]  = {&l.bq, &l.bk, &l.bv, &d_dummy_, &d_dummy_, &d_dummy_, &d_dummy_};
+                const VkBufAlloc* to[7]   = {&d_q_, &d_k_, &d_v_, &d_delta_, &d_gate_, &d_up_, &d_delta_};
+                for (int i = 0; i < 7; ++i) {
+                    ds.unpack[i]  = mk2(*from[i], d_unpacked_);
+                    ds.product[i] = mk4(*in[i], d_unpacked_, *add[i], *to[i]);
+                    if (!ds.unpack[i] || !ds.product[i]) return false;
+                }
+            }
             ds.swiglu         = mk4(d_gate_,   d_up_,    d_dummy_,    d_dummy_);
             ds.w_down_f32     = mk4(d_gate_,   l.w_down, d_dummy_,    d_tmp_f32_);
             ds.w_down_bf16    = mk4(d_gate_,   l.w_down, d_dummy_,    d_delta_);
@@ -2620,7 +2770,11 @@ private:
             ? std::max(max_tok * max_layer_cols, min_logits_tok * desc_V_)
             : (max_tok * max_layer_cols);
 
-        d_hidden_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), true);
+        // Every layer reads and writes these: on a graphics card they belong into its own memory, not behind the bus. What the CPU wants to
+        // read is copied to d_host_ at the end of a step, because reading video memory from the CPU is slow.
+        const bool shared = backend_.caps_.is_uma;
+        d_hidden_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), shared);
+        if (!shared) d_host_ = backend_.alloc_buf(std::max(max_tok * desc_H_ * sizeof(bf16), (has_lm_head_ ? min_logits_tok * desc_V_ : 0) * sizeof(float)), true);
         d_normed_   = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), false);
         d_xq8_      = backend_.alloc_buf(max_tok * max_q8_blks * 36u, false);
         d_delta_    = backend_.alloc_buf(max_tok * desc_H_ * sizeof(bf16), false);
@@ -2630,17 +2784,23 @@ private:
         d_attn_     = backend_.alloc_buf(max_tok * desc_nh_ * desc_hd_ * sizeof(bf16), false);
         d_gate_     = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16), false);
         d_up_       = backend_.alloc_buf(max_tok * desc_I_ * sizeof(bf16), false);
+        if (std::size_t largest = 0; backend_.has_coopmat_ && max_tok > kMostFewRows) {
+            for (const auto& l : layers_)
+                for (const QuantLinearWeight* w : {&l.q_meta, &l.k_meta, &l.v_meta, &l.o_meta, &l.gate_meta, &l.up_meta, &l.down_meta})
+                    if (unpacks(*w)) largest = std::max(largest, w->rows * w->cols * sizeof(std::uint16_t));
+            if (largest > 0) d_unpacked_ = backend_.alloc_buf(largest, false); // without it the weights are unpacked in the tiles
+        }
         d_gather_   = backend_.alloc_buf(min_logits_tok * desc_H_ * sizeof(bf16), false);
-        d_tmp_f32_  = backend_.alloc_buf(tmp_elems * sizeof(float), true);
-        d_meta_u32_ = backend_.alloc_buf(max_b * 3 * sizeof(std::uint32_t), true);
-        d_last_idx_ = backend_.alloc_buf(min_logits_tok * sizeof(std::uint32_t), true);
+        d_tmp_f32_  = backend_.alloc_buf(tmp_elems * sizeof(float), shared);
+        d_meta_u32_ = backend_.alloc_buf(max_b * 3 * sizeof(std::uint32_t), shared);
+        d_last_idx_ = backend_.alloc_buf(min_logits_tok * sizeof(std::uint32_t), shared);
         if (has_lm_head_) {
             d_logits_ = backend_.alloc_buf(min_logits_tok * desc_V_ * sizeof(bf16), false);
             d_argmax_ = backend_.alloc_buf(min_logits_tok * sizeof(std::uint32_t), true);
         }
         bool ok = d_hidden_.buf && d_normed_.buf && d_xq8_.buf && d_delta_.buf && d_q_.buf && d_k_.buf &&
                   d_v_.buf && d_attn_.buf && d_gate_.buf && d_up_.buf && d_gather_.buf &&
-                  d_tmp_f32_.buf && d_meta_u32_.buf && d_last_idx_.buf &&
+                  (shared || d_host_.mapped) && d_tmp_f32_.buf && d_meta_u32_.buf && d_last_idx_.buf &&
                   (!has_lm_head_ || (d_logits_.buf && d_argmax_.buf));
         if (!ok) { free_scratch_locked(); return false; }
         tok_cap_    = max_tok;
@@ -2655,6 +2815,8 @@ private:
 
     void free_scratch_locked() noexcept {
         backend_.free_buf(d_hidden_);
+        backend_.free_buf(d_host_);
+        backend_.free_buf(d_unpacked_);
         backend_.free_buf(d_normed_);
         backend_.free_buf(d_xq8_);
         backend_.free_buf(d_delta_);
@@ -2839,7 +3001,8 @@ private:
                               VkDescriptorSet ds_bf16, VkDescriptorSet ds_f32,
                               VkDescriptorSet ds_q8_bf16, VkDescriptorSet ds_q8_f32,
                               VkDescriptorSet ds_cvt,
-                              bool want_bf16_out, std::size_t M, bool emit_barrier) {
+                              bool want_bf16_out, std::size_t M, bool emit_barrier,
+                              VkDescriptorSet ds_unpack = 0, VkDescriptorSet ds_product = 0) {
             if (!rec_ok) return;
             VkPipeline pipe = 0; LinDispatch disp = LinDispatch::Tile16x16;
             bool is_scaled = false, supports_out_bf16 = false, needs_q8 = false;
@@ -2848,7 +3011,12 @@ private:
                 return;
             }
             const bool direct_bf16 = want_bf16_out && supports_out_bf16;
-            VkDescriptorSet ds = needs_q8
+            const bool unpacked = ds_unpack && unpacks_first(wmeta, M);
+            if (unpacked) {
+                barrier(); // the buffer may still be read by the product before
+                unpack_locked(wmeta, ds_unpack);
+            }
+            VkDescriptorSet ds = unpacked ? ds_product : needs_q8
                 ? (direct_bf16 ? ds_q8_bf16 : ds_q8_f32)
                 : (direct_bf16 ? ds_bf16    : ds_f32);
             if (!ds) { rec_ok = false; return; }
@@ -2886,9 +3054,9 @@ private:
                 rec_quant_q8(ds_quant_normed_, total_tok, l.q_meta.cols);
             }
             // Q, K, V read the same d_normed_ / d_xq8_ and write disjoint d_q_, d_k_, d_v_ -> share one barrier after Wv!
-            rec_linear(l.q_meta, l.bq, dsl.wq_bf16, dsl.wq_f32, dsl.wq_q8_bf16, dsl.wq_q8_f32, ds_cvt_q_, true, total_tok, false);
-            rec_linear(l.k_meta, l.bk, dsl.wk_bf16, dsl.wk_f32, dsl.wk_q8_bf16, dsl.wk_q8_f32, ds_cvt_k_, true, total_tok, false);
-            rec_linear(l.v_meta, l.bv, dsl.wv_bf16, dsl.wv_f32, dsl.wv_q8_bf16, dsl.wv_q8_f32, ds_cvt_v_, true, total_tok, true);
+            rec_linear(l.q_meta, l.bq, dsl.wq_bf16, dsl.wq_f32, dsl.wq_q8_bf16, dsl.wq_q8_f32, ds_cvt_q_, true, total_tok, false, dsl.unpack[0], dsl.product[0]);
+            rec_linear(l.k_meta, l.bk, dsl.wk_bf16, dsl.wk_f32, dsl.wk_q8_bf16, dsl.wk_q8_f32, ds_cvt_k_, true, total_tok, false, dsl.unpack[1], dsl.product[1]);
+            rec_linear(l.v_meta, l.bv, dsl.wv_bf16, dsl.wv_f32, dsl.wv_q8_bf16, dsl.wv_q8_f32, ds_cvt_v_, true, total_tok, true, dsl.unpack[2], dsl.product[2]);
 
             {
                 backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pipe_res_rope_kv_);
@@ -2938,7 +3106,7 @@ private:
             if (op_needs_q8(l.o_meta, total_tok)) {
                 rec_quant_q8(ds_quant_attn_, total_tok, l.o_meta.cols);
             }
-            rec_linear(l.o_meta, d_dummy_, dsl.wo_bf16, dsl.wo_f32, dsl.wo_q8_bf16, dsl.wo_q8_f32, ds_cvt_delta_, true, total_tok, true);
+            rec_linear(l.o_meta, d_dummy_, dsl.wo_bf16, dsl.wo_f32, dsl.wo_q8_bf16, dsl.wo_q8_f32, ds_cvt_delta_, true, total_tok, true, dsl.unpack[3], dsl.product[3]);
             if (l.has_pre_ffn_norm) {
                 rec_rmsnorm(dsl.rmsnorm_post_attn, total_tok, l.eps, l.zero_centered, 0u);
                 rec_rmsnorm(dsl.rmsnorm_pre_ffn,   total_tok, l.eps, l.zero_centered, 1u);
@@ -2949,8 +3117,8 @@ private:
                 rec_quant_q8(ds_quant_normed_, total_tok, l.gate_meta.cols);
             }
             // Gate and Up share d_normed_ / d_xq8_ and write disjoint d_gate_ / d_up_ -> share one barrier after w_up!
-            rec_linear(l.gate_meta, d_dummy_, dsl.w_gate_bf16, dsl.w_gate_f32, dsl.w_gate_q8_bf16, dsl.w_gate_q8_f32, ds_cvt_gate_, true, total_tok, false);
-            rec_linear(l.up_meta,   d_dummy_, dsl.w_up_bf16,   dsl.w_up_f32,   dsl.w_up_q8_bf16,   dsl.w_up_q8_f32,   ds_cvt_up_,   true, total_tok, true);
+            rec_linear(l.gate_meta, d_dummy_, dsl.w_gate_bf16, dsl.w_gate_f32, dsl.w_gate_q8_bf16, dsl.w_gate_q8_f32, ds_cvt_gate_, true, total_tok, false, dsl.unpack[4], dsl.product[4]);
+            rec_linear(l.up_meta,   d_dummy_, dsl.w_up_bf16,   dsl.w_up_f32,   dsl.w_up_q8_bf16,   dsl.w_up_q8_f32,   ds_cvt_up_,   true, total_tok, true, dsl.unpack[5], dsl.product[5]);
             {
                 const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_I_) / 2);
                 rec_elem(dsl.swiglu, np, 0u, l.use_geglu ? 5u : 1u, (np + 63u) / 64u);
@@ -2958,7 +3126,7 @@ private:
             if (op_needs_q8(l.down_meta, total_tok)) {
                 rec_quant_q8(ds_quant_gate_, total_tok, l.down_meta.cols);
             }
-            rec_linear(l.down_meta, d_dummy_, dsl.w_down_bf16, dsl.w_down_f32, dsl.w_down_q8_bf16, dsl.w_down_q8_f32, ds_cvt_delta_, true, total_tok, true);
+            rec_linear(l.down_meta, d_dummy_, dsl.w_down_bf16, dsl.w_down_f32, dsl.w_down_q8_bf16, dsl.w_down_q8_f32, ds_cvt_delta_, true, total_tok, true, dsl.unpack[6], dsl.product[6]);
             if (l.has_post_ffn_norm) {
                 rec_rmsnorm(dsl.rmsnorm_post_ffn, total_tok, l.eps, l.zero_centered, 0u);
                 const std::uint32_t np = static_cast<std::uint32_t>((total_tok * desc_H_) / 2);
@@ -2996,6 +3164,18 @@ private:
             }
         }
 
+        const void* readable = nullptr; // hidden states or logits
+        if (hidden_out || (run_lm_head && want_logits)) {
+            const VkBufAlloc& from = hidden_out ? d_hidden_ : d_tmp_f32_;
+            readable = from.mapped;
+            if (d_host_.buf) {
+                const VkBufferCopy all{0, 0, static_cast<VkDeviceSize>(hidden_out ? total_tok * desc_H_ * sizeof(bf16) : n_out * desc_V_ * sizeof(float))};
+                const VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
+                backend_.vk_.vkCmdPipelineBarrier(res_cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                backend_.vk_.vkCmdCopyBuffer(res_cmd_, from.buf, d_host_.buf, 1, &all);
+                readable = d_host_.mapped;
+            }
+        }
         backend_.vk_.vkEndCommandBuffer(res_cmd_);
         if (!rec_ok) {
             return fail(ErrorCode::InternalError, "Vulkan resident command recording failed");
@@ -3004,13 +3184,13 @@ private:
         if (!submit_locked()) return fail(ErrorCode::DeviceLost, "Vulkan resident queue submit/wait failed");
 
         if (hidden_out) {
-            std::memcpy(hidden_out, d_hidden_.mapped, total_tok * desc_H_ * sizeof(bf16));
+            std::memcpy(hidden_out, readable, total_tok * desc_H_ * sizeof(bf16));
         }
         if (logits_out) {
-            std::memcpy(logits_out, d_tmp_f32_.mapped, n_out * desc_V_ * sizeof(float));
+            std::memcpy(logits_out, readable, n_out * desc_V_ * sizeof(float));
         }
         if (run) {
-            const auto* logits = static_cast<const float*>(d_tmp_f32_.mapped);
+            const auto* logits = static_cast<const float*>(readable);
             const auto* ids    = static_cast<const std::uint32_t*>(d_argmax_.mapped);
             if (run->mapped_logits) *run->mapped_logits = logits;
             for (std::size_t i = 0; i < n_out; ++i)
@@ -3039,6 +3219,8 @@ private:
     VkBufAlloc d_final_norm_, d_lm_head_;
     VkBufAlloc d_k_cache_, d_v_cache_, d_kv_stage_, d_rope_tbl_, d_rope_local_tbl_, d_dummy_;
 
+    VkBufAlloc d_unpacked_; // the weights of one layer as F16, while a prompt runs
+    VkBufAlloc d_host_; // for the CPU to read; unused where memory is shared
     VkBufAlloc d_hidden_, d_normed_, d_xq8_, d_delta_, d_q_, d_k_, d_v_, d_attn_;
     VkBufAlloc d_gate_, d_up_, d_gather_, d_tmp_f32_, d_meta_u32_, d_last_idx_;
     VkBufAlloc d_logits_, d_argmax_;
@@ -3046,6 +3228,7 @@ private:
 
     QuantLinearWeight lm_head_meta_{};
     std::shared_ptr<strategy::KernelSearch> search_;
+    bool                                    half_sums_ = false; // sums of products stay in the range of F16 (as for CUDA: allow_f16_compute16f)
     std::unordered_map<std::uint64_t, int>  kernels_;   // shape and rows -> kernel_choice()
     std::set<std::size_t>                   chosen_;    // buckets that were measured, times two, plus one for the output layer
     std::vector<LayerDescSets> layer_dsets_;

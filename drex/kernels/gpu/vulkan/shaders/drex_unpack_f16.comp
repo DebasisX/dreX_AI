@@ -1,0 +1,41 @@
+#version 450
+// GGUF Q8_0 or Q4_0 blocks -> F16, for the matrix shaders: with hundreds of rows, unpacking a layer once into a buffer costs less than
+// unpacking it again in every tile. One invocation per block of 32 values.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer WBuf { uint w_u32[]; };
+layout(std430, binding = 1) writeonly buffer OBuf { uint o_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint blocks;
+    uint eight_bits; // 1 = Q8_0, 0 = Q4_0
+} pc;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.blocks) return;
+    bool q8 = pc.eight_bits != 0u;
+    uint at = b * (q8 ? 34u : 18u), wi = at >> 2u, words = q8 ? 8u : 4u;
+    bool low = (at & 2u) == 0u;
+    uint last = w_u32[wi];
+    float d = unpackHalf2x16(low ? last & 0xFFFFu : last >> 16u).x;
+    for (uint i = 0u; i < words; ++i) {
+        uint next = w_u32[wi + i + 1u];
+        uint q = low ? (last >> 16u) | (next << 16u) : next;
+        last = next;
+        if (q8) {
+            ivec4 v = ivec4(int(q) << 24, int(q) << 16, int(q) << 8, int(q)) >> 24;
+            vec4 f = vec4(v) * d;
+            o_u32[b * 16u + i * 2u]      = packHalf2x16(f.xy);
+            o_u32[b * 16u + i * 2u + 1u] = packHalf2x16(f.zw);
+        } else {
+            // The first 16 values are the low nibbles, the others the high ones
+            vec4 lo = (vec4(q & 15u, (q >> 8u) & 15u, (q >> 16u) & 15u, (q >> 24u) & 15u) - 8.0) * d;
+            vec4 hi = (vec4((q >> 4u) & 15u, (q >> 12u) & 15u, (q >> 20u) & 15u, q >> 28u) - 8.0) * d;
+            o_u32[b * 16u + i * 2u]           = packHalf2x16(lo.xy);
+            o_u32[b * 16u + i * 2u + 1u]      = packHalf2x16(lo.zw);
+            o_u32[b * 16u + 8u + i * 2u]      = packHalf2x16(hi.xy);
+            o_u32[b * 16u + 8u + i * 2u + 1u] = packHalf2x16(hi.zw);
+        }
+    }
+}

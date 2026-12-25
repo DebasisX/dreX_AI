@@ -214,8 +214,14 @@ class _DrexCLib:
                 if not entry:
                     continue
                 dp = Path(entry)
-                if (dp / "libwinpthread-1.dll").exists() or (dp / "libstdc++-6.dll").exists():
-                    candidate_dirs.append(dp)
+                # Python does not search PATH for DLLs. The CUDA backend loads NVIDIA's compiler and BLAS at run time: without their
+                # folder it is not available, and the engine would quietly use a slower API.
+                names = ("libwinpthread-1.dll", "libstdc++-6.dll", "nvrtc64_*.dll", "cublas64_*.dll")
+                try:
+                    if any(next(dp.glob(n), None) is not None for n in names):
+                        candidate_dirs.append(dp)
+                except OSError:  # a folder that does not exist or may not be read
+                    continue
             seen = set()
             for d in candidate_dirs:
                 key = str(d).lower()

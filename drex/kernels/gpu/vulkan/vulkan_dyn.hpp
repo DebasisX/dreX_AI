@@ -78,6 +78,15 @@ inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2   
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000u;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES = 1000083000u;
 inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES = 1000280000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR = 1000141000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES = 1000177000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES = 1000211000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES = 1000257000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR = 1000506000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV = 1000593000u;
+inline constexpr VkStructureType VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV = 1000593001u;
+inline constexpr std::int32_t VK_COMPONENT_TYPE_FLOAT16_KHR = 0, VK_COMPONENT_TYPE_FLOAT32_KHR = 1, VK_COMPONENT_TYPE_BFLOAT16_KHR = 1000141000;
+inline constexpr std::int32_t VK_SCOPE_WORKGROUP_KHR = 2;
 
 inline constexpr VkFlags VK_QUEUE_COMPUTE_BIT                 = 0x00000002u;
 inline constexpr VkFlags VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT  = 0x00000001u;
@@ -98,6 +107,8 @@ inline constexpr VkFlags VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = 0x0
 inline constexpr VkFlags VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT              = 0x00000800u;
 inline constexpr VkFlags VK_ACCESS_SHADER_READ_BIT                         = 0x00000020u;
 inline constexpr VkFlags VK_ACCESS_SHADER_WRITE_BIT                        = 0x00000040u;
+inline constexpr VkFlags VK_PIPELINE_STAGE_TRANSFER_BIT = 0x00001000u;
+inline constexpr VkFlags VK_ACCESS_TRANSFER_READ_BIT = 0x00000800u;
 inline constexpr std::uint32_t VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1u;
 inline constexpr std::uint32_t VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU   = 2u;
 
@@ -369,6 +380,72 @@ struct VkPhysicalDeviceShaderFloat16Int8Features {
     VkBool32        shaderInt8;
 };
 
+struct VkPhysicalDeviceShaderBfloat16FeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        shaderBFloat16Type;
+    VkBool32        shaderBFloat16DotProduct;
+    VkBool32        shaderBFloat16CooperativeMatrix;
+};
+
+struct VkPhysicalDevice8BitStorageFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        storageBuffer8BitAccess;
+    VkBool32        uniformAndStorageBuffer8BitAccess;
+    VkBool32        storagePushConstant8;
+};
+
+struct VkPhysicalDeviceVulkanMemoryModelFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        vulkanMemoryModel;
+    VkBool32        vulkanMemoryModelDeviceScope;
+    VkBool32        vulkanMemoryModelAvailabilityVisibilityChains;
+};
+
+struct VkPhysicalDeviceBufferDeviceAddressFeatures {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        bufferDeviceAddress;
+    VkBool32        bufferDeviceAddressCaptureReplay;
+    VkBool32        bufferDeviceAddressMultiDevice;
+};
+
+struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        cooperativeMatrix;
+    VkBool32        cooperativeMatrixRobustBufferAccess;
+};
+
+struct VkCooperativeMatrixFlexibleDimensionsPropertiesNV {
+    VkStructureType sType;
+    void*           pNext;
+    std::uint32_t   MGranularity;
+    std::uint32_t   NGranularity;
+    std::uint32_t   KGranularity;
+    std::int32_t    AType;
+    std::int32_t    BType;
+    std::int32_t    CType;
+    std::int32_t    ResultType;
+    VkBool32        saturatingAccumulation;
+    std::int32_t    scope;
+    std::uint32_t   workgroupInvocations;
+};
+
+struct VkPhysicalDeviceCooperativeMatrix2FeaturesNV {
+    VkStructureType sType;
+    void*           pNext;
+    VkBool32        cooperativeMatrixWorkgroupScope;
+    VkBool32        cooperativeMatrixFlexibleDimensions;
+    VkBool32        cooperativeMatrixReductions;
+    VkBool32        cooperativeMatrixConversions;
+    VkBool32        cooperativeMatrixPerElementOperations;
+    VkBool32        cooperativeMatrixTensorAddressing;
+    VkBool32        cooperativeMatrixBlockLoads;
+};
+
 struct VkPhysicalDevice16BitStorageFeatures {
     VkStructureType sType;
     void*           pNext;
@@ -399,6 +476,8 @@ using PFN_vkGetPhysicalDeviceProperties = void (DREX_VK_CALL*)(VkPhysicalDevice,
 using PFN_vkGetPhysicalDeviceQueueFamilyProperties = void (DREX_VK_CALL*)(VkPhysicalDevice, std::uint32_t*, VkQueueFamilyProperties*);
 using PFN_vkGetPhysicalDeviceMemoryProperties = void (DREX_VK_CALL*)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
 using PFN_vkEnumerateDeviceExtensionProperties = VkResult (DREX_VK_CALL*)(VkPhysicalDevice, const char*, std::uint32_t*, VkExtensionProperties*);
+using PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV =
+    VkResult (DREX_VK_CALL*)(VkPhysicalDevice, std::uint32_t*, VkCooperativeMatrixFlexibleDimensionsPropertiesNV*);
 using PFN_vkGetPhysicalDeviceFeatures2 = void (DREX_VK_CALL*)(VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
 using PFN_vkCreateDevice = VkResult (DREX_VK_CALL*)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*);
 using PFN_vkDestroyDevice = void (DREX_VK_CALL*)(VkDevice, const void*);
@@ -456,6 +535,7 @@ struct VulkanLib {
     PFN_vkGetPhysicalDeviceMemoryProperties    vkGetPhysicalDeviceMemoryProperties = nullptr;
     PFN_vkEnumerateDeviceExtensionProperties   vkEnumerateDeviceExtensionProperties = nullptr;
     PFN_vkGetPhysicalDeviceFeatures2           vkGetPhysicalDeviceFeatures2 = nullptr;
+    PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV vkGetMatrixDimensionsNV = nullptr; // optional
     PFN_vkCreateDevice                         vkCreateDevice = nullptr;
     PFN_vkDestroyDevice                        vkDestroyDevice = nullptr;
     PFN_vkGetDeviceQueue                       vkGetDeviceQueue = nullptr;
@@ -546,6 +626,8 @@ struct VulkanLib {
         LOAD_VK(vkGetPhysicalDeviceMemoryProperties);
         vkEnumerateDeviceExtensionProperties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
             vkGetInstanceProcAddr(inst, "vkEnumerateDeviceExtensionProperties"));
+        vkGetMatrixDimensionsNV = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV>(
+            vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV"));
         vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
             vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2"));
         if (!vkGetPhysicalDeviceFeatures2) {

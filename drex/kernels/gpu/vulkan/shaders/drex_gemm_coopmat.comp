@@ -1,0 +1,113 @@
+#version 460
+// Prompts: activations times a matrix on the matrix units of the GPU (VK_NV_cooperative_matrix2, VK_KHR_shader_bfloat16).
+//
+// A workgroup owns one tile of BM rows and BN outputs and walks through the columns BK at a time. The driver spreads tiles, loads and
+// products over its LANES invocations; elements beyond the end of a tensor read as zero and are not stored. (Layouts without this
+// clamping were slower on an RTX 5050.) Activations are BF16. They become F16 for F16 and quantized weights, which holds every BF16 value in
+// the range of a normalized activation.
+//
+// Half of the time goes into the loads, so large tiles win, until the registers that hold the sums run out. SUM is float or, with
+// room for twice the tile, float16_t. The latter only suits models whose activations stay in its range (see half_sums_ in the engine).
+//
+// compile_vulkan_shaders.py builds the variants. The grid is (rows / BM, outputs / BN).
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = LANES, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(WEIGHTS_Q8_0)
+struct Block { float16_t d; int8_t q[32]; };
+#elif defined(WEIGHTS_Q4_0)
+struct Block { float16_t d; uint8_t q[16]; };
+#endif
+
+layout(std430, binding = 0) readonly  buffer XBuf { bfloat16_t x[]; };
+#if defined(WEIGHTS_F16)
+layout(std430, binding = 1) readonly  buffer WBuf { float16_t w[]; };
+#elif defined(WEIGHTS_BF16)
+layout(std430, binding = 1) readonly  buffer WBuf { bfloat16_t w[]; };
+#else
+layout(std430, binding = 1) readonly  buffer WBuf { Block w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer BlockRef { Block block; };
+#endif
+layout(std430, binding = 2) readonly  buffer BBuf { float bias[]; };
+layout(std430, binding = 3) writeonly buffer YBuf { bfloat16_t y[]; };
+layout(std430, binding = 3) writeonly buffer YBuf32 { float y_f32[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N_slice;
+    uint K;
+    uint row_begin;
+    int  has_bias;
+    int  out_bf16;
+} pc;
+
+#if defined(WEIGHTS_Q8_0)
+float16_t decode(const in BlockRef ref, const in uint32_t at[2], const in uint32_t in_block[2]) {
+    return float16_t(float(ref.block.d) * float(int(ref.block.q[in_block[1]])));
+}
+#elif defined(WEIGHTS_Q4_0)
+float16_t decode(const in BlockRef ref, const in uint32_t at[2], const in uint32_t in_block[2]) {
+    uint k = in_block[1], pair = uint(ref.block.q[k & 15u]); // the first 16 values in the low nibbles, the others in the high ones
+    return float16_t(float(ref.block.d) * (float(k < 16u ? pair & 15u : pair >> 4u) - 8.0));
+}
+#endif
+
+SUM add_bias(const in uint32_t row, const in uint32_t col, const in SUM v, const in uint32_t first) {
+    uint n = first + col;
+    return n < pc.N_slice ? v + SUM(bias[pc.row_begin + n]) : v;
+}
+
+void main() {
+    const uint m0 = gl_WorkGroupID.x * uint(BM), n0 = gl_WorkGroupID.y * uint(BN);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> rows = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    rows = setTensorLayoutDimensionNV(rows, pc.M, pc.K);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> weights = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+#if defined(WEIGHTS_Q8_0) || defined(WEIGHTS_Q4_0)
+    weights = setTensorLayoutBlockSizeNV(weights, 1, 32);
+#endif
+    weights = setTensorLayoutDimensionNV(weights, pc.N_slice, pc.K);
+    tensorViewNV<2, false, 1, 0> transposed = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<SUM, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = coopmat<SUM, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+    for (uint k = 0u; k < pc.K; k += uint(BK)) {
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> xb;
+        coopMatLoadTensorNV(xb, x, 0, sliceTensorLayoutNV(rows, m0, BM, k, BK));
+#if defined(WEIGHTS_BF16)
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+        coopMatLoadTensorNV(b, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), transposed);
+        sum = coopMatMulAdd(xb, b, sum);
+#else
+        coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a = coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA>(xb);
+        coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+#if defined(WEIGHTS_F16)
+        coopMatLoadTensorNV(b, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), transposed);
+#else
+        coopMatLoadTensorNV(b, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), transposed, decode);
+#endif
+        sum = coopMatMulAdd(a, b, sum);
+#endif
+    }
+    if (pc.has_bias != 0) coopMatPerElementNV(sum, sum, add_bias, n0);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> outputs = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    outputs = setTensorLayoutDimensionNV(outputs, pc.M, pc.N_slice);
+    if (pc.out_bf16 != 0) {
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> rounded = coopmat<bfloat16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+        coopMatStoreTensorNV(rounded, y, 0, sliceTensorLayoutNV(outputs, m0, BM, n0, BN));
+    } else {
+        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> wide = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
+        coopMatStoreTensorNV(wide, y_f32, 0, sliceTensorLayoutNV(outputs, m0, BM, n0, BN));
+    }
+}

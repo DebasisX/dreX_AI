@@ -33,6 +33,21 @@ VARIANTS: Dict[str, Dict[str, List[str]]] = {
         f"{fmt}_{rows}": [f"WEIGHTS_{fmt.upper()}", f"ROWS={rows}"]
         for fmt in ("q8_0", "q4_0", "f16", "bf16") for rows in (1, 4, 8, 16)
     },
+    # By tile: rows, outputs, columns, invocations, type of the sums. Must match VulkanBackend::kMatrixTiles, which asks the driver whether it
+    # allows them: a tile that breaks its rules (16 rows with 128 invocations, on an RTX 5050) gives wrong numbers, not an error.
+    "drex_gemm_coopmat": {
+        f"{fmt}_{i}": [f"WEIGHTS_{fmt.upper()}", f"BM={bm}", f"BN={bn}", f"BK={bk}", f"LANES={lanes}", f"SUM={total if fmt != 'bf16' else 'float'}"]
+        for fmt in ("q8_0", "q4_0", "f16", "bf16")
+        for i, (bm, bn, bk, lanes, total) in enumerate((
+            (16, 16, 64, 64, "float"),
+            (16, 32, 64, 64, "float"),
+            (32, 64, 64, 128, "float"),
+            (128, 128, 32, 256, "float"),
+            (64, 128, 64, 256, "float16_t"),
+            (128, 128, 32, 256, "float16_t"),
+            (256, 128, 32, 256 if fmt.startswith("q") else 128, "float16_t"),
+        ))
+    },
 }
 
 
@@ -59,7 +74,7 @@ def compile_shader(
 ) -> List[int]:
     stem = src_path.stem
     dot = stem.endswith("_dp4a") or any(d in ("WEIGHTS_Q8_0", "WEIGHTS_Q4_0") for d in defines)
-    target_env = "vulkan1.2" if (stem.endswith("_f16") or dot) else "vulkan1.1"
+    target_env = "vulkan1.3" if "coopmat" in stem else "vulkan1.2" if (stem.endswith("_f16") or dot) else "vulkan1.1"
     spv_path = tmp_dir / f"{stem}.spv"
 
     cmd = [
