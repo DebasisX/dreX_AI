@@ -1446,8 +1446,10 @@ Status StrategyManager::start(TuneMode mode) {
     };
     // Batches matter most to a server, so they are tuned first. But where the resident engine of a device serves them, single
     // requests come first: they check the device against the CPU, and batches then start from a verified plan that is already loaded.
-    const bool device_serves = serves_batches() && hetero_ && hetero_->gpu_allowed() && hal::resident_serves_batches(hetero_->gpu_profile().caps.backend);
-    if (!device_serves) serve();
+    // On the CPU alone too: there is only one plan for batches, and what makes single tokens fast has to be searched.
+    const bool text_first = serves_batches() && (mask_ == kCpuBit || (hetero_ && hetero_->gpu_allowed() &&
+                                                                      hal::resident_serves_batches(hetero_->gpu_profile().caps.backend)));
+    if (!text_first) serve();
     const double text_start = wall_s();
     const std::string drift_key = report_.key + "-drift";
     const auto& cur = table_[bucket_index(opts_.prompt_tokens)];
@@ -1463,7 +1465,7 @@ Status StrategyManager::start(TuneMode mode) {
         st = mode == TuneMode::Verify ? verify() : tune(mode, drifted);
         if (st && drifted && mode != TuneMode::Verify) store_.remove_document("models", drift_key);
     }
-    if (device_serves) {
+    if (text_first) {
         used_s_ = wall_s() - text_start;
         serve();
     }
@@ -1919,11 +1921,13 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
 
         // Kernel search first: every placement that decodes on the CPU then uses its result
         StrategyPlan tuned = cands[0].plan;
+        search_cut_ = false;
         if (!serving_ && (mask_ & kCpuBit) && decodes_on_cpu(tuned) && !kernels_searched) {
             // A plan found here still has to be tried against the default. On large models both trials together take most of the
             // time: search less if that leaves room for them, else search as usual and let the next start try the result.
             double share = 1.0, token_s = 0.0;
             const auto until = [&](double part) { return begin + (deadline - begin) * part * share; };
+            const std::size_t reported = report_.kernels.size();
             apply(first);
             tuned.token_threads = tune_token_threads(until(deep ? 0.1 : 0.2), token_s);
             const double trial_s = static_cast<double>(kTrialSteps + 14) * token_s; // steps, prompts, numerical checks
@@ -1935,7 +1939,10 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
             tuned.prompt_threads = tune_prompt_threads(until(deep ? 0.55 : share < 1.0 ? 0.6 : 0.5));
             tuned.steal_subchunks = deep || tuned.kernels.empty() ? tune_stealing(tuned.kernels, tuned.token_threads, limit) : 0;
             if (share == 1.0) tuned.screened_head = tune_head(tuned.kernels, tuned.token_threads, deep, until(0.6));
-            if (tuned == cands[0].plan) kernels_searched = true;
+            // Finding nothing only counts if the time was enough to look
+            search_cut_ = now_s() >= until(0.6) || std::any_of(report_.kernels.begin() + static_cast<std::ptrdiff_t>(reported), report_.kernels.end(),
+                                                              [](const KernelSearchReport& k) { return !k.completed; });
+            if (tuned == cands[0].plan) kernels_searched = !search_cut_;
             else add(tuned, kKernelKey, true, {});
         }
         // The default stays a rival even when the winner only differs from it in its kernels
@@ -1985,8 +1992,11 @@ Status StrategyManager::tune_step(std::optional<StrategyRecord>& rec, const Stra
             if (v.state[0] != CandidateState::Measured) { rec.reset(); report_.note = "the default could not be measured: " + v.error[0]; done = true; return {}; }
             rec->measured = v.screening[0];
         }
-        rec->status   = Validation::Validated;
-        rec->explored = done = true;
+        // Found nothing because the time ran out: the next start goes on with the search
+        const bool open = !deep && search_cut_ && !kernels_searched;
+        rec->status   = open ? Validation::Provisional : Validation::Validated;
+        rec->explored = !open;
+        done = true;
         if (auto st = save(*rec, is_new); !st) report_.warnings.push_back(st.error().message);
         return {};
     }

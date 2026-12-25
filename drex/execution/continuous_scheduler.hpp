@@ -104,6 +104,8 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (running_) return;
+            // Up to gigabytes, and the system hands them out page by page: not while the first client waits
+            if (runtime_ && runtime_->prepares() && runtime_->model() && runtime_->serves_on_cpu()) paged_kv_.allocate_storage();
             stop_flag_ = false;
             running_   = true;
             worker_    = std::thread([this]() { worker_loop(); });

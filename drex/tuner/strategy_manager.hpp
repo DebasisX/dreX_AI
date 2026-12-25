@@ -197,6 +197,7 @@ private:
     bool                        server_applied_ = false;
     bool                        serving_        = false; // tune() works on the server workload
     double                      used_s_         = 0.0;   // startup budget spent on an earlier stage
+    bool                        search_cut_     = false; // the last kernel search ran out of time
     std::vector<std::size_t>    prompt_;
     Reference                   reference_;
     std::vector<aligned_vector<float>> cpu_logits_;

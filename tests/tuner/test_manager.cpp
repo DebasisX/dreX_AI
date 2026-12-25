@@ -43,6 +43,7 @@ public:
     bool wrong_when_tuned = false;
     bool screening_is_faster = false; // the screened LM head halves the decode time
     double step_ms = 1.0; // of a token with the slow kernel
+    double operator_takes_ms = 0.0; // real time of a timed operator, whatever time it reports
     std::size_t best_token_threads = 0; // single tokens run twice as fast with exactly this setting (0 = no setting is faster)
     std::size_t best_prompt_threads = 1; // prompts run twice as fast with exactly this setting (0 = all cores)
     double prompt_ms = 1.0;
@@ -98,6 +99,7 @@ public:
         return w;
     }
     double time_operator(const OperatorShape&, std::size_t, std::size_t n, const RuntimePlanner& pl, ThreadPool&, std::size_t batch) override {
+        for (const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double, std::milli>(operator_takes_ms); std::chrono::steady_clock::now() < end;) {}
         if (batch > 1) return 1e-3 * prompt_factor(pl) * static_cast<double>(n);
         return (fast(pl) ? 0.5e-3 : 1e-3) * head_factor(pl) * token_factor(pl) * static_cast<double>(n); // simulated, costs no test time
     }
@@ -468,6 +470,25 @@ DREX_TEST(auto_and_deep_share_offline_and_learn_unseen_shapes, "core,strategy") 
              bool(replay.select_request(257)) && !replay.select_request(258), "exact coverage survives retuning");
     t.expect(search.lookup("decode") == 2 && search.lookup("long") == 4, "new winner and untouched shapes");
     t.expect(f.model.forwards == 0 && !search.allowed() && MockModel::fast(f.planner), "no replay timing");
+}
+
+DREX_TEST(a_search_without_time_goes_on_at_the_next_start, "core,strategy") {
+    Fixture f("drex_cut_search");
+    const auto start = [&](double budget) {
+        TuneOptions o;
+        o.cache_dir = f.root;
+        o.startup_budget_s = budget;
+        StrategyManager m(f.model, f.planner, f.pool, nullptr, kCpuBit, o);
+        (void)m.start(TuneMode::Auto);
+        return std::pair{m.active() != nullptr, m.active() != nullptr && m.active()->explored};
+    };
+    f.model.operator_takes_ms = 12.0; // no search ends in time, but the default can be measured
+    const auto [stored, explored] = start(1.0);
+    t.expect(stored && !MockModel::fast(f.planner), "the default runs meanwhile");
+    t.expect(!explored, "nothing found because the time ran out is not a result");
+    f.model.operator_takes_ms = 0.0;
+    (void)start(10.0);
+    t.expect(MockModel::fast(f.planner), "the next start finds the fast kernels");
 }
 
 DREX_TEST(device_modes_share_the_kernels_of_a_gpu, "core,strategy") {

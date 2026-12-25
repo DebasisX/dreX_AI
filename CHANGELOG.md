@@ -15,6 +15,12 @@
   - Layers with few outputs are cut along the rows as well, so nobody waits for a slow core at the end.
   - Integer sums become floats without a conversion instruction (AVX2 and AVX-VNNI), with the same bits.
   - Long prompts run in equal pieces instead of full ones and a small rest.
+- **Fixed: CPU servers with larger models stayed on the slow default for good.** Tuning batches, for which the CPU has only one plan, took half
+  of the startup time. The search for single requests was then cut short, found nothing, and that was stored as a proven result.
+  Single requests come first there now, and a search that ran out of time goes on at the next start. Llama-3.2-1B F16: 77 instead of 90 ms
+  per token, from the first start on.
+- **The first client of a CPU server** no longer waits for the memory of the KV cache: its prompt of 128 tokens takes 321 instead of 515 ms
+  with Llama-3.2-1B F16, and 55 instead of 143 ms with Qwen2.5-0.5B Q4_0.
 - **Recorded:** every device mode against llama.cpp b13333 on an i7-13700HX with an RTX 5050, for three models, prompts, generation and up
   to 8 clients: 88 of 99 cases ahead, 11 ties, no loss (`benchmarks/reports/2026-12-25_i7-13700hx_rtx5050_all_modes`). `benchmarks/win_matrix.json`
   now holds all recorded cases, with the open losses on the i7-1165G7, which were measured before this version.
