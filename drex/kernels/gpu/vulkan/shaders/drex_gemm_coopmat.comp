@@ -6,6 +6,9 @@
 // clamping were slower on an RTX 5050.) Activations are BF16. They become F16 for F16 and quantized weights, which holds every BF16 value in
 // the range of a normalized activation.
 //
+// The product is weights * activations^T, so the weights are read in the order they are stored. The other way round was 10 to 28% slower,
+// and so were plain loads (coopMatLoad).
+//
 // Half of the time goes into the loads, so large tiles win, until the registers that hold the sums run out. SUM is float or, with
 // room for twice the tile, float16_t. The latter only suits models whose activations stay in its range (see half_sums_ in the engine).
 //
@@ -63,8 +66,8 @@ float16_t decode(const in BlockRef ref, const in uint32_t at[2], const in uint32
 }
 #endif
 
-SUM add_bias(const in uint32_t row, const in uint32_t col, const in SUM v, const in uint32_t first) {
-    uint n = first + col;
+SUM add_bias(const in uint32_t output_, const in uint32_t row, const in SUM v, const in uint32_t first) {
+    uint n = first + output_;
     return n < pc.N_slice ? v + SUM(bias[pc.row_begin + n]) : v;
 }
 
@@ -80,21 +83,21 @@ void main() {
     weights = setTensorLayoutDimensionNV(weights, pc.N_slice, pc.K);
     tensorViewNV<2, false, 1, 0> transposed = createTensorViewNV(2, false, 1, 0);
 
-    coopmat<SUM, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> sum = coopmat<SUM, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(0.0);
+    coopmat<SUM, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator> sum = coopmat<SUM, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator>(0.0);
     for (uint k = 0u; k < pc.K; k += uint(BK)) {
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> xb;
-        coopMatLoadTensorNV(xb, x, 0, sliceTensorLayoutNV(rows, m0, BM, k, BK));
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, BK, BM, gl_MatrixUseB> xb;
+        coopMatLoadTensorNV(xb, x, 0, sliceTensorLayoutNV(rows, m0, BM, k, BK), transposed);
 #if defined(WEIGHTS_BF16)
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
-        coopMatLoadTensorNV(b, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), transposed);
-        sum = coopMatMulAdd(xb, b, sum);
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, BN, BK, gl_MatrixUseA> a;
+        coopMatLoadTensorNV(a, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK));
+        sum = coopMatMulAdd(a, xb, sum);
 #else
-        coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> a = coopmat<float16_t, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA>(xb);
-        coopmat<float16_t, gl_ScopeWorkgroup, BK, BN, gl_MatrixUseB> b;
+        coopmat<float16_t, gl_ScopeWorkgroup, BK, BM, gl_MatrixUseB> b = coopmat<float16_t, gl_ScopeWorkgroup, BK, BM, gl_MatrixUseB>(xb);
+        coopmat<float16_t, gl_ScopeWorkgroup, BN, BK, gl_MatrixUseA> a;
 #if defined(WEIGHTS_F16)
-        coopMatLoadTensorNV(b, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), transposed);
+        coopMatLoadTensorNV(a, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK));
 #else
-        coopMatLoadTensorNV(b, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), transposed, decode);
+        coopMatLoadTensorNV(a, w, 0, sliceTensorLayoutNV(weights, n0, BN, k, BK), decode);
 #endif
         sum = coopMatMulAdd(a, b, sum);
 #endif
@@ -104,10 +107,10 @@ void main() {
     tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> outputs = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
     outputs = setTensorLayoutDimensionNV(outputs, pc.M, pc.N_slice);
     if (pc.out_bf16 != 0) {
-        coopmat<bfloat16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> rounded = coopmat<bfloat16_t, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
-        coopMatStoreTensorNV(rounded, y, 0, sliceTensorLayoutNV(outputs, m0, BM, n0, BN));
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator> rounded = coopmat<bfloat16_t, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator>(sum);
+        coopMatStoreTensorNV(rounded, y, 0, sliceTensorLayoutNV(outputs, m0, BM, n0, BN), transposed);
     } else {
-        coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator> wide = coopmat<float, gl_ScopeWorkgroup, BM, BN, gl_MatrixUseAccumulator>(sum);
-        coopMatStoreTensorNV(wide, y_f32, 0, sliceTensorLayoutNV(outputs, m0, BM, n0, BN));
+        coopmat<float, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator> wide = coopmat<float, gl_ScopeWorkgroup, BN, BM, gl_MatrixUseAccumulator>(sum);
+        coopMatStoreTensorNV(wide, y_f32, 0, sliceTensorLayoutNV(outputs, m0, BM, n0, BN), transposed);
     }
 }

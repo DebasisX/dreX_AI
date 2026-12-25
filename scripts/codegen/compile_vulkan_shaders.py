@@ -33,6 +33,11 @@ VARIANTS: Dict[str, Dict[str, List[str]]] = {
         f"{fmt}_{rows}": [f"WEIGHTS_{fmt.upper()}", f"ROWS={rows}"]
         for fmt in ("q8_0", "q4_0", "f16", "bf16") for rows in (1, 4, 8, 16)
     },
+    # By head size: queries, tokens at a time, invocations (VulkanBackend::kAttentionTiles). With 256 invocations and heads of 256 the driver of
+    # an RTX 5050 (610.74) never finished compiling: time a new variant with a real pipeline before using it.
+    "drex_res_attention_coopmat": {
+        str(d): [f"D={d}", f"G={g}", f"T={t}", f"LANES={lanes}"] for d, g, t, lanes in ((64, 64, 64, 128), (128, 64, 64, 128), (256, 32, 64, 128))
+    },
     # By tile: rows, outputs, columns, invocations, type of the sums. Must match VulkanBackend::kMatrixTiles, which asks the driver whether it
     # allows them: a tile that breaks its rules (16 rows with 128 invocations, on an RTX 5050) gives wrong numbers, not an error.
     "drex_gemm_coopmat": {
@@ -40,12 +45,12 @@ VARIANTS: Dict[str, Dict[str, List[str]]] = {
         for fmt in ("q8_0", "q4_0", "f16", "bf16")
         for i, (bm, bn, bk, lanes, total) in enumerate((
             (16, 16, 64, 64, "float"),
-            (16, 32, 64, 64, "float"),
+            (16, 64, 64 if fmt.startswith("q") else 128, 128, "float"),
             (32, 64, 64, 128, "float"),
             (128, 128, 32, 256, "float"),
-            (64, 128, 64, 256, "float16_t"),
-            (128, 128, 32, 256, "float16_t"),
-            (256, 128, 32, 256 if fmt.startswith("q") else 128, "float16_t"),
+            (128, 128, 64, 128, "float16_t"),
+            (128, 128, 32, 128, "float16_t"),
+            (256, 128, 32, 128, "float16_t"),
         ))
     },
 }

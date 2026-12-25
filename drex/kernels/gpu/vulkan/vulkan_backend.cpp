@@ -135,6 +135,7 @@ struct VkResFlashPC {
     std::uint32_t num_layers;
     float         scale;
     std::uint32_t sliding_window;
+    std::uint32_t seq = 0; // drex_res_attention_coopmat: which sequence of the table
 };
 
 struct VkResArgmaxPC {
@@ -313,7 +314,7 @@ public:
             f16_feats.pNext = has_dp4a_ ? &dot_feats : nullptr;
             dot_feats.pNext = has_coopmat_ ? &bf16_feats : nullptr;
             cm_feats.cooperativeMatrixRobustBufferAccess = VK_FALSE;
-            cm2_feats.cooperativeMatrixReductions = VK_FALSE;
+            has_matrix_attention_ = has_coopmat_ && cm2_feats.cooperativeMatrixReductions && cm2_feats.cooperativeMatrixConversions;
             address_feats.bufferDeviceAddressCaptureReplay = address_feats.bufferDeviceAddressMultiDevice = VK_FALSE;
             s8_feats.uniformAndStorageBuffer8BitAccess = s8_feats.storagePushConstant8 = VK_FALSE;
         } else if (has_dp4a_) {
@@ -351,7 +352,7 @@ public:
             if (has_fp16_compute_ || has_dp4a_) {
                 has_fp16_compute_ = false;
                 has_dp4a_ = false;
-                has_coopmat_ = false;
+                has_coopmat_ = has_matrix_attention_ = false;
                 dci.pNext = nullptr;
                 dci.enabledExtensionCount = 0;
                 dci.ppEnabledExtensionNames = nullptr;
@@ -1389,20 +1390,45 @@ private:
 
     // drex_gemm_coopmat for a weight format and tile size, 0 = not available. Built when first asked for: a driver compiles them for some
     // tenths of a second, and most models need one format.
-    struct MatrixTile { std::size_t rows, outputs; bool half_sums; std::uint32_t cols, lanes, dense_lanes; }; // dense: F16 and BF16
-    static constexpr MatrixTile kMatrixTiles[] = {{16, 16, false, 64, 64, 64},     {16, 32, false, 64, 64, 64},    {32, 64, false, 64, 128, 128}, {128, 128, false, 32, 256, 256},
-                                                  {64, 128, true, 64, 256, 256},   {128, 128, true, 32, 256, 256}, {256, 128, true, 32, 256, 128}};
+    struct MatrixTile { std::size_t rows, outputs; bool half_sums; std::uint32_t lanes, cols, dense_cols; }; // dense: F16 and BF16
+    static constexpr MatrixTile kMatrixTiles[] = {{16, 16, false, 64, 64, 64},     {16, 64, false, 128, 64, 128}, {32, 64, false, 128, 64, 64}, {128, 128, false, 256, 32, 32},
+                                                  {128, 128, true, 128, 64, 64},   {128, 128, true, 128, 32, 32}, {256, 128, true, 128, 32, 32}};
     // Does the driver allow this tile? A shader that breaks its rules is accepted, and computes wrong numbers.
-    bool matrix_tile_allowed(const MatrixTile& t, bool dense, bool bf16) const noexcept {
-        const std::int32_t in = bf16 ? VK_COMPONENT_TYPE_BFLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT16_KHR;
-        const std::int32_t sums = t.half_sums && !bf16 ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT32_KHR;
+    bool matrix_tile_allowed(const MatrixTile& t, bool dense, bool bf16) const noexcept { // weights * activations^T
+        return matrix_product_allowed(t.lanes, t.outputs, t.rows, dense ? t.dense_cols : t.cols, bf16 ? VK_COMPONENT_TYPE_BFLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT16_KHR,
+                                      t.half_sums && !bf16 ? VK_COMPONENT_TYPE_FLOAT16_KHR : VK_COMPONENT_TYPE_FLOAT32_KHR);
+    }
+    // [m x k] * [k x n]
+    bool matrix_product_allowed(std::uint32_t lanes, std::size_t m, std::size_t n, std::size_t k, std::int32_t in, std::int32_t sums) const noexcept {
         return std::any_of(matrix_dims_.begin(), matrix_dims_.end(), [&](const VkCooperativeMatrixFlexibleDimensionsPropertiesNV& d) {
-            return d.scope == VK_SCOPE_WORKGROUP_KHR && d.workgroupInvocations == (dense ? t.dense_lanes : t.lanes) && d.AType == in && d.BType == in &&
+            return d.scope == VK_SCOPE_WORKGROUP_KHR && d.workgroupInvocations == lanes && d.AType == in && d.BType == in &&
                    d.CType == sums && d.ResultType == sums && !d.saturatingAccumulation && d.MGranularity && d.NGranularity && d.KGranularity &&
-                   t.rows % d.MGranularity == 0 && t.outputs % d.NGranularity == 0 && t.cols % d.KGranularity == 0;
+                   m % d.MGranularity == 0 && n % d.NGranularity == 0 && k % d.KGranularity == 0;
         });
     }
     // `unpacked`: for weights that drex_unpack_f16 wrote to a buffer
+    struct AttentionTile { std::uint32_t head_dim, queries, tokens, lanes; };
+    static constexpr AttentionTile kAttentionTiles[] = {{64, 64, 64, 128}, {128, 64, 64, 128}, {256, 32, 64, 128}};
+    static const AttentionTile* attention_tile(std::size_t head_dim) noexcept {
+        for (const AttentionTile& t : kAttentionTiles) if (t.head_dim == head_dim) return &t;
+        return nullptr;
+    }
+    // drex_res_attention_coopmat for a head size, 0 = not available
+    VkPipeline matrix_attention_pipe(std::size_t head_dim) noexcept {
+        const AttentionTile* t = attention_tile(head_dim);
+        if (!t || !has_matrix_attention_) return 0;
+        const std::size_t i = static_cast<std::size_t>(t - kAttentionTiles);
+        if (attention_built_[i]) return pipe_attention_[i];
+        attention_built_[i] = true;
+        const auto ok = [&](std::size_t n, std::size_t k) { return matrix_product_allowed(t->lanes, t->queries, n, k, VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR); };
+        if (!ok(t->tokens, t->head_dim) || !ok(t->head_dim, t->tokens)) return 0; // Q K^T and P V
+        struct Code { const std::uint32_t* words; std::size_t bytes; };
+        static constexpr Code kCode[] = {{vkspirv::k_drex_res_attention_coopmat_64, vkspirv::k_drex_res_attention_coopmat_64_bytes},
+                                         {vkspirv::k_drex_res_attention_coopmat_128, vkspirv::k_drex_res_attention_coopmat_128_bytes},
+                                         {vkspirv::k_drex_res_attention_coopmat_256, vkspirv::k_drex_res_attention_coopmat_256_bytes}};
+        return pipe_attention_[i] = make_pipe(kCode[i].words, kCode[i].bytes, pl_flash_8_);
+    }
+
     VkPipeline matrix_pipe(const QuantLinearWeight& w, std::size_t i, bool half_sums, bool unpacked = false) noexcept {
         if (!has_coopmat_ || (i < std::size(kMatrixTiles) && kMatrixTiles[i].half_sums && !half_sums) || w.row_scales || w.tensor_scale != 1.0f || i >= std::size(kMatrixTiles)) return 0;
         std::size_t f = 0;
@@ -1834,6 +1860,8 @@ private:
             dp(pipe_q5_0_); dp(pipe_q4k_); dp(pipe_q5k_); dp(pipe_q6k_);
             for (auto& format : pipe_few_rows_) for (VkPipeline& p : format) dp(p);
             dp(pipe_unpack_f16_);
+            for (VkPipeline& p : pipe_attention_) dp(p);
+            for (bool& b : attention_built_) b = false;
             for (auto& format : pipe_matrix_) for (VkPipeline& p : format) dp(p);
             for (auto& format : matrix_built_) for (bool& b : format) b = false;
             dp(pipe_f16_); dp(pipe_f16_f16_); dp(pipe_gemv_f16_); dp(pipe_fp8_); dp(pipe_int8_); dp(pipe_flash_gqa_);
@@ -1881,6 +1909,9 @@ private:
     VkPipeline pipe_q5_0_ = 0, pipe_q4k_ = 0, pipe_q5k_ = 0, pipe_q6k_ = 0;
     VkPipeline pipe_few_rows_[4][4] = {}; // [Q8_0, Q4_0, F16, BF16][kFewRows]
     VkPipeline pipe_unpack_f16_     = 0;
+    VkPipeline pipe_attention_[3]   = {}; // [kAttentionTiles]
+    bool       attention_built_[3]  = {};
+    bool       has_matrix_attention_ = false;
     VkPipeline pipe_matrix_[4][7]   = {}; // [the same][kMatrixTiles]
     bool       matrix_built_[4][7]  = {};
     std::vector<VkCooperativeMatrixFlexibleDimensionsPropertiesNV> matrix_dims_; // what the driver allows
@@ -3076,6 +3107,25 @@ private:
 
             {
                 const float layer_scale = (l.attn_scale_override > 0.0f) ? l.attn_scale_override : attn_scale;
+                // Prompts, or pieces of prompts, of one or more sequences
+                constexpr std::size_t kLeastQueries = 16;
+                const bool long_enough = std::all_of(seq_lens.begin(), seq_lens.end(), [](std::size_t n) { return n >= kLeastQueries; });
+                const bool in_range = static_cast<std::uint64_t>(B) * desc_layers_ * desc_nkv_ * desc_max_ * desc_hd_ < (std::uint64_t{1} << 32);
+                if (const VkPipeline p = long_enough && in_range ? backend_.matrix_attention_pipe(desc_hd_) : 0; p) {
+                    const std::size_t tile = VulkanBackend::attention_tile(desc_hd_)->queries;
+                    backend_.vk_.vkCmdBindPipeline(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+                    backend_.vk_.vkCmdBindDescriptorSets(res_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, backend_.pl_flash_8_, 0, 1, alone ? &slot_dsets_[run->slots[0] * desc_layers_ + li].flash_gqa : &dsl.flash_gqa, 0, nullptr);
+                    for (std::size_t i = 0; i < seq_lens.size(); ++i) { // they write different rows: no waiting in between
+                        const VkResFlashPC pc{
+                            static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(total_tok), static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>(desc_nkv_),
+                            static_cast<std::uint32_t>(desc_hd_), static_cast<std::uint32_t>(desc_max_), static_cast<std::uint32_t>(li), static_cast<std::uint32_t>(desc_layers_),
+                            layer_scale, l.sliding_window, static_cast<std::uint32_t>(run && !alone ? run->slots[i] : i)
+                        };
+                        backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_flash_8_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                        backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(desc_nh_), static_cast<std::uint32_t>((seq_lens[i] + tile - 1) / tile), 1);
+                    }
+                    barrier();
+                } else {
                 const bool use_f16_tiled     = (B == 1u && total_tok >= 32u && desc_hd_ == 64u && l.sliding_window == 0u && backend_.pipe_res_flash_gqa_prefill_f16_ != 0);
                 const bool use_hd_tiled      = (!use_f16_tiled && B == 1u && total_tok >= 16u && (desc_hd_ == 128u || desc_hd_ == 256u) && backend_.pipe_res_flash_gqa_prefill_hd_ != 0);
                 const bool use_tiled_prefill = (!use_f16_tiled && !use_hd_tiled && B == 1u && total_tok >= 16u && desc_hd_ <= 256u && backend_.pipe_res_flash_gqa_prefill_ != 0);
@@ -3101,6 +3151,7 @@ private:
                 backend_.vk_.vkCmdPushConstants(res_cmd_, backend_.pl_flash_8_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 backend_.vk_.vkCmdDispatch(res_cmd_, static_cast<std::uint32_t>(desc_nh_), gy, 1);
                 barrier();
+                }
             }
 
             if (op_needs_q8(l.o_meta, total_tok)) {

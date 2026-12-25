@@ -1,0 +1,109 @@
+#version 460
+// Attention of prompts on the matrix units of the GPU (VK_NV_cooperative_matrix2): softmax(Q K^T) V for G queries of one head at a time.
+//
+// The tokens are read once, T at a time. Each block gives scores (first product), which become weights relative to the largest score so far, and
+// adds weights * V to the output (second product). When a block has a larger score, what was summed before is scaled down.
+//
+// The grid is (heads, tiles of G queries) of one sequence. Where its rows lie in the step and how many tokens came before is in the
+// table of the step, as for the other attention shaders. compile_vulkan_shaders.py builds one variant per head size D.
+#pragma use_vulkan_memory_model
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = LANES, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer QBuf { bfloat16_t q[]; };
+layout(std430, binding = 1) readonly  buffer KCB  { bfloat16_t k_cache[]; };
+layout(std430, binding = 2) readonly  buffer VCB  { bfloat16_t v_cache[]; };
+layout(std430, binding = 3) writeonly buffer OBuf { bfloat16_t o[]; };
+layout(std430, binding = 4) readonly  buffer MTB  { uint meta_u32[]; };
+
+layout(push_constant) uniform PC {
+    uint  B;
+    uint  total_tok;
+    uint  num_heads;
+    uint  num_kv_heads;
+    uint  head_dim;
+    uint  max_seq;
+    uint  layer_idx;
+    uint  num_layers;
+    float scale;
+    uint  sliding_window;
+    uint  seq;            // which sequence of the table
+} pc;
+
+#define ACC(R, C) coopmat<float, gl_ScopeWorkgroup, R, C, gl_MatrixUseAccumulator>
+const float kUnseen = -1.0e30, kNothingYet = -1.0e20; // a score of an unseen token stays below every maximum
+const uint  kOne = 16u;                               // columns of a matrix that holds one number per query, repeated
+
+float larger(const in float a, const in float b) { return max(a, b); }
+float plus(const in float a, const in float b) { return a + b; }
+float score_of(const in uint32_t row, const in uint32_t col, const in float s, const in uint32_t end0, const in uint32_t t0) {
+    uint t = t0 + col, end = end0 + row; // the query sees the tokens before `end`
+    return t < end && (pc.sliding_window == 0u || t + pc.sliding_window >= end) ? s * pc.scale : kUnseen;
+}
+float larger_of(const in uint32_t row, const in uint32_t col, const in float a, const in float b) { return max(a, b); }
+float exp_of(const in uint32_t row, const in uint32_t col, const in float a) { return exp(a); }
+float times(const in uint32_t row, const in uint32_t col, const in float a, const in float b) { return a * b; }
+float over(const in uint32_t row, const in uint32_t col, const in float a, const in float b) { return a / b; }
+
+void main() {
+    const uint h = gl_WorkGroupID.x, past = meta_u32[pc.seq], first = meta_u32[pc.B + pc.seq], rows = meta_u32[2u * pc.B + pc.seq];
+    const uint q0 = gl_WorkGroupID.y * uint(G);
+    if (q0 >= rows) return;
+    const uint end0 = past + q0 + 1u, end = past + min(q0 + uint(G), rows);
+    const uint begin = pc.sliding_window > 0u && end0 > pc.sliding_window ? (end0 - pc.sliding_window) / uint(T) * uint(T) : 0u;
+    const uint kv_head = h / (pc.num_heads / pc.num_kv_heads);
+    const uint kv = ((pc.seq * pc.num_layers + pc.layer_idx) * pc.num_kv_heads + kv_head) * pc.max_seq * uint(D);
+
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> queries = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    queries = setTensorLayoutDimensionNV(queries, first + rows, pc.num_heads * uint(D)); // ends with the sequence: rows of the next one stay untouched
+    queries = sliceTensorLayoutNV(queries, first + q0, G, h * uint(D), D);
+    tensorLayoutNV<2, gl_CooperativeMatrixClampModeConstantNV> tokens = createTensorLayoutNV(2, gl_CooperativeMatrixClampModeConstantNV);
+    tokens = setTensorLayoutDimensionNV(tokens, pc.max_seq, D);
+    tensorViewNV<2, false, 1, 0> transposed = createTensorViewNV(2, false, 1, 0);
+
+    coopmat<bfloat16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseA> qb;
+    coopMatLoadTensorNV(qb, q, 0, queries);
+    const coopmat<float16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseA> Q = coopmat<float16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseA>(qb);
+
+    ACC(G, D)    sum    = ACC(G, D)(0.0);
+    ACC(G, kOne) weight = ACC(G, kOne)(0.0), top = ACC(G, kOne)(kNothingYet);
+    for (uint t = begin; t < end; t += uint(T)) {
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, D, T, gl_MatrixUseB> kb;
+        coopMatLoadTensorNV(kb, k_cache, kv, sliceTensorLayoutNV(tokens, t, T, 0, D), transposed);
+        ACC(G, T) s = coopMatMulAdd(Q, coopmat<float16_t, gl_ScopeWorkgroup, D, T, gl_MatrixUseB>(kb), ACC(G, T)(0.0));
+        coopMatPerElementNV(s, s, score_of, end0, t);
+
+        ACC(G, kOne) before = top, here;
+        coopMatReduceNV(here, s, gl_CooperativeMatrixReduceRowNV, larger);
+        coopMatPerElementNV(top, before, larger_of, here);
+        ACC(G, T) top_t;
+        coopMatReduceNV(top_t, top, gl_CooperativeMatrixReduceRowNV, larger);
+        s = s - top_t;
+        coopMatPerElementNV(s, s, exp_of);
+
+        ACC(G, kOne) shrink = before - top, added;
+        coopMatPerElementNV(shrink, shrink, exp_of);
+        coopMatReduceNV(added, s, gl_CooperativeMatrixReduceRowNV, plus);
+        coopMatPerElementNV(weight, weight, times, shrink);
+        weight = weight + added;
+        if (t != begin) {
+            ACC(G, D) shrink_d;
+            coopMatReduceNV(shrink_d, shrink, gl_CooperativeMatrixReduceRowNV, larger);
+            coopMatPerElementNV(sum, sum, times, shrink_d);
+        }
+        coopmat<bfloat16_t, gl_ScopeWorkgroup, T, D, gl_MatrixUseB> vb;
+        coopMatLoadTensorNV(vb, v_cache, kv, sliceTensorLayoutNV(tokens, t, T, 0, D));
+        sum = coopMatMulAdd(coopmat<float16_t, gl_ScopeWorkgroup, G, T, gl_MatrixUseA>(s), coopmat<float16_t, gl_ScopeWorkgroup, T, D, gl_MatrixUseB>(vb), sum);
+    }
+    ACC(G, D) weight_d;
+    coopMatReduceNV(weight_d, weight, gl_CooperativeMatrixReduceRowNV, larger);
+    coopMatPerElementNV(sum, sum, over, weight_d);
+    coopMatStoreTensorNV(coopmat<bfloat16_t, gl_ScopeWorkgroup, G, D, gl_MatrixUseAccumulator>(sum), o, 0, queries);
+}
